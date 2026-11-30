@@ -1018,7 +1018,8 @@ class HubLink:
             self._inflight[chat] = self._inflight.get(chat, 0) + 1
             self._pending.setdefault(chat, []).append(entry)  # pending before it goes, as a text's
         try:
-            r = self._send({"threadId": chat, "kind": "image"}, key, min(timeout, IMAGE_WAIT), before=stage)
+            body = {"threadId": chat, "kind": "image", "imageQuality": "original"}
+            r = self._send(body, key, min(timeout, IMAGE_WAIT), before=stage)
             if r.get("status") == "sent":
                 self._receipt(chat, entry, str(r.get("hub_id") or ""), str(r.get("message_id") or ""))
             elif r.get("status") == "rejected":

@@ -76,7 +76,7 @@ def _summary(text: str, blocks: List[markup.Block]) -> str:
     return words + "（全文见下图）"
 
 
-WIDTH = 750
+WIDTH = 600
 
 
 def to_document(text: str, blocks: List[markup.Block], mark: str = "") -> dict:
@@ -87,13 +87,23 @@ def to_document(text: str, blocks: List[markup.Block], mark: str = "") -> dict:
         if kind == "code":
             out.append({"kind": kind, "text": block["body"]})
             continue
-        lines = [[{"text": _words(run), "bold": run.bold, "code": run.kind == "code"} for run in line]
+        lines = [[{"text": run.words, "bold": run.bold, "code": run.kind == "code",
+                   **({"url": run.url} if run.url else {})} for run in line]
                  for line in block.runs()]
         if kind == "heading":
             level = min(3, len(text[block.start:block.lines[0][1]].strip()))
-            out.append({"kind": kind, "level": level, "runs": lines[0]})
+            out.append({"kind": "title" if not out and level <= 2 else kind, "level": level, "runs": lines[0]})
+        elif kind == "paragraph" and len(lines) == 1:
+            runs = lines[0]
+            words = "".join(run["text"] for run in runs).strip()
+            if 0 < len(words) <= 30 and len(words.splitlines()) == 1 and all(
+                run["bold"] or not run["text"].strip() for run in runs
+            ):
+                out.append({"kind": "heading", "level": 3, "runs": runs})
+            else:
+                out.append({"kind": kind, "lines": lines})
         elif kind in LISTS:
-            items = [{"marker": "•" if kind == "bullets" else "%d." % (block.number + i), "runs": runs}
+            items = [{"marker": "•" if kind == "bullets" else str(block.number + i), "runs": runs}
                      for i, runs in enumerate(lines)]
             out.append({"kind": kind, "items": items})
         else:
@@ -113,7 +123,7 @@ struct CardDocument: Decodable {
 }
 
 struct Block: Decodable {
-    enum Kind: String, Decodable { case heading, paragraph, bullets, numbers, quote, code }
+    enum Kind: String, Decodable { case title, heading, paragraph, bullets, numbers, quote, code }
 
     let kind: Kind
     let level: Int?
@@ -127,6 +137,7 @@ struct Run: Decodable {
     let text: String
     let bold: Bool
     let code: Bool
+    let url: String?
 }
 
 struct ListItem: Decodable {
@@ -139,172 +150,310 @@ func color(_ rgb: UInt32) -> NSColor {
                    blue: CGFloat(rgb & 255) / 255, alpha: 1)
 }
 
-func bodyFont(_ size: CGFloat) -> NSFont {
-    return NSFont(name: "PingFang SC", size: size) ?? .systemFont(ofSize: size)
+func bodyFont(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+    if weight == .bold, let bold = NSFont(name: "PingFangSC-Bold", size: size) {
+        return bold
+    }
+    let face = weight == .regular ? "PingFangSC-Regular" : "PingFangSC-Semibold"
+    return NSFont(name: face, size: size) ?? .systemFont(ofSize: size, weight: weight)
 }
 
-let bodyColor = color(0x1f2328)
-let quoteColor = color(0x57606a)
-let inlineColor = color(0xeff1f3)
-let mono = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-let monoBold = NSFont.monospacedSystemFont(ofSize: 14, weight: .semibold)
-let body = bodyFont(16)
+let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+let white = color(0xffffff)
+let ink = color(0x1f2433)
+let accent = color(0x2f4fd8)
+let accentGradient = [color(0x4c6ef5), color(0x3b5bdb)]
+let paleAccent = color(0xeef2ff)
+let quoteInk = color(0x374151)
+let codeInk = color(0xe9edf8)
+let inlineBackground = color(0xf0f2f6)
+let urlInk = color(0x52617c)
+let body = bodyFont(18)
+let bodyStrong = bodyFont(18, weight: .semibold)
+let urlFont = bodyFont(16)
+let codeFont = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
+let codeStrong = NSFont.monospacedSystemFont(ofSize: 16, weight: .semibold)
+let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
 let paragraphGap: CGFloat = 12
-// Keep manual line breaks within a single TextKit paragraph, so a block's border or background spans all its lines.
+// Keep manual line breaks in one TextKit paragraph, including inside padded blocks.
 let lineBreak = "\u{2028}"
 
 func styled(_ words: String, font: NSFont, ink: NSColor) -> NSAttributedString {
     return NSAttributedString(string: words, attributes: [.font: font, .foregroundColor: ink])
 }
 
-func setParagraph(_ text: NSMutableAttributedString, font: NSFont, ink: NSColor,
-                  after: CGFloat, before: CGFloat = 0, block: NSTextBlock? = nil, indent: CGFloat = 0) {
-    text.append(styled("\n", font: font, ink: ink))
-    let style = NSMutableParagraphStyle()
-    style.lineHeightMultiple = 1.25
-    style.paragraphSpacing = after
-    style.paragraphSpacingBefore = before
-    if let block = block {
-        style.textBlocks = [block]
-    }
-    if indent > 0 {
-        style.tabStops = [NSTextTab(textAlignment: .left, location: indent, options: [:])]
-        style.headIndent = indent
-        style.firstLineHeadIndent = 0
-    }
-    text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
-}
-
-func appendLines(_ lines: [[Run]], to text: NSMutableAttributedString, font: NSFont, ink: NSColor, bold: Bool = false) {
-    let strong = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-    for (index, line) in lines.enumerated() {
-        if index > 0 {
-            text.append(styled(lineBreak, font: font, ink: ink))
-        }
-        for run in line {
-            let heavy = bold || run.bold
-            let face = run.code ? (heavy ? monoBold : mono) : (heavy ? strong : font)
-            var attributes: [NSAttributedString.Key: Any] = [.font: face, .foregroundColor: ink]
-            if run.code {
-                attributes[.backgroundColor] = inlineColor
-            }
-            text.append(NSAttributedString(string: run.text, attributes: attributes))
-        }
-    }
-}
-
-func fullWidthBlock() -> NSTextBlock {
+func paddedBlock(horizontal: CGFloat, vertical: CGFloat, after: CGFloat) -> NSTextBlock {
     let table = NSTextTable()
     table.numberOfColumns = 1
     table.layoutAlgorithm = .fixed
     table.setValue(100, type: .percentageValueType, for: .width)
-    return NSTextTableBlock(table: table, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
+    let cell = NSTextTableBlock(table: table, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
+    for edge: NSRectEdge in [.minX, .maxX] {
+        cell.setWidth(horizontal, type: .absoluteValueType, for: .padding, edge: edge)
+    }
+    for edge: NSRectEdge in [.minY, .maxY] {
+        cell.setWidth(vertical, type: .absoluteValueType, for: .padding, edge: edge)
+    }
+    // TextKit absorbs paragraphSpacing inside cells. Reserve the gap outside the panel.
+    cell.setWidth(after, type: .absoluteValueType, for: .margin, edge: .maxY)
+    return cell
 }
 
-func attributed(_ document: CardDocument) -> NSMutableAttributedString {
+enum Decoration {
+    case panel(NSTextBlock, Block.Kind)
+    case section
+    case bullet
+    case number(String, CGFloat)
+    case inlineCode
+    case footer
+}
+
+struct PosterText {
     let text = NSMutableAttributedString(string: "")
-    for (index, block) in document.blocks.enumerated() {
-        let hasNext = index < document.blocks.count - 1 || !document.mark.isEmpty
-        let after = hasNext ? paragraphGap : 0
-        let paragraph = NSMutableAttributedString(string: "")
-        switch block.kind {
-        case .heading:
-            guard let level = block.level, (1...3).contains(level), let runs = block.runs else { exit(2) }
-            let font = bodyFont(CGFloat(24 - 2 * level))
-            appendLines([runs], to: paragraph, font: font, ink: bodyColor, bold: true)
-            setParagraph(paragraph, font: font, ink: bodyColor, after: hasNext ? 16 : 0, before: 8)
-        case .paragraph:
-            guard let lines = block.lines else { exit(2) }
-            appendLines(lines, to: paragraph, font: body, ink: bodyColor)
-            setParagraph(paragraph, font: body, ink: bodyColor, after: after)
-        case .bullets, .numbers:
-            guard let items = block.items else { exit(2) }
-            let markerAttributes: [NSAttributedString.Key: Any] = [.font: body]
-            let widest = items.map { ($0.marker as NSString).size(withAttributes: markerAttributes).width }.max() ?? 0
-            let indent = max(24, ceil(widest) + 8)
-            for (itemIndex, item) in items.enumerated() {
-                let line = NSMutableAttributedString(attributedString: styled(item.marker + "\t", font: body, ink: bodyColor))
-                appendLines([item.runs], to: line, font: body, ink: bodyColor)
-                setParagraph(line, font: body, ink: bodyColor, after: itemIndex == items.count - 1 ? after : 0,
-                             indent: indent)
-                paragraph.append(line)
+    var decorations: [(NSRange, Decoration)] = []
+
+    mutating func appendLines(_ lines: [[Run]], font: NSFont = body, baseInk: NSColor = ink,
+                              heading: Bool = false, banner: Bool = false) {
+        for (index, line) in lines.enumerated() {
+            if index > 0 {
+                text.append(styled(lineBreak, font: font, ink: baseInk))
             }
-        case .quote:
-            guard let lines = block.lines else { exit(2) }
-            let cell = fullWidthBlock()
-            cell.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
-            cell.setBorderColor(color(0xd0d7de), for: .minX)
-            cell.setWidth(12, type: .absoluteValueType, for: .padding, edge: .minX)
-            appendLines(lines, to: paragraph, font: body, ink: quoteColor)
-            setParagraph(paragraph, font: body, ink: quoteColor, after: after, block: cell)
-        case .code:
-            guard let words = block.text else { exit(2) }
-            let cell = fullWidthBlock()
-            cell.backgroundColor = color(0xf6f8fa)
-            cell.setWidth(12, type: .absoluteValueType, for: .padding)
-            // TextKit's cell padding absorbs paragraphSpacing. Put the gap outside the colored cell.
-            cell.setWidth(after, type: .absoluteValueType, for: .margin, edge: .maxY)
-            paragraph.append(styled(words.replacingOccurrences(of: "\n", with: lineBreak), font: mono, ink: bodyColor))
-            setParagraph(paragraph, font: mono, ink: bodyColor, after: 0, block: cell)
+            for run in line {
+                let start = text.length
+                let heavy = heading || run.bold
+                let face = run.code ? (heavy ? codeStrong : codeFont) : (run.bold && !heading ? bodyStrong : font)
+                let runInk = banner ? (run.code ? accent : white) : (run.url != nil || run.bold && !heading ? accent : baseInk)
+                text.append(styled(run.text, font: face, ink: runInk))
+                if run.code {
+                    decorations.append((NSRange(location: start, length: text.length - start), .inlineCode))
+                }
+                if let url = run.url, url != run.text {
+                    text.append(styled(" " + url, font: urlFont, ink: banner ? paleAccent : urlInk))
+                }
+            }
         }
-        text.append(paragraph)
     }
-    if !document.mark.isEmpty {
-        let font = bodyFont(13)
-        let ink = color(0x8c959f)
-        let cell = fullWidthBlock()
-        cell.setWidth(1, type: .absoluteValueType, for: .border, edge: .minY)
-        cell.setBorderColor(color(0xd8dee4), for: .minY)
-        cell.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minY)
-        let footer = NSMutableAttributedString(attributedString: styled(document.mark, font: font, ink: ink))
-        setParagraph(footer, font: font, ink: ink, after: 0, block: cell)
-        text.append(footer)
+
+    func finishParagraph(from start: Int, font: NSFont = body, after: CGFloat = 0, before: CGFloat = 0,
+                         indent: CGFloat = 0, cell: NSTextBlock? = nil,
+                         alignment: NSTextAlignment = .natural) -> NSRange {
+        text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = ceil(font.pointSize * 1.45)
+        style.paragraphSpacing = after
+        style.paragraphSpacingBefore = before
+        style.firstLineHeadIndent = indent
+        style.headIndent = indent
+        style.alignment = alignment
+        if let cell = cell {
+            style.textBlocks = [cell]
+        }
+        let range = NSRange(location: start, length: text.length - start)
+        text.addAttribute(.paragraphStyle, value: style, range: range)
+        return range
     }
-    return text
+
+    mutating func appendList(_ items: [ListItem], ordered: Bool, after: CGFloat) {
+        let markerAttributes: [NSAttributedString.Key: Any] = [.font: badgeFont]
+        let badgeWidth = max(24, ceil(items.map { ($0.marker as NSString).size(withAttributes: markerAttributes).width }
+            .max() ?? 0) + 10)
+        for (index, item) in items.enumerated() {
+            let start = text.length
+            appendLines([item.runs])
+            let gap = index == items.count - 1 ? after : 4
+            let range = finishParagraph(from: start, after: gap, indent: ordered ? badgeWidth + 10 : 20)
+            decorations.append((range, ordered ? .number(item.marker, badgeWidth) : .bullet))
+        }
+    }
+
+    init(_ document: CardDocument) {
+        for (index, block) in document.blocks.enumerated() {
+            let hasNext = index < document.blocks.count - 1 || !document.mark.isEmpty
+            let after = hasNext ? paragraphGap : 0
+            let start = text.length
+            switch block.kind {
+            case .title, .heading:
+                guard let level = block.level, (1...3).contains(level), let runs = block.runs else { exit(2) }
+                let font = bodyFont([26, 22, 19][level - 1], weight: .bold)
+                let banner = block.kind == .title
+                appendLines([runs], font: font, baseInk: level == 1 ? ink : accent, heading: true, banner: banner)
+                if banner {
+                    let cell = paddedBlock(horizontal: 20, vertical: 14, after: hasNext ? 20 : 0)
+                    let range = finishParagraph(from: start, font: font, cell: cell)
+                    decorations.insert((range, .panel(cell, .title)), at: 0)
+                } else {
+                    let range = finishParagraph(from: start, font: font, after: hasNext ? 8 : 0,
+                                                before: index > 0 ? 6 : 0, indent: level == 1 ? 0 : 14)
+                    if level >= 2 {
+                        decorations.append((range, .section))
+                    }
+                }
+            case .paragraph:
+                guard let lines = block.lines else { exit(2) }
+                appendLines(lines)
+                _ = finishParagraph(from: start, after: after)
+            case .bullets, .numbers:
+                guard let items = block.items else { exit(2) }
+                appendList(items, ordered: block.kind == .numbers, after: after)
+            case .quote, .code:
+                // Record the background before any inline-code backgrounds in this panel.
+                let decorationIndex = decorations.count
+                let isCode = block.kind == .code
+                let font = isCode ? codeFont : body
+                if isCode {
+                    guard let words = block.text else { exit(2) }
+                    text.append(styled(words.replacingOccurrences(of: "\n", with: lineBreak), font: font, ink: codeInk))
+                } else {
+                    guard let lines = block.lines else { exit(2) }
+                    appendLines(lines, baseInk: quoteInk)
+                }
+                let cell = paddedBlock(horizontal: 18, vertical: 12, after: after)
+                let range = finishParagraph(from: start, font: font, cell: cell)
+                decorations.insert((range, .panel(cell, block.kind)), at: decorationIndex)
+            }
+        }
+        if !document.mark.isEmpty {
+            let font = bodyFont(13)
+            let start = text.length
+            text.append(styled(document.mark, font: font, ink: urlInk))
+            decorations.append((finishParagraph(from: start, font: font, before: 16, alignment: .center), .footer))
+        }
+    }
 }
 
-let padding: CGFloat = 32
-let scale = 2
-let maxHeight: CGFloat = 12000
+func rounded(_ rect: CGRect, radius: CGFloat) -> CGPath {
+    return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+}
+
+func fill(_ cg: CGContext, _ rect: CGRect, radius: CGFloat, ink: NSColor) {
+    cg.setFillColor(ink.cgColor)
+    cg.addPath(rounded(rect, radius: radius))
+    cg.fillPath()
+}
+
+func gradient(_ cg: CGContext, colors: [NSColor], from: CGPoint, to: CGPoint) {
+    let gradient = CGGradient(colorsSpace: sRGB, colors: colors.map(\.cgColor) as CFArray, locations: nil)!
+    cg.drawLinearGradient(gradient, start: from, end: to, options: [])
+}
+
+func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutManager, container: NSTextContainer,
+                     cg: CGContext, origin: CGPoint) {
+    let width = container.containerSize.width
+    for (characters, decoration) in decorations {
+        let glyphs = layout.glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+        guard glyphs.length > 0 else { continue }
+        switch decoration {
+        case let .panel(cell, kind):
+            var rect = layout.boundsRect(for: cell, at: glyphs.location, effectiveRange: nil)
+                .offsetBy(dx: origin.x, dy: origin.y)
+            rect.size.height -= cell.width(for: .margin, edge: .maxY)
+            if kind == .title {
+                cg.saveGState()
+                cg.addPath(rounded(rect, radius: 14))
+                cg.clip()
+                gradient(cg, colors: accentGradient, from: CGPoint(x: rect.minX, y: rect.midY),
+                         to: CGPoint(x: rect.maxX, y: rect.midY))
+                cg.restoreGState()
+            } else {
+                fill(cg, rect, radius: 12, ink: kind == .code ? ink : paleAccent)
+                if kind == .quote {
+                    let rule = CGRect(x: rect.minX + 4, y: rect.minY + 8, width: 4, height: rect.height - 16)
+                    fill(cg, rule, radius: 2, ink: accent)
+                }
+            }
+        case .section:
+            let bounds = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            let rule = CGRect(x: origin.x, y: origin.y + bounds.minY + 4, width: 4, height: max(4, bounds.height - 8))
+            fill(cg, rule, radius: 2, ink: accent)
+        case .bullet, .number:
+            let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            let middle = origin.y + firstLine.midY
+            if case let .number(marker, width) = decoration {
+                fill(cg, CGRect(x: origin.x, y: middle - 12, width: width, height: 24), radius: 12, ink: accent)
+                let label = styled(marker, font: badgeFont, ink: white)
+                let size = label.size()
+                label.draw(at: CGPoint(x: origin.x + (width - size.width) / 2, y: middle - size.height / 2))
+            } else {
+                fill(cg, CGRect(x: origin.x + 3, y: middle - 3, width: 6, height: 6), radius: 3, ink: accent)
+            }
+        case .inlineCode:
+            layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                                           in: container) { rect, _ in
+                let background = rect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -2, dy: 3)
+                fill(cg, background, radius: 4, ink: inlineBackground)
+            }
+        case .footer:
+            let usedLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            cg.setFillColor(color(0xdce2ed).cgColor)
+            cg.fill(CGRect(x: origin.x, y: origin.y + usedLine.minY - 9, width: width, height: 1))
+        }
+    }
+}
+
+let gutter: CGFloat = 20
+let inset = gutter + 28
+let maxSide = 8192
+let maxPixels = 16_777_216
 guard CommandLine.arguments.count == 2,
       let document = try? JSONDecoder().decode(CardDocument.self, from: FileHandle.standardInput.readDataToEndOfFile()),
-      document.width > Int(2 * padding) else { exit(2) }
-let text = attributed(document)
-let last = (text.string as NSString).rangeOfCharacter(
-    from: CharacterSet.whitespacesAndNewlines.inverted, options: .backwards)
-guard last.location != NSNotFound else { exit(2) }
-text.deleteCharacters(in: NSRange(location: NSMaxRange(last), length: text.length - NSMaxRange(last)))
+      document.width > Int(2 * inset), document.width <= maxSide / 2 else { exit(2) }
 
-let storage = NSTextStorage(attributedString: text)
+let poster = PosterText(document)
+guard !poster.text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { exit(2) }
+let storage = NSTextStorage(attributedString: poster.text)
 let layout = NSLayoutManager()
-let contentWidth = CGFloat(document.width) - 2 * padding
-let container = NSTextContainer(containerSize: NSSize(width: contentWidth, height: .greatestFiniteMagnitude))
+let width = CGFloat(document.width)
+let container = NSTextContainer(containerSize: NSSize(width: width - 2 * inset, height: .greatestFiniteMagnitude))
 container.lineFragmentPadding = 0
 layout.addTextContainer(container)
 storage.addLayoutManager(layout)
 layout.ensureLayout(for: container)
 let glyphs = layout.glyphRange(for: container)
-let height = ceil(layout.usedRect(for: container).maxY) + 2 * padding
-guard height.isFinite && height <= maxHeight else { exit(3) }
+// The final paragraph terminator creates a blank TextKit line that needs no space on the poster.
+let bottom = layout.extraLineFragmentTextContainer === container
+    ? layout.extraLineFragmentRect.minY : layout.usedRect(for: container).maxY
+let height = ceil(bottom + 2 * inset)
+guard height.isFinite, let scale = [3, 2].first(where: { scale in
+    let pixelWidth = document.width * scale
+    let pixelHeight = height * CGFloat(scale)
+    return pixelWidth <= maxSide && pixelHeight <= CGFloat(min(maxSide, maxPixels / pixelWidth))
+}) else { exit(3) }
 
-guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: document.width * scale,
-                                    pixelsHigh: Int(height) * scale, bitsPerSample: 8, samplesPerPixel: 4,
-                                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                    bytesPerRow: 0, bitsPerPixel: 0),
-      let context = NSGraphicsContext(bitmapImageRep: bitmap) else { exit(2) }
+guard let cg = CGContext(data: nil, width: document.width * scale, height: Int(height) * scale,
+                         bitsPerComponent: 8, bytesPerRow: 0, space: sRGB,
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { exit(2) }
 NSGraphicsContext.saveGraphicsState()
-let cg = context.cgContext
 NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
 cg.translateBy(x: 0, y: height * CGFloat(scale))
 cg.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
-cg.setFillColor(NSColor.white.cgColor)
-cg.fill(NSRect(x: 0, y: 0, width: CGFloat(document.width), height: height))
-let origin = NSPoint(x: padding, y: padding)
-layout.drawBackground(forGlyphRange: glyphs, at: origin)
+
+gradient(cg, colors: [paleAccent, color(0xf8f9fb)], from: .zero, to: CGPoint(x: 0, y: height))
+let card = CGRect(x: gutter, y: gutter, width: width - 2 * gutter, height: height - 2 * gutter)
+let cardPath = rounded(card, radius: 24)
+let (topBar, cardBody) = card.divided(atDistance: 6, from: .minYEdge)
+cg.saveGState()
+cg.setShadow(offset: CGSize(width: 0, height: -4), blur: 14, color: color(0x283c72).withAlphaComponent(0.16).cgColor)
+// Composite the bar and the body together so one shadow follows the full outline.
+cg.beginTransparencyLayer(auxiliaryInfo: nil)
+cg.saveGState()
+cg.addPath(cardPath)
+cg.clip()
+cg.setFillColor(white.cgColor)
+cg.fill(cardBody)
+cg.clip(to: topBar)
+gradient(cg, colors: accentGradient, from: CGPoint(x: card.minX, y: card.minY),
+         to: CGPoint(x: card.maxX, y: card.minY))
+cg.restoreGState()
+cg.endTransparencyLayer()
+cg.restoreGState()
+
+let origin = CGPoint(x: inset, y: inset)
+drawDecorations(poster.decorations, layout: layout, container: container, cg: cg, origin: origin)
 layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
 NSGraphicsContext.restoreGraphicsState()
 
-guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(2) }
+guard let image = cg.makeImage(),
+      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { exit(2) }
 guard png.count <= 10 * 1024 * 1024 else { exit(3) }
 do {
     try png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))

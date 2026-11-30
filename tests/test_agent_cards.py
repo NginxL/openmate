@@ -6,6 +6,7 @@ except ImportError:
     pass
 from dataclasses import asdict
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
 import stat
@@ -41,8 +42,8 @@ class MarkupTest(unittest.TestCase):
                 '```python\n  <tag> & **代码**\n\n\t下一行  \n```')
         mark = '> 🤖 AI · <模型> & "推理"'
 
-        def run(words, bold=False, code=False):
-            return {"text": words, "bold": bold, "code": code}
+        def run(words, bold=False, code=False, url=None):
+            return {"text": words, "bold": bold, "code": code, **({"url": url} if url else {})}
 
         document = cards.to_document(text, markup.blocks(text), mark)
         with patch.object(cards, "_renderer", return_value=Path("/tmp/renderer")), \
@@ -50,21 +51,57 @@ class MarkupTest(unittest.TestCase):
             cards.render(document, Path("/tmp/reply.png"), Path("/tmp"))
         data = invoke.call_args.args[-1]
         self.assertEqual(json.loads(data), {
-            "width": 750, "mark": mark, "blocks": [
-                {"kind": "heading", "level": 1, "runs": [run('<script>alert("x")</script>', bold=True)]},
+            "width": 600, "mark": mark, "blocks": [
+                {"kind": "title", "level": 1, "runs": [run('<script>alert("x")</script>', bold=True)]},
                 {"kind": "heading", "level": 2, "runs": [run("二", bold=True)]},
                 {"kind": "heading", "level": 3, "runs": [run("三", bold=True)]},
                 {"kind": "paragraph", "lines": [[run("粗体和", bold=True), run("<code>", bold=True, code=True),
-                                                 run(" 与 "), run("链接 https://example.org/?a=1&b=2")],
+                                                 run(" 与 "), run("链接", url="https://example.org/?a=1&b=2")],
                                                 [run("![图](https://example.org/image.png)")]]},
                 {"kind": "bullets", "items": [{"marker": "•", "runs": [run("一")]},
                                               {"marker": "•", "runs": [run("二")]}]},
-                {"kind": "numbers", "items": [{"marker": "3.", "runs": [run("三")]},
-                                              {"marker": "4.", "runs": [run("四")]}]},
+                {"kind": "numbers", "items": [{"marker": "3", "runs": [run("三")]},
+                                              {"marker": "4", "runs": [run("四")]}]},
                 {"kind": "quote", "lines": [[run("引用 & <引用>")], [run("换行")]]},
                 {"kind": "code", "text": "  <tag> & **代码**\n\n\t下一行  "},
             ],
         })
+
+    def test_links_keep_one_label_and_a_separate_url(self):
+        from openmate_core import cards
+
+        address = "https://example.org/source"
+        for text in (address, "[%s](%s)" % (address, address)):
+            with self.subTest(text=text):
+                block, = cards.to_document(text, markup.blocks(text))["blocks"]
+                self.assertEqual(block["lines"], [[{"text": address, "url": address, "bold": False, "code": False}]])
+
+    def test_short_all_bold_single_line_becomes_a_section_heading(self):
+        from openmate_core import cards
+
+        for text, kind in (
+            ("**更正**", "heading"), ("**用 sims 算**", "heading"), ("**字** **字**", "heading"),
+            ("**" + "字" * 30 + "**", "heading"), ("**" + "字" * 31 + "**", "paragraph"),
+            ("**结论**：还在运行", "paragraph"), ("**一**\n**二**", "paragraph"),
+        ):
+            with self.subTest(text=text):
+                block, = cards.to_document(text, markup.blocks(text))["blocks"]
+                self.assertEqual(block["kind"], kind)
+                if kind == "heading":
+                    self.assertEqual(block["level"], 3)
+
+    def test_only_a_leading_h1_or_h2_becomes_the_poster_title(self):
+        from openmate_core import cards
+
+        for text, kinds in (
+            ("# 首行\n\n## 小节", ["title", "heading"]),
+            ("## 首行\n\n正文", ["title", "paragraph"]),
+            ("### 小节\n\n# 后续", ["heading", "heading"]),
+            ("正文\n\n## 小节", ["paragraph", "heading"]),
+        ):
+            with self.subTest(text=text):
+                document = cards.to_document(text, markup.blocks(text))
+                self.assertEqual([block["kind"] for block in document["blocks"]], kinds)
 
     def test_plain_text_keeps_code_and_written_list_numbers(self):
         from openmate_core import cards
@@ -392,38 +429,103 @@ class ReplyTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS")
 class MacRenderTest(unittest.TestCase):
-    def test_renders_a_valid_png_at_twice_the_card_width(self):
+    def setUp(self):
         from openmate_core import cards
 
-        with tempfile.TemporaryDirectory() as folder:
-            if not Path(cards.XCRUN).is_file() or cards._run([cards.XCRUN, "--no-cache", "--find", "swiftc"],
-                                                            Path(folder), 20):
-                self.skipTest("xcrun swiftc is unavailable")
-            cache = Path(folder) / "agent-cards"
-            cache.mkdir(mode=0o700)
-            with tempfile.TemporaryDirectory(dir=cache) as work:
-                path = Path(work) / "reply.png"
-                sample = LONG + "\n\n> 引用\n> 换行\n\n```\n  code()\n    next()\n```\n\n内联 `<code>`"
-                cards.render(cards.to_document(sample, markup.blocks(sample), "🤖 AI"), path, cache)
-                png = path.read_bytes()
-                self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
-                self.assertEqual(png[12:16], b"IHDR")
-                width, height = struct.unpack_from(">II", png, 16)
-                self.assertEqual(width, 1500)
-                self.assertGreater(height, 128)
-                pos, data = 8, bytearray()
-                while pos < len(png):
-                    size, kind = struct.unpack_from(">I4s", png, pos)
-                    end = pos + 8 + size
-                    self.assertEqual(zlib.crc32(png[pos + 4:end]), struct.unpack_from(">I", png, end)[0])
-                    if kind == b"IDAT":
-                        data.extend(png[pos + 8:end])
-                    pos = end + 4
-                self.assertEqual(kind, b"IEND")
-                self.assertTrue(zlib.decompress(data))
-            self.assertFalse(path.exists())
-            binary, = cache.iterdir()
-            self.assertTrue(binary.name.startswith("render-"))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        if not Path(cards.XCRUN).is_file() or cards._run([cards.XCRUN, "--no-cache", "--find", "swiftc"],
+                                                        root, 20):
+            self.skipTest("xcrun swiftc is unavailable")
+        self.cache = root / "agent-cards"
+        self.cache.mkdir(mode=0o700)
+
+    def test_renders_a_valid_png_at_three_times_the_card_width(self):
+        from openmate_core import cards
+
+        with tempfile.TemporaryDirectory(dir=self.cache) as work:
+            path = Path(work) / "reply.png"
+            sample = "# 标题\n\n" + LONG + "\n\n> 引用\n> 换行\n\n```\n  code()\n    next()\n```\n\n内联 `<code>`"
+            cards.render(cards.to_document(sample, markup.blocks(sample), "🤖 AI"), path, self.cache)
+            png = path.read_bytes()
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(png[12:16], b"IHDR")
+            width, height = struct.unpack_from(">II", png, 16)
+            self.assertEqual(width, 1800)
+            self.assertGreater(height, 128)
+            pos, data = 8, bytearray()
+            while pos < len(png):
+                size, kind = struct.unpack_from(">I4s", png, pos)
+                end = pos + 8 + size
+                self.assertEqual(zlib.crc32(png[pos + 4:end]), struct.unpack_from(">I", png, end)[0])
+                if kind == b"IDAT":
+                    data.extend(png[pos + 8:end])
+                pos = end + 4
+            self.assertEqual(kind, b"IEND")
+            self.assertTrue(zlib.decompress(data))
+        self.assertFalse(path.exists())
+        binary, = self.cache.iterdir()
+        self.assertTrue(binary.name.startswith("render-"))
+
+    def test_list_markers_align_with_the_first_text_line(self):
+        from openmate_core import cards
+
+        def centers(rows):
+            spans = (list(span) for _, span in groupby(enumerate(rows), key=lambda pair: pair[1] - pair[0]))
+            return [(span[0][1] + span[-1][1]) / 2 for span in spans]
+
+        for prefixes, indent in ((("-", "-", "-"), 20), (("1.", "2.", "3."), 34)):
+            with self.subTest(prefix=prefixes[0]):
+                # The middle item wraps and the footer gives the last item a larger paragraph gap.
+                text = "\n".join(f"{prefix} {words}" for prefix, words in zip(prefixes, ("田", "田" * 28, "田")))
+                png = self.cache.parent / "list.png"
+                bmp = png.with_suffix(".bmp")
+                cards.render(cards.to_document(text, markup.blocks(text), "AI"), png, self.cache)
+                subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", str(png), "--out", str(bmp)],
+                               check=True, capture_output=True)
+                bitmap = bmp.read_bytes()
+                offset, = struct.unpack_from("<I", bitmap, 10)
+                width, height, _, bits, compression = struct.unpack_from("<iiHHI", bitmap, 18)
+                self.assertEqual((bits, compression), (24, 0))
+                stride = (width * 3 + 3) & ~3
+
+                def pixel(x, y):
+                    row = y if height < 0 else height - 1 - y
+                    start = offset + row * stride + x * 3
+                    return bitmap[start:start + 3]  # BMP stores blue, green, red.
+
+                scale = 3
+                origin = 48 * scale
+                marker_x, text_x = origin + 6 * scale, origin + indent * scale
+                body_rows = range(origin, abs(height))
+                markers = centers(y for y in body_rows if pixel(marker_x, y)[0] > 170 and pixel(marker_x, y)[2] < 85)
+                lines = centers(y for y in body_rows
+                                if any(max(pixel(x, y)) < 100 for x in range(text_x, text_x + 18 * scale)))
+                self.assertEqual(len(markers), 3)
+                self.assertEqual(len(lines), 4)
+                for index, (marker, line) in enumerate(zip(markers, (lines[0], lines[1], lines[3])), 1):
+                    self.assertLessEqual(abs(marker - line), 2 * scale, f"list item {index}")
+
+    def test_long_cards_render_at_two_times_or_fall_back_to_text(self):
+        from openmate_core import cards
+
+        text = "# 长回复\n\n" + "\n".join("第 %d 行" % n for n in range(120))
+        path = self.cache.parent / "long.png"
+        cards.render(cards.to_document(text, markup.blocks(text)), path, self.cache)
+        width, height = struct.unpack_from(">II", path.read_bytes(), 16)
+        self.assertEqual(width, 1200)
+        self.assertGreater(height * 3 // 2, 8192)
+        self.assertLessEqual(height, 8192)
+        self.assertLessEqual(width * height, 16_777_216)
+
+        too_long = text + "\n" + "\n".join("多一行" for _ in range(100))
+        with self.assertLogs("openmate.cards", "WARNING") as logs:
+            with cards.reply(too_long, str(self.cache.parent)) as (words, picture, fallback):
+                self.assertEqual(words, cards.plain_text(too_long, markup.blocks(too_long)))
+                self.assertIsNone(picture)
+                self.assertEqual(fallback, "")
+        self.assertIn("image exceeds the height or size limit", logs.output[0])
 
 
 if __name__ == "__main__":

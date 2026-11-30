@@ -381,7 +381,9 @@ class FakeHub:
 
             def _send_image(self, body: dict, key: str) -> None:
                 """A picture's send: a media job (its WeChat id is serverMessageId), settled a moment later."""
-                if set(body) - {"threadId", "kind", "sourceId"} or body.get("sourceId") not in hub.uploads:
+                if (set(body) - {"threadId", "kind", "sourceId", "imageQuality"}
+                        or body.get("sourceId") not in hub.uploads
+                        or body.get("imageQuality", "standard") not in ("standard", "original")):
                     return self._err(400, "invalid_request")
                 jid = "job_%d" % next(hub._ids)
                 s = {"id": jid, "jobId": jid, "_key": key, "accountId": hub.account, "kind": "send", "state": "queued",

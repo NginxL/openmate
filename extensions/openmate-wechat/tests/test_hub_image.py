@@ -9,7 +9,11 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
     pass
 import json
 import os
+from pathlib import Path
+import tempfile
 import time
+import unittest
+from unittest.mock import Mock
 
 from test_hub import GROUP, Base, wait_until
 from openmate_core.backend import BackendError, SendRejected  # noqa: E402
@@ -17,6 +21,29 @@ from openmate_wechat import backend as wb  # noqa: E402
 from openmate_wechat import hub as wh  # noqa: E402
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4
+
+
+class ImageQualityTest(unittest.TestCase):
+    def test_posts_an_original_quality_image(self):
+        client = Mock(spec=wh.HubClient)
+        client.upload.return_value = {"id": "upload_fixture"}
+        client.call.side_effect = [
+            {"items": [{"id": "account_fixture"}]},
+            {"authenticated": True, "ownUsername": "wxid_fixture"},
+            {"state": "accepted", "serverMessageId": "image_fixture"},
+        ]
+        link = wh.HubLink(client)
+        link.start()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "card.png"
+            path.write_bytes(PNG)
+            sent = link._op_send_image(2, chat=GROUP, path=str(path), key="om-fixture")
+
+        self.assertEqual(sent["message_id"], "image_fixture")
+        client.call.assert_called_with("POST", "/v1/accounts/account_fixture/sends",
+                                       {"threadId": GROUP, "kind": "image", "sourceId": "upload_fixture",
+                                        "imageQuality": "original"}, headers={"Idempotency-Key": "om-fixture"},
+                                       timeout=20.0)
 
 
 class ImageTest(Base):
@@ -44,7 +71,8 @@ class ImageTest(Base):
         self.assertEqual((staged["name"], staged["mime"], staged["data"]), ("flow.png", "image/png", PNG))
         send = self.posts("/sends")
         self.assertEqual(len(send), 1)
-        self.assertEqual(send[0][2], {"threadId": GROUP, "kind": "image", "sourceId": list(self.hub.uploads)[0]})
+        self.assertEqual(send[0][2], {"threadId": GROUP, "kind": "image", "sourceId": list(self.hub.uploads)[0],
+                                     "imageQuality": "original"})
         self.assertTrue(send[0][3].get("Idempotency-Key", "").startswith("om-"))
         echo = [m for m in self.hub.messages.values() if m["direction"] == "outgoing"][0]
         self.assertEqual(mid, echo["serverId"])
