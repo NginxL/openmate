@@ -159,15 +159,19 @@ func bodyFont(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
 }
 
 let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-let white = color(0xffffff)
-let ink = color(0x1f2433)
-let accent = color(0x2f4fd8)
-let accentGradient = [color(0x4c6ef5), color(0x3b5bdb)]
-let paleAccent = color(0xeef2ff)
-let quoteInk = color(0x374151)
-let codeInk = color(0xe9edf8)
-let inlineBackground = color(0xf0f2f6)
-let urlInk = color(0x52617c)
+let canvas = color(0xF0EEE6)
+let cardBackground = color(0xFAF9F5)
+let border = color(0xE3E1D8)
+let ink = color(0x141413)
+let secondary = color(0x3D3D3A)
+let urlInk = color(0x5E5D59)
+let footerInk = color(0x87867F)
+let accentText = color(0xB85432)
+let accent = color(0xD97757)
+let badgeBackground = color(0xFAF0ED)
+let badgeBorder = color(0xF2C4B3)
+let inlineBackground = color(0xEDEBE3)
+let titleFace = "STSongti-SC-Black"  // a serif display title over sans body, as on anthropic.com; falls back to bold PingFang
 let body = bodyFont(18)
 let bodyStrong = bodyFont(18, weight: .semibold)
 let urlFont = bodyFont(16)
@@ -201,6 +205,7 @@ func paddedBlock(horizontal: CGFloat, vertical: CGFloat, after: CGFloat) -> NSTe
 
 enum Decoration {
     case panel(NSTextBlock, Block.Kind)
+    case titleRule
     case section
     case bullet
     case number(String, CGFloat)
@@ -213,7 +218,7 @@ struct PosterText {
     var decorations: [(NSRange, Decoration)] = []
 
     mutating func appendLines(_ lines: [[Run]], font: NSFont = body, baseInk: NSColor = ink,
-                              heading: Bool = false, banner: Bool = false) {
+                              heading: Bool = false, isTitle: Bool = false) {
         for (index, line) in lines.enumerated() {
             if index > 0 {
                 text.append(styled(lineBreak, font: font, ink: baseInk))
@@ -222,13 +227,13 @@ struct PosterText {
                 let start = text.length
                 let heavy = heading || run.bold
                 let face = run.code ? (heavy ? codeStrong : codeFont) : (run.bold && !heading ? bodyStrong : font)
-                let runInk = banner ? (run.code ? accent : white) : (run.url != nil || run.bold && !heading ? accent : baseInk)
+                let runInk = run.url != nil || (isTitle && run.code) ? accentText : baseInk
                 text.append(styled(run.text, font: face, ink: runInk))
                 if run.code {
                     decorations.append((NSRange(location: start, length: text.length - start), .inlineCode))
                 }
                 if let url = run.url, url != run.text {
-                    text.append(styled(" " + url, font: urlFont, ink: banner ? paleAccent : urlInk))
+                    text.append(styled(" " + url, font: urlFont, ink: urlInk))
                 }
             }
         }
@@ -274,13 +279,13 @@ struct PosterText {
             switch block.kind {
             case .title, .heading:
                 guard let level = block.level, (1...3).contains(level), let runs = block.runs else { exit(2) }
-                let font = bodyFont([26, 22, 19][level - 1], weight: .bold)
-                let banner = block.kind == .title
-                appendLines([runs], font: font, baseInk: level == 1 ? ink : accent, heading: true, banner: banner)
-                if banner {
-                    let cell = paddedBlock(horizontal: 20, vertical: 14, after: hasNext ? 20 : 0)
-                    let range = finishParagraph(from: start, font: font, cell: cell)
-                    decorations.insert((range, .panel(cell, .title)), at: 0)
+                let size: CGFloat = [26, 22, 19][level - 1]
+                let isTitle = block.kind == .title
+                let font = (isTitle ? NSFont(name: titleFace, size: size) : nil) ?? bodyFont(size, weight: .bold)
+                appendLines([runs], font: font, heading: true, isTitle: isTitle)
+                if isTitle {
+                    let range = finishParagraph(from: start, font: font, after: hasNext ? 36 : 16)
+                    decorations.append((range, .titleRule))
                 } else {
                     let range = finishParagraph(from: start, font: font, after: hasNext ? 8 : 0,
                                                 before: index > 0 ? 6 : 0, indent: level == 1 ? 0 : 14)
@@ -302,10 +307,10 @@ struct PosterText {
                 let font = isCode ? codeFont : body
                 if isCode {
                     guard let words = block.text else { exit(2) }
-                    text.append(styled(words.replacingOccurrences(of: "\n", with: lineBreak), font: font, ink: codeInk))
+                    text.append(styled(words.replacingOccurrences(of: "\n", with: lineBreak), font: font, ink: ink))
                 } else {
                     guard let lines = block.lines else { exit(2) }
-                    appendLines(lines, baseInk: quoteInk)
+                    appendLines(lines, baseInk: secondary)
                 }
                 let cell = paddedBlock(horizontal: 18, vertical: 12, after: after)
                 let range = finishParagraph(from: start, font: font, cell: cell)
@@ -315,7 +320,7 @@ struct PosterText {
         if !document.mark.isEmpty {
             let font = bodyFont(13)
             let start = text.length
-            text.append(styled(document.mark, font: font, ink: urlInk))
+            text.append(styled(document.mark, font: font, ink: footerInk))
             decorations.append((finishParagraph(from: start, font: font, before: 16, alignment: .center), .footer))
         }
     }
@@ -325,15 +330,16 @@ func rounded(_ rect: CGRect, radius: CGFloat) -> CGPath {
     return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 }
 
-func fill(_ cg: CGContext, _ rect: CGRect, radius: CGFloat, ink: NSColor) {
+func fill(_ cg: CGContext, _ rect: CGRect, radius: CGFloat, ink: NSColor, border: NSColor? = nil) {
     cg.setFillColor(ink.cgColor)
     cg.addPath(rounded(rect, radius: radius))
     cg.fillPath()
-}
-
-func gradient(_ cg: CGContext, colors: [NSColor], from: CGPoint, to: CGPoint) {
-    let gradient = CGGradient(colorsSpace: sRGB, colors: colors.map(\.cgColor) as CFArray, locations: nil)!
-    cg.drawLinearGradient(gradient, start: from, end: to, options: [])
+    if let border = border {
+        cg.setStrokeColor(border.cgColor)
+        cg.setLineWidth(1)
+        cg.addPath(rounded(rect.insetBy(dx: 0.5, dy: 0.5), radius: radius - 0.5))
+        cg.strokePath()
+    }
 }
 
 func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutManager, container: NSTextContainer,
@@ -347,20 +353,15 @@ func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutMan
             var rect = layout.boundsRect(for: cell, at: glyphs.location, effectiveRange: nil)
                 .offsetBy(dx: origin.x, dy: origin.y)
             rect.size.height -= cell.width(for: .margin, edge: .maxY)
-            if kind == .title {
-                cg.saveGState()
-                cg.addPath(rounded(rect, radius: 14))
-                cg.clip()
-                gradient(cg, colors: accentGradient, from: CGPoint(x: rect.minX, y: rect.midY),
-                         to: CGPoint(x: rect.maxX, y: rect.midY))
-                cg.restoreGState()
-            } else {
-                fill(cg, rect, radius: 12, ink: kind == .code ? ink : paleAccent)
-                if kind == .quote {
-                    let rule = CGRect(x: rect.minX + 4, y: rect.minY + 8, width: 4, height: rect.height - 16)
-                    fill(cg, rule, radius: 2, ink: accent)
-                }
+            fill(cg, rect, radius: 12, ink: canvas, border: kind == .code ? border : nil)
+            if kind == .quote {
+                let rule = CGRect(x: rect.minX + 4, y: rect.minY + 8, width: 4, height: rect.height - 16)
+                fill(cg, rule, radius: 2, ink: accent)
             }
+        case .titleRule:
+            let lastLine = layout.lineFragmentUsedRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+            let rule = CGRect(x: origin.x, y: origin.y + lastLine.maxY + 8, width: 36, height: 4)
+            fill(cg, rule, radius: 2, ink: accent)
         case .section:
             let bounds = layout.boundingRect(forGlyphRange: glyphs, in: container)
             let rule = CGRect(x: origin.x, y: origin.y + bounds.minY + 4, width: 4, height: max(4, bounds.height - 8))
@@ -369,8 +370,9 @@ func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutMan
             let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
             let middle = origin.y + firstLine.midY
             if case let .number(marker, width) = decoration {
-                fill(cg, CGRect(x: origin.x, y: middle - 12, width: width, height: 24), radius: 12, ink: accent)
-                let label = styled(marker, font: badgeFont, ink: white)
+                let badge = CGRect(x: origin.x, y: middle - 12, width: width, height: 24)
+                fill(cg, badge, radius: 12, ink: badgeBackground, border: badgeBorder)
+                let label = styled(marker, font: badgeFont, ink: accentText)
                 let size = label.size()
                 label.draw(at: CGPoint(x: origin.x + (width - size.width) / 2, y: middle - size.height / 2))
             } else {
@@ -384,7 +386,7 @@ func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutMan
             }
         case .footer:
             let usedLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-            cg.setFillColor(color(0xdce2ed).cgColor)
+            cg.setFillColor(border.cgColor)
             cg.fill(CGRect(x: origin.x, y: origin.y + usedLine.minY - 9, width: width, height: 1))
         }
     }
@@ -427,25 +429,10 @@ NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
 cg.translateBy(x: 0, y: height * CGFloat(scale))
 cg.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
 
-gradient(cg, colors: [paleAccent, color(0xf8f9fb)], from: .zero, to: CGPoint(x: 0, y: height))
+cg.setFillColor(canvas.cgColor)
+cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
 let card = CGRect(x: gutter, y: gutter, width: width - 2 * gutter, height: height - 2 * gutter)
-let cardPath = rounded(card, radius: 24)
-let (topBar, cardBody) = card.divided(atDistance: 6, from: .minYEdge)
-cg.saveGState()
-cg.setShadow(offset: CGSize(width: 0, height: -4), blur: 14, color: color(0x283c72).withAlphaComponent(0.16).cgColor)
-// Composite the bar and the body together so one shadow follows the full outline.
-cg.beginTransparencyLayer(auxiliaryInfo: nil)
-cg.saveGState()
-cg.addPath(cardPath)
-cg.clip()
-cg.setFillColor(white.cgColor)
-cg.fill(cardBody)
-cg.clip(to: topBar)
-gradient(cg, colors: accentGradient, from: CGPoint(x: card.minX, y: card.minY),
-         to: CGPoint(x: card.maxX, y: card.minY))
-cg.restoreGState()
-cg.endTransparencyLayer()
-cg.restoreGState()
+fill(cg, card, radius: 24, ink: cardBackground, border: border)
 
 let origin = CGPoint(x: inset, y: inset)
 drawDecorations(poster.decorations, layout: layout, container: container, cg: cg, origin: origin)

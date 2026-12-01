@@ -475,7 +475,10 @@ class MacRenderTest(unittest.TestCase):
             spans = (list(span) for _, span in groupby(enumerate(rows), key=lambda pair: pair[1] - pair[0]))
             return [(span[0][1] + span[-1][1]) / 2 for span in spans]
 
-        for prefixes, indent in ((("-", "-", "-"), 20), (("1.", "2.", "3."), 34)):
+        for prefixes, indent, marker_color in (
+            (("-", "-", "-"), 20, bytes.fromhex("57 77 D9")),  # clay bullet, BGR
+            (("1.", "2.", "3."), 34, bytes.fromhex("ED F0 FA")),  # pale badge fill, BGR
+        ):
             with self.subTest(prefix=prefixes[0]):
                 # The middle item wraps and the footer gives the last item a larger paragraph gap.
                 text = "\n".join(f"{prefix} {words}" for prefix, words in zip(prefixes, ("田", "田" * 28, "田")))
@@ -499,7 +502,7 @@ class MacRenderTest(unittest.TestCase):
                 origin = 48 * scale
                 marker_x, text_x = origin + 6 * scale, origin + indent * scale
                 body_rows = range(origin, abs(height))
-                markers = centers(y for y in body_rows if pixel(marker_x, y)[0] > 170 and pixel(marker_x, y)[2] < 85)
+                markers = centers(y for y in body_rows if pixel(marker_x, y) == marker_color)
                 lines = centers(y for y in body_rows
                                 if any(max(pixel(x, y)) < 100 for x in range(text_x, text_x + 18 * scale)))
                 self.assertEqual(len(markers), 3)
