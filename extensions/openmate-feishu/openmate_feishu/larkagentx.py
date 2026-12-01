@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import json
 import logging
@@ -115,6 +116,8 @@ CHAT_GROUP_TYPES = (2, 3, "GROUP", "TOPIC_GROUP")  # entities.Chat.Type of a gro
 MENTIONS_MOST = 20  # people one message @-s at most
 TOPIC_MODE_KEEP = 2000  # groups in topic mode remembered (_topic_mode)…
 TOPIC_MODE_TTL = 3600.0  # …this long (a group may be switched back; a refusal teaches it again)
+_READS_ONLY = threading.local()  # LarkXBackend.reads_only: this thread's reads ask nothing that changes things
+OPEN_CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]{1,120}")  # a chat's open-platform id as the service's records say it
 TOPIC_REFUSAL = 5801  # the error code of Feishu's refusal of a new message to a group in topic mode
 TOPIC_TOO_OLD = "这个群的消息以话题形式展示，飞书要求更新的客户端才能在里面开新话题，这次没有发出；回复群里已有的话题可以发"
 # A group in topic mode takes a new message (as a topic of its own) only from a client whose x-command-version is
@@ -1641,7 +1644,8 @@ class LarkXBackend(Backend):
                     if isinstance(names, dict) and names:
                         name = str(names.get(self.region.locale.lower()) or next(iter(names.values())) or "") or old.name
                 members = _int(info.get("memberCount")) or _int(info.get("userCount")) or old.members
-                update[cid] = Chat(id=cid, kind="group", name=name, members=members, topic=old.topic)
+                update[cid] = Chat(id=cid, kind="group", name=name, members=members, topic=old.topic,
+                                   open_id=old.open_id)
             elif not ended and info.get("type") in CHAT_GROUP_TYPES:
                 soon = True  # made or joined: the next read lists it (with what the account is in it)
         self._groups = [update.get(g.id, g) for g in self._groups if g.id not in drop]
@@ -2355,8 +2359,11 @@ class LarkXBackend(Backend):
         if not key and kind == "dm":
             key = self._person_avatar(peer, ask=False) if peer else None
         avatar = None if key is None else avatar_address(self.region.file_host, key)
+        # its open-platform id (openChatId, "oc_…"), when the record says it: how Persona's outbound sends name a chat
+        open_id = str(info.get("openChatId") or "").strip()
         return Chat(id=chat_id, kind=kind, name=name, peer_id=peer if kind == "dm" else "", topic=topic and kind == "group",
-                    members=members if kind == "group" else 0, avatar=avatar)
+                    members=members if kind == "group" else 0, avatar=avatar,
+                    open_id=open_id if OPEN_CHAT_ID.fullmatch(open_id) else "")
 
     def _person_avatar(self, user_id: str, ask: bool = True, of: Optional[Account] = None) -> Optional[str]:
         """The key of a person's picture ("" when they have none), None when the service could not be asked (or,
@@ -2398,7 +2405,7 @@ class LarkXBackend(Backend):
     def _own_chat(self) -> str:
         """The account's chat with itself, "" when unknown: Feishu's answer to opening a direct chat with oneself (it
         opens nothing new, and sends nothing). Asked once per account, and only for a direct chat with no name and
-        nobody else known in it; a failure is asked again an hour later."""
+        nobody else known in it; a failure is asked again an hour later. Never asked in reads_only (unknown then)."""
         client, me = self._session()
         if client is None or me is None or not me.id:
             return ""
@@ -2406,6 +2413,8 @@ class LarkXBackend(Backend):
             hit = self._own
         if hit is not None and hit[0] == me.id and (hit[1] or hit[2] > time.monotonic()):
             return hit[1]
+        if getattr(_READS_ONLY, "on", False):
+            return ""  # opening a chat is a request that changes things: a read that must change nothing never asks
         try:
             chat_id = _id(client.create_chat(me.id))
         except Exception as e:
@@ -2414,6 +2423,18 @@ class LarkXBackend(Backend):
         with self._lock:
             self._own = (me.id, chat_id, time.monotonic() + 3600.0)
         return chat_id
+
+    @staticmethod
+    @contextlib.contextmanager
+    def reads_only():
+        """In this thread, until it ends: reads that never ask the service anything that changes something (an outbound
+        send's prepare, outbound.py); what only such a request could tell stays unknown."""
+        before = getattr(_READS_ONLY, "on", False)
+        _READS_ONLY.on = True
+        try:
+            yield
+        finally:
+            _READS_ONLY.on = before
 
     def recent_chats(self, limit: int) -> List[Chat]:
         client, me = self._signed_in()
@@ -2833,13 +2854,15 @@ class LarkXBackend(Backend):
 
     def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
              to_chat: bool = False, mentions: Optional[List[Tuple[str, str]]] = None, rich: bool = False,
-             _image: str = "", _client=None) -> str:
+             _image: str = "", _client=None, account: str = "", in_thread: bool = False) -> str:
         """Backend.send. mentions [(user id, name, offset)]: real @s (with_mentions). rich: the text in the Markdown
         subset, sent as a POST (post_tree, as_post; its @s made there), placed as a text would be. A group in topic mode
         (topic_mode) takes a reply only into its topic, the thread way, and a new message (a topic of its own) only
         from a newer client: a new message it refused so goes once more that way (newer_post), and only that one.
         _image: an uploaded picture's cryptoToken (send_image): the message is that picture, in the same place, sent
-        only by _client, the session that uploaded it."""
+        only by _client, the session that uploaded it. account: only as this account, checked where the session that
+        sends is taken (another one signed in by then: SendRejected, nothing sent). in_thread: into root's thread or
+        not at all (a direct chat, which has none here: SendRejected)."""
         if not (text or "").strip():
             raise SendRejected("消息内容是空的")
         chat_id = str(chat_id or "").strip()
@@ -2849,10 +2872,14 @@ class LarkXBackend(Backend):
         for v in (reply_to, root):
             if v and not v.isdigit():
                 raise SendRejected("要回复的%s消息 id 不对" % self.region.label)
+        if in_thread and not root:
+            raise SendRejected("没有说回到哪个话题，没有发出")
         text, people = self._mention_list(text, mentions, rich and not _image)
-        client, _ = self._session()
+        client, me = self._session()
         if client is None:
             raise SendRejected("还没有登录%s" % self.region.label)
+        if account and (me is None or me.id != account):  # the account the user agreed to, and its own session
+            raise SendRejected("刚换了%s账号，这条没有发出" % self.region.label)
         tree = None
         if rich and not _image:  # (after the session is taken, as a text's packet is: no wider gap before it)
             try:
@@ -2888,6 +2915,8 @@ class LarkXBackend(Backend):
                     with self._lock:
                         mark = self._synced.get(reply_to or "", "")
                     pkt = also_to_chat(pkt, reply_to or root, mark or "sync")
+            elif in_thread:  # (root given: a direct chat) never a plain quote in place of the thread asked for
+                raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
             elif root or reply_to:
                 group = not self._known_dm(chat_id)  # (known, no request: a quote never waited for a chat's read)
                 if group and self.topic_mode(chat_id):

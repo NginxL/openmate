@@ -57,6 +57,9 @@ def platform(manifest_path: str = "") -> Platform:
         media_tool=CONNECTOR_ID + "_media",
         inbox_topics=True,
         agent_task_wait=True,  # a request whose conversation handed out work stays open until the answer comes
+        # Persona's outbound sends of the Lark family (the hub's "lark"; "larkcli" as an older call may name it): this
+        # connector is the "as yourself" choice there (outbound.py)
+        outbound_channels=("lark", "larkcli"),
         verify_at=_verify_at,  # an /agent reply's `at`: checked against the chat's members (matefeishu_members)  # a group's topics are Inbox items of their own ("<chat>:<root>")
     )
 

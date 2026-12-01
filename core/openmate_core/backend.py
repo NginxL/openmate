@@ -102,6 +102,9 @@ class Chat:
     #: bytes (a changed picture gets a new one), the other person's in a dm, the group's own in a group. "" when the
     #: service says there is none, None when this Chat does not say (a backend without has_avatars, a list's row)
     avatar: Optional[str] = None
+    #: the chat's id on the service's open platform when the service says it (Feishu's "oc_…" openChatId): how Persona's
+    #: outbound sends name a chat (outbound.prepare's target). "" when not known; a backend without one never sets it
+    open_id: str = ""
 
 
 @dataclass

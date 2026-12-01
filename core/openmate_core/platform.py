@@ -94,6 +94,9 @@ class Platform:
     #: raising with the reason when one is not that chat's member by that name. None: the reply tool takes no `at`
     #: (WeChat: as before)
     verify_at: Optional[Callable[[Any, str, list], list]] = None
+    #: the channels of Persona's outbound sends this platform delivers as the user (outbound.py; the manifest declares
+    #: outbound_send): the hub's channel family ("lark" for Feishu). Empty: none (WeChat)
+    outbound_channels: Tuple[str, ...] = ()
 
 
 @dataclass

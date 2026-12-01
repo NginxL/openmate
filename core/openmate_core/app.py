@@ -27,6 +27,7 @@ from .ui import UI, ChatsToday
 from .backend import Account, BackendError, Chat, CredentialsExpired, Message, SendRejected
 from .events import Changed
 from .hub import HubAPI
+from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
 from .store import Store
@@ -201,6 +202,11 @@ class ConnectorApp:
             # only for a connector whose manifest declares it (the hub asks no other, and the method stays off then)
             self._methods["history.chats"] = self.m_history_chats
             self._methods["archive.history"] = self.m_archive_history
+        self.outbound: Optional[Outbound] = None
+        if OUTBOUND in self._capabilities():  # Persona's outbound sends (outbound.py): declared ones only, as history
+            self.outbound = Outbound(self)
+            self._methods["outbound.prepare"] = self.outbound.prepare
+            self._methods["outbound.send"] = self.outbound.send
         for m in getattr(platform, "methods_off", ()) or ():
             self._methods.pop(m, None)
         self.ui: Optional[UI] = None
@@ -1002,6 +1008,10 @@ class ConnectorApp:
                             return  # another account's sign-in took the store while the list was read
                         for c in listed:
                             self.store.upsert_chat(c)
+                    if self.outbound is not None:  # how many say their open-platform id (outbound sends name chats so)
+                        log.info("outbound: %d of %d recent chats say their open-platform id (%d known)",
+                                 sum(1 for c in listed if getattr(c, "open_id", "")), len(listed),
+                                 self.store.open_ids_known())
                     plan.extend(c.id for c in listed)
                 except CredentialsExpired:
                     raise
@@ -1635,10 +1645,13 @@ class ConnectorApp:
 
     def send_as_user(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
                      to_chat: bool = False, mentions: Optional[List[Tuple[str, str, int]]] = None,
-                     rich: bool = False) -> str:
+                     rich: bool = False, account: str = "", in_thread: bool = False) -> str:
         """mentions [(user id, name, offset)] (textutil.mention_spans): real @s, each "@name" at offset in text, only
         where the backend can_mention (SendRejected else). rich: the text is in the Markdown subset (markup) and goes
-        formatted, only where the backend can_format (SendRejected else)."""
+        formatted, only where the backend can_format (SendRejected else). account: sent only as this account (the
+        backend checks it where it takes the session that sends; SendRejected else). in_thread: into root's thread or
+        not at all (SendRejected where the chat has no threads). Both only for a backend that takes them (outbound
+        sends, outbound.py): passed on only when given."""
         if not self.signed_in:
             raise SendRejected("还没有登录%s" % self.platform.name)
         self._not_handing_off()
@@ -1668,6 +1681,10 @@ class ConnectorApp:
             extra["mentions"] = list(mentions)
         if rich:
             extra["rich"] = True
+        if account:
+            extra["account"] = account
+        if in_thread:
+            extra["in_thread"] = True
         try:
             mid = self.backend.send(chat_id, text, reply_to or None, root or None, **extra)
         except SendRejected:

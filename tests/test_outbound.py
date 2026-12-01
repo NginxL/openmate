@@ -1,0 +1,364 @@
+"""Persona's outbound sends (outbound.py, capability outbound_send): prepare answers an "as yourself" option and
+never sends; send goes out only as the option's account, once per request_key, with an honest outcome; WeChat, which
+does not declare the capability, is as it was."""
+
+try:  # first: every temporary directory of this run in one, removed at its end
+    import _runtmp  # noqa: F401
+except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
+    pass
+import json
+import os
+import sys
+import time
+import unittest
+
+from harness import CID, ROOT, Harness, HubSideError, wait_until
+
+sys.path.insert(0, os.path.join(ROOT, "extensions", "openmate-wechat"))
+import openmate_wechat  # noqa: E402
+
+TEAM, TEAM_OC = "chat_example_team", "oc_0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+DM_A, DM_A_OC = "chat_example_dm_a", "oc_ffeeddccbbaa99887766554433221100"
+ME = "user_example_me"
+OPTION = "user:" + ME
+MEMBERS = [{"id": "user_example_a", "name": "示例同事甲", "real_name": "示例同事甲", "kind": "user"},
+           {"id": "user_example_b", "name": "示例同事乙", "real_name": "示例同事乙", "kind": "user"},
+           {"id": ME, "name": "示例用户", "real_name": "示例用户", "kind": "user"}]
+
+
+def signed(test, **kw) -> Harness:
+    h = Harness(test, **kw)
+    with h.world.lock:
+        h.world.chats[TEAM].open_id = TEAM_OC  # the service says each chat's open-platform id with the chat
+        h.world.chats[DM_A].open_id = DM_A_OC
+        h.world.members[TEAM] = [dict(m) for m in MEMBERS]
+    h.sign_in()
+    wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
+    wait_until(lambda: h.app.store.chat_of_open_id(TEAM_OC) == TEAM, what="open ids kept")
+    return h
+
+
+def prepare(h: Harness, **p) -> dict:
+    p.setdefault("channel", "lark")
+    p.setdefault("text", "周会改到四点")
+    return h.c("outbound.prepare", **p)
+
+
+def send(h: Harness, **p) -> dict:
+    p.setdefault("channel", "lark")
+    p.setdefault("text", "周会改到四点")
+    p.setdefault("option_key", OPTION)
+    p.setdefault("request_key", "req-1")
+    return h.c("outbound.send", **p)
+
+
+class PrepareTest(unittest.TestCase):
+    def setUp(self):
+        self.h = signed(self)
+
+    def test_a_chat_by_its_open_id_gets_the_as_yourself_option_and_nothing_is_sent(self):
+        res = prepare(self.h, target=TEAM_OC)
+        self.assertTrue(res["supported"])
+        (opt,) = res["options"]
+        self.assertEqual(opt["option_key"], OPTION)
+        self.assertEqual(opt["identity"], "user")
+        self.assertEqual(opt["chat_scope"], "group")
+        self.assertEqual(opt["resolved_target"], TEAM)
+        self.assertEqual(opt["resolved_name"], "示例项目群")
+        self.assertFalse(opt.get("disabled"))
+        self.assertIn("示例用户", opt["label"])
+        self.assertIn("示例项目群", opt["detail"])
+        self.assertNotIn("canonical_target", res, "the target is the shared id already")
+        dm = prepare(self.h, target=DM_A_OC)["options"][0]
+        self.assertEqual((dm["chat_scope"], dm["resolved_target"]), ("owner_dm", DM_A))
+        self.assertEqual(self.h.sent(), [], "prepare never sends")
+
+    def test_other_channels_are_not_this_connectors(self):
+        for channel in ("wechat", "slack", ""):
+            self.assertEqual(prepare(self.h, channel=channel, target=TEAM_OC), {"supported": False})
+        self.assertTrue(prepare(self.h, channel="larkcli", target=TEAM_OC)["supported"])
+
+    def test_a_chat_it_does_not_know_is_a_disabled_option_with_its_reason(self):
+        opt = prepare(self.h, target="oc_00000000000000000000000000000000")["options"][0]
+        self.assertTrue(opt["disabled"])
+        self.assertIn("认不出这个会话", opt["unavailable_reason"])
+        self.assertNotIn("resolved_target", opt)
+        for bad in ("chat_nobody_knows", "../etc", ""):
+            self.assertTrue(prepare(self.h, target=bad)["options"][0]["disabled"], bad)
+
+    def test_an_open_id_learnt_from_the_service_later_is_found_by_reading_the_recent_chats(self):
+        oc = "oc_11112222333344445555666677778888"
+        with self.h.world.lock:
+            self.h.world.chats["chat_example_chatter"].open_id = oc
+        opt = prepare(self.h, target=oc)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertEqual(opt["resolved_target"], "chat_example_chatter")
+
+    def test_the_chat_by_its_own_id_names_its_shared_one(self):
+        res = prepare(self.h, target=TEAM)
+        self.assertEqual(res["canonical_target"], TEAM_OC)
+        self.assertEqual(res["options"][0]["resolved_target"], TEAM)
+
+    def test_mentions_are_real_ats_of_one_member_each(self):
+        res = prepare(self.h, target=TEAM_OC, text="@示例同事乙 周会改到四点",
+                      mentions=[{"ref": "ou_7d8a6e6df7621556ce0d21922b676706", "name": "示例同事乙"}])
+        opt = res["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertIn("@ 示例同事乙", opt["detail"])
+        for mentions, words in (([{"ref": "ou_x", "name": "不在群里的人"}], "找不到"),
+                                ([{"ref": "all", "name": "所有人"}], "所有人"),
+                                ([{"ref": "ou_me", "name": "示例用户"}], "你自己"),
+                                ([{"ref": "ou_x"}], "名字")):
+            opt = prepare(self.h, target=TEAM_OC, text="@x 你好", mentions=mentions)["options"][0]
+            self.assertTrue(opt["disabled"], mentions)
+            self.assertIn(words, opt["unavailable_reason"])
+        with self.h.world.lock:
+            self.h.world.members[TEAM].append({"id": "user_example_b2", "name": "示例同事乙", "kind": "user"})
+        opt = prepare(self.h, target=TEAM_OC, text="@示例同事乙 在吗",
+                      mentions=[{"ref": "ou_y", "name": "示例同事乙"}])["options"][0]
+        self.assertTrue(opt["disabled"], "two members by that name: which one is not known")
+        self.assertIn("不止一个", opt["unavailable_reason"])
+
+    def test_a_reply_into_a_thread_it_cannot_place_fails_closed(self):
+        for reply_to in ("om_dc13264520392913993dd051dba21dcf", "cross-channel-reply", ""):
+            opt = prepare(self.h, target=TEAM_OC, reply_to=reply_to, reply_in_thread=True)["options"][0]
+            self.assertTrue(opt["disabled"], reply_to)
+            self.assertIn("话题", opt["unavailable_reason"])
+
+    def test_a_quote_it_cannot_place_goes_as_a_new_message_and_says_so(self):
+        opt = prepare(self.h, target=TEAM_OC, reply_to="om_dc13264520392913993dd051dba21dcf")["options"][0]
+        self.assertFalse(opt.get("disabled"))
+        self.assertIn("不引用原消息", opt["hint"])
+
+    def test_a_reply_to_a_message_of_another_chat_is_refused(self):
+        other = self.h.app.store.messages_before("chat_example_chatter", None, 1)[0]["id"]
+        for in_thread in (False, True):
+            opt = prepare(self.h, target=TEAM_OC, reply_to=other, reply_in_thread=in_thread)["options"][0]
+            self.assertTrue(opt["disabled"])
+            self.assertIn("不在这个会话里", opt["unavailable_reason"])
+
+    def test_a_reply_to_one_of_its_own_messages_there_is_fine(self):
+        mid = self.h.app.store.messages_before(TEAM, None, 1)[0]["id"]
+        for in_thread in (False, True):
+            opt = prepare(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=in_thread)["options"][0]
+            self.assertFalse(opt.get("disabled"), opt)
+            self.assertNotIn("hint", opt)
+        dm = self.h.app.store.messages_before(DM_A, None, 1)[0]["id"]
+        opt = prepare(self.h, target=DM_A_OC, reply_to=dm, reply_in_thread=True)["options"][0]
+        self.assertTrue(opt["disabled"], "a direct chat has no topics")
+
+    def test_the_sender_picker_asks_with_no_text(self):
+        opt = prepare(self.h, target=TEAM_OC, text="")["options"][0]
+        self.assertFalse(opt.get("disabled"), "which senders there are, before anything is written")
+        self.assertEqual(opt["resolved_target"], TEAM)
+
+    def test_a_numeric_reply_it_cannot_check_is_refused(self):
+        for in_thread in (False, True):
+            opt = prepare(self.h, target=TEAM_OC, reply_to="7301234567890123456", reply_in_thread=in_thread)["options"][0]
+            self.assertTrue(opt["disabled"], "which chat it is in cannot be checked: never posted elsewhere")
+            self.assertIn("没法确认", opt["unavailable_reason"])
+
+    def test_an_incomplete_member_list_never_guesses_by_name(self):
+        with self.h.world.lock:
+            for m in self.h.world.members[TEAM]:
+                m["partial"] = True
+        opt = prepare(self.h, target=TEAM_OC, text="@示例同事乙 在吗",
+                      mentions=[{"ref": "ou_y", "name": "示例同事乙"}])["options"][0]
+        self.assertTrue(opt["disabled"])
+        self.assertIn("一部分", opt["unavailable_reason"])
+        opt = prepare(self.h, target=TEAM_OC, text="@示例同事乙 在吗",
+                      mentions=[{"ref": "user_example_b", "name": "示例同事乙"}])["options"][0]
+        self.assertFalse(opt.get("disabled"), "by its own id: that very member")
+        opt = prepare(self.h, target=TEAM_OC, text="@某人 在吗", mentions=[{"ref": "7001", "name": "示例同事乙"}])["options"][0]
+        self.assertTrue(opt["disabled"], "a native id not in the chat is never replaced by a namesake")
+
+    def test_empty_or_too_long_text(self):
+        self.assertTrue(prepare(self.h, target=TEAM_OC, text="  ")["options"][0]["disabled"])
+        self.assertIn("太长", prepare(self.h, target=TEAM_OC, text="字" * 8001)["options"][0]["unavailable_reason"])
+
+
+class PrepareSignedOutTest(unittest.TestCase):
+    def test_not_signed_in_is_a_disabled_option(self):
+        h = Harness(self)
+        res = prepare(h, target=TEAM_OC)
+        (opt,) = res["options"]
+        self.assertTrue(res["supported"])
+        self.assertTrue(opt["disabled"])
+        self.assertIn("登录", opt["unavailable_reason"])
+        self.assertEqual(opt["identity"], "user")
+
+
+class SendTest(unittest.TestCase):
+    def setUp(self):
+        self.h = signed(self)
+
+    def test_sent_once_as_the_user_with_its_message_ref(self):
+        res = send(self.h, target=TEAM_OC, resolved_target=TEAM)
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual((s["chat"], s["text"], s["reply_to"], s["root"], s["rich"]), (TEAM, "周会改到四点", None, None, False))
+        self.assertEqual(s["account"], ME, "the backend checks the account where it takes the session")
+        self.assertEqual(res["message_ref"], s["id"])
+        self.assertEqual(res["recall_action"], "outbound_send")
+        self.assertEqual(res["target"], {"chat_id": TEAM})
+        again = send(self.h, target=TEAM_OC, resolved_target=TEAM)
+        self.assertEqual(again["outcome"], "already_delivered")
+        self.assertEqual(again["message_ref"], s["id"])
+        self.assertEqual(len(self.h.sent()), 1, "one request_key sends once")
+
+    def test_mentions_become_real_ats(self):
+        res = send(self.h, target=TEAM_OC, text="@示例同事乙 周会改到四点",
+                   mentions=[{"ref": "ou_7d8a6e6df7621556ce0d21922b676706", "name": "示例同事乙"}])
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual(s["text"], "@示例同事乙 周会改到四点")
+        self.assertEqual(s["mentions"], [("user_example_b", "示例同事乙", 0)])
+
+    def test_an_at_inside_an_e_mail_address_is_no_at(self):
+        res = send(self.h, target=TEAM_OC, text="alice@示例同事乙.com，@示例同事乙 请看",
+                   mentions=[{"ref": "ou_b", "name": "示例同事乙"}])
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual(s["mentions"], [("user_example_b", "示例同事乙", len("alice@示例同事乙.com，"))])
+
+    def test_the_same_request_on_its_way_waits_for_its_outcome(self):
+        import threading
+        with self.h.world.lock:
+            self.h.world.send_delay = 0.5
+        out = []
+        t = threading.Thread(target=lambda: out.append(send(self.h, target=TEAM_OC)))
+        t.start()
+        wait_until(lambda: self.h.app.store.send_get("outbound:req-1") is not None, what="the first claimed")
+        second = send(self.h, target=TEAM_OC)
+        t.join(5)
+        self.assertEqual(out[0]["outcome"], "sent")
+        self.assertEqual(second["outcome"], "already_delivered")
+        self.assertEqual(second["message_ref"], out[0]["message_ref"])
+        self.assertEqual(len(self.h.sent()), 1)
+
+    def test_no_new_message_id_is_unknown(self):
+        mid = self.h.app.store.messages_before(TEAM, None, 1)[0]["id"]
+        backend = self.h.app.backend
+        real = backend.send
+        backend.send = lambda *a, **kw: (real(*a, **kw), mid)[1]  # the service answers with the parent's id
+        self.addCleanup(setattr, backend, "send", real)
+        res = send(self.h, target=TEAM_OC, reply_to=mid)
+        self.assertEqual(res["outcome"], "unknown")
+        self.assertNotIn("message_ref", res, "the parent is never the ref")
+        self.assertEqual(send(self.h, target=TEAM_OC, reply_to=mid)["outcome"], "unknown", "never sent again")
+
+    def test_a_not_now_refusal_is_unavailable(self):
+        from openmate_core.backend import SendRejected
+
+        backend = self.h.app.backend
+        real = backend.send
+
+        def busy(*a, **kw):
+            raise SendRejected("飞书限流了", 429)
+
+        backend.send = busy
+        self.addCleanup(setattr, backend, "send", real)
+        self.assertEqual(send(self.h, target=TEAM_OC)["outcome"], "unavailable")
+        backend.send = real
+        self.assertEqual(send(self.h, target=TEAM_OC)["outcome"], "sent", "the same request may go later")
+
+    def test_never_as_another_account(self):
+        for key in ("user:user_example_other", "user", "bot", ""):
+            res = send(self.h, target=TEAM_OC, option_key=key, request_key="req-" + key)
+            self.assertEqual(res["outcome"], "refused", key)
+            self.assertIn("身份", res["reason"])
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_target_that_is_not_the_one_prepared_is_refused(self):
+        res = send(self.h, target=TEAM_OC, resolved_target=DM_A)
+        self.assertEqual(res["outcome"], "refused")
+        self.assertEqual(send(self.h, target="oc_00000000000000000000000000000000", request_key="r2")["outcome"],
+                         "refused")
+        self.assertEqual(send(self.h, target=TEAM_OC, channel="wechat", request_key="r3")["outcome"], "refused")
+        self.assertEqual(send(self.h, target=TEAM_OC, request_key="")["outcome"], "refused")
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_thread_reply_it_cannot_place_is_refused_never_a_stray_message(self):
+        for reply_to in ("om_dc13264520392913993dd051dba21dcf", "cross-channel-reply"):
+            res = send(self.h, target=TEAM_OC, reply_to=reply_to, reply_in_thread=True, request_key="t-" + reply_to)
+            self.assertEqual(res["outcome"], "refused")
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_quote_it_cannot_place_goes_as_a_new_message(self):
+        res = send(self.h, target=TEAM_OC, reply_to="om_dc13264520392913993dd051dba21dcf")
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual((s["reply_to"], s["root"]), (None, None))
+
+    def test_a_reply_into_its_own_messages_thread(self):
+        mid = self.h.app.store.messages_before(TEAM, None, 1)[0]["id"]
+        res = send(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=True)
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual((s["reply_to"], s["root"]), (mid, mid))
+        self.assertNotEqual(res["message_ref"], mid, "the parent is never the ref")
+        self.assertEqual(res["target"], {"chat_id": TEAM, "thread_root": mid})
+        other = self.h.app.store.messages_before("chat_example_chatter", None, 1)[0]["id"]
+        self.assertEqual(send(self.h, target=TEAM_OC, reply_to=other, request_key="x")["outcome"], "refused")
+
+    def test_an_unknown_outcome_is_unknown_and_never_sent_again(self):
+        with self.h.world.lock:
+            self.h.world.send_fail = "uncertain"
+        res = send(self.h, target=TEAM_OC)
+        self.assertEqual(res["outcome"], "unknown")
+        self.assertNotIn("message_ref", res)
+        again = send(self.h, target=TEAM_OC)
+        self.assertEqual(again["outcome"], "unknown", "the same request is not sent a second time")
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_refusal_is_refused_and_the_same_request_may_go_later(self):
+        with self.h.world.lock:
+            self.h.world.send_fail = "rejected"
+        res = send(self.h, target=TEAM_OC)
+        self.assertEqual(res["outcome"], "refused")
+        self.assertIn("拒绝", res["reason"])
+        self.assertEqual(send(self.h, target=TEAM_OC)["outcome"], "sent")
+        self.assertEqual(len(self.h.sent()), 1)
+
+    def test_signed_out_is_unavailable(self):
+        self.h.c("logout")
+        res = send(self.h, target=TEAM_OC)
+        self.assertEqual(res["outcome"], "unavailable")
+        self.assertEqual(self.h.sent(), [])
+
+
+class StoreTest(unittest.TestCase):
+    def test_outbound_keys_outlive_the_journals_prune(self):
+        h = signed(self)
+        self.assertEqual(send(h, target=TEAM_OC)["outcome"], "sent")
+        h.app.store.send_claim("action:old", "x")
+        h.app.store.send_finish("action:old", "done", {})
+        h.app.store.sends_prune(time.time() + 1)
+        self.assertIsNone(h.app.store.send_get("action:old"))
+        self.assertEqual(send(h, target=TEAM_OC)["outcome"], "already_delivered", "never sent a second time")
+        self.assertEqual(len(h.sent()), 1)
+
+    def test_another_accounts_sign_in_forgets_the_open_ids(self):
+        h = signed(self)
+        self.assertEqual(h.app.store.open_id_of(TEAM), TEAM_OC)
+        h.app.store.wipe_account_data("user_example_other")
+        self.assertEqual(h.app.store.chat_of_open_id(TEAM_OC), "")
+        self.assertEqual(h.app.store.open_ids_known(), 0)
+
+
+class WeChatTest(unittest.TestCase):
+    def test_wechat_declares_nothing_and_answers_as_before(self):
+        with open(os.path.join(ROOT, "extensions", "openmate-wechat", "persona-extension.json"), encoding="utf-8") as f:
+            caps = json.load(f)["contributes"]["connectors"][0]["capabilities"]
+        self.assertNotIn("outbound_send", caps)
+        h = Harness(self, platform=openmate_wechat.platform())
+        self.assertIsNone(h.app.outbound)
+        for method in ("outbound.prepare", "outbound.send"):
+            with self.assertRaises(HubSideError) as e:
+                h.c(method, channel="lark", target=TEAM_OC, text="x", option_key=OPTION, request_key="k")
+            self.assertEqual(e.exception.code, "unknown_method")
+        self.assertEqual(h.platform.outbound_channels, ())
+
+
+if __name__ == "__main__":
+    unittest.main()

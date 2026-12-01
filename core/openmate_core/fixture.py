@@ -502,8 +502,13 @@ class FixtureBackend(Backend):
         return self.world.format_ok
 
     def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
-             to_chat: bool = False, mentions: Optional[list] = None, rich: bool = False) -> str:
+             to_chat: bool = False, mentions: Optional[list] = None, rich: bool = False, account: str = "",
+             in_thread: bool = False) -> str:
         w = self.world
+        if account and account != w.me.id:  # (as the real one: checked where the session that sends is taken)
+            raise SendRejected("刚换了账号，没有发出")
+        if in_thread and (w.chats.get(chat_id) is None or w.chats[chat_id].kind == "dm" or not root):
+            raise SendRejected("私聊里没有话题")
         if w.send_delay:
             time.sleep(w.send_delay)
         with w.lock:
@@ -519,7 +524,8 @@ class FixtureBackend(Backend):
         m = w.push(chat_id, "me", text, parent_id=reply_to or "", root_id=root or "", **extra)
         with w.lock:
             w.sent.append({"chat": chat_id, "text": text, "reply_to": reply_to, "root": root, "to_chat": to_chat,
-                           "id": m.id, "mentions": list(mentions or []), "rich": rich})
+                           "id": m.id, "mentions": list(mentions or []), "rich": rich, "account": account,
+                           "in_thread": in_thread})
         return m.id
 
     @property

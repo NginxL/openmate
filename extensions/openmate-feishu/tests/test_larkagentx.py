@@ -864,6 +864,26 @@ class SendTest(Base):
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("60", False), "a topic group's own way")
         self.assertEqual(self.last()["text"], "话题群")
 
+    def test_only_as_the_account_asked_for(self):
+        b = self.b
+        n = len(S.posts)
+        with self.assertRaises(SendRejected):
+            b.send("500", "以别人的身份", account="7999")
+        self.assertEqual(len(S.posts), n, "nothing sent as another account")
+        self.assertEqual(b.send("500", "以本人身份", account=ME), "9%03d" % (n + 1))
+
+    def test_into_a_thread_or_not_at_all(self):
+        b = self.b
+        n = len(S.posts)
+        for chat, root in (("501", "70"), ("500", "")):  # a direct chat has no threads; no root names none
+            with self.assertRaises(SendRejected):
+                b.send(chat, "回到话题", reply_to=root or "70", root=root or None, in_thread=True)
+        self.assertEqual(len(S.posts), n, "never a plain quote in place of the thread asked for")
+        b.send("500", "进话题", reply_to="97", root="90", in_thread=True)
+        self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("90", True))
+        b.send("502", "话题群", reply_to="60", root="60", in_thread=True)
+        self.assertEqual(self.last()["root"], "60", "a topic group's topic")
+
     def test_into_the_thread_and_also_the_chat(self):
         b = self.b
         real = larkagentx.also_to_chat
@@ -1913,6 +1933,16 @@ class ReadTest(Base):
             self.b.chat_info("404")
         self.assertEqual(e.exception.kind, "not_found")
 
+    def test_a_chats_open_platform_id_when_its_record_says_it(self):
+        S.chats["503"] = {"id": "503", "type": 2, "name": "群", "openChatId": "oc_0a1b2c3d4e5f60718293a4b5c6d7e8f9"}
+        S.chats["504"] = {"id": "504", "type": 1, "name": "私聊", "openChatId": " oc_ffee "}
+        S.chats["507"] = {"id": "507", "type": 2, "name": "没有"}
+        S.chats["508"] = {"id": "508", "type": 2, "name": "不像", "openChatId": "oc_../x"}
+        self.assertEqual(self.b.chat_info("503").open_id, "oc_0a1b2c3d4e5f60718293a4b5c6d7e8f9")
+        self.assertEqual(self.b.chat_info("504").open_id, "oc_ffee")
+        self.assertEqual(self.b.chat_info("507").open_id, "")
+        self.assertEqual(self.b.chat_info("508").open_id, "", "only what looks like one")
+
     def test_the_chat_with_yourself_is_named_after_you(self):
         calls = []
         real = self.b._client.create_chat
@@ -1926,6 +1956,20 @@ class ReadTest(Base):
         self.assertEqual((c.name, c.peer_id), ("", ""), "never guessed to be the chat with yourself")
         self.assertEqual(calls, [ME], "asked once")
         self.assertEqual(S.posts, [], "nothing sent")
+
+    def test_reads_only_never_open_a_chat(self):
+        calls = []
+        real = self.b._client.create_chat
+        self.b._client.create_chat = lambda uid: (calls.append(uid), real(uid))[1]
+        S.created[ME] = "505"
+        S.chats["505"] = {"id": "505", "type": 1, "name": ""}
+        with self.b.reads_only():
+            c = self.b.chat_info("505")
+        self.assertEqual((c.name, c.peer_id), ("", ""), "not known then")
+        self.assertEqual(calls, [], "no chat opened by a read that must change nothing")
+        self.b._chats.clear()
+        self.assertEqual(self.b.chat_info("505").peer_id, ME, "outside it, as before")
+        self.assertEqual(calls, [ME])
 
     def test_the_chat_with_yourself_unknown(self):
         S.chats["505"] = {"id": "505", "type": 1, "name": ""}

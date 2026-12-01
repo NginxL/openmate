@@ -151,6 +151,11 @@ _SCHEMA = [
     # the account a channel.send ref was first tried under: a later try of it under another account sends nothing (kept
     # through restarts and account switches, so it is not in the wipe)
     "CREATE TABLE IF NOT EXISTS channel_refs (key TEXT PRIMARY KEY, owner TEXT NOT NULL, at REAL NOT NULL)",
+    # a chat's id on the service's open platform (Chat.open_id, Feishu's "oc_…"), as the service said it: how Persona's
+    # outbound sends (outbound.py) name a chat. A table of its own (an older version opening the store ignores it);
+    # only a backend whose chats say one writes it
+    "CREATE TABLE IF NOT EXISTS open_ids (open_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS open_ids_chat ON open_ids (chat_id)",
 ]
 
 _MESSAGE_COLUMNS = (
@@ -365,8 +370,28 @@ class Store:
                 db.execute("INSERT INTO avatars (chat_id, value, checked) VALUES (?, ?, ?) "
                            "ON CONFLICT(chat_id) DO UPDATE SET value = excluded.value, checked = excluded.checked",
                            (chat.id, str(avatar), now))
+            open_id = str(getattr(chat, "open_id", "") or "")
+            if open_id:  # one open id names one chat, and a chat has one: the newest word replaces an older one
+                db.execute("DELETE FROM open_ids WHERE chat_id = ? AND open_id != ?", (chat.id, open_id))
+                db.execute("INSERT INTO open_ids (open_id, chat_id, at) VALUES (?, ?, ?) "
+                           "ON CONFLICT(open_id) DO UPDATE SET chat_id = excluded.chat_id, at = excluded.at",
+                           (open_id, chat.id, now))
 
         self._tx(run)
+
+    def chat_of_open_id(self, open_id: str) -> str:
+        """The chat the service said has this open-platform id ("" when none did)."""
+        r = self._one("SELECT chat_id FROM open_ids WHERE open_id = ?", (open_id,))
+        return str(r["chat_id"]) if r else ""
+
+    def open_id_of(self, chat_id: str) -> str:
+        """The open-platform id the service said this chat has ("" when it did not)."""
+        r = self._one("SELECT open_id FROM open_ids WHERE chat_id = ? ORDER BY at DESC LIMIT 1", (chat_id,))
+        return str(r["open_id"]) if r else ""
+
+    def open_ids_known(self) -> int:
+        r = self._one("SELECT COUNT(*) AS n FROM open_ids", ())
+        return int(r["n"]) if r else 0
 
     def set_avatar(self, chat_id: str, value: str, now: Optional[float] = None) -> None:
         """A chat's picture as the service says it now ("": none), the chat's other fields left as they are."""
@@ -866,7 +891,11 @@ class Store:
         return out
 
     def sends_prune(self, before: float) -> None:
-        self._tx(lambda db: db.execute("DELETE FROM sends WHERE updated < ? AND state != 'sending'", (before,)))
+        # an outbound send's key (outbound.py, "outbound:<request_key>") is the hub's and may come again any time: it
+        # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
+        # sends has none)
+        self._tx(lambda db: db.execute("DELETE FROM sends WHERE updated < ? AND state != 'sending' "
+                                       "AND key NOT LIKE 'outbound:%'", (before,)))
 
     def sent_message(self, msg_id: str, kind: str) -> bool:
         """Whether a completed send of this kind returned the service's message ID."""
@@ -1198,7 +1227,7 @@ class Store:
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone",
-                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown"):
+                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)
