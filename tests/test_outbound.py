@@ -139,10 +139,12 @@ class PrepareTest(unittest.TestCase):
 
     def test_a_reply_to_one_of_its_own_messages_there_is_fine(self):
         mid = self.h.app.store.messages_before(TEAM, None, 1)[0]["id"]
-        for in_thread in (False, True):
-            opt = prepare(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=in_thread)["options"][0]
-            self.assertFalse(opt.get("disabled"), opt)
-            self.assertNotIn("hint", opt)
+        opt = prepare(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=True)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertNotIn("hint", opt)
+        opt = prepare(self.h, target=TEAM_OC, reply_to=mid)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertIn("新消息", opt["hint"], "a plain quote goes as a new message, as the hub dispatches it")
         dm = self.h.app.store.messages_before(DM_A, None, 1)[0]["id"]
         opt = prepare(self.h, target=DM_A_OC, reply_to=dm, reply_in_thread=True)["options"][0]
         self.assertTrue(opt["disabled"], "a direct chat has no topics")
@@ -171,6 +173,24 @@ class PrepareTest(unittest.TestCase):
         self.assertFalse(opt.get("disabled"), "by its own id: that very member")
         opt = prepare(self.h, target=TEAM_OC, text="@某人 在吗", mentions=[{"ref": "7001", "name": "示例同事乙"}])["options"][0]
         self.assertTrue(opt["disabled"], "a native id not in the chat is never replaced by a namesake")
+
+    def test_what_openmate_would_take_as_a_command_is_not_sent_as_the_user(self):
+        for text in ("/stop", "/停止", "/agent 帮我看看", "@示例同事乙 /agent 帮忙"):
+            opt = prepare(self.h, target=TEAM_OC, text=text)["options"][0]
+            self.assertTrue(opt["disabled"], text)
+            self.assertIn("命令", opt["unavailable_reason"])
+        self.assertFalse(prepare(self.h, target=TEAM_OC, text="请用 /agent 试试")["options"][0].get("disabled"))
+
+    def test_mentions_go_where_the_hub_found_them_or_not_at_all(self):
+        with self.h.world.lock:
+            self.h.world.members[TEAM].append({"id": "user_example_c", "name": "Alice", "kind": "user"})
+        opt = prepare(self.h, target=TEAM_OC, text="```\n@Alice\n", mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
+        self.assertTrue(opt["disabled"], "never put in front of the approved text")
+        opt = prepare(self.h, target=TEAM_OC, text="@AliceSmith 和 @Alice", mentions=[{"ref": "ou_c", "name": "Alice"}])
+        self.assertFalse(opt["options"][0].get("disabled"))
+        opt = prepare(self.h, target=TEAM_OC, text="@示例同事甲 在吗",
+                      mentions=[{"ref": "user_example_b", "name": "示例同事甲"}])["options"][0]
+        self.assertTrue(opt["disabled"], "that id is someone else: never shown as one and sent to another")
 
     def test_empty_or_too_long_text(self):
         self.assertTrue(prepare(self.h, target=TEAM_OC, text="  ")["options"][0]["disabled"])
@@ -232,8 +252,7 @@ class SendTest(unittest.TestCase):
         second = send(self.h, target=TEAM_OC)
         t.join(5)
         self.assertEqual(out[0]["outcome"], "sent")
-        self.assertEqual(second["outcome"], "already_delivered")
-        self.assertEqual(second["message_ref"], out[0]["message_ref"])
+        self.assertEqual(second, out[0], "the very outcome of the one on its way")
         self.assertEqual(len(self.h.sent()), 1)
 
     def test_no_new_message_id_is_unknown(self):
@@ -242,10 +261,11 @@ class SendTest(unittest.TestCase):
         real = backend.send
         backend.send = lambda *a, **kw: (real(*a, **kw), mid)[1]  # the service answers with the parent's id
         self.addCleanup(setattr, backend, "send", real)
-        res = send(self.h, target=TEAM_OC, reply_to=mid)
+        res = send(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=True)
         self.assertEqual(res["outcome"], "unknown")
         self.assertNotIn("message_ref", res, "the parent is never the ref")
-        self.assertEqual(send(self.h, target=TEAM_OC, reply_to=mid)["outcome"], "unknown", "never sent again")
+        self.assertEqual(send(self.h, target=TEAM_OC, reply_to=mid, reply_in_thread=True)["outcome"], "unknown",
+                         "never sent again")
 
     def test_a_not_now_refusal_is_unavailable(self):
         from openmate_core.backend import SendRejected
@@ -283,6 +303,15 @@ class SendTest(unittest.TestCase):
             res = send(self.h, target=TEAM_OC, reply_to=reply_to, reply_in_thread=True, request_key="t-" + reply_to)
             self.assertEqual(res["outcome"], "refused")
         self.assertEqual(self.h.sent(), [])
+
+    def test_an_at_where_the_hub_found_it(self):
+        with self.h.world.lock:
+            self.h.world.members[TEAM].append({"id": "user_example_c", "name": "Alice", "kind": "user"})
+        res = send(self.h, target=TEAM_OC, text="@AliceSmith 和 @Alice", mentions=[{"ref": "ou_c", "name": "Alice"}])
+        self.assertEqual(res["outcome"], "sent")
+        (s,) = self.h.sent()
+        self.assertEqual(s["mentions"], [("user_example_c", "Alice", len("@AliceSmith 和 "))])
+        self.assertEqual(s["text"], "@AliceSmith 和 @Alice", "the approved text as it was")
 
     def test_a_quote_it_cannot_place_goes_as_a_new_message(self):
         res = send(self.h, target=TEAM_OC, reply_to="om_dc13264520392913993dd051dba21dcf")

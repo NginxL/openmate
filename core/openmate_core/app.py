@@ -62,6 +62,7 @@ ARCHIVE_ROWS_MOST = 2000
 ARCHIVE_UNDECIDED_HOURS = 6  # a message of a chat the archive rule cannot decide on waits this long at most
 ARCHIVE_ASK_MOST = 3  # undecided chats the backend is asked about per archive read
 STARTUP_WAIT = 20.0  # a call that arrives while the program starts (store, backend, saved sign-in) waits this long
+PREPARE_STARTUP_WAIT = 1.0  # …and outbound.prepare this long (the hub gives every sender 4 seconds in all)
 SENT_TEXT_MOST = 4000  # sent.record keeps this many characters of what was said
 # History (capability "history": history.chats, archive.history), read from the store: what the program has stored of
 # a chat since it signed in (live messages, catch-ups, history reads). Pages are hints of HISTORY_PAGE messages, at most
@@ -255,7 +256,9 @@ class ConnectorApp:
                 raise RPCError("没有连接器 %s" % contribution, "no_contribution")
             fn = self._methods.get(rest)
             if fn is not None:
-                if rest != "status" and not self.ready.wait(STARTUP_WAIT):
+                # (outbound.prepare: the hub gives all senders 4 seconds; one still starting is degraded, not waited for)
+                wait = PREPARE_STARTUP_WAIT if rest == "outbound.prepare" else STARTUP_WAIT
+                if rest != "status" and not self.ready.wait(wait):
                     raise RPCError("扩展还在启动，请稍后再试", "busy")
                 return fn(params)
             if rest in UNDECLARED:

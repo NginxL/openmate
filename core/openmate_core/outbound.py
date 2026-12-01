@@ -21,11 +21,14 @@ the sender picker asks with no text at all).
   for it. sent / already_delivered only when the service took the message and named it; a send whose outcome is not
   known is unknown, and never sent again by itself.
 - A target is a chat this store knows: by its open-platform id (the service says it with the chat, Chat.open_id, and
-  the store keeps it), or by its own id. A reply goes where the protocol's same-chat rule lets it: a reply_to this
-  store knows in that very chat is quoted (with reply_in_thread, into its thread, and the backend refuses where the
-  chat has none); one in the platform's own form it cannot check is refused; another connector's (an "om_…", the hub's
-  cross-channel marker) is no reply at all: a quote becomes a new message (the option says so), and a reply into a
-  thread is refused rather than posted as a stray message.
+  the store keeps it), or by its own id. Replies keep the protocol's same-chat rule: a reply_to this store knows in
+  another chat, or one in the platform's own form it cannot check, is refused. A reply into a thread (reply_in_thread)
+  goes into the thread of a message this store knows in that very chat (the backend refuses where the chat is not
+  known to be a group), and is refused otherwise rather than posted as a stray message. A plain quote always goes as
+  a new message in the chat, and the option says so: the hub hands no other connector's reply_to to this one (it
+  drops it when this one is chosen), so the option tells what really happens.
+- A text OpenMate itself would take as the user's command (/agent …, /stop) is refused: sent as the user, its echo
+  would read as their own line.
 - Mentions are real @s: {ref, name} each, ref this platform's user id (it must be a member of the chat by that id) or
   another's (an open-platform "ou_…": found by that exact name, only in a complete member list, and only when exactly
   one member has it). Each goes where the text writes "@name" as an @ (not in an e-mail address, code or a link).
@@ -46,7 +49,9 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import markup
+from .agent import STOP_WORDS, match_prefix
 from .backend import BackendError, SendRejected
+from .textutil import strip_leading_mentions
 from .textutil import mention_spans
 from .wire import RPCError
 
@@ -60,7 +65,7 @@ NATIVE_ID = re.compile(r"[0-9]{1,40}")  # the platform's own ids of chats, messa
 EMAIL_AT = re.compile(r"(?<=[A-Za-z0-9._%+-])@")  # an "@" inside an e-mail address: never an @'s start
 PREPARE_BUDGET = 3.0  # seconds all of prepare's reads share (the hub gives it 4 in all)
 SEND_BUDGET = 12.0  # …and send's reads before it sends (the hub gives it 30)
-SAME_KEY_WAIT = 20.0  # a repeat of a request_key on its way waits this long for its outcome
+SAME_KEY_WAIT = 28.0  # a repeat of a request_key on its way waits this long for its outcome (the hub gives 30)
 REFRESH_EVERY = 60.0  # an open id nobody knows reads the service's recent chats again at most this often
 REFRESH_MOST = 100
 TEXT_MOST = 8000  # characters in one message (as the actions)
@@ -68,6 +73,7 @@ MENTIONS_MOST = 20
 REF_MOST = 200  # message_ref: the hub keeps at most 200 characters
 LABEL_MOST, DETAIL_MOST, REASON_MOST = 80, 160, 200  # what the hub shows of them
 UNAVAILABLE_STATUS = (401, 408, 429, 502, 503, 504)  # a refusal that says "not now", not "never"
+CJK = re.compile(r"[\u2e80-\u2fdf\u3000-\u30ff\u3100-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
 
 
 class Refused(Exception):
@@ -95,7 +101,8 @@ class Outbound:
         self.app = app
         self._mu = threading.Lock()
         self._refreshed: Tuple[int, float] = (-1, 0.0)  # (account epoch, monotonic) of the last recent-chats read
-        self._going: Dict[str, threading.Event] = {}  # request keys on their way: set when the outcome is written
+        self._refreshing: Optional[threading.Event] = None  # that read while it is on its way (set when it ends)
+        self._going: Dict[str, dict] = {}  # request key → {"done": Event, "answer": dict} while its send is on its way
 
     # ------------------------------------------------------------------ prepare
 
@@ -126,10 +133,18 @@ class Outbound:
             if text:  # (the sender picker asks with none: which senders there are, before anything is written)
                 self._text(text)
             mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
+            if text:
+                self._placed(text, mentions)
             place = self._place(chat_id, chat, params, deadline)
             option["detail"] = _cut(self._detail(me, chat, chat_id, mentions), DETAIL_MOST)
             if place["hint"]:
                 option["hint"] = _cut(place["hint"], REASON_MOST)
+            now = app.account
+            if now is None or now.id != me.id or app.handing_off():  # another account meanwhile: what it read is not
+                for k in ("resolved_target", "resolved_name", "detail", "hint"):  # this option's
+                    option.pop(k, None)
+                out.pop("canonical_target", None)
+                raise Refused("刚换了%s账号，请重新选择发送身份" % app.platform.name, "unavailable")
             log.info("outbound.prepare: %s target, the option is enabled",
                      "an open-platform" if OPEN_CHAT.fullmatch(target) else "a native")
         except Refused as e:
@@ -141,25 +156,46 @@ class Outbound:
     # ------------------------------------------------------------------ send
 
     def send(self, params: dict) -> dict:
-        try:
-            return self._send(params)
-        except Refused as e:
-            log.info("outbound.send: %s, nothing was sent", e.outcome)
-            return {"outcome": e.outcome, "reason": _cut(e.reason, REASON_MOST)}
-
-    def _send(self, params: dict) -> dict:
-        app = self.app
         request_key = str(params.get("request_key") or "").strip()
         if not request_key:
-            raise Refused("缺少 request_key，没有发送")
+            return self._refusal(Refused("缺少 request_key，没有发送"))
+        key = "outbound:" + request_key
+        with self._mu:  # one send per key at a time: a repeat while it is on its way gets that very outcome
+            entry = self._going.get(key)
+            first = entry is None
+            if first:
+                entry = self._going[key] = {"done": threading.Event(), "answer": None}
+        if not first:
+            if not entry["done"].wait(SAME_KEY_WAIT) or entry["answer"] is None:
+                return self._refusal(Refused("同一个请求正在发送，结果还不知道，不会重复发送", "unknown"))
+            return dict(entry["answer"])
+        answer: Optional[dict] = None
+        try:
+            try:
+                answer = self._send(params, key)
+            except Refused as e:
+                answer = self._refusal(e)
+            return answer
+        finally:
+            with self._mu:
+                entry["answer"] = answer
+                self._going.pop(key, None)
+            entry["done"].set()
+
+    @staticmethod
+    def _refusal(e: Refused) -> dict:
+        log.info("outbound.send: %s, nothing was sent", e.outcome)
+        return {"outcome": e.outcome, "reason": _cut(e.reason, REASON_MOST)}
+
+    def _send(self, params: dict, key: str) -> dict:
+        app = self.app
         channel = str(params.get("channel") or "").strip()
         if channel not in tuple(getattr(app.platform, "outbound_channels", ()) or ()):
             raise Refused("OpenMate 不处理渠道 %s 的消息" % channel[:40])
-        key = "outbound:" + request_key
         if app.store is not None:
             earlier = app.store.send_get(key)
             if earlier is not None:
-                return self._earlier(key, earlier)
+                return self._earlier(earlier)
         deadline = time.monotonic() + SEND_BUDGET
         me = app.account
         self._ready(me)
@@ -176,80 +212,54 @@ class Outbound:
         text = self._text(str(params.get("text") or ""))
         mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
         place = self._place(chat_id, chat, params, deadline)
-        spans: List[Tuple[str, str, int]] = []
-        if mentions:
-            names = [n for _, n in mentions]
-            text, spans = mention_spans(text, mentions, self._no_at(text, names))
-            text = self._text(text)
+        spans = self._placed(text, mentions)
         return self._once(key, me.id, epoch, chat_id, text, place, spans)
 
-    def _earlier(self, key: str, row: dict, waited: bool = False) -> dict:
-        """What the journal says of a request_key seen before: its first send's result when it went out; one on its way
-        is waited for (SAME_KEY_WAIT); else that it may have gone (unknown: never sent again by itself)."""
+    def _earlier(self, row: dict) -> dict:
+        """What the journal says of a request_key seen before (and not on its way now): its first send's result when it
+        went out, else that it may have gone (unknown: never sent again by itself)."""
         if row["state"] == "done":
             return self._answer("already_delivered", row.get("result") or {})
-        with self._mu:
-            going = self._going.get(key)
-        if going is not None and not waited:
-            going.wait(SAME_KEY_WAIT)
-            again = self.app.store.send_get(key)
-            if again is None:  # the first one surely did not go: the hub may ask again
-                raise Refused("同一个请求的上一次发送没有发出去，请再试一次", "unavailable")
-            return self._earlier(key, again, waited=True)
-        if going is not None:
-            raise Refused("同一个请求正在发送，结果还不知道，不会重复发送", "unknown")
         raise Refused("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里确认是否已发出"
                       % self.app.platform.name, "unknown")
 
     def _once(self, key: str, account: str, epoch: int, chat_id: str, text: str, place: dict, spans: list) -> dict:
         app = self.app
-        with self._mu:
-            claimed = key not in self._going and app.store.send_claim(key, "outbound_send")
-            if claimed:
-                self._going[key] = threading.Event()
-        if not claimed:
+        if not app.store.send_claim(key, "outbound_send"):
             row = app.store.send_get(key)
             if row is not None:
-                return self._earlier(key, row)
+                return self._earlier(row)
             raise Refused("同一个请求正在发送，不会重复发送", "unknown")
-        app._inflight.add(key)
         try:
-            try:
-                if not app.owns(epoch):
-                    raise SendRejected("刚换了%s账号，没有发出" % app.platform.name)
-                if app.agent is not None and place["reply_to"]:
-                    app.agent.check_auto_draft(chat_id, place["reply_to"], epoch, lookup=False)
-                mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
-                                       mentions=spans or None, rich=False, account=account,
-                                       in_thread=place["in_thread"])
-            except (SendRejected, RPCError) as e:
-                app.store.send_release(key)  # surely not sent: the same request may try again
-                status = getattr(e, "status", 0) or 0
-                raise Refused("没有发出去：%s" % (getattr(e, "message", "") or str(e)),
-                              "unavailable" if status in UNAVAILABLE_STATUS else "refused")
-            except Exception as e:
-                why = e.message if isinstance(e, BackendError) else "发送时出错"
-                app.store.send_finish(key, "uncertain", {"error": why})
-                log.warning("outbound.send: the outcome is not known (%s)", type(e).__name__)
-                raise Refused("发送结果不确定（%s），可能已经发出去了。不会自动重发，请先在%s里确认" % (why, app.platform.name),
-                              "unknown")
-            mid = str(mid or "").strip()
-            if not mid or mid in (place["reply_to"], place["root"]):
-                # no id of its own (or the one it answers): it may have gone, but nothing says which message it is
-                app.store.send_finish(key, "uncertain", {"error": "no message id"})
-                log.warning("outbound.send: the service named no new message")
-                raise Refused("%s没有说发出的是哪条消息，不确定是否发出。不会自动重发，请先在%s里确认"
-                              % (app.platform.name, app.platform.name), "unknown")
-            result = {"message_ref": mid, "chat_id": chat_id, "root": place["root"]}
-            app.store.send_finish(key, "done", result)
-            log.info("outbound.send: sent")
-            return self._answer("sent", result)
-        finally:
-            app._inflight.discard(key)
-            with self._mu:
-                going = self._going.pop(key, None)
-            if going is not None:
-                going.set()
+            if not app.owns(epoch):
+                raise SendRejected("刚换了%s账号，没有发出" % app.platform.name)
+            if app.agent is not None and place["reply_to"]:
+                app.agent.check_auto_draft(chat_id, place["reply_to"], epoch, lookup=False)
+            mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
+                                   mentions=spans or None, rich=False, account=account,
+                                   in_thread=place["in_thread"])
+        except (SendRejected, RPCError) as e:
+            app.store.send_release(key)  # surely not sent: the same request may try again
+            status = getattr(e, "status", 0) or 0
+            later = getattr(e, "temporary", False) or status in UNAVAILABLE_STATUS  # "not now", not "never"
+            raise Refused("没有发出去：%s" % (getattr(e, "message", "") or str(e)), "unavailable" if later else "refused")
+        except Exception as e:
+            why = e.message if isinstance(e, BackendError) else "发送时出错"
+            app.store.send_finish(key, "uncertain", {"error": why})
+            log.warning("outbound.send: the outcome is not known (%s)", type(e).__name__)
+            raise Refused("发送结果不确定（%s），可能已经发出去了。不会自动重发，请先在%s里确认" % (why, app.platform.name),
+                          "unknown")
+        mid = str(mid or "").strip()
+        if not mid or mid in (place["reply_to"], place["root"]):
+            # no id of its own (or the one it answers): it may have gone, but nothing says which message it is
+            app.store.send_finish(key, "uncertain", {"error": "no message id"})
+            log.warning("outbound.send: the service named no new message")
+            raise Refused("%s没有说发出的是哪条消息，不确定是否发出。不会自动重发，请先在%s里确认"
+                          % (app.platform.name, app.platform.name), "unknown")
+        result = {"message_ref": mid, "chat_id": chat_id, "root": place["root"]}
+        app.store.send_finish(key, "done", result)
+        log.info("outbound.send: sent")
+        return self._answer("sent", result)
 
     @staticmethod
     def _answer(outcome: str, result: dict) -> dict:
@@ -351,16 +361,31 @@ class Outbound:
         with self._mu:
             now = time.monotonic()
             last_epoch, last = self._refreshed
-            if last_epoch == epoch and now - last < REFRESH_EVERY:
+            going = self._refreshing
+            if last_epoch == epoch and going is not None:  # one on its way for this account: waited for, not repeated
+                mine = False
+            elif last_epoch == epoch and now - last < REFRESH_EVERY:
                 return
-            self._refreshed = (epoch, now)
+            else:
+                going = self._refreshing = threading.Event()
+                self._refreshed = (epoch, now)
+                mine = True
+        if not mine:
+            going.wait(max(0.0, deadline - time.monotonic()))
+            return
 
         def read() -> None:
-            listed = app.backend.recent_chats(REFRESH_MOST)
-            with app.owned(epoch) as ok:
-                if ok:
-                    for c in listed:
-                        app.store.upsert_chat(c)
+            try:
+                listed = app.backend.recent_chats(REFRESH_MOST)
+                with app.owned(epoch) as ok:
+                    if ok:
+                        for c in listed:
+                            app.store.upsert_chat(c)
+            finally:
+                with self._mu:
+                    if self._refreshing is going:
+                        self._refreshing = None
+                going.set()
 
         try:
             self._read(read, deadline)
@@ -388,20 +413,47 @@ class Outbound:
             line += "，会 @ " + "、".join(n for _, n in mentions)
         return line
 
-    @staticmethod
-    def _text(text: str) -> str:
+    def _text(self, text: str) -> str:
         if not text.strip():
             raise Refused("消息内容是空的")
         if len(text) > TEXT_MOST:
             raise Refused("消息太长了（%d 字），最多 %d 字" % (len(text), TEXT_MOST))
+        agent = self.app.agent
+        if agent is not None:
+            # sent as the user, its echo reads as the user's own line: one /agent or /stop would act on
+            body = strip_leading_mentions(text).strip()
+            if body.lower() in STOP_WORDS or match_prefix(body, getattr(agent, "prefix", "") or "/agent") is not None:
+                raise Refused("这条消息以 OpenMate 的命令开头（%s），以你的身份发出会被当成你自己下的命令，没有这样发"
+                              % body.split()[0][:20])
         return text
+
+    def _placed(self, text: str, mentions: List[Tuple[str, str]]) -> List[Tuple[str, str, int]]:
+        """mention_spans of the approved text: each @ where the text writes it as one (as the hub matched it); Refused
+        when one is not written there (never added in front of what the user approved)."""
+        if not mentions:
+            return []
+        names = [n for _, n in mentions]
+        placed, spans = mention_spans(text, mentions, self._no_at(text, names))
+        if placed != text or len(spans) != len(mentions):
+            raise Refused("正文里找不到要 @ 的人写在哪（%s），OpenMate 没法照确认的原文真 @ 到他" % "、".join(names)[:60])
+        return spans
 
     @staticmethod
     def _no_at(text: str, names: List[str]) -> List[Tuple[int, int]]:
-        """Where an "@name" of the text is no @ (mention_spans' skip): code, links, bare addresses and e-mail
-        addresses, as the hub matched the mentions (outside those)."""
+        """Where an "@name" of the text is no @ (mention_spans' skip), as the hub matched the mentions: code, links,
+        bare addresses, e-mail addresses, and an "@name" a letter, digit, "_" or "-" goes on from ("@Alice" in
+        "@AliceSmith"; a CJK character after it ends the name)."""
         skip = list(markup.no_mentions(markup.without_names(text, names)))
         skip.extend((m.start(), m.end()) for m in EMAIL_AT.finditer(text))
+        for name in names:
+            word = "@" + name
+            at = text.find(word)
+            while at >= 0:
+                end = at + len(word)
+                nxt = text[end:end + 1]
+                if nxt and not CJK.match(nxt) and (nxt.isalnum() or nxt in "_-"):
+                    skip.append((at, end))
+                at = text.find(word, at + 1)
         return skip
 
     def _mentions(self, chat_id: str, text: str, raw: Any, deadline: float) -> List[Tuple[str, str]]:
@@ -442,6 +494,8 @@ class Outbound:
             hit = [x for x in members if str(x.get("id") or "") == ref]
             if not hit and NATIVE_ID.fullmatch(ref):
                 raise Refused("「%s」不在这个会话里，OpenMate 没法真 @ 到他" % name)
+            if hit and name not in (str(hit[0].get("name") or ""), str(hit[0].get("real_name") or "")):
+                raise Refused("这个会话里 id 为 %s 的人不叫「%s」，没有这样 @" % (ref[:40], name))
             if not hit:  # another platform's id: by that exact name, in a list known to be whole, one member only
                 if not whole:
                     raise Refused("这个会话人太多，OpenMate 只读到一部分成员，没法确认「%s」是谁，不能真 @ 到他" % name)
@@ -478,12 +532,9 @@ class Outbound:
             if root and root != quoted["id"] and getattr(app.backend, "thread_reply_quotes_root", False):
                 hint = "会回到那条消息所在的话题里（%s只能引用话题的第一条）" % p
             return {"reply_to": quoted["id"], "root": root or quoted["id"], "in_thread": True, "hint": hint}
-        if quoted is not None:
-            hint = ""
-            if root and root != quoted["id"] and chat.get("kind") != "dm":
-                hint = "那条消息在一个话题里：回复会发到这个话题里"
-            return {"reply_to": quoted["id"], "root": root, "in_thread": False, "hint": hint}
         if reply_to:
+            # A plain quote: always a new message in the chat, never a quote. The hub hands another connector's reply_to
+            # to no other connector (it drops it when this one is chosen), so what the option says is what happens.
             return {"reply_to": "", "root": "", "in_thread": False,
-                    "hint": "OpenMate 认不出要引用的那条消息：会作为一条新消息发到这个会话，不引用原消息"}
+                    "hint": "以你本人身份发时不引用原消息：会作为一条新消息发到这个会话"}
         return {"reply_to": "", "root": "", "in_thread": False, "hint": ""}

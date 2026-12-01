@@ -116,6 +116,12 @@ CHAT_GROUP_TYPES = (2, 3, "GROUP", "TOPIC_GROUP")  # entities.Chat.Type of a gro
 MENTIONS_MOST = 20  # people one message @-s at most
 TOPIC_MODE_KEEP = 2000  # groups in topic mode remembered (_topic_mode)…
 TOPIC_MODE_TTL = 3600.0  # …this long (a group may be switched back; a refusal teaches it again)
+def _for_now(e: Exception) -> Exception:
+    """A refusal that says "not now" (the service was not reached; a later try may go): e.temporary."""
+    e.temporary = True
+    return e
+
+
 _READS_ONLY = threading.local()  # LarkXBackend.reads_only: this thread's reads ask nothing that changes things
 OPEN_CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]{1,120}")  # a chat's open-platform id as the service's records say it
 TOPIC_REFUSAL = 5801  # the error code of Feishu's refusal of a new message to a group in topic mode
@@ -2322,7 +2328,8 @@ class LarkXBackend(Backend):
             key = self._person_avatar(chat.peer_id)
             chat.avatar = None if key is None else avatar_address(self.region.file_host, key)
         with self._lock:
-            if self._still(me) or (me is None and self._client is client):  # still the account it was asked for
+            # still the account it was asked for; a reads_only read is not kept (what it could not ask is missing)
+            if not getattr(_READS_ONLY, "on", False) and (self._still(me) or (me is None and self._client is client)):
                 self._chats[chat_id] = (time.monotonic() + CHAT_TTL, chat)
                 last = _int(info.get("lastMessagePosition"))
                 if last > self._last_pos.get(chat_id, 0):
@@ -2458,7 +2465,7 @@ class LarkXBackend(Backend):
             raise self._net(failed, "读取最近的会话")
         now = time.monotonic()
         with self._lock:
-            if self._still(me):
+            if self._still(me) and not getattr(_READS_ONLY, "on", False):  # (reads_only: not kept, as _chat_read)
                 for c in chats:
                     self._chats[c.id] = (now + CHAT_TTL, c)
         return chats[:limit]
@@ -2570,7 +2577,10 @@ class LarkXBackend(Backend):
                 out[uid] = {"id": uid, "name": shown, "real_name": own, "kind": kind}
                 added += 1
             nxt = _int(resp.get("nextCursor"))
-            if not added or not nxt or nxt == cursor:
+            if not nxt or nxt == cursor:
+                break
+            if not added:  # a page with nobody new, and more after it: stopped here, so not the whole chat
+                partial = True
                 break
             cursor = nxt
         else:
@@ -2880,6 +2890,16 @@ class LarkXBackend(Backend):
             raise SendRejected("还没有登录%s" % self.region.label)
         if account and (me is None or me.id != account):  # the account the user agreed to, and its own session
             raise SendRejected("刚换了%s账号，这条没有发出" % self.region.label)
+        if in_thread:  # into a thread: only where the chat is known to be a group (a direct chat has none here)
+            with self._lock:
+                dm = chat_id in self._peers
+            if not dm:
+                try:
+                    dm = self.chat_info(chat_id).kind == "dm"
+                except BackendError:
+                    raise _for_now(SendRejected("一时读不到这个%s会话是不是群，没有发出" % self.region.label))
+            if dm:
+                raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
         tree = None
         if rich and not _image:  # (after the session is taken, as a text's packet is: no wider gap before it)
             try:
@@ -3053,13 +3073,13 @@ class LarkXBackend(Backend):
         R = self.lx.requests.exceptions
         label = self.region.label
         if isinstance(e, R.ConnectTimeout):
-            return SendRejected("连不上%s（连接超时），消息没有发出" % label)
+            return _for_now(SendRejected("连不上%s（连接超时），消息没有发出" % label))
         if isinstance(e, R.ProxyError):
-            return SendRejected("连不上代理，消息没有发出")
+            return _for_now(SendRejected("连不上代理，消息没有发出"))
         if isinstance(e, (R.InvalidSchema, R.InvalidURL, R.MissingSchema)):
             return SendRejected("代理或地址设置不能用，消息没有发出")
         if isinstance(e, R.ConnectionError) and _never_connected(e):
-            return SendRejected("连不上%s，消息没有发出" % label)
+            return _for_now(SendRejected("连不上%s，消息没有发出" % label))
         if isinstance(e, R.HTTPError):
             status = _int(getattr(getattr(e, "response", None), "status_code", 0))
             if 400 <= status < 500:
