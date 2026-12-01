@@ -116,12 +116,6 @@ CHAT_GROUP_TYPES = (2, 3, "GROUP", "TOPIC_GROUP")  # entities.Chat.Type of a gro
 MENTIONS_MOST = 20  # people one message @-s at most
 TOPIC_MODE_KEEP = 2000  # groups in topic mode remembered (_topic_mode)…
 TOPIC_MODE_TTL = 3600.0  # …this long (a group may be switched back; a refusal teaches it again)
-def _for_now(e: Exception) -> Exception:
-    """A refusal that says "not now" (the service was not reached; a later try may go): e.temporary."""
-    e.temporary = True
-    return e
-
-
 _READS_ONLY = threading.local()  # LarkXBackend.reads_only: this thread's reads ask nothing that changes things
 OPEN_CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]{1,120}")  # a chat's open-platform id as the service's records say it
 TOPIC_REFUSAL = 5801  # the error code of Feishu's refusal of a new message to a group in topic mode
@@ -303,6 +297,12 @@ def _int(v, default: int = 0) -> int:
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+def _for_now(e: Exception) -> Exception:
+    """A refusal that says "not now" (the service was not reached; a later try may go): e.temporary."""
+    e.temporary = True
+    return e
 
 
 def _packet_only(resp: dict, fields) -> bool:
@@ -2558,6 +2558,9 @@ class LarkXBackend(Backend):
             except Exception as e:
                 raise self._net(e, "读取群成员")
             resp = self._answer(resp, "读取群成员")
+            if cursor and _packet_only(resp, ("chatters", "nextCursor", "groupNicknames")):
+                # a later page that is only a status: what follows is not known, so neither is the whole chat
+                raise BackendError("飞书暂时没有给出全部群成员，请稍后再试", "unreachable")
             chatters = resp.get("chatters") or {}
             raw_nicks = resp.get("groupNicknames") if isinstance(resp.get("groupNicknames"), dict) else {}
             nicks = {_id(k): str(v or "") for k, v in raw_nicks.items() if isinstance(v, str)}  # (keys: numbers)
@@ -2588,6 +2591,8 @@ class LarkXBackend(Backend):
             cursor = nxt  # (a page with nobody new is no end: the next one may have more)
         else:
             partial = True
+        if partial and not out:  # stopped before anyone: no list at all (the one kept stays)
+            raise BackendError("飞书暂时没有给出群成员，请稍后再试", "unreachable")
         members = sorted(out.values(), key=lambda m: (m["kind"] != "bot", m["name"]))
         if partial and members:
             members[0] = dict(members[0], partial=True)  # (the list says it is not the whole chat)
@@ -2899,13 +2904,25 @@ class LarkXBackend(Backend):
                 dm = chat_id in self._peers
             if not dm:
                 try:
-                    info, chat = self._chat_read(client, chat_id, me)
-                except BackendError:
+                    info = client.get_chat_info(chat_id)  # read now, checked before anything of it is kept
+                except Exception:
+                    info = None
+                if not isinstance(info, dict) or not info or set(info) <= {"status", "message", "code"}:
                     raise _for_now(SendRejected("一时读不到这个%s会话是不是群，没有发出" % self.region.label))
-                if info.get("type") is None:  # a record that does not say its kind: not taken for a group
+                kind = info.get("type")
+                try:
+                    kind = self.lx.decoders.enum_to_int(kind) if isinstance(kind, str) and kind.isdigit() else kind
+                except Exception:
+                    pass
+                if kind in (CHAT_P2P, "P2P"):
+                    dm = True
+                elif kind in CHAT_GROUP_TYPES:  # only a record that says it is a group (UNKNOWN is not one)
+                    try:
+                        fresh_topic = bool(self.lx.decoders.is_thread_chat(info))
+                    except Exception:
+                        raise _for_now(SendRejected("一时读不到这个%s群是不是话题群，没有发出" % self.region.label))
+                else:
                     raise _for_now(SendRejected("%s没有说这个会话是不是群，没有发出" % self.region.label))
-                dm = chat.kind == "dm"
-                fresh_topic = bool(chat.topic)
             if dm:
                 raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
         tree = None

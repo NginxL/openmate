@@ -880,8 +880,11 @@ class SendTest(Base):
                 b.send(chat, "回到话题", reply_to=root or "70", root=root or None, in_thread=True)
         self.assertEqual(len(S.posts), n, "never a plain quote in place of the thread asked for")
         S.chats["509"] = {"id": "509", "name": "不说类型"}
-        with self.assertRaises(SendRejected):
-            b.send("509", "回到话题", reply_to="70", root="70", in_thread=True)
+        S.chats["510"] = {"id": "510", "name": "类型未知", "type": 0}
+        for chat in ("509", "510"):
+            with self.assertRaises(SendRejected):
+                b.send(chat, "回到话题", reply_to="70", root="70", in_thread=True)
+        self.assertNotIn("509", b._chats, "a record that says too little is not kept")
         self.assertEqual(len(S.posts), n, "a record that does not say it is a group: no thread taken for granted")
         b.send("500", "进话题", reply_to="97", root="90", in_thread=True)
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("90", True))
@@ -1923,6 +1926,14 @@ class ReadTest(Base):
         self.assertEqual(len(self.b.chat_members("500")), 2, "kept")
         got = self.b.chat_members("500", fresh=True)
         self.assertTrue(got[0].get("partial"), "a cursor that does not move on: not the whole chat")
+        self.pages({0: {"chatters": {}, "nextCursor": 5}, 5: {"chatters": {}, "nextCursor": 5}})
+        with self.assertRaises(BackendError):  # stopped before anyone: no list, and the kept one stays
+            self.b.chat_members("500", fresh=True)
+        self.assertEqual(len(self.b.chat_members("500")), 2)
+        self.pages({0: {"chatters": {"7001": {"id": "7001", "name": "Alice", "type": 1}}, "nextCursor": 5},
+                    5: {"status": 200}})
+        with self.assertRaises(BackendError):  # a later page that is only a status: the rest is not known
+            self.b.chat_members("500", fresh=True)
 
     def test_chat_mute_reads_the_reminder_switch(self):
         cases = [

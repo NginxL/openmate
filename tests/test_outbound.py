@@ -184,8 +184,14 @@ class PrepareTest(unittest.TestCase):
     def test_mentions_go_where_the_hub_found_them_or_not_at_all(self):
         with self.h.world.lock:
             self.h.world.members[TEAM].append({"id": "user_example_c", "name": "Alice", "kind": "user"})
-        opt = prepare(self.h, target=TEAM_OC, text="```\n@Alice\n", mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
+        opt = prepare(self.h, target=TEAM_OC, text="你好", mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
         self.assertTrue(opt["disabled"], "never put in front of the approved text")
+        for text in ("```\n@Alice\n```\n", "`@Alice`", "[@Alice](HTTPS://example.org)", "@Alice１", "@Alice_2"):
+            opt = prepare(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
+            self.assertTrue(opt["disabled"], "no @ there for the hub either: %r" % text)
+        for text in ("```\n@Alice\n", "请@Alice今天看下", "@Alice，你好"):  # an unclosed fence is prose to the hub
+            opt = prepare(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
+            self.assertFalse(opt.get("disabled"), text)
         opt = prepare(self.h, target=TEAM_OC, text="@AliceSmith 和 @Alice", mentions=[{"ref": "ou_c", "name": "Alice"}])
         self.assertFalse(opt["options"][0].get("disabled"))
         opt = prepare(self.h, target=TEAM_OC, text="@示例同事甲 在吗",
@@ -322,11 +328,12 @@ class SendTest(unittest.TestCase):
     def test_an_at_where_the_hub_found_it(self):
         with self.h.world.lock:
             self.h.world.members[TEAM].append({"id": "user_example_c", "name": "Alice", "kind": "user"})
-        res = send(self.h, target=TEAM_OC, text="@AliceSmith 和 @Alice", mentions=[{"ref": "ou_c", "name": "Alice"}])
+        text = "[@Alice](HTTPS://x.org) @AliceSmith @Alice１ 和 @Alice"
+        res = send(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_c", "name": "Alice"}])
         self.assertEqual(res["outcome"], "sent")
         (s,) = self.h.sent()
-        self.assertEqual(s["mentions"], [("user_example_c", "Alice", len("@AliceSmith 和 "))])
-        self.assertEqual(s["text"], "@AliceSmith 和 @Alice", "the approved text as it was")
+        self.assertEqual(s["mentions"], [("user_example_c", "Alice", text.rindex("@Alice"))])
+        self.assertEqual(s["text"], text, "the approved text as it was")
 
     def test_a_quote_it_cannot_place_goes_as_a_new_message(self):
         res = send(self.h, target=TEAM_OC, reply_to="om_dc13264520392913993dd051dba21dcf")

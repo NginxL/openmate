@@ -46,9 +46,9 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import markup
 from .agent import STOP_WORDS, match_prefix
 from .backend import BackendError, SendRejected
 from .textutil import strip_leading_mentions
@@ -72,7 +72,17 @@ MENTIONS_MOST = 20
 REF_MOST = 200  # message_ref: the hub keeps at most 200 characters
 LABEL_MOST, DETAIL_MOST, REASON_MOST = 80, 160, 200  # what the hub shows of them
 UNAVAILABLE_STATUS = (401, 408, 429, 502, 503, 504)  # a refusal that says "not now", not "never"
-CJK = re.compile(r"[\u2e80-\u2fdf\u3000-\u30ff\u3100-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+# The hub's mention rules (nwverse/persona server/internal/assistant/outbound_mentions.go, read at 8df69242): what is
+# no prose (inline code, a Markdown http(s) link, a bare http(s) address, an <at> tag; closed ``` fences are found by
+# line), and a CJK character (Han, Hiragana, Katakana, Hangul) ends a name as a space would.
+PROTECTED = re.compile(r"`[^`\r\n]+`|\[[^\]\r\n]+\]\((?i:https?)://[^\t\n\f\r <>()]+\)|(?i:https?)://[^\t\n\f\r <>()]+"
+                       r"|(?is:<at(?:[\t\n\f\r ][^>]*)?>.*?</at>)")
+FENCE_OPEN = re.compile(r"```[a-zA-Z0-9_+#-]*[\t\n\f\r ]*")
+FENCE_CLOSE = re.compile(r"```[\t\n\f\r ]*")
+CJK = re.compile("[\u1100-\u11ff\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u3005\u3007\u3021-\u3029\u3038-\u303b"
+                 "\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\u3131-\u318e\u31f0-\u31ff\u3400-\u4dbf"
+                 "\u4e00-\u9fff\ua960-\ua97c\uac00-\ud7a3\ud7b0-\ud7fb\uf900-\ufaff\uff66-\uff6f\uff71-\uff9d"
+                 "\uffa0-\uffdc\U00020000-\U0003134f]")
 
 
 class Refused(Exception):
@@ -439,9 +449,8 @@ class Outbound:
         the user approved)."""
         if not mentions:
             return []
-        names = [n for _, n in mentions]
-        protected = markup.no_mentions(markup.without_names(text, names))
-        longest = sorted(mentions, key=lambda m: -len(m[1]))
+        protected = self._protected(text)
+        longest = sorted(mentions, key=lambda m: -len(m[1].encode("utf-8")))  # (the hub's: longest in bytes)
         spans: List[Tuple[str, str, int]] = []
         seen = set()
         i = 0
@@ -467,7 +476,46 @@ class Outbound:
 
     @staticmethod
     def _boundary(nxt: str) -> bool:
-        return not nxt or bool(CJK.match(nxt)) or not (nxt.isalnum() or nxt in "_-")
+        """What may follow a name for it to be an @ (the hub's isOutboundMentionBoundary)."""
+        if not nxt or CJK.match(nxt):
+            return True
+        return not (nxt.isalpha() or unicodedata.category(nxt) == "Nd" or nxt in "_-")
+
+    @staticmethod
+    def _protected(text: str) -> List[Tuple[int, int]]:
+        """Where the text is no prose, as the hub's findProtectedOutboundSpans: closed ``` fences (an unclosed one is
+        prose), and outside them inline code, links, bare addresses and <at> tags."""
+        lines: List[Tuple[int, int, str]] = []  # (start, end with its line break, the line without it)
+        start = 0
+        while start < len(text):
+            i = start
+            while i < len(text) and text[i] not in "\r\n":
+                i += 1
+            if i >= len(text):
+                lines.append((start, len(text), text[start:]))
+                break
+            nxt = i + 2 if text[i] == "\r" and text[i + 1:i + 2] == "\n" else i + 1
+            lines.append((start, nxt, text[start:i]))
+            start = nxt
+        spans: List[Tuple[int, int]] = []
+
+        def prose(a: int, b: int) -> None:
+            spans.extend((a + m.start(), a + m.end()) for m in PROTECTED.finditer(text[a:b]))
+
+        chunk, i = 0, 0
+        while i < len(lines):
+            if FENCE_OPEN.fullmatch(lines[i][2]):
+                j = i + 1
+                while j < len(lines) and not FENCE_CLOSE.fullmatch(lines[j][2]):
+                    j += 1
+                if j < len(lines):
+                    prose(chunk, lines[i][0])
+                    spans.append((lines[i][0], lines[j][1]))
+                    chunk, i = lines[j][1], j + 1
+                    continue
+            i += 1
+        prose(chunk, len(text))
+        return spans
 
     def _mentions(self, chat_id: str, text: str, raw: Any, deadline: float) -> List[Tuple[str, str]]:
         """[(user id, name)]: each mention a real @ of that very member of the chat; Refused when one cannot be."""
