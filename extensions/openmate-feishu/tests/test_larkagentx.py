@@ -886,6 +886,11 @@ class SendTest(Base):
                 b.send(chat, "回到话题", reply_to="70", root="70", in_thread=True)
         self.assertNotIn("509", b._chats, "a record that says too little is not kept")
         self.assertEqual(len(S.posts), n, "a record that does not say it is a group: no thread taken for granted")
+        S.chats["511"] = {"id": "511", "type": 2, "chatMode": 3, "name": "话题群"}
+        asked = len(S.chat_info_calls)
+        b.send("511", "回到话题", reply_to="80", root="80", in_thread=True)
+        self.assertEqual(len(S.chat_info_calls), asked + 1, "one read, nothing asked again while the packet is made")
+        self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("80", False), "a topic group's way")
         b.send("500", "进话题", reply_to="97", root="90", in_thread=True)
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("90", True))
         b.send("502", "话题群", reply_to="60", root="60", in_thread=True)
@@ -1928,6 +1933,10 @@ class ReadTest(Base):
         self.assertTrue(got[0].get("partial"), "a cursor that does not move on: not the whole chat")
         self.pages({0: {"chatters": {}, "nextCursor": 5}, 5: {"chatters": {}, "nextCursor": 5}})
         with self.assertRaises(BackendError):  # stopped before anyone: no list, and the kept one stays
+            self.b.chat_members("500", fresh=True)
+        self.assertEqual(len(self.b.chat_members("500")), 2)
+        self.pages({0: {"status": 200}})
+        with self.assertRaises(BackendError):  # a first page that is only a status: no list, the kept one stays
             self.b.chat_members("500", fresh=True)
         self.assertEqual(len(self.b.chat_members("500")), 2)
         self.pages({0: {"chatters": {"7001": {"id": "7001", "name": "Alice", "type": 1}}, "nextCursor": 5},

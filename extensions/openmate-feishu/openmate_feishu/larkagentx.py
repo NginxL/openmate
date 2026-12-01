@@ -2558,8 +2558,8 @@ class LarkXBackend(Backend):
             except Exception as e:
                 raise self._net(e, "读取群成员")
             resp = self._answer(resp, "读取群成员")
-            if cursor and _packet_only(resp, ("chatters", "nextCursor", "groupNicknames")):
-                # a later page that is only a status: what follows is not known, so neither is the whole chat
+            if _packet_only(resp, ("chatters", "nextCursor", "groupNicknames")):
+                # a page that is only a status: what it would have said is not known, so neither is the chat's list
                 raise BackendError("飞书暂时没有给出全部群成员，请稍后再试", "unreachable")
             chatters = resp.get("chatters") or {}
             raw_nicks = resp.get("groupNicknames") if isinstance(resp.get("groupNicknames"), dict) else {}
@@ -2950,7 +2950,7 @@ class LarkXBackend(Backend):
         new_in_group = False  # a new message to a group (one in topic mode takes it from a newer client only)
         into_topic = ""  # a quote in a group: the message whose topic it goes into when the group shows topics
         try:
-            if root and not self._is_dm(client, chat_id):
+            if root and (fresh_topic is not None or not self._is_dm(client, chat_id)):  # (in_thread: read just now)
                 # into the thread on root (LarkAgentX opens it when there is none yet); a thread-first group takes
                 # the reply into the topic without the reply-in-thread mark
                 topic = fresh_topic if fresh_topic is not None else bool(client.is_thread_chat(chat_id))

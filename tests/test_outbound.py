@@ -189,7 +189,12 @@ class PrepareTest(unittest.TestCase):
         for text in ("```\n@Alice\n```\n", "`@Alice`", "[@Alice](HTTPS://example.org)", "@Alice１", "@Alice_2"):
             opt = prepare(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
             self.assertTrue(opt["disabled"], "no @ there for the hub either: %r" % text)
-        for text in ("```\n@Alice\n", "请@Alice今天看下", "@Alice，你好"):  # an unclosed fence is prose to the hub
+        with self.h.world.lock:
+            self.h.world.members[TEAM].append({"id": "user_example_q", "name": "Alice[QA]", "kind": "user"})
+        text = "@Alice[QA](https://x.org) 和 @Alice[QA]"
+        res = send(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_q", "name": "Alice[QA]"}], request_key="qa")
+        self.assertEqual(self.h.sent()[-1]["mentions"], [("user_example_q", "Alice[QA]", text.rindex("@"))], res)
+        for text in ("```\n@Alice\n", "请@Alice今天看下", "@Alice，你好", "@Alice\U0001b001"):  # an unclosed fence is prose
             opt = prepare(self.h, target=TEAM_OC, text=text, mentions=[{"ref": "ou_c", "name": "Alice"}])["options"][0]
             self.assertFalse(opt.get("disabled"), text)
         opt = prepare(self.h, target=TEAM_OC, text="@AliceSmith 和 @Alice", mentions=[{"ref": "ou_c", "name": "Alice"}])

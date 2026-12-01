@@ -82,7 +82,7 @@ FENCE_CLOSE = re.compile(r"```[\t\n\f\r ]*")
 CJK = re.compile("[\u1100-\u11ff\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u3005\u3007\u3021-\u3029\u3038-\u303b"
                  "\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\u3131-\u318e\u31f0-\u31ff\u3400-\u4dbf"
                  "\u4e00-\u9fff\ua960-\ua97c\uac00-\ud7a3\ud7b0-\ud7fb\uf900-\ufaff\uff66-\uff6f\uff71-\uff9d"
-                 "\uffa0-\uffdc\U00020000-\U0003134f]")
+                 "\uffa0-\uffdc\U0001aff0-\U0001b16f\U0001f200\U00020000-\U0003134f]")
 
 
 class Refused(Exception):
@@ -459,9 +459,10 @@ class Outbound:
                     or any(a <= i < b for a, b in protected)):
                 i += 1
                 continue
+            prose_end = min([a for a, _ in protected if a > i] or [len(text)])  # a name never runs into code or a link
             for uid, name in longest:
                 end = i + 1 + len(name)
-                if text.startswith(name, i + 1) and self._boundary(text[end:end + 1]):
+                if end <= prose_end and text.startswith(name, i + 1) and self._boundary(text[end:end + 1]):
                     if uid not in seen:
                         seen.add(uid)
                         spans.append((uid, name, i))
