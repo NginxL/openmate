@@ -879,6 +879,10 @@ class SendTest(Base):
             with self.assertRaises(SendRejected):
                 b.send(chat, "回到话题", reply_to=root or "70", root=root or None, in_thread=True)
         self.assertEqual(len(S.posts), n, "never a plain quote in place of the thread asked for")
+        S.chats["509"] = {"id": "509", "name": "不说类型"}
+        with self.assertRaises(SendRejected):
+            b.send("509", "回到话题", reply_to="70", root="70", in_thread=True)
+        self.assertEqual(len(S.posts), n, "a record that does not say it is a group: no thread taken for granted")
         b.send("500", "进话题", reply_to="97", root="90", in_thread=True)
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("90", True))
         b.send("502", "话题群", reply_to="60", root="60", in_thread=True)
@@ -1900,6 +1904,25 @@ class ReadTest(Base):
         self.b = self.signed_in()
         with self.assertRaises(BackendError):
             self.b.chat_members("500")
+
+    def pages(self, pages):
+        real = self.b._client.api
+        self.b._client.api = lambda t, data=None, raw=None: (
+            pages[(data or {}).get("cursor", 0)] if t == "chats.PullChatChattersRequest" else real(t, data, raw))
+        self.addCleanup(setattr, self.b._client, "api", real)
+
+    def test_chat_members_read_to_the_real_end(self):
+        self.pages({0: {"chatters": {"7001": {"id": "7001", "name": "Alice", "type": 1}}, "nextCursor": 5},
+                    5: {"chatters": {}, "nextCursor": 9},  # nobody new here, more after it
+                    9: {"chatters": {"7002": {"id": "7002", "name": "Alice", "type": 1}}, "nextCursor": 0}})
+        got = self.b.chat_members("500")
+        self.assertEqual(sorted(m["id"] for m in got), ["7001", "7002"])
+        self.assertFalse(any(m.get("partial") for m in got))
+        self.pages({0: {"chatters": {"7001": {"id": "7001", "name": "Alice", "type": 1}}, "nextCursor": 5},
+                    5: {"chatters": {"7003": {"id": "7003", "name": "Bob", "type": 1}}, "nextCursor": 5}})
+        self.assertEqual(len(self.b.chat_members("500")), 2, "kept")
+        got = self.b.chat_members("500", fresh=True)
+        self.assertTrue(got[0].get("partial"), "a cursor that does not move on: not the whole chat")
 
     def test_chat_mute_reads_the_reminder_switch(self):
         cases = [

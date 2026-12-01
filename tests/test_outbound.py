@@ -191,6 +191,21 @@ class PrepareTest(unittest.TestCase):
         opt = prepare(self.h, target=TEAM_OC, text="@示例同事甲 在吗",
                       mentions=[{"ref": "user_example_b", "name": "示例同事甲"}])["options"][0]
         self.assertTrue(opt["disabled"], "that id is someone else: never shown as one and sent to another")
+        with self.h.world.lock:
+            self.h.world.members[TEAM] += [{"id": "user_example_d", "name": "Annette", "kind": "user"},
+                                           {"id": "user_example_e", "name": "Ann", "kind": "user"}]
+        opt = prepare(self.h, target=TEAM_OC, text="@Annette 和 @Ann",
+                      mentions=[{"ref": "ou_d", "name": "Annette"}, {"ref": "ou_e", "name": "Ann"}])["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        opt = prepare(self.h, target=TEAM_OC, text="@Alice 和 @示例同事乙",
+                      mentions=[{"ref": "ou_1", "name": "Alice"}, {"ref": "ou_2", "name": "示例同事乙"}])["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        with self.h.world.lock:
+            self.h.world.members[TEAM].append({"id": "user_example_f", "name": "小甲", "real_name": "Bobby", "kind": "user"})
+        opt = prepare(self.h, target=TEAM_OC, text="@小甲 和 @Bobby",
+                      mentions=[{"ref": "ou_3", "name": "小甲"}, {"ref": "ou_4", "name": "Bobby"}])["options"][0]
+        self.assertTrue(opt["disabled"], "two people approved, one found: never one @ for both")
+        self.assertIn("同一个人", opt["unavailable_reason"])
 
     def test_empty_or_too_long_text(self):
         self.assertTrue(prepare(self.h, target=TEAM_OC, text="  ")["options"][0]["disabled"])

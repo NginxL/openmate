@@ -342,7 +342,7 @@ class FixtureBackend(Backend):
                     out.append(Person("group", c.id, c.name, "%d 人" % c.members if c.members else ""))
         return out[:limit]
 
-    def chat_members(self, chat_id: str) -> List[dict]:
+    def chat_members(self, chat_id: str, fresh: bool = False) -> List[dict]:
         w = self.world
         with w.lock:
             w.members_asked.append(chat_id)

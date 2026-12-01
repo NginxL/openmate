@@ -2526,12 +2526,15 @@ class LarkXBackend(Backend):
         client, me = self._signed_in()
         return self._chat_read(client, chat_id, me)[1]
 
-    def chat_members(self, chat_id: str) -> List[dict]:
+    #: chat_members(fresh=True) reads the list again whatever is kept (outbound sends bind an @ by it)
+    members_fresh = True
+
+    def chat_members(self, chat_id: str, fresh: bool = False) -> List[dict]:
         """The people and bots in a chat as Feishu lists them (chats.PullChatChattersRequest, a page of MEMBERS_PAGE at
         a time, at most MEMBERS_PAGES pages): [{"id", "name": the name shown in that chat (the group nickname, else the
         person's own), "real_name": their own name, "kind": "user" | "bot" (Chatter.type BOT or AI, or a botConfig)}],
         bots first, then by name. Kept MEMBERS_TTL for the session (a sign-in or logout forgets them); BackendError
-        when it could not be read."""
+        when it could not be read. fresh: read again even when a list is kept (and keep the new one)."""
         chat_id = _id(chat_id)
         if not chat_id.isdigit():
             raise BackendError("会话 id 不对", "not_found")
@@ -2541,7 +2544,7 @@ class LarkXBackend(Backend):
             hit = self._members.get(chat_id)
             if not self._still(me):  # another account's session since this one was taken
                 raise BackendError("刚换了%s账号，请重新读群成员" % self.region.label, "unknown")
-        if hit is not None and hit[0] > time.monotonic() and hit[2] == no:
+        if not fresh and hit is not None and hit[0] > time.monotonic() and hit[2] == no:
             return [dict(m) for m in hit[1]]
         out: Dict[str, dict] = {}
         cursor = 0
@@ -2558,7 +2561,7 @@ class LarkXBackend(Backend):
             chatters = resp.get("chatters") or {}
             raw_nicks = resp.get("groupNicknames") if isinstance(resp.get("groupNicknames"), dict) else {}
             nicks = {_id(k): str(v or "") for k, v in raw_nicks.items() if isinstance(v, str)}  # (keys: numbers)
-            if not isinstance(chatters, dict) or not chatters:
+            if not isinstance(chatters, dict):
                 break
             added = 0
             for key, c in chatters.items():
@@ -2577,12 +2580,12 @@ class LarkXBackend(Backend):
                 out[uid] = {"id": uid, "name": shown, "real_name": own, "kind": kind}
                 added += 1
             nxt = _int(resp.get("nextCursor"))
-            if not nxt or nxt == cursor:
+            if not nxt:  # the last page
                 break
-            if not added:  # a page with nobody new, and more after it: stopped here, so not the whole chat
+            if nxt == cursor:  # a cursor that does not move on: stopped here, so not the whole chat
                 partial = True
                 break
-            cursor = nxt
+            cursor = nxt  # (a page with nobody new is no end: the next one may have more)
         else:
             partial = True
         members = sorted(out.values(), key=lambda m: (m["kind"] != "bot", m["name"]))
@@ -2890,14 +2893,19 @@ class LarkXBackend(Backend):
             raise SendRejected("还没有登录%s" % self.region.label)
         if account and (me is None or me.id != account):  # the account the user agreed to, and its own session
             raise SendRejected("刚换了%s账号，这条没有发出" % self.region.label)
-        if in_thread:  # into a thread: only where the chat is known to be a group (a direct chat has none here)
+        fresh_topic: Optional[bool] = None  # in_thread: whether the group shows topics, from a record read just now
+        if in_thread:  # into a thread: only where a record read now says the chat is a group (a direct chat has none)
             with self._lock:
                 dm = chat_id in self._peers
             if not dm:
                 try:
-                    dm = self.chat_info(chat_id).kind == "dm"
+                    info, chat = self._chat_read(client, chat_id, me)
                 except BackendError:
                     raise _for_now(SendRejected("一时读不到这个%s会话是不是群，没有发出" % self.region.label))
+                if info.get("type") is None:  # a record that does not say its kind: not taken for a group
+                    raise _for_now(SendRejected("%s没有说这个会话是不是群，没有发出" % self.region.label))
+                dm = chat.kind == "dm"
+                fresh_topic = bool(chat.topic)
             if dm:
                 raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
         tree = None
@@ -2928,7 +2936,7 @@ class LarkXBackend(Backend):
             if root and not self._is_dm(client, chat_id):
                 # into the thread on root (LarkAgentX opens it when there is none yet); a thread-first group takes
                 # the reply into the topic without the reply-in-thread mark
-                topic = bool(client.is_thread_chat(chat_id))
+                topic = fresh_topic if fresh_topic is not None else bool(client.is_thread_chat(chat_id))
                 pkt = build(root, topic)
                 if to_chat and not topic:
                     # …and into the main stream too, quoting the request, marked the way the request itself was

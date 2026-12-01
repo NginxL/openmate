@@ -52,7 +52,6 @@ from . import markup
 from .agent import STOP_WORDS, match_prefix
 from .backend import BackendError, SendRejected
 from .textutil import strip_leading_mentions
-from .textutil import mention_spans
 from .wire import RPCError
 
 log = logging.getLogger("openmate.outbound")
@@ -62,10 +61,10 @@ OPTION_PREFIX = "user:"  # option_key: "user:<account id>", the account the user
 RECALL_ACTION = "outbound_send"  # the sent row's action (a token, never "METHOD /path")
 OPEN_CHAT = re.compile(r"oc_[A-Za-z0-9_-]{1,120}")  # an open-platform chat id (Feishu's openChatId)
 NATIVE_ID = re.compile(r"[0-9]{1,40}")  # the platform's own ids of chats, messages and people (Feishu's)
-EMAIL_AT = re.compile(r"(?<=[A-Za-z0-9._%+-])@")  # an "@" inside an e-mail address: never an @'s start
+EMAIL_LOCAL = re.compile(r"[A-Za-z0-9._%+-]")  # what goes before an "@" inside an e-mail address
 PREPARE_BUDGET = 3.0  # seconds all of prepare's reads share (the hub gives it 4 in all)
 SEND_BUDGET = 12.0  # …and send's reads before it sends (the hub gives it 30)
-SAME_KEY_WAIT = 28.0  # a repeat of a request_key on its way waits this long for its outcome (the hub gives 30)
+SAME_KEY_WAIT = 29.0  # a repeat of a request_key on its way waits this long for its outcome (the hub gives 30)
 REFRESH_EVERY = 60.0  # an open id nobody knows reads the service's recent chats again at most this often
 REFRESH_MOST = 100
 TEXT_MOST = 8000  # characters in one message (as the actions)
@@ -114,6 +113,7 @@ class Outbound:
         deadline = time.monotonic() + PREPARE_BUDGET
         target = str(params.get("target") or "").strip()
         me = app.account  # one look: the option's key and its words name the same account
+        epoch = app.account_epoch()
         option: Dict[str, Any] = {"option_key": OPTION_PREFIX + (me.id if me is not None and me.id else "none"),
                                   "label": self._label(me), "identity": "user", "chat_scope": "unknown"}
         out: Dict[str, Any] = {"supported": True, "options": [option]}
@@ -139,18 +139,21 @@ class Outbound:
             option["detail"] = _cut(self._detail(me, chat, chat_id, mentions), DETAIL_MOST)
             if place["hint"]:
                 option["hint"] = _cut(place["hint"], REASON_MOST)
-            now = app.account
-            if now is None or now.id != me.id or app.handing_off():  # another account meanwhile: what it read is not
-                for k in ("resolved_target", "resolved_name", "detail", "hint"):  # this option's
-                    option.pop(k, None)
-                out.pop("canonical_target", None)
-                raise Refused("刚换了%s账号，请重新选择发送身份" % app.platform.name, "unavailable")
             log.info("outbound.prepare: %s target, the option is enabled",
                      "an open-platform" if OPEN_CHAT.fullmatch(target) else "a native")
         except Refused as e:
             option["disabled"] = True
             option["unavailable_reason"] = _cut(e.reason, REASON_MOST)
             log.info("outbound.prepare: the option is disabled (%s)", e.outcome)
+        now = app.account
+        if me is not None and (now is None or now.id != me.id or app.handing_off() or app.account_epoch() != epoch):
+            # another account meanwhile: nothing it read is this option's (the hub trusts a resolved one's target)
+            for k in ("resolved_target", "resolved_name", "detail", "hint"):
+                option.pop(k, None)
+            out.pop("canonical_target", None)
+            option.update(chat_scope="unknown", disabled=True,
+                          unavailable_reason="刚换了%s账号，请重新选择发送身份" % app.platform.name)
+            log.info("outbound.prepare: the account changed meanwhile, the option is disabled")
         return out
 
     # ------------------------------------------------------------------ send
@@ -184,7 +187,7 @@ class Outbound:
 
     @staticmethod
     def _refusal(e: Refused) -> dict:
-        log.info("outbound.send: %s, nothing was sent", e.outcome)
+        log.info("outbound.send: %s%s", e.outcome, "" if e.outcome == "unknown" else ", nothing was sent")
         return {"outcome": e.outcome, "reason": _cut(e.reason, REASON_MOST)}
 
     def _send(self, params: dict, key: str) -> dict:
@@ -428,33 +431,43 @@ class Outbound:
         return text
 
     def _placed(self, text: str, mentions: List[Tuple[str, str]]) -> List[Tuple[str, str, int]]:
-        """mention_spans of the approved text: each @ where the text writes it as one (as the hub matched it); Refused
-        when one is not written there (never added in front of what the user approved)."""
+        """Where each mention is an @ in the approved text, found as the hub found it (nwverse/persona
+        server/internal/assistant/inbox_senders_api.go scanInboxProseMentions, read at 8df69242): left to right, an "@"
+        not inside an e-mail address and outside code, links and bare addresses, then the longest name written there
+        that a boundary ends (the end, a CJK character, or anything but a letter, digit, "_" or "-"). [(user id,
+        name, offset)] at each one's first place; Refused when one is not written so (never put in front of the text
+        the user approved)."""
         if not mentions:
             return []
         names = [n for _, n in mentions]
-        placed, spans = mention_spans(text, mentions, self._no_at(text, names))
-        if placed != text or len(spans) != len(mentions):
-            raise Refused("正文里找不到要 @ 的人写在哪（%s），OpenMate 没法照确认的原文真 @ 到他" % "、".join(names)[:60])
-        return spans
+        protected = markup.no_mentions(markup.without_names(text, names))
+        longest = sorted(mentions, key=lambda m: -len(m[1]))
+        spans: List[Tuple[str, str, int]] = []
+        seen = set()
+        i = 0
+        while i < len(text):
+            if (text[i] != "@" or (i and EMAIL_LOCAL.match(text[i - 1]))
+                    or any(a <= i < b for a, b in protected)):
+                i += 1
+                continue
+            for uid, name in longest:
+                end = i + 1 + len(name)
+                if text.startswith(name, i + 1) and self._boundary(text[end:end + 1]):
+                    if uid not in seen:
+                        seen.add(uid)
+                        spans.append((uid, name, i))
+                    i = end
+                    break
+            else:
+                i += 1
+        if len(seen) != len({u for u, _ in mentions}):
+            missing = [n for u, n in mentions if u not in seen]
+            raise Refused("正文里找不到要 @ 的人写在哪（%s），OpenMate 没法照确认的原文真 @ 到他" % "、".join(missing)[:60])
+        return sorted(spans, key=lambda x: x[2])
 
     @staticmethod
-    def _no_at(text: str, names: List[str]) -> List[Tuple[int, int]]:
-        """Where an "@name" of the text is no @ (mention_spans' skip), as the hub matched the mentions: code, links,
-        bare addresses, e-mail addresses, and an "@name" a letter, digit, "_" or "-" goes on from ("@Alice" in
-        "@AliceSmith"; a CJK character after it ends the name)."""
-        skip = list(markup.no_mentions(markup.without_names(text, names)))
-        skip.extend((m.start(), m.end()) for m in EMAIL_AT.finditer(text))
-        for name in names:
-            word = "@" + name
-            at = text.find(word)
-            while at >= 0:
-                end = at + len(word)
-                nxt = text[end:end + 1]
-                if nxt and not CJK.match(nxt) and (nxt.isalnum() or nxt in "_-"):
-                    skip.append((at, end))
-                at = text.find(word, at + 1)
-        return skip
+    def _boundary(nxt: str) -> bool:
+        return not nxt or bool(CJK.match(nxt)) or not (nxt.isalnum() or nxt in "_-")
 
     def _mentions(self, chat_id: str, text: str, raw: Any, deadline: float) -> List[Tuple[str, str]]:
         """[(user id, name)]: each mention a real @ of that very member of the chat; Refused when one cannot be."""
@@ -475,15 +488,17 @@ class Outbound:
                 raise Refused("以你本人身份发时 OpenMate 不能 @所有人")
             if not ref or not name:
                 raise Refused("要 @ 的人缺少名字，OpenMate 没法真 @ 到他")
-            if (ref, name) not in wanted:
-                wanted.append((ref, name))
+            if ref in [r for r, _ in wanted]:
+                continue  # (the same person named twice: one @)
+            wanted.append((ref, name))
         if len(wanted) > MENTIONS_MOST:
             raise Refused("一条消息最多 @ %d 个人" % MENTIONS_MOST)
         lister = getattr(app.backend, "chat_members", None)
         if not callable(lister):
             raise Refused("%s这里读不到会话成员，没法真 @ 人" % p)
+        fresh = bool(getattr(app.backend, "members_fresh", False))  # the list as it is now, not a kept one
         try:
-            members = self._read(lambda: lister(chat_id), deadline) or []
+            members = self._read(lambda: lister(chat_id, fresh=True) if fresh else lister(chat_id), deadline) or []
         except _Late:
             raise Refused("一时没读到这个会话的成员，没法真 @ 人，请稍后再试", "unavailable")
         except BackendError as e:
@@ -503,8 +518,9 @@ class Outbound:
             if len(hit) != 1 or not str(hit[0].get("id") or ""):
                 raise Refused("在这个会话里%s「%s」，OpenMate 没法真 @ 到他" % ("找不到" if not hit else "有不止一个", name))
             uid = str(hit[0]["id"])
-            if uid not in [u for u, _ in out]:
-                out.append((uid, name))
+            if uid in [u for u, _ in out]:  # two people approved, one found: never one @ for both
+                raise Refused("要 @ 的「%s」和另一个要 @ 的人在这个会话里是同一个人，没有这样发" % name)
+            out.append((uid, name))
         me = app.account
         if me is not None and me.id in [u for u, _ in out]:
             raise Refused("以你的身份 @ 你自己会被当成 @自己 的请求，没有这样发")
