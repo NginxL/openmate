@@ -2742,7 +2742,8 @@ class BotCardTest(Base):
         self.assertEqual(linked.text, "[卡片] https://example.com/card")
         for line, words in (("报告（https://example.com/r?token=yy）已生成", "报告（https://example.com/r）已生成"),
                             ("订单https://o.example.com/x?id=1已发货", "订单https://o.example.com/x已发货"),
-                            ("见 https://example.com/a?b=1。", "见 https://example.com/a。")):
+                            ("见 https://example.com/a?b=1。", "见 https://example.com/a。"),
+                            ("文档 https://example.com/中文/1?token=secret 已发", "文档 https://example.com/中文/1 已发")):
             self.assertEqual(larkagentx.card_words(line), words, "the parameters end where the Chinese begins")
 
     def test_a_shared_event_s_link_shows_its_words_only(self):
