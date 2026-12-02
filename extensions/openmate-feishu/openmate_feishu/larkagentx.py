@@ -3610,7 +3610,7 @@ def card_mentions(data: dict) -> Set[str]:
                 out.add("all" if hit.group(1) in ("all", "everyone") else hit.group(1))
 
     def walk(v, depth: int = 0) -> None:
-        if depth > 12 or len(out) > MENTIONS_MOST:
+        if depth > 12 or len(out - {"all"}) > MENTIONS_MOST:  # (an @all is no one's place)
             return
         if isinstance(v, dict):
             if str(v.get("tag") or "") == "at":
@@ -3795,7 +3795,7 @@ def card_json_lines(raw, at_users: Optional[Dict[str, dict]] = None, names=None)
     if not isinstance(card, (dict, list)):
         return [], set()
     ats = card_mentions({"jsonCard": json.dumps(card, ensure_ascii=False)})  # an <at id=…> of the format bots write
-    return card_json_texts(card), set(sorted(ats)[:MENTIONS_MOST])
+    return card_json_texts(card), set(sorted(u for u in ats if u != "all")[:MENTIONS_MOST]) | ({"all"} & ats)
 
 
 def at_users_of(m) -> Dict[str, dict]:
