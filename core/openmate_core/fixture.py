@@ -108,6 +108,9 @@ class FixtureWorld:
         self.sent: List[dict] = []
         self.images: List[dict] = []  # pictures sent: chat, path, size, id
         self.history_calls: List[Tuple[str, Optional[int], int]] = []
+        # a thread's replies only a read of that thread brings (no push, not in the chat's history): (chat, root) → them
+        self.thread_only: Dict[Tuple[str, str], List[Message]] = {}
+        self.thread_calls: List[Tuple[str, str, int]] = []
         self.created_chats: List[str] = []
         self.connections = 0
         self.listener: Optional[Callable[[Message], None]] = None
@@ -314,6 +317,14 @@ class FixtureBackend(Backend):
         if before_position is not None:
             msgs = [m for m in msgs if m.position < before_position]
         return msgs[-limit:] if limit > 0 else []
+
+    def thread_history(self, chat_id: str, root_id: str, limit: int = 50) -> Optional[List[Message]]:
+        w = self.world
+        with w.lock:
+            w.thread_calls.append((chat_id, root_id, limit))
+            if w.history_fail:
+                raise BackendError("暂时连不上示例服务", "unreachable")
+            return list(w.thread_only.get((chat_id, root_id), []))[-limit:]
 
     def recent_chats(self, limit: int) -> List[Chat]:
         w = self.world

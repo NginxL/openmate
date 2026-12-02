@@ -220,6 +220,8 @@ def _status(app, a: dict) -> str:
                            "，账号 " + st["account"] if st.get("account") else "")]
     if st.get("error"):
         lines.append("原因：" + st["error"])
+    if app.manifest.get("version"):  # what runs now, as this process says it (a check after an upgrade)
+        lines.append("运行版本：%s %s" % (app.manifest.get("id", ""), app.manifest["version"]))
     if app.last_event:
         lines.append("最近收到消息：" + local_stamp(app.last_event, app.tz))
     if app.last_sync:
@@ -283,6 +285,8 @@ def _messages_read(app, a: dict, epoch: int) -> str:
             raise RPCError("刚换了%s账号，请重新读这个会话" % app.platform.name)
         raise RPCError("没有这个%s会话：%s" % (app.platform.name, chat_id))
     thread = str(a.get("thread") or "").strip()
+    if thread and not before:  # its replies no push brought (a thread of an ordinary group): read back first
+        app.fill_thread(chat_id, thread, epoch)
     since, until = _when(app, a.get("since"), False), _when(app, a.get("until"), True)
     words = [w.casefold() for w in str(a.get("query") or "").split()]
     filtered = since is not None or until is not None or bool(words)

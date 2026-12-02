@@ -328,6 +328,11 @@ class Backend(abc.ABC):
     def history(self, chat_id: str, before_position: Optional[int] = None, limit: int = 50) -> List[Message]:
         """Up to limit messages of chat before before_position (the newest when None), oldest first."""
 
+    def thread_history(self, chat_id: str, root_id: str, limit: int = 50) -> Optional[List[Message]]:
+        """Up to limit of the newest messages in the thread whose root is root_id (its replies, oldest first), read
+        from the service: a reply no push brought (a thread of an ordinary group). None when this service cannot."""
+        return None
+
     @abc.abstractmethod
     def recent_chats(self, limit: int) -> List[Chat]:
         """The account's most recently active conversations, newest first (the initial history; the catch-up after

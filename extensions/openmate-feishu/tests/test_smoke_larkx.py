@@ -286,6 +286,47 @@ out["deeper"] = [list(drawn.getextrema()),
 out["pictures"] = [mi.fit(small)[1] == small, mi.size_of(mi.fit(jpeg(3000, 1000, turn=6))[1]),
                    mi.fit(small[:len(small) // 2]), mi.fit(frames.getvalue())[0],
                    mi.size_of(mi.fit(jpeg(2400, 1200))[1])]
+# a bot's newer card (JSON 2.0) in a thread, as Feishu pushes it on its own command (messages.PushTopicMessages)
+def pbf(no, v):
+    v = v.encode("utf-8") if isinstance(v, str) else v
+    n, size = len(v), bytearray()
+    while True:
+        size.append((n & 0x7F) | (0x80 if n > 0x7F else 0)); n >>= 7
+        if not n:
+            break
+    return bytes([no << 3 | 2]) + bytes(size) + v
+card_body = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "示例答复"}},
+             "body": {"elements": [{"tag": "markdown", "content": "第 2 步用哪个环境？\n发送给：<at id=7001></at>"},
+                                   {"tag": "button", "text": {"tag": "plain_text", "content": "关闭会话"}}]}}
+cc = P.CardContent()
+cc.cardHeader.title = "示例答复"
+for i, (tag, prop) in enumerate([(1, P.TextProperty(content="[图片]")),
+                                 (1, P.TextProperty(content="Upgrade to the latest app version to view the content"))]):
+    k = "u%d" % i
+    cc.richtext.elementIds.append(k)
+    cc.richtext.elements.dictionary[k].tag = tag
+    cc.richtext.elements.dictionary[k].property = prop.SerializeToString()
+cc.universalCardEntity = pbf(1, "plain_text") + pbf(3, "示例答复") + pbf(4, json.dumps(card_body, ensure_ascii=False))
+topic = LA.messages.PushTopicMessages()
+x = topic.messages["k301"]; x.id = "301"; x.type = 14; x.fromId = "7050"; x.chatId = "900"; x.chatType = 2
+x.rootId = "80"; x.threadId = "80"; x.parentId = "80"; x.createTime = 1764660000; x.status = 1; x.threadMessageType = 2
+x.content = cc.SerializeToString(); x.atUserIdList.append(7001)
+topic.messagesAtMe["301"] = True
+x = topic.messages["k302"]; x.id = "302"; x.status = 2; x.chatId = "900"
+ents, at_me = larkagentx.topic_push_entities(topic.SerializeToString())
+recalled = []
+got = b._topic_push(topic.SerializeToString(), lambda c, m: recalled.append([c, m]))
+m = b._message(got[0], "7001", None)
+out["topic_push"] = [sorted(ents), at_me, recalled, len(got), m.id, m.type, m.text, m.at_me, m.root_id, m.placement,
+                     m.mention_ids]
+notice = LA.thread.PushThreadUpdatedNotice(); notice.threadId = "80"; notice.lastMessageId = "303"
+out["thread_notice"] = larkagentx.thread_notice(notice.SerializeToString())
+inbox = queue.Queue()
+for cmd, payload in ((larkagentx.PUSH_TOPIC_CMD, topic.SerializeToString()),
+                     (larkagentx.PUSH_THREAD_UPDATED_CMD, notice.SerializeToString())):
+    frame = P.Frame(payload=P.Packet(cmd=cmd, payload=payload).SerializePartialToString())
+    asyncio.run(b._frame(None, None, frame.SerializePartialToString(), inbox))
+out["thread_frames"] = sorted(k for _ in range(2) for k in inbox.get_nowait())
 files = [f for _, _, fs in os.walk(data) for f in fs]
 out["files"] = files
 from loguru import logger
@@ -321,7 +362,7 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["reactions"], [[["71"]], 24, ["71", "73"], {"73": 1763000000.0}],
                          "a real push names the message with the account's reaction; a real answer's own status")
         none = {"thread_type": 2, "thread_known": True, "send_to_chat": False, "sync_type": 0, "sync_related": "",
-                "sync_root": "", "status": None, "chat_id": "", "edited": None}
+                "sync_root": "", "status": None, "chat_id": "", "edited": None, "at_users": []}
         self.assertEqual(out["pushed_threads"], [
             ["81", dict(none, sync_type=2, sync_related="82", sync_root="80"), "sync"],
             ["83", dict(none, send_to_chat=True), "send"],
@@ -365,6 +406,13 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["recall"], [9, ["id"], "101"], "the delete-message request: the message's id alone")
         self.assertEqual(out["newer_post"], [True, ["ok", "ok", "ok"], ["5.7.0", "8.7.11", "5.7.0"], ["3.9.32"], ["5"]],
                          "LarkAgentX's own post, through the headered requests: a newer command version on that post only")
+        self.assertEqual(out["topic_push"], [
+            ["k301", "k302"], {"301": True}, [["900", "302"]], 1, "301", "CARD", "示例答复\n第 2 步用哪个环境？\n发送给：",
+            True, "80", "thread", ["7001"]],
+            "a bot's newer card in a thread, from a real thread push: its entity's words (not the upgrade stand-in, not"
+            " its button), @ the account by the push and the entity's @ list; a recalled one goes to on_recalled")
+        self.assertEqual(out["thread_notice"], {"threadId": "80", "lastMessageId": "303"})
+        self.assertEqual(out["thread_frames"], ["thread_notice", "topic"], "both thread pushes are read off the loop")
         self.assertEqual(out["as_image"], [5, "tok_example", False, "900", "80", "80", True, 5],
                          "a picture in the thread a text would go to: type IMAGE, only the upload's token")
         self.assertEqual(out["image_token"], [True, ""], "the upload's answer read by its class (a long token too)")

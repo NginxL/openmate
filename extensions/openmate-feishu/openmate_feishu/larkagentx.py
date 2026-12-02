@@ -66,7 +66,8 @@ IMAGE = 5
 IMAGE_MOST = 10 << 20  # a picture sent (the core checks and copies it first: images.take)
 MERGE_FORWARD, CALENDAR, SHARE_CALENDAR_EVENT, GENERAL_CALENDAR = 11, 12, 16, 18
 # message types whose text an older version read poorly: their chats are read again once (core: render_version)
-RENDER_VERSION = "8"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks
+RENDER_VERSION = "9"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
+# 9: a newer card (JSON 2.0) is read from its entity, not from the "upgrade to the latest version" text older clients get
 DLP_IN_PROGRESS, DLP_BLOCK = (1, "IN_PROGRESS"), (3, "BLOCK")  # Message.ContentState.dlpReviewState
 RERENDER_EMPTY = ("TEXT", "POST")  # 6: a text that is only a link (an A element) was read as nothing
 RERENDER_TYPES = ("CARD", "CALENDAR", "SHARE_CALENDAR_EVENT", "GENERAL_CALENDAR", "MERGE_FORWARD")
@@ -80,6 +81,19 @@ _CARD_SKIP_KEYS = {"style", "styles", "color", "font", "action", "actions", "beh
 _CARD_SKIP_TAGS = {"button", "action", "overflow", "select_static", "select_person", "multi_select_static",
                    "date_picker", "picker_time", "picker_datetime", "input", "img", "image", "hr", "checker"}
 _ID_LIKE = re.compile(r"^[0-9a-fA-F-]{8,}$|^\d+$|^https?://")
+# what Feishu puts in a newer card (JSON 2.0) for clients too old to draw it, in place of its content
+CARD_TOO_NEW = re.compile(r"(?:\[图片\]\s*)?(?:Upgrade to the latest (?:app )?version to view (?:the|this) content\.?"
+                          r"|请升级(?:至|到)最新版本(?:的)?(?:客户端|飞书)?[，,]?\s*(?:以)?查看(?:此|该)?(?:消息|内容)。?)"
+                          r"(?:\s*\[图片\])?", re.I)
+# a card's Markdown, read as words: an @ (<at id=…>name</at>, its name, else the id), a link's words (never its address,
+# which may carry tokens), an image left out, the inline styles' tags and ** dropped
+_CARD_AT = re.compile(r"<at\b([^>]*)>(.*?)</at>|<at\b([^>]*)/>", re.I | re.S)
+_CARD_AT_ID = re.compile(r"\b(?:user_id|open_id|union_id|id)\s*=\s*[\"']?([^\"'\s>/]+)", re.I)
+_MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
+_MD_LINK = re.compile(r"\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))+\)")
+_MD_STYLE_TAGS = re.compile(r"</?(?:font|text_tag|u|i|b|em|strong|del|s|local_datetime|number_tag|link|person)\b[^>]*>",
+                            re.I)
+_APPLINK = re.compile(r"(https?://applink\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/[^\s?#)]*)\?[^\s)]*")
 _LEADING_ID = re.compile(r"^(\s*)(\d{15,20}):", re.M)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9_.:#/@%+=-]+$")  # an identifier, a key, a colour or a path: not words
@@ -104,6 +118,15 @@ FEED_CHAT = (1, "CHAT")  # entities.FeedCard.Type of a chat's card
 FEED_GONE = (2, 3, "PENDING_DELETE", "DELETED")  # entities.FeedCard.Status of a card on its way out
 DONE_ASK_MOST = 50  # chats asked about in one feed.PullFeedCardsByIdsRequest
 PUSH_CHATS_CMD = 18  # chats.PushChatsRequest: chats changed (a group made, joined, renamed, left, dissolved)
+# a thread's messages may come on their own command, not PUSH_CMD: seen 2026-12-02, a bot's two replies in a thread of
+# an ordinary group (the account's own question its root) never came as PUSH_CMD, only the root's change did
+PUSH_TOPIC_CMD = 8320  # messages.PushTopicMessages: messages of threads (and which of them @ the account)
+PUSH_THREAD_UPDATED_CMD = 8110  # thread.PushThreadUpdatedNotice: a thread's newest message changed (its id)
+THREAD_CMDS = (92, 5065, 8104, 8106, 8113, 8115, 8117, 8119, 8122, 8128)  # other thread pushes: noted once, not read
+THREAD_FETCH_WAIT = 3.0  # a thread's newest message that no push brought this long after the notice: read by its id
+THREAD_FETCH_PER_MINUTE = 20  # at most this many such reads a minute
+PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of one of them asks for nothing)
+THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
 PUSH_REACTIONS_CMD = 27  # reactions.PushReactions: a message's reactions changed
 REACTIONS_ASK_MOST = 50  # messages asked about in one reactions.PullReactionsRequest
 GROUPS_JOINED = 2  # chats.PullGroupChatsRequest.Type JOIN: the groups the account is in
@@ -403,8 +426,49 @@ def pushed_threads(payload: bytes) -> Dict[str, dict]:
                         "sync_root": _id(m.syncToChatThreadRootId),
                         "status": int(m.status) if m.HasField("status") else None,
                         "chat_id": _id(m.chatId) or _id(m.channelId),
-                        "edited": push_edited(m)}
+                        "edited": push_edited(m), "at_users": at_users(getattr(m, "atUserIdList", None))}
     return out
+
+
+def at_users(ids) -> List[str]:
+    """The ids a message entity says it @-mentions (atUserIdList: a card's @ too, which has no rich text)."""
+    try:
+        return [i for i in (_id(x) for x in list(ids or [])[:MENTIONS_MOST]) if i and i != "0"]
+    except TypeError:
+        return []
+
+
+CHAT_TYPES = {"P2P": 1, "GROUP": 2, "TOPIC_GROUP": 3}  # entities.Message.ChatType by name (MessageToDict)
+
+
+def topic_push_entities(payload: bytes) -> Tuple[Dict[str, dict], Dict[str, bool]]:
+    """A messages.PushTopicMessages read with LarkAgentX's full protobuf classes: (its message entities by key, as
+    MessageToDict gives them, which of them @ the account)."""
+    from google.protobuf import json_format
+    from larkx.proto import lark_all_pb2
+
+    req = lark_all_pb2.messages.PushTopicMessages()
+    req.ParseFromString(payload)
+    entities = {str(k): json_format.MessageToDict(m) for k, m in req.messages.items()}
+    return entities, {str(k): bool(v) for k, v in req.messagesAtMe.items()}
+
+
+def thread_notice(payload: bytes) -> dict:
+    """A thread.PushThreadUpdatedNotice: its thread's id and its newest message's (lastMessageId)."""
+    from larkx.proto import lark_all_pb2
+
+    n = lark_all_pb2.thread.PushThreadUpdatedNotice()
+    n.ParseFromString(payload)
+    return {"threadId": _id(n.threadId), "lastMessageId": _id(n.lastMessageId)}
+
+
+def entity_edited(v: dict) -> Optional[bool]:
+    """push_edited for an entity dict: True for an edit, False only when it says status NORMAL with no edit."""
+    status = str(v.get("status") or "")
+    if status in ("3", "MODIFIED") or _int(v.get("editVersion")) > 0 or (
+            _int(v.get("editTimeMs")) > _int(v.get("createTimeMs")) > 0):
+        return True
+    return False if status in ("1", "NORMAL") else None
 
 
 def push_edited(m) -> Optional[bool]:
@@ -431,7 +495,7 @@ def entity_marks(entity: dict) -> dict:
             "history": True, "send_to_chat": bool(entity.get("sendToChat")),
             "sync_type": num(entity.get("syncToChatMessageType")),
             "sync_related": _id(entity.get("syncToChatRelatedMessageId")),
-            "sync_root": _id(entity.get("syncToChatThreadRootId"))}
+            "sync_root": _id(entity.get("syncToChatThreadRootId")), "at_users": at_users(entity.get("atUserIdList"))}
 
 
 def _thread_reply_synced(marks: dict) -> bool:
@@ -984,6 +1048,9 @@ class LarkXBackend(Backend):
         # way, a new message cannot be posted (newest last)
         self._topic_mode: Dict[str, float] = {}
         self._synced: Dict[str, str] = {}  # message id → how it also went to the main stream (synced_mark), the newest
+        self._pushed: Dict[str, None] = {}  # ids of the messages pushes brought (PUSHED_KEEP, the newest last)
+        self._fetches: List[float] = []  # when thread notices made a read (THREAD_FETCH_PER_MINUTE)
+        self._cmds_noted: Set[int] = set()
         self.cli = None  # agenda.LarkCLI for a reply in a document's comment (create sets it)
         self._doc_feeds_heard = False
         self._done_heard = False
@@ -1365,7 +1432,16 @@ class LarkXBackend(Backend):
         if cmd == PUSH_REACTIONS_CMD and packet.get("payload"):
             inbox.put({"reactions": packet["payload"]})
             return
+        if cmd == PUSH_TOPIC_CMD and packet.get("payload"):
+            inbox.put({"topic": packet["payload"]})
+            return
+        if cmd == PUSH_THREAD_UPDATED_CMD and packet.get("payload"):
+            inbox.put({"thread_notice": packet["payload"]})
+            return
         if cmd != PUSH_CMD:
+            if cmd in THREAD_CMDS and cmd not in self._cmds_noted:
+                self._cmds_noted.add(cmd)
+                log.info("a thread push (command %s) came; not read here (noted once a run)", cmd)
             return
         marks: Dict[str, dict] = {}
         if packet.get("payload"):
@@ -1424,18 +1500,137 @@ class LarkXBackend(Backend):
             if "reactions" in item:
                 self._pushed_reactions(item["reactions"], me)
                 continue
-            try:
-                msg = self._message(item, me.id, client)
-            except Exception as e:
-                log.warning("a pushed message could not be read (%s)", type(e).__name__)
+            if "topic" in item:
+                for x in self._topic_push(item["topic"], on_recalled):
+                    self._take_pushed(x, client, me, on_message)
                 continue
-            if msg is None:
+            if "thread_notice" in item:
+                self._thread_notice(item["thread_notice"], inbox)
+                continue
+            if "fetched" in item:  # a thread's newest message a notice named and no push brought, read by its id
+                if _id(item["fetched"].get("msg_id")) not in self._pushed:
+                    log.info("thread message %s came by its notice only: taken as pushed", _id(item["fetched"].get("msg_id")))
+                    self._take_pushed(item["fetched"], client, me, on_message)
+                continue
+            self._take_pushed(item, client, me, on_message)
+
+    def _take_pushed(self, item: dict, client, me: Account, on_message) -> None:
+        """One pushed message (a LarkAgentX message dict) handed to the core, and its id remembered."""
+        mid = _id(item.get("msg_id"))
+        if mid:
+            with self._lock:
+                self._pushed.pop(mid, None)
+                self._pushed[mid] = None
+                while len(self._pushed) > PUSHED_KEEP:
+                    del self._pushed[next(iter(self._pushed))]
+        try:
+            msg = self._message(item, me.id, client)
+        except Exception as e:
+            log.warning("a pushed message could not be read (%s)", type(e).__name__)
+            return
+        if msg is None:
+            return
+        try:
+            on_message(msg)
+        except Exception as e:
+            log.warning("a pushed message was not taken (%s)", type(e).__name__)
+        self._seen_group(msg.chat_id, me)  # after the core: it reads a chat it does not know (chat_info)
+
+    def _topic_push(self, payload: bytes, on_recalled) -> List[dict]:
+        """A messages.PushTopicMessages: its messages as LarkAgentX's message dicts (an @ of the account as its
+        messagesAtMe says); a recalled one goes to on_recalled. Ids and counts in the log, never content."""
+        try:
+            entities, at_me = topic_push_entities(payload)
+        except Exception as e:
+            log.info("a thread push could not be decoded (%s)", type(e).__name__)
+            return []
+        out = []
+        for key, v in entities.items():
+            mid = _id(v.get("id")) or _id(key)
+            if str(v.get("status") or "") in ("2", "DELETED"):
+                chat_id = _id(v.get("chatId")) or _id(v.get("channelId"))
+                if chat_id and on_recalled is not None:
+                    try:
+                        on_recalled(chat_id, mid)
+                    except Exception as e:
+                        log.warning("a pushed recall was not taken (%s)", type(e).__name__)
                 continue
             try:
-                on_message(msg)
+                d = self._entity_dict(v, bool(at_me.get(mid) or at_me.get(key)), live=True)
             except Exception as e:
-                log.warning("a pushed message was not taken (%s)", type(e).__name__)
-            self._seen_group(msg.chat_id, me)  # after the core: it reads a chat it does not know (chat_info)
+                log.info("a thread push's message %s could not be read (%s)", mid, type(e).__name__)
+                continue
+            if d is not None and d.get("from_id"):
+                out.append(d)
+        if out:
+            log.info("a thread push brought %d message(s): %s", len(out), ", ".join(_id(d["msg_id"]) for d in out[:5]))
+        return out
+
+    def _entity_dict(self, v: dict, at_me: bool = False, live: bool = False, chat_id: str = "") -> Optional[dict]:
+        """A message entity (a dict as LarkClient.api answers it, or as MessageToDict reads one: enums by number or
+        name, bytes or their base64) as LarkAgentX's message dict (pull_history's shape), with its marks."""
+        dec = self.lx.decoders
+        mid = _id(v.get("id"))
+        if not mid:
+            return None
+        mt = dec.enum_to_int(v.get("type", 0))
+        ct = CHAT_TYPES.get(str(v.get("chatType") or ""), _int(v.get("chatType")))
+        summary, data = dec.decode_message_content(mt, _as_bytes(v.get("content")) or b"")
+        root, thread = _id(v.get("rootId")), _id(v.get("threadId"))
+        scope, anchor = dec.resolve_scope(mid, mt, ct, root, thread)
+        marks = entity_marks(v)
+        marks["edited"] = entity_edited(v)
+        if live:
+            marks.pop("history", None)
+        return {"msg_id": mid, "msg_type": mt, "msg_type_name": dec.MSG_TYPE_NAMES.get(mt, str(mt)),
+                "from_id": _id(v.get("fromId")), "chat_id": _id(v.get("chatId")) or _id(v.get("channelId")) or chat_id,
+                "chat_type": ct, "scope": scope, "anchor": anchor, "at_me": bool(at_me), "root_id": root,
+                "parent_id": _id(v.get("parentId")), "cid": str(v.get("cid") or ""), "position": _int(v.get("position")),
+                "create_time": _int(v.get("createTime")), "content": summary, "content_data": data, "_placement": marks}
+
+    def _thread_notice(self, payload: bytes, inbox: "queue.Queue") -> None:
+        """A thread's newest message changed: when no push brings that message within THREAD_FETCH_WAIT, it is read
+        by its id and handed over as pushed (a thread reply that came no other way). At most
+        THREAD_FETCH_PER_MINUTE a minute; ids in the log only."""
+        try:
+            notice = thread_notice(payload)
+        except Exception as e:
+            log.info("a thread notice could not be decoded (%s)", type(e).__name__)
+            return
+        mid = _id(notice.get("lastMessageId"))
+        if not mid or mid in self._pushed:
+            return
+
+        def later() -> None:
+            if mid in self._pushed:
+                return
+            now = time.monotonic()
+            with self._lock:
+                self._fetches = [t for t in self._fetches if now - t < 60.0]
+                if len(self._fetches) >= THREAD_FETCH_PER_MINUTE:
+                    log.info("thread message %s: not read (the minute's reads are spent)", mid)
+                    return
+                self._fetches.append(now)
+            try:
+                client, _ = self._signed_in()
+                answer = client.api("messages.PullMessagesByIdsRequest", {"messageIds": [mid]}) or {}
+            except Exception as e:
+                log.info("thread message %s could not be read (%s)", mid, type(e).__name__)
+                return
+            for key, v in (answer.get("messages") or {}).items():
+                if isinstance(v, dict) and (_id(v.get("id")) or _id(key)) == mid:
+                    try:
+                        d = self._entity_dict(dict(v, id=mid), live=True)
+                    except Exception as e:
+                        log.info("thread message %s could not be read (%s)", mid, type(e).__name__)
+                        return
+                    if d is not None and d.get("from_id") and str(v.get("status") or "") not in ("2", "DELETED"):
+                        inbox.put({"fetched": d})
+                    return
+
+        t = threading.Timer(THREAD_FETCH_WAIT, later)
+        t.daemon = True
+        t.start()
 
     # ------------------------------------------------------------ every group (自动代答's list)
 
@@ -1874,6 +2069,9 @@ class LarkXBackend(Backend):
         if sender and sender != me_id and _int(d.get("chat_type")) == CHAT_P2P:
             self._learn_peer(chat_id, sender, me_id)
         mentions = self._mentions(data)
+        if mt == CARD and data is not None:  # a card's @s are in its content (an id the web client knows: digits)
+            mentions |= {u for u in card_mentions(data) if u == "all" or u.isdigit()}
+        mentions |= set(marks.get("at_users") or ())  # the entity's own list (a card's, a history read's)
         # where the leading @ elements end (TEXT, and a POST without a title): the core cuts there, not at spaces
         cut = None
         if data is not None and mt in (TEXT, POST):
@@ -1884,7 +2082,8 @@ class LarkXBackend(Backend):
             else:
                 cut = body
         markdown, title = "", ""
-        text = self._read_text(mt, name, data, str(d.get("content") or ""))
+        text = self._read_text(mt, name, data, str(d.get("content") or ""),
+                               self._known_names(chat_id, me_id) if mt == CARD else None)
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""  # as the text has it (its line, spaces and all)
             markdown = rich_markdown(data.get("richText") or {}, self.lx.P, title)
@@ -2037,32 +2236,29 @@ class LarkXBackend(Backend):
                 self._last_pos[chat_id] = known
         return max(known, FIRST_POSITION)
 
-    def _card_text(self, data: dict) -> str:
-        """A card: its header, description, rich text and the text of its JSON body (not its buttons or styles)."""
-        header = data.get("cardHeader") or {}
-        lines = [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or ""),
-                 str(data.get("cardDesc") or "")]
-        rich = data.get("richtext") or data.get("richText")
-        if isinstance(rich, dict):
-            try:
-                lines.append(str(self.lx.decoders.extract_rich_text(rich) or ""))
-            except Exception:
-                pass
-        raw = data.get("jsonCard")
-        if isinstance(raw, str) and raw.strip().startswith(("{", "[")):
-            try:
-                lines += card_json_texts(json.loads(raw))
-            except ValueError:
-                pass
-        if not any(str(x).strip() for x in lines):  # a newer card: its content is in a bytes field
-            for key in ("universalCardEntity", "openCardContent"):
-                words, _ = loose_texts(data.get(key), decode=True)
-                lines += words
-        text = clip_lines(lines, CARD_TEXT_MOST)
-        if not text:  # LarkAgentX handed over nothing of it (or only its link): say it is there
-            url = str(data.get("actionUrl") or "").strip()
-            text = "[卡片] " + url if url.startswith("https://") else "[卡片]（内容请在飞书里查看）"
-        return text
+    def _card_text(self, data: dict, names=None) -> str:
+        """A card: its header, description, rich text and the text of its JSON body (not its buttons or styles). A
+        newer card (JSON 2.0) hands older clients a stand-in (CARD_TOO_NEW, in its rich text or description): its
+        content is in a bytes field (universalCardEntity / openCardContent), read whenever the rest has nothing but
+        the header; the stand-in itself is never its text. Links read as their words, an @ as @name (card_words)."""
+        return card_text(data, lambda rich: str(self.lx.decoders.extract_rich_text(rich) or ""), names)
+
+    def _known_names(self, chat_id: str, me_id: str):
+        """The names this session already knows (the account's own, the ones user_name kept), by id: what an @ in a
+        card shows. Never asks the service."""
+        backend = self
+
+        class Names:
+            def get(self, uid: str, default: str = "") -> str:
+                me = backend._me
+                if me is not None and uid == me.id == me_id and me.name:
+                    return me.name
+                now = time.monotonic()
+                with backend._lock:
+                    hit = backend._names.get((uid, chat_id)) or backend._names.get((uid, ""))
+                return hit[1] if hit is not None and hit[0] > now and hit[1] else default
+
+        return Names()
 
     def _named(self, text: str) -> str:
         """LarkAgentX's lines of a merged forward start with the sender's id: their names instead, where known."""
@@ -2087,15 +2283,15 @@ class LarkXBackend(Backend):
         inner = str(rich.get("innerText") or "")
         return inner if inner.strip() else str(data.get("text") or "")
 
-    def _read_text(self, mt: int, name: str, data: Optional[dict], summary: str) -> str:
-        text = self._text(mt, name, data, summary)
+    def _read_text(self, mt: int, name: str, data: Optional[dict], summary: str, names=None) -> str:
+        text = self._text(mt, name, data, summary, names)
         if mt in (CARD, SHARE_CALENDAR_EVENT) and data is not None and (not text or text == summary):
             note_shape(name, data)
         elif mt in (TEXT, POST) and data is not None and not text.strip():
             note_shape(name, data, rich_shape(data.get("richText") or {}))
         return text
 
-    def _text(self, mt: int, name: str, data: Optional[dict], summary: str) -> str:
+    def _text(self, mt: int, name: str, data: Optional[dict], summary: str, names=None) -> str:
         if data is None:
             # not decoded: LarkAgentX's line is a placeholder or a decoding error; say what it is, nothing more
             if mt == GENERAL_CALENDAR:
@@ -2109,7 +2305,7 @@ class LarkXBackend(Backend):
         if mt in MEDIA_KINDS:
             return ""  # the media and the core's placeholder say it
         if mt == CARD:
-            return self._card_text(data)
+            return self._card_text(data, names)
         if mt == CALENDAR:
             return calendar_text(data.get("calendar")) or summary
         if mt == SHARE_CALENDAR_EVENT:
@@ -2244,6 +2440,68 @@ class LarkXBackend(Backend):
         msgs = sorted(out.values(), key=lambda m: (m.position, m.at))[-limit:]
         self._fill_blank(client, chat_id, msgs)
         return msgs
+
+    def thread_history(self, chat_id: str, root_id: str, limit: int = THREAD_READ_MOST) -> List[Message]:
+        """The newest messages of the thread whose root is root_id, read back from the service (a reply in a thread
+        that no push brought): the root's entity names its thread (threadId, else the root's own id), then
+        thread.PullThreadsByIDsRequest its newest messages and where the last one is, and
+        thread.PullThreadMessagesByPositionsRequest the ones before. Only that thread's, of that chat; oldest first."""
+        client, me = self._signed_in()
+        limit = max(1, min(int(limit), THREAD_READ_MOST))
+        what = "读取话题"
+        try:
+            ans = self._answer(client.api("messages.PullMessagesByIdsRequest", {"messageIds": [str(root_id)]}) or {},
+                               what)
+            root = None
+            for key, v in (ans.get("messages") or {}).items():
+                if isinstance(v, dict) and (_id(v.get("id")) or _id(key)) == str(root_id):
+                    root = v
+            if root is None or (_id(root.get("chatId")) or _id(root.get("channelId")) or chat_id) != str(chat_id):
+                return []
+            tid = _id(root.get("threadId")) or str(root_id)
+            th = self._answer(client.api("thread.PullThreadsByIDsRequest",
+                                         {"threadIds": [tid], "lastMessageCount": limit}) or {}, what)
+            entities: Dict[str, dict] = {}
+
+            def keep(v) -> None:
+                if isinstance(v, dict) and _id(v.get("id")):
+                    entities[_id(v.get("id"))] = v
+
+            for v in (th.get("threadMessages") or {}).values():
+                for e in (v or {}).get("lastMessages") or []:
+                    keep(e)
+            for v in (th.get("lastReplyMessages") or {}).values():
+                keep(v)
+            thread = next((v for v in (th.get("threads") or {}).values() if isinstance(v, dict)), {})
+            last = _int(thread.get("lastMessagePosition"), -1)
+            if last >= 0:
+                positions = list(range(max(0, last - limit + 1), last + 1))
+                tm = self._answer(client.api("thread.PullThreadMessagesByPositionsRequest",
+                                             {"threadId": tid, "positions": positions}) or {}, what)
+                for v in (tm.get("messages") or {}).values():
+                    keep(v)
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what)
+        out: List[Message] = []
+        for mid, v in entities.items():
+            if mid == str(root_id) or str(v.get("status") or "") in ("2", "DELETED"):
+                continue
+            if _id(v.get("rootId")) != str(root_id) and _id(v.get("threadId")) not in (tid, str(root_id)):
+                continue  # not of this thread
+            try:
+                d = self._entity_dict(v, chat_id=str(chat_id))
+                m = self._message(d, me.id, client) if d is not None and d.get("from_id") else None
+            except Exception as e:
+                log.info("a thread's message %s could not be read (%s)", mid, type(e).__name__)
+                continue
+            if m is not None and m.chat_id == str(chat_id):
+                out.append(m)
+        out.sort(key=lambda m: (m.at, m.id))
+        if out:
+            log.info("thread %s read back: %d message(s)", root_id, len(out))
+        return out[-limit:]
 
     def _history_marks(self, client, chat_id: str, got: list, me_id: str) -> None:
         """History carries no thread marks (pushed_threads), and a quote in the main stream no one replied to in its
@@ -3193,6 +3451,134 @@ def clip_lines(lines: List[str], most: int) -> str:
     return text if len(text) <= most else text[: most - 1] + "…"
 
 
+def card_words(line: str, names=None) -> str:
+    """A line of a card's Markdown as words: an @ as "@name" (its own words, else the name names gives its id, else
+    "@"), a link as its words (the address left out: it may carry tokens and parameters), an image left out, the
+    style tags and the ** of bold dropped; an app link's parameters dropped from a bare address too."""
+    def at(m) -> str:
+        attrs = m.group(1) if m.group(1) is not None else (m.group(3) or "")
+        shown = _TAGS.sub("", m.group(2) or "").strip().lstrip("@")
+        hit = _CARD_AT_ID.search(attrs)
+        uid = hit.group(1) if hit else ""
+        if uid in ("all", "everyone"):
+            return "@所有人"
+        name = shown or (names.get(uid, "") if names is not None and uid else "")
+        return "@" + name if name else ""  # an @ of one not known by name: left out, as before
+
+    t = _CARD_AT.sub(at, str(line or ""))
+    t = _MD_IMAGE.sub("", t)
+    t = _MD_LINK.sub(lambda m: m.group(1).strip(), t)
+    t = _MD_STYLE_TAGS.sub("", t)
+    t = _APPLINK.sub(r"\1", t)
+    return t.replace("**", "")
+
+
+def card_mentions(data: dict) -> Set[str]:
+    """The ids a card's content @-mentions (<at id=…> in its JSON or its entity's Markdown, an "at" element's
+    user_id), "all" for @all: what it says, for an @ the push does not mark (a history read)."""
+    out: Set[str] = set()
+
+    def scan(s: str) -> None:
+        for m in _CARD_AT.finditer(s):
+            hit = _CARD_AT_ID.search(m.group(1) if m.group(1) is not None else (m.group(3) or ""))
+            if hit:
+                out.add("all" if hit.group(1) in ("all", "everyone") else hit.group(1))
+
+    def walk(v, depth: int = 0) -> None:
+        if depth > 12 or len(out) > MENTIONS_MOST:
+            return
+        if isinstance(v, dict):
+            if str(v.get("tag") or "") == "at":
+                uid = str(v.get("user_id") or v.get("userId") or v.get("id") or "").strip()
+                if uid:
+                    out.add("all" if uid in ("all", "everyone") else uid)
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, depth + 1)
+        elif isinstance(v, str) and "<at" in v:
+            scan(v)
+
+    raw = data.get("jsonCard")
+    if isinstance(raw, str) and ("<at" in raw or '"at"' in raw):
+        try:
+            walk(json.loads(raw))
+        except ValueError:
+            scan(raw)
+    for key in ("universalCardEntity", "openCardContent"):
+        strings: List[str] = []
+        buf = _as_bytes(data.get(key))
+        if buf:
+            _proto_strings(buf, strings, [])
+        for x in strings:
+            if x.lstrip().startswith(("{", "[")):
+                try:
+                    walk(json.loads(x))
+                    continue
+                except ValueError:
+                    pass
+            if "<at" in x:
+                scan(x)
+    return out
+
+
+def _as_bytes(value) -> bytes:
+    """A bytes field as LarkAgentX hands it over: bytes, or their base64."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str) and value and not value.lstrip().startswith(("{", "[")):
+        try:
+            return base64.b64decode(value + "=" * (-len(value) % 4))
+        except (ValueError, TypeError):
+            return b""
+    return b""
+
+
+def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str:
+    """card_text of LarkXBackend._card_text, for any reader of a rich text (rich_reader); names (a mapping with
+    get) names the ids an @ in it has."""
+    header = data.get("cardHeader") or {}
+    head = [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or "")]
+    body: List[str] = []
+    desc = str(data.get("cardDesc") or "")
+    stand_in = bool(CARD_TOO_NEW.search(desc))
+    if desc and not stand_in:
+        body.append(desc)
+    rich = data.get("richtext") or data.get("richText")
+    if isinstance(rich, dict):
+        try:
+            words = rich_reader(rich)
+        except Exception:
+            words = ""
+        if CARD_TOO_NEW.search(words):
+            # an older client's stand-in for the card: its buttons and words run together; read only if nothing else
+            stand_in = True
+            words = ""
+        body.append(words)
+    raw = data.get("jsonCard")
+    if isinstance(raw, str) and raw.strip().startswith(("{", "[")):
+        try:
+            body += card_json_texts(json.loads(raw))
+        except ValueError:
+            pass
+    titles = {_TAGS.sub("", x).strip() for x in head if x.strip()}
+    if not any(str(x).strip() and _TAGS.sub("", str(x)).strip() not in titles for x in body):
+        # a newer card: its content is in a bytes field (also when its header or a stand-in said something)
+        for key in ("universalCardEntity", "openCardContent"):
+            words, _ = loose_texts(data.get(key), decode=True)
+            body += [w for w in words if not CARD_TOO_NEW.fullmatch(w.strip())]
+    lines = []
+    for x in head + body:
+        x = CARD_TOO_NEW.sub("", card_words(str(x), names))
+        lines += x.split("\n")
+    text = clip_lines(lines, CARD_TEXT_MOST)
+    if not text:  # LarkAgentX handed over nothing of it (or only its link or a stand-in): say it is there
+        url = str(data.get("actionUrl") or "").strip()
+        text = "[卡片] " + url if url.startswith("https://") else "[卡片]（内容请在飞书里查看）"
+    return text
+
+
 def card_json_texts(node, out: Optional[List[str]] = None) -> List[str]:
     """The text a card's JSON draws, in order: text-like fields, not buttons, pickers, styles or other languages."""
     if out is None:
@@ -3312,8 +3698,9 @@ def _proto_strings(buf: bytes, out: List[str], times: List[int], depth: int = 0)
             s = v.decode("utf-8")
         except UnicodeDecodeError:
             s = None
-        if s is not None and s.isprintable() and s.strip():
-            out.append(s.strip())
+        if s is not None and s.strip() and (s.isprintable() or (
+                s[:1] not in "\n\r\t" and s.replace("\n", "").replace("\r", "").replace("\t", "").isprintable())):
+            out.append(s.strip())  # (lines of Markdown too; a nested message starts with its first field's key)
         elif len(v) > 1:
             _proto_strings(v, out, times, depth + 1)
 

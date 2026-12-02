@@ -267,7 +267,8 @@ class MappingTest(Base):
                 "i18n_elements": {"en_us": [{"tag": "markdown", "content": "English copy"}]}}
         card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例告警"}, "cardDesc": "",
                                                   "jsonCard": _json.dumps(body, ensure_ascii=False)})
-        self.assertEqual(card.text, "示例告警\n**服务** 示例服务 出现异常\n影响：示例接口\n级别：P1\n来自 示例平台")
+        self.assertEqual(card.text, "示例告警\n服务 示例服务 出现异常\n影响：示例接口\n级别：P1\n来自 示例平台",
+                         "bold's ** dropped; an @ of one not known by name left out")
         self.assertNotIn("查看详情", card.text)
         self.assertNotIn("English", card.text)
         long = self.m(msg_type=14, content_data={"jsonCard": _json.dumps({"elements": [
@@ -2663,3 +2664,189 @@ class PictureTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- bots' cards and threads (2026-12-02)
+
+
+def _pb_field(no, v):
+    """One length-delimited protobuf field (the shape of a newer card's universalCardEntity)."""
+    v = v.encode("utf-8") if isinstance(v, str) else v
+    n, size = len(v), bytearray()
+    while True:
+        size.append((n & 0x7F) | (0x80 if n > 0x7F else 0))
+        n >>= 7
+        if not n:
+            break
+    return bytes([no << 3 | 2]) + bytes(size) + v
+
+
+def newer_card(title, *markdown, buttons=("压缩", "关闭会话")):
+    """content_data of a JSON 2.0 card as a bot sends it: the header older clients get, their stand-in rich text, and
+    the content in universalCardEntity (base64, as LarkAgentX hands bytes over in a dict)."""
+    import base64 as _b64
+    from larkx._fake import text_data
+
+    body = {"schema": "2.0", "config": {"summary": {"content": "摘要不算正文"}},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": "blue"},
+            "body": {"elements": [{"tag": "markdown", "content": md} for md in markdown]
+                     + [{"tag": "button", "text": {"tag": "plain_text", "content": b}, "behaviors": [
+                         {"type": "callback", "value": {"k": "v"}}]} for b in buttons]}}
+    entity = (_pb_field(1, "plain_text") + _pb_field(2, "#FFFFFF") + _pb_field(3, title)
+              + _pb_field(4, json.dumps(body, ensure_ascii=False)))
+    data = text_data("[图片]", "Upgrade to the latest app version to view the content")
+    return {"cardHeader": {"title": title}, "richtext": data["richText"], "cardDesc": "",
+            "universalCardEntity": _b64.b64encode(entity).decode()}
+
+
+class BotCardTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_a_newer_card_reads_its_entity_not_the_upgrade_stand_in(self):
+        token_link = "https://applink.feishu.cn/client/web_url/open?mode=sidebar&url=http%3A%2F%2Fh%2Fs%3FviewToken%3DSECRET"
+        data = newer_card("🖥️ 示例助手 · 等待输入", "ctx 4% · **示例模型**\n[🖥️ 打开 Web 终端](" + token_link + ") 第二段")
+        card = self.m(msg_type=14, content_data=data)
+        self.assertEqual(card.text, "🖥️ 示例助手 · 等待输入\nctx 4% · 示例模型\n🖥️ 打开 Web 终端 第二段")
+        for noise in ("Upgrade", "[图片]", "SECRET", "applink", "压缩", "关闭会话", "摘要不算正文", "**"):
+            self.assertNotIn(noise, card.text)
+        self.assertFalse(card.at_me)
+
+    def test_a_card_that_ats_me_is_at_me_and_shows_my_name(self):
+        S.user_id = ME
+        data = newer_card("示例答复", "我可以协助你处理测试和排查。\n---\n示例模型 · 发送给：<at id=%s></at>" % ME)
+        card = self.m(msg_type=14, content_data=data, at_me=False)  # a history read: no push said it
+        self.assertTrue(card.at_me, "the @ in the card's own content")
+        self.assertIn(ME, card.mention_ids)
+        self.assertTrue(card.text.endswith("发送给：@" + self.b._me.name), card.text)
+        other = self.m(msg_type=14, content_data=newer_card("示例答复", "发送给：<at id=ou_example_open></at>"))
+        self.assertFalse(other.at_me, "an open-platform id is not the account")
+        self.assertEqual(other.mention_ids, [], "only the web ids (digits) are kept")
+        self.assertTrue(other.text.endswith("发送给："), "an @ of one not known by name is left out")
+
+    def test_the_entity_s_at_list_makes_a_card_at_me(self):
+        card = self.m(msg_type=14, content_data=newer_card("示例", "测试完成"),
+                      _placement={"at_users": [ME, "7009"], "thread_type": 2, "thread_known": True})
+        self.assertTrue(card.at_me)
+        self.assertEqual(card.mention_ids, sorted([ME, "7009"]))
+
+    def test_a_stand_in_in_the_description_is_no_text_either(self):
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "🔑 使用授权"},
+                                                  "cardDesc": "Upgrade to the latest app version to view the content"})
+        self.assertEqual(card.text, "🔑 使用授权")
+        nothing = self.m(msg_type=14, content_data={"cardDesc": "请升级至最新版本客户端，以查看内容"})
+        self.assertEqual(nothing.text, "[卡片]（内容请在飞书里查看）")
+
+    def test_an_older_card_reads_as_before(self):
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "审批"}, "cardDesc": "待处理"})
+        self.assertEqual(card.text, "审批\n待处理")
+
+
+def _entity(mid, chat="500", root="90", sender="7050", content=None, **kw):
+    """A message entity as LarkClient.api / MessageToDict give it (content: the fake's JSON of its content_data)."""
+    import base64 as _b64
+
+    raw = json.dumps(content if content is not None else newer_card("示例机器人回复", "第一步做完了"),
+                     default=lambda b: b.decode("latin-1")).encode()  # (the fake's rich text holds bytes)
+    e = {"id": mid, "type": 14, "fromId": sender, "chatId": chat, "chatType": "GROUP", "rootId": root,
+         "threadId": root, "parentId": root, "position": 0, "createTime": str(1763000100 + int(mid) % 50),
+         "content": _b64.b64encode(raw).decode(), "status": "NORMAL", "threadMessageType": "THREAD_REPLY_MESSAGE"}
+    e.update(kw)
+    return e
+
+
+class ThreadPushTest(Base):
+    start = ListenTest.start
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        self.got, self.links = [], []
+        self.stop = threading.Event()
+        self.error = []
+        for name in ("topic_push_entities", "thread_notice", "pushed_threads"):
+            self.addCleanup(setattr, larkagentx, name, getattr(larkagentx, name))
+        larkagentx.topic_push_entities = lambda p: tuple(json.loads(p.decode("utf-8")))
+        larkagentx.thread_notice = lambda p: json.loads(p.decode("utf-8"))
+        larkagentx.pushed_threads = lambda p: {}
+        self.addCleanup(setattr, larkagentx, "THREAD_FETCH_WAIT", larkagentx.THREAD_FETCH_WAIT)
+        larkagentx.THREAD_FETCH_WAIT = 0.05
+
+    def test_a_thread_push_brings_a_bot_s_reply_in_a_thread(self):
+        from larkx._fake import frame
+
+        t = self.start()
+        payload = json.dumps([{"k1": _entity("301"), "k2": _entity("302", status="DELETED")}, {"301": True}]).encode()
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            S.frames.put(frame(cmd=larkagentx.PUSH_TOPIC_CMD, payload=payload))
+            wait_until(lambda: self.got, what="the thread's message")
+        m = self.got[0]
+        self.assertEqual((m.id, m.chat_id, m.type, m.root_id, m.placement, m.at_me),
+                         ("301", "500", "CARD", "90", "thread", True))
+        self.assertEqual(m.text, "示例机器人回复\n第一步做完了")
+        self.assertIn("a thread push brought 1 message(s): 301", "\n".join(logs.output))
+        self.assertEqual(len(self.got), 1, "a recalled one is no message")
+        self.stop.set()
+        t.join(5)
+        self.assertEqual(self.error, [])
+
+    def test_a_thread_notice_reads_the_newest_message_no_push_brought(self):
+        from larkx._fake import frame, text_data
+
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"303": _entity("303", at_users=None)}}
+        t = self.start()
+        S.frames.put(frame(messages=[frame_msg("304", "500", 30, text_data("已经推过的"))]))
+        wait_until(lambda: self.got, what="the pushed message")
+        S.frames.put(frame(cmd=larkagentx.PUSH_THREAD_UPDATED_CMD, payload=b'{"threadId": "90", "lastMessageId": "304"}'))
+        S.frames.put(frame(cmd=larkagentx.PUSH_THREAD_UPDATED_CMD, payload=b'{"threadId": "90", "lastMessageId": "303"}'))
+        wait_until(lambda: len(self.got) == 2, what="the message read by its id")
+        self.assertEqual([m.id for m in self.got], ["304", "303"])
+        self.assertEqual((self.got[1].root_id, self.got[1].placement, self.got[1].type), ("90", "thread", "CARD"))
+        asked = [c for c in S.api_calls if c[0] == "messages.PullMessagesByIdsRequest"]
+        self.assertEqual(asked, [("messages.PullMessagesByIdsRequest", {"messageIds": ["303"]})],
+                         "a message a push brought is never asked for")
+        S.frames.put(frame(cmd=larkagentx.PUSH_THREAD_UPDATED_CMD, payload=b'{"threadId": "90", "lastMessageId": "303"}'))
+        time.sleep(0.3)
+        self.assertEqual(len(self.got), 2, "once taken, a notice of it asks nothing again")
+        self.stop.set()
+        t.join(5)
+        self.assertEqual(self.error, [])
+
+
+class ThreadHistoryTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"90": {
+            "id": "90", "chatId": "500", "threadId": "90", "type": 4, "status": 1}}}
+
+    def test_a_thread_s_replies_are_read_back(self):
+        q = "@" + ME
+        S.api_answers["thread.PullThreadsByIDsRequest"] = {
+            "threads": {"90": {"id": "90", "lastMessagePosition": 1, "replyCount": 2}},
+            "threadMessages": {"90": {"lastMessages": [_entity("311", atUserIdList=[int(ME)])]}}}
+        S.api_answers["thread.PullThreadMessagesByPositionsRequest"] = {"messages": {
+            "0": _entity("310", content=newer_card("示例机器人", "收到，开始测试")),
+            "1": _entity("311", atUserIdList=[int(ME)]),
+            "2": _entity("399", root="88", threadId="88"),  # another thread's: left out
+            "3": _entity("312", status=2)}}  # recalled
+        got = self.b.thread_history("500", "90")
+        self.assertEqual([m.id for m in got], ["310", "311"])
+        self.assertEqual([(m.root_id, m.placement, m.type) for m in got], [("90", "thread", "CARD")] * 2)
+        self.assertEqual(got[0].text, "示例机器人\n收到，开始测试")
+        self.assertEqual([m.at_me for m in got], [False, True], "the entity's @ list says it @s the account")
+        self.assertIn(("thread.PullThreadMessagesByPositionsRequest", {"threadId": "90", "positions": [0, 1]}),
+                      S.api_calls)
+        self.assertTrue(q)
+
+    def test_a_root_of_another_chat_or_none_reads_nothing(self):
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {}}
+        self.assertEqual(self.b.thread_history("500", "90"), [])
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"90": {"id": "90", "chatId": "501"}}}
+        self.assertEqual(self.b.thread_history("500", "90"), [])
+        S.api_answers["messages.PullMessagesByIdsRequest"] = OSError("offline")
+        with self.assertRaises(BackendError):
+            self.b.thread_history("500", "90")

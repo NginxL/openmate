@@ -53,6 +53,8 @@ class Platform:
     ack_auto: bool = True
     #: whether automatic replies use a full conversation by default (auto_reply_full overrides it)
     auto_reply_full: bool = False
+    #: whether 自动代答 answers a bot's @ too (only when it asks something, agent.BOT_THREAD_MOST a thread a day)
+    auto_reply_bots: bool = False
     #: connector methods this platform does not serve at all (a platform that offers less than the core can do):
     #: they are not in the method table, so the hub's call gets unknown_method whatever its manifest says
     methods_off: Tuple[str, ...] = ()

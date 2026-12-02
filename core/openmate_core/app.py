@@ -56,6 +56,8 @@ BLANK_MOST = 10  # at every catch-up and done round, this many messages of the l
 
 PROTOCOL = 1
 THREAD_MOST = 50
+THREAD_FILL_MOST = 50  # a thread's newest messages read back from the service at once (fill_thread)
+THREAD_FILL_AGAIN = 120.0  # …at most this often a thread
 THREAD_MEDIA_MOST = 4 << 20
 ARCHIVE_MEDIA_MOST = 20 << 20
 ARCHIVE_ROWS_MOST = 2000
@@ -1975,6 +1977,33 @@ class ConnectorApp:
             return False
         self.ingest(got, live=False, epoch=epoch)
         return len(got) < want
+
+    def fill_thread(self, chat_id: str, root_id: str, epoch: Optional[int] = None) -> int:
+        """Read a thread's newest messages from the service into the store (a reply no push brought): at most once
+        every THREAD_FILL_AGAIN seconds a thread; how many new ones came. Kept as history: never acted on."""
+        if not self.signed_in or self.link == "expired" or not chat_id or not root_id:
+            return 0
+        now = time.time()
+        with self.lock:
+            filled = self.__dict__.setdefault("_threads_filled", {})
+            for k in [k for k, at in filled.items() if now - at > THREAD_FILL_AGAIN]:
+                del filled[k]
+            if (chat_id, root_id) in filled:
+                return 0
+            filled[(chat_id, root_id)] = now
+        try:
+            if epoch is None:
+                epoch = self.account_epoch()
+            got = self.backend.thread_history(chat_id, root_id, THREAD_FILL_MOST)
+        except BackendError as e:
+            log.info("a thread could not be read back: %s", e.kind)
+            return 0
+        if not got:
+            return 0
+        new = self.ingest([m for m in got if m.chat_id == chat_id], live=False, epoch=epoch)
+        if new:
+            log.info("a thread read back: %d message(s) new here", len(new))
+        return len(new)
 
     def chat_from_service(self, chat_id: str, epoch: Optional[int] = None) -> Optional[dict]:
         """A chat the store does not have: asked of the service (BackendError when it cannot say) and kept. epoch: the

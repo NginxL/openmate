@@ -983,6 +983,19 @@ class Store:
             rows = self._all("SELECT * FROM runs WHERE chat_id = ?", (chat_id,))
             return any(msg_id in (self._run_row(r).get("reply_ids") or []) for r in rows)
 
+    def run_that_sent(self, chat_id: str, msg_id: str) -> Optional[dict]:
+        """The run of the chat (any still kept) that sent this message (in its reply_ids), the newest; None."""
+        if not msg_id:
+            return None
+        try:
+            r = self._one("SELECT runs.* FROM runs, json_each(runs.data, '$.reply_ids') AS r WHERE runs.chat_id = ? "
+                          "AND r.value = ? ORDER BY runs.created DESC LIMIT 1", (chat_id, msg_id))
+            return self._run_row(r) if r is not None else None
+        except sqlite3.OperationalError:  # an SQLite without JSON: each kept run of the chat read
+            rows = [self._run_row(r) for r in self._all("SELECT * FROM runs WHERE chat_id = ? ORDER BY created DESC",
+                                                         (chat_id,))]
+            return next((r for r in rows if msg_id in (r.get("reply_ids") or [])), None)
+
     def runs_since(self, since: float, limit: int = 50) -> List[dict]:
         rows = self._all("SELECT * FROM runs WHERE created >= ? ORDER BY created DESC LIMIT ?", (since, limit))
         return [self._run_row(r) for r in rows]

@@ -18,6 +18,7 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import views
+from .agent import BOT_THREAD_MOST
 from .textutil import one_line
 
 
@@ -641,7 +642,8 @@ class ChatsPage(Page):
             if missing:
                 return {"toast": "没能开启：这个群暂时找不到了，请刷新页面再试", "view": here()}
             on = any(changes.values())
-            return {"toast": "已开启自动代答：有人 @ 你时 AI 直接代你回复" if on else "已关闭自动代答", "view": here()}
+            who = "有人或机器人" if getattr(self.app.platform, "auto_reply_bots", False) else "有人"
+            return {"toast": "已开启自动代答：%s @ 你时 AI 直接代你回复" % who if on else "已关闭自动代答", "view": here()}
         return {}
 
     def _candidates(self) -> list:
@@ -735,8 +737,13 @@ class ChatsPage(Page):
         agent = getattr(self.app, "agent", None)
         most = getattr(agent, "auto_most", 20)
         enabled = bool(getattr(agent, "enabled", False) and getattr(agent, "auto", False))
-        return ("开着的群里有人 @ 你，AI 直接以你的身份回复，不用你确认；每个群每天最多 %d 次。私聊、机器人和 @所有人 不代答。" % most
-                if enabled else "自动代答没有生效：要先在 设置 › 连接器 里打开 /agent 和“自动代答”。")
+        if not enabled:
+            return "自动代答没有生效：要先在 设置 › 连接器 里打开 /agent 和“自动代答”。"
+        if getattr(self.app.platform, "auto_reply_bots", False):
+            return ("开着的群里有人或机器人 @ 你，AI 直接以你的身份回复，不用你确认；每个群每天最多 %d 次。机器人只在它向你提问、"
+                    "要你确认或补充信息时才代答（只汇报进度、结果的不回），同一话题每天最多 %d 次。私聊和 @所有人 不代答。"
+                    % (most, BOT_THREAD_MOST))
+        return "开着的群里有人 @ 你，AI 直接以你的身份回复，不用你确认；每个群每天最多 %d 次。私聊、机器人和 @所有人 不代答。" % most
 
     def _autoreply(self, version: int) -> Optional[dict]:
         """The groups the user can mark for 自动代答: the marked ones, then AUTOREPLY_MOST more (those the user wrote
