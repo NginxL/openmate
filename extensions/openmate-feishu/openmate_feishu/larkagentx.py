@@ -89,7 +89,8 @@ CARD_TOO_NEW = re.compile(r"(?:\[图片\]\s*)?(?:Upgrade to the latest (?:app )?
                           r"(?:\s*\[图片\])?", re.I)
 # a card's Markdown, read as words: an @ (<at id=…>name</at>, its name, else the id), a link's words (never its address,
 # which may carry tokens), an image left out, the inline styles' tags and ** dropped
-_CARD_AT = re.compile(r"<at\b([^>]*)>(.*?)</at>|<at\b([^>]*)/>", re.I | re.S)
+# (bounded: a card full of unclosed "<at " must not take seconds)
+_CARD_AT = re.compile(r"<at\b([^<>]{0,300})>(.{0,300}?)</at>|<at\b([^<>]{0,300})/>", re.I | re.S)
 _CARD_AT_ID = re.compile(r"\b(?:user_id|open_id|union_id|id)\s*=\s*[\"']?([^\"'\s>/]+)", re.I)
 _MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
 _MD_LINK = re.compile(r"\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))+\)")

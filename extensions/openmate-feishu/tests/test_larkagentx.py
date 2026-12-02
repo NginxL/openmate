@@ -3063,4 +3063,9 @@ class InnerCardReviewTest(Base):
             {"tag": "markdown", "content": " ".join("<at id=%d></at>" % (7100 + i) for i in range(21))},
             {"tag": "markdown", "content": "<at id=all></at>"}]}}
         self.assertIn("all", larkagentx.card_json_lines(apart)[1], "an @all in a block of its own after many @s")
+        started = time.monotonic()
+        larkagentx.card_mentions({"jsonCard": json.dumps({"body": {"elements": [
+            {"tag": "markdown", "content": "<at " * 20000}]}})})
+        larkagentx.card_words("<at id=1>" * 20000)
+        self.assertLess(time.monotonic() - started, 1.0, "unclosed tags take no time")
         self.assertEqual(len(larkagentx.card_mentions({"jsonCard": json.dumps(apart)}) - {"all"}), larkagentx.MENTIONS_MOST)
