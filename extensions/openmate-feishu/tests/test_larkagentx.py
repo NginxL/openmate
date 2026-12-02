@@ -2997,3 +2997,59 @@ class InnerCardTest(Base):
     def test_entities_and_invisible_marks_are_not_words(self):
         self.assertEqual(larkagentx.card_words("示例 &#45;&#45;resume ·⁣⁣ 完成 &amp; 好"),
                          "示例 --resume · 完成 & 好")
+
+
+class InnerCardReviewTest(Base):
+    """What the first review of the cards kept apart found."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_a_failed_ask_is_tried_again_at_the_next_read(self):
+        name = "entities.BatchPullUniversalCardsByBizRequest"
+        S.api_answers[name] = OSError("offline")
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(card.text, "示例答复")
+        S.api_answers[name] = {"bizResults": {"101": {"card": {"content": {"card": json.dumps(ANSWER)}}}}}
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertTrue(card.text.startswith("示例答复\n我可以协助你处理"), card.text)
+        self.assertEqual(len([c for c in S.api_calls if c[0] == name]), 2)
+
+    def test_a_card_in_the_format_bots_write_says_its_at_too(self):
+        raw = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "示例"}},
+               "body": {"elements": [{"tag": "markdown", "content": "<at id=%s></at> 请处理" % ME}]}}
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {"101": {"card": {"content": {
+            "card": json.dumps(raw)}}}}}
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例"}})
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertTrue(card.at_me)
+        self.assertEqual(card.mention_ids, [ME])
+
+    def test_a_button_with_a_property_does_not_make_a_bot_s_card_feishu_s_own(self):
+        raw = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "标题"}},
+               "body": {"elements": [{"tag": "markdown", "content": "需要处理的正文"},
+                                     {"tag": "button", "property": {"text": {"tag": "plain_text", "content": "按钮"}},
+                                      "text": {"tag": "plain_text", "content": "按钮"}}]}}
+        self.assertFalse(larkagentx.is_inner_card(raw))
+        card = self.m(msg_type=14, content_data={"jsonCard": json.dumps(raw)})
+        self.assertEqual(card.text, "标题\n需要处理的正文")
+
+    def test_a_card_edited_as_it_goes_is_asked_for_once_a_minute_as_it_is_pushed(self):
+        name = "entities.BatchPullUniversalCardsByBizRequest"
+        S.api_answers[name] = {"bizResults": {}}
+        for _ in range(3):
+            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "🖥️ 示例 · 工作中"}})
+            self.b._fill_cards(self.b._client, [card], ME, pushed=True)
+        self.assertEqual(len([c for c in S.api_calls if c[0] == name]), 1)
+        self.b._fill_cards(self.b._client, [card], ME)  # a read (history, a thread) asks as before
+        self.assertEqual(len([c for c in S.api_calls if c[0] == name]), 2)
+
+    def test_at_most_a_few_ats_are_kept(self):
+        many = inner_card("示例", _md(*[{"id": "a%d" % i, "tag": "at", "property": {"userID": str(7100 + i)}}
+                                       for i in range(60)]))
+        card = self.m(msg_type=14, content_data={"jsonCard": json.dumps(many)})
+        self.assertEqual(len(card.mention_ids), larkagentx.MENTIONS_MOST)

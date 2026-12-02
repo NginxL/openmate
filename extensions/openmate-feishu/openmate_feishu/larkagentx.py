@@ -135,6 +135,9 @@ PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of on
 THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
 CARDS_ASK_MOST = 50  # cards asked for at once (entities.BatchPullUniversalCardsByBizRequest)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
+CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
+CARD_PUSH_ASKS_PER_MINUTE = 30  # pushed cards asked for at once as they come, at most this many a minute…
+CARD_PUSH_AGAIN = 60.0  # …and the same one (a card edited as it goes) at most this often
 BIZ_MESSAGE = 1  # entities.BizType MESSAGE: a card that is a message's
 PUSH_REACTIONS_CMD = 27  # reactions.PushReactions: a message's reactions changed
 REACTIONS_ASK_MOST = 50  # messages asked about in one reactions.PullReactionsRequest
@@ -1064,6 +1067,8 @@ class LarkXBackend(Backend):
         self._fetches: List[float] = []  # when thread notices made a read (THREAD_FETCH_PER_MINUTE)
         self._cmds_noted: Set[int] = set()
         self._card_holes: Dict[str, dict] = {}  # message id → a card read with no words: its header and host (newest last)
+        self._card_pushes: List[float] = []  # when pushed cards were asked for (CARD_PUSH_ASKS_PER_MINUTE)
+        self._card_asked: Dict[str, float] = {}  # pushed card → when it was asked for (CARD_PUSH_AGAIN)
         self.cli = None  # agenda.LarkCLI for a reply in a document's comment (create sets it)
         self._doc_feeds_heard = False
         self._done_heard = False
@@ -1545,7 +1550,7 @@ class LarkXBackend(Backend):
             return
         if msg.type == "CARD":
             try:
-                self._fill_cards(client, [msg], me.id)  # before the core sees it: its words and its @ of the account
+                self._fill_cards(client, [msg], me.id, pushed=True)  # before the core sees it: its words, its @s
             except Exception as e:
                 log.info("a pushed card could not be filled (%s)", type(e).__name__)
         try:
@@ -2109,8 +2114,8 @@ class LarkXBackend(Backend):
             if not has_body:  # its content is kept apart: asked for by its message id (_fill_cards)
                 header = data.get("cardHeader") or {}
                 with self._lock:
-                    self._card_holes.pop(msg_id, None)
-                    self._card_holes[msg_id] = {
+                    tries = (self._card_holes.pop(msg_id, None) or {}).get("tries", 0)
+                    self._card_holes[msg_id] = {"tries": tries,
                         "host": str((extras or {}).get("host") or ""),
                         "head": [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or "")],
                         "fields": sorted(k for k, v in data.items() if v and k != "_extras"),
@@ -2274,15 +2279,34 @@ class LarkXBackend(Backend):
     def _rich_reader(self, rich: dict) -> str:
         return str(self.lx.decoders.extract_rich_text(rich) or "")
 
-    def _fill_cards(self, client, msgs: List[Message], me_id: str) -> None:
+    def _fill_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False) -> None:
         """Cards read with no words besides their header (their content is kept apart: a long one, a newer one, as
         _message noted): asked for by their message ids at once (entities.BatchPullUniversalCardsByBizRequest: the
         message's universal card entity), and their text, @s and at_me taken from it. One that still says nothing is
-        noted in the log: the fields it had and what the answer said, never its content."""
+        noted in the log: the fields it had and what the answer said, never its content. One that could not be asked
+        for (no connection, a failure) stays to be asked for at the next read, CARD_ASK_TRIES times in all. pushed: as a
+        push comes, at most CARD_PUSH_ASKS_PER_MINUTE a minute and the same card once every CARD_PUSH_AGAIN (a card
+        edited as it goes is pushed again and again); one left out stays for the next read."""
+        now = time.monotonic()
         with self._lock:
-            want = [(m, self._card_holes.pop(m.id)) for m in msgs
-                    if m is not None and m.type == "CARD" and m.id in self._card_holes]
-        if not want or client is None:
+            want = []
+            for m in msgs:
+                if m is None or m.type != "CARD" or m.id not in self._card_holes:
+                    continue
+                if pushed:
+                    self._card_pushes = [t for t in self._card_pushes if now - t < 60.0]
+                    asked = self._card_asked
+                    for k in [k for k, t in asked.items() if now - t > CARD_PUSH_AGAIN]:
+                        del asked[k]
+                    if len(self._card_pushes) >= CARD_PUSH_ASKS_PER_MINUTE or m.id in asked:
+                        continue
+                    self._card_pushes.append(now)
+                    asked[m.id] = now
+                want.append((m, self._card_holes.pop(m.id)))
+        if not want:
+            return
+        if client is None:
+            self._card_holes_back(want)
             return
         for i in range(0, len(want), CARDS_ASK_MOST):
             part = want[i:i + CARDS_ASK_MOST]
@@ -2292,6 +2316,7 @@ class LarkXBackend(Backend):
                 ans = client.api("entities.BatchPullUniversalCardsByBizRequest", ask) or {}
             except Exception as e:
                 log.info("cards %s could not be asked for (%s)", ",".join(m.id for m, _ in part[:5]), type(e).__name__)
+                self._card_holes_back(part)
                 continue
             results: Dict[str, dict] = {}
             for group in ("bizResults", "staticCardsResult"):
@@ -2316,12 +2341,22 @@ class LarkXBackend(Backend):
                                      sorted(k for k, v in (ans or {}).items() if v)) or "empty"))
                     continue
                 m.text = clip_lines(h["head"] + words, CARD_TEXT_MOST)
-                got = {u for u in ats if u == "all" or u.isdigit()}
+                got = set(sorted(u for u in ats if u.isdigit())[:MENTIONS_MOST]) | ({"all"} & set(ats))
                 if "all" in got:
                     m.at_all = True
                 m.mention_ids = sorted(set(m.mention_ids or []) | (got - {"all"}))
                 if me_id and me_id in got and not m.mine:
                     m.at_me = True
+
+    def _card_holes_back(self, part) -> None:
+        """Cards that could not be asked for: kept to be asked for at the next read, CARD_ASK_TRIES times in all."""
+        with self._lock:
+            for m, h in part:
+                tries = int(h.get("tries") or 0) + 1
+                if tries < CARD_ASK_TRIES and m.id not in self._card_holes:
+                    self._card_holes[m.id] = dict(h, tries=tries)
+            while len(self._card_holes) > CARD_HOLES_KEEP:
+                del self._card_holes[next(iter(self._card_holes))]
 
     def _card_text(self, data: dict, names=None) -> str:
         """A card: its header, description, rich text and the text of its JSON body (not its buttons or styles). A
@@ -3640,10 +3675,15 @@ def is_inner_card(card) -> bool:
     if not isinstance(card, dict):
         return False
     body, header = card.get("body"), card.get("header")
+    if (isinstance(body, dict) and (body.get("tag") == "body" or isinstance(body.get("property"), dict))) or (
+            isinstance(header, dict) and header.get("tag") == "card_header"):
+        return True
+    # a body that holds its elements itself: Feishu's own when a block of words keeps them in its property (a bot's
+    # writes them on the element; a button's property says nothing)
     elements = body.get("elements") if isinstance(body, dict) else None
-    inner = isinstance(elements, list) and any(isinstance(x, dict) and "property" in x for x in elements)
-    return inner or (isinstance(body, dict) and ("property" in body or body.get("tag") == "body")) or (
-        isinstance(header, dict) and header.get("tag") == "card_header")
+    return isinstance(elements, list) and any(
+        isinstance(x, dict) and isinstance(x.get("property"), dict) and str(x.get("tag") or "") not in _CARD_NOT_WORDS
+        and "content" not in x and "text" not in x for x in elements)
 
 
 def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, names=None) -> Tuple[List[str], Set[str]]:
@@ -3671,7 +3711,7 @@ def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, nam
                 return
             info = at_users.get(key) or {}
             uid = _id(info.get("id")) or (key if key.isdigit() else "")
-            if uid:
+            if uid and len(ats) < MENTIONS_MOST:
                 ats.add(uid)
             name = str(info.get("name") or p.get("content") or "").strip().lstrip("@") or (
                 names.get(uid, "") if names is not None and uid else "")
@@ -3749,8 +3789,13 @@ def card_json_lines(raw, at_users: Optional[Dict[str, dict]] = None, names=None)
         except ValueError:
             return [], set()
     if is_inner_card(card):
-        return inner_card_lines(card, at_users, names)
-    return (card_json_texts(card) if isinstance(card, (dict, list)) else []), set()
+        lines, ats = inner_card_lines(card, at_users, names)
+        if lines:
+            return lines, ats
+    if not isinstance(card, (dict, list)):
+        return [], set()
+    ats = card_mentions({"jsonCard": json.dumps(card, ensure_ascii=False)})  # an <at id=…> of the format bots write
+    return card_json_texts(card), set(sorted(ats)[:MENTIONS_MOST])
 
 
 def at_users_of(m) -> Dict[str, dict]:
@@ -3873,6 +3918,8 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
             words, _ = loose_texts(data.get(key), decode=True)
             body += [w for w in words if not CARD_TOO_NEW.fullmatch(w.strip())]
     has_body = has_words()
+    if len(ats) > MENTIONS_MOST:
+        ats = set(sorted(ats)[:MENTIONS_MOST]) | ({"all"} & ats)
     lines = []
     for x in head + body:
         x = CARD_TOO_NEW.sub("", card_words(str(x), names))
