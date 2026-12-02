@@ -3059,3 +3059,8 @@ class InnerCardReviewTest(Base):
         self.assertIn("all", ats, "an @all keeps its place whatever came before it")
         self.assertEqual(len(ats - {"all"}), larkagentx.MENTIONS_MOST)
         self.assertTrue(self.m(msg_type=14, content_data={"jsonCard": json.dumps(bots)}).at_all)
+        apart = {"schema": "2.0", "body": {"elements": [
+            {"tag": "markdown", "content": " ".join("<at id=%d></at>" % (7100 + i) for i in range(21))},
+            {"tag": "markdown", "content": "<at id=all></at>"}]}}
+        self.assertIn("all", larkagentx.card_json_lines(apart)[1], "an @all in a block of its own after many @s")
+        self.assertEqual(len(larkagentx.card_mentions({"jsonCard": json.dumps(apart)}) - {"all"}), larkagentx.MENTIONS_MOST)

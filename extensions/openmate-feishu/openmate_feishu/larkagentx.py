@@ -3603,20 +3603,24 @@ def card_mentions(data: dict) -> Set[str]:
     user_id), "all" for @all: what it says, for an @ the push does not mark (a history read)."""
     out: Set[str] = set()
 
+    def add(uid: str) -> None:  # every place is looked at: an @all counts wherever it is, the others MENTIONS_MOST
+        if uid in ("all", "everyone"):
+            out.add("all")
+        elif uid and len(out - {"all"}) < MENTIONS_MOST:
+            out.add(uid)
+
     def scan(s: str) -> None:
         for m in _CARD_AT.finditer(s):
             hit = _CARD_AT_ID.search(m.group(1) if m.group(1) is not None else (m.group(3) or ""))
             if hit:
-                out.add("all" if hit.group(1) in ("all", "everyone") else hit.group(1))
+                add(hit.group(1))
 
     def walk(v, depth: int = 0) -> None:
-        if depth > 12 or len(out - {"all"}) > MENTIONS_MOST:  # (an @all is no one's place)
+        if depth > 12:
             return
         if isinstance(v, dict):
             if str(v.get("tag") or "") == "at":
-                uid = str(v.get("user_id") or v.get("userId") or v.get("id") or "").strip()
-                if uid:
-                    out.add("all" if uid in ("all", "everyone") else uid)
+                add(str(v.get("user_id") or v.get("userId") or v.get("id") or "").strip())
             for x in v.values():
                 walk(x, depth + 1)
         elif isinstance(v, list):
