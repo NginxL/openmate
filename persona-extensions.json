@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.68",
+        "version": "0.11.69",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，手机确认后以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -482,9 +482,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.68/openmate-feishu-0.11.68.tar.gz",
-          "sha256": "3fbca6d7dd48527edebc38103d3a3f8a65bd2815ab185e5a0101185fb7c60a22",
-          "size": 369274
+          "url": "packages/openmate-feishu/0.11.69/openmate-feishu-0.11.69.tar.gz",
+          "sha256": "c25965ea3587e7dfee0165803057f944faa66d59283f2005d05e99abb1ee2c22",
+          "size": 374511
         }
       ]
     },
