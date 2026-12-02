@@ -25,6 +25,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import html
 import json
 import logging
 import os
@@ -66,8 +67,9 @@ IMAGE = 5
 IMAGE_MOST = 10 << 20  # a picture sent (the core checks and copies it first: images.take)
 MERGE_FORWARD, CALENDAR, SHARE_CALENDAR_EVENT, GENERAL_CALENDAR = 11, 12, 16, 18
 # message types whose text an older version read poorly: their chats are read again once (core: render_version)
-RENDER_VERSION = "9"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
-# 9: a newer card (JSON 2.0) is read from its entity, not from the "upgrade to the latest version" text older clients get
+RENDER_VERSION = "10"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
+# 9: a newer card (JSON 2.0) is read from its entity, not from the "upgrade to the latest version" text older clients get;
+# 10: a card in Feishu's own format read block by block, and one whose content is kept apart read by its message id
 DLP_IN_PROGRESS, DLP_BLOCK = (1, "IN_PROGRESS"), (3, "BLOCK")  # Message.ContentState.dlpReviewState
 RERENDER_EMPTY = ("TEXT", "POST")  # 6: a text that is only a link (an A element) was read as nothing
 RERENDER_TYPES = ("CARD", "CALENDAR", "SHARE_CALENDAR_EVENT", "GENERAL_CALENDAR", "MERGE_FORWARD")
@@ -95,6 +97,7 @@ _MD_STYLE_TAGS = re.compile(r"</?(?:font|text_tag|u|i|b|em|strong|del|s|local_da
                             re.I)
 # a link's parameters (they may carry tokens): its path (Chinese in it too) up to a space or a bracket, then its
 # parameters up to a space, a bracket, a Chinese character or a full-width mark (the words after it)
+_CARD_ACTION_URL = re.compile(r"/lark/card/api/action|//internal-api[.-]")  # a card's button endpoint: no link to read
 _URL_PARAMS = re.compile("(https?://[^\\s?#()<>\\[\\]]+)[?#]"
                          "[^\\s()<>\\[\\]\u3000-\u303f\uff00-\uffef\u3400-\u9fff\U00020000-\U0003134f]*")
 _LEADING_ID = re.compile(r"^(\s*)(\d{15,20}):", re.M)
@@ -130,6 +133,9 @@ THREAD_FETCH_WAIT = 3.0  # a thread's newest message that no push brought this l
 THREAD_FETCH_PER_MINUTE = 20  # at most this many such reads a minute
 PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of one of them asks for nothing)
 THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
+CARDS_ASK_MOST = 50  # cards asked for at once (entities.BatchPullUniversalCardsByBizRequest)
+CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
+BIZ_MESSAGE = 1  # entities.BizType MESSAGE: a card that is a message's
 PUSH_REACTIONS_CMD = 27  # reactions.PushReactions: a message's reactions changed
 REACTIONS_ASK_MOST = 50  # messages asked about in one reactions.PullReactionsRequest
 GROUPS_JOINED = 2  # chats.PullGroupChatsRequest.Type JOIN: the groups the account is in
@@ -430,6 +436,8 @@ def pushed_threads(payload: bytes) -> Dict[str, dict]:
                         "status": int(m.status) if m.HasField("status") else None,
                         "chat_id": _id(m.chatId) or _id(m.channelId),
                         "edited": push_edited(m), "at_users": at_users(getattr(m, "atUserIdList", None))}
+            if int(getattr(m, "type", 0) or 0) == CARD and getattr(m, "content", b""):
+                out[mid]["card"] = card_extras(m.content)  # (in memory only: what the card says, never logged)
     return out
 
 
@@ -498,7 +506,8 @@ def entity_marks(entity: dict) -> dict:
             "history": True, "send_to_chat": bool(entity.get("sendToChat")),
             "sync_type": num(entity.get("syncToChatMessageType")),
             "sync_related": _id(entity.get("syncToChatRelatedMessageId")),
-            "sync_root": _id(entity.get("syncToChatThreadRootId")), "at_users": at_users(entity.get("atUserIdList"))}
+            "sync_root": _id(entity.get("syncToChatThreadRootId")), "at_users": at_users(entity.get("atUserIdList")),
+            **({"card": card_extras(entity.get("content"))} if str(entity.get("type") or "") in (str(CARD), "CARD") else {})}
 
 
 def _thread_reply_synced(marks: dict) -> bool:
@@ -1054,6 +1063,7 @@ class LarkXBackend(Backend):
         self._pushed: Dict[str, None] = {}  # ids of the messages pushes brought (PUSHED_KEEP, the newest last)
         self._fetches: List[float] = []  # when thread notices made a read (THREAD_FETCH_PER_MINUTE)
         self._cmds_noted: Set[int] = set()
+        self._card_holes: Dict[str, dict] = {}  # message id → a card read with no words: its header and host (newest last)
         self.cli = None  # agenda.LarkCLI for a reply in a document's comment (create sets it)
         self._doc_feeds_heard = False
         self._done_heard = False
@@ -1533,6 +1543,11 @@ class LarkXBackend(Backend):
             return
         if msg is None:
             return
+        if msg.type == "CARD":
+            try:
+                self._fill_cards(client, [msg], me.id)  # before the core sees it: its words and its @ of the account
+            except Exception as e:
+                log.info("a pushed card could not be filled (%s)", type(e).__name__)
         try:
             on_message(msg)
         except Exception as e:
@@ -2085,8 +2100,25 @@ class LarkXBackend(Backend):
             else:
                 cut = body
         markdown, title = "", ""
-        text = self._read_text(mt, name, data, str(d.get("content") or ""),
-                               self._known_names(chat_id, me_id) if mt == CARD else None)
+        if mt == CARD and data is not None:
+            extras = marks.get("card") if isinstance(marks.get("card"), dict) else d.get("_card")
+            if isinstance(extras, dict) and extras:
+                data = dict(data, _extras=extras)
+            text, has_body, card_ats = card_read(data, self._rich_reader, self._known_names(chat_id, me_id))
+            mentions |= {u for u in card_ats if u == "all" or u.isdigit()}
+            if not has_body:  # its content is kept apart: asked for by its message id (_fill_cards)
+                header = data.get("cardHeader") or {}
+                with self._lock:
+                    self._card_holes.pop(msg_id, None)
+                    self._card_holes[msg_id] = {
+                        "host": str((extras or {}).get("host") or ""),
+                        "head": [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or "")],
+                        "fields": sorted(k for k, v in data.items() if v and k != "_extras"),
+                        "extras": sorted(k for k, v in (extras or {}).items() if v)}
+                    while len(self._card_holes) > CARD_HOLES_KEEP:
+                        del self._card_holes[next(iter(self._card_holes))]
+        else:
+            text = self._read_text(mt, name, data, str(d.get("content") or ""))
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""  # as the text has it (its line, spaces and all)
             markdown = rich_markdown(data.get("richText") or {}, self.lx.P, title)
@@ -2239,12 +2271,64 @@ class LarkXBackend(Backend):
                 self._last_pos[chat_id] = known
         return max(known, FIRST_POSITION)
 
+    def _rich_reader(self, rich: dict) -> str:
+        return str(self.lx.decoders.extract_rich_text(rich) or "")
+
+    def _fill_cards(self, client, msgs: List[Message], me_id: str) -> None:
+        """Cards read with no words besides their header (their content is kept apart: a long one, a newer one, as
+        _message noted): asked for by their message ids at once (entities.BatchPullUniversalCardsByBizRequest: the
+        message's universal card entity), and their text, @s and at_me taken from it. One that still says nothing is
+        noted in the log: the fields it had and what the answer said, never its content."""
+        with self._lock:
+            want = [(m, self._card_holes.pop(m.id)) for m in msgs
+                    if m is not None and m.type == "CARD" and m.id in self._card_holes]
+        if not want or client is None:
+            return
+        for i in range(0, len(want), CARDS_ASK_MOST):
+            part = want[i:i + CARDS_ASK_MOST]
+            ask = {"bizId": [dict({"bizId": m.id}, **({"hostCardId": h["host"]} if h["host"] else {})) for m, h in part],
+                   "bizType": BIZ_MESSAGE}
+            try:
+                ans = client.api("entities.BatchPullUniversalCardsByBizRequest", ask) or {}
+            except Exception as e:
+                log.info("cards %s could not be asked for (%s)", ",".join(m.id for m, _ in part[:5]), type(e).__name__)
+                continue
+            results: Dict[str, dict] = {}
+            for group in ("bizResults", "staticCardsResult"):
+                for k, r in ((ans.get(group) if isinstance(ans, dict) else None) or {}).items():
+                    if isinstance(r, dict):
+                        card = r.get("card") if isinstance(r.get("card"), dict) else {}
+                        results.setdefault(_id(card.get("bizId")) or _id(k), r)
+            for m, h in part:
+                r = results.get(m.id) or {}
+                parts = universal_parts(r.get("card") or {})
+                names = self._known_names(m.chat_id, me_id)
+                lines, ats = card_json_lines(parts.get("card") or "", parts.get("at_users"), names)
+                words = []
+                for x in lines:
+                    words += CARD_TOO_NEW.sub("", card_words(x, names)).split("\n")
+                titles = {x.strip() for x in h["head"] if x.strip()}
+                if not any(w.strip() and w.strip() not in titles for w in words):
+                    log.info("card %s still has no words (fields %s; read with %s; asked: %s)", m.id,
+                             ",".join(h["fields"]) or "-", ",".join(h["extras"]) or "-",
+                             ("error %s" % r.get("errCode")) if r.get("errCode") else (
+                                 "a card without content" if r else "no answer for it (%s)" % ",".join(
+                                     sorted(k for k, v in (ans or {}).items() if v)) or "empty"))
+                    continue
+                m.text = clip_lines(h["head"] + words, CARD_TEXT_MOST)
+                got = {u for u in ats if u == "all" or u.isdigit()}
+                if "all" in got:
+                    m.at_all = True
+                m.mention_ids = sorted(set(m.mention_ids or []) | (got - {"all"}))
+                if me_id and me_id in got and not m.mine:
+                    m.at_me = True
+
     def _card_text(self, data: dict, names=None) -> str:
         """A card: its header, description, rich text and the text of its JSON body (not its buttons or styles). A
         newer card (JSON 2.0) hands older clients a stand-in (CARD_TOO_NEW, in its rich text or description): its
         content is in a bytes field (universalCardEntity / openCardContent), read whenever the rest has nothing but
         the header; the stand-in itself is never its text. Links read as their words, an @ as @name (card_words)."""
-        return card_text(data, lambda rich: str(self.lx.decoders.extract_rich_text(rich) or ""), names)
+        return card_text(data, self._rich_reader, names)
 
     def _known_names(self, chat_id: str, me_id: str):
         """The names this session already knows (the account's own, the ones user_name kept), by id: what an @ in a
@@ -2442,6 +2526,7 @@ class LarkXBackend(Backend):
             hi = lo
         msgs = sorted(out.values(), key=lambda m: (m.position, m.at))[-limit:]
         self._fill_blank(client, chat_id, msgs)
+        self._fill_cards(client, msgs, me.id)
         return msgs
 
     def thread_history(self, chat_id: str, root_id: str, limit: int = THREAD_READ_MOST) -> List[Message]:
@@ -2501,6 +2586,7 @@ class LarkXBackend(Backend):
                 continue
             if m is not None and m.chat_id == str(chat_id):
                 out.append(m)
+        self._fill_cards(client, out, me.id)
         out.sort(key=lambda m: (m.at, m.id))
         if out:
             log.info("thread %s read back: %d message(s)", root_id, len(out))
@@ -3473,6 +3559,7 @@ def card_words(line: str, names=None) -> str:
     t = _MD_LINK.sub(lambda m: m.group(1).strip(), t)
     t = _MD_STYLE_TAGS.sub("", t)
     t = _URL_PARAMS.sub(r"\1", t)
+    t = _INVISIBLE.sub("", html.unescape(t)) if "&" in t or _INVISIBLE.search(t) else t
     return t.replace("**", "")
 
 
@@ -3538,12 +3625,213 @@ def _as_bytes(value) -> bytes:
     return b""
 
 
-def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str:
-    """card_text of LarkXBackend._card_text, for any reader of a rich text (rich_reader); names (a mapping with
-    get) names the ids an @ in it has."""
+# Feishu's own card format (what its clients get as CardContent.jsonCard, and as a universal card entity's card): every
+# element {"id", "property", "tag"}; words in runs (plain_text, code_span, at…) that make one line, br a new line.
+# Seen 2026-12-02 (a bot's JSON 2.0 cards, as the open API's raw_card_content gives them).
+_CARD_RUNS = {"plain_text", "lark_md", "text", "code_span", "at", "link", "a", "emotion", "emoji", "text_tag",
+              "number_tag", "local_datetime", "person"}
+_CARD_NOT_WORDS = _CARD_SKIP_TAGS | {"multi_select_person", "select_img", "img_combination", "form_button", "chart",
+                                    "audio", "video", "person_list", "avatar", "icon"}
+_INVISIBLE = re.compile("[​-‍⁠-⁤﻿]")
+
+
+def is_inner_card(card) -> bool:
+    """Whether a card's JSON is Feishu's own format (elements with a property each), not the one bots write."""
+    if not isinstance(card, dict):
+        return False
+    body, header = card.get("body"), card.get("header")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    inner = isinstance(elements, list) and any(isinstance(x, dict) and "property" in x for x in elements)
+    return inner or (isinstance(body, dict) and ("property" in body or body.get("tag") == "body")) or (
+        isinstance(header, dict) and header.get("tag") == "card_header")
+
+
+def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, names=None) -> Tuple[List[str], Set[str]]:
+    """A card in Feishu's own format as lines of words, and the ids it @-mentions ("all" for @all): its header's
+    title and subtitle, then its body in order. Runs of one block make one line; a list item, a code block's line and
+    a br start a new one; buttons, pickers, pictures, the fallback copies older clients get and the other languages
+    are not words. An @ names whom at_users (the card's attachment: its key → {"id", "name"}) says, else names."""
+    lines: List[str] = []
+    cur: List[str] = []
+    ats: Set[str] = set()
+    at_users = at_users or {}
+
+    def flush() -> None:
+        t = "".join(cur).strip()
+        if t:
+            lines.append(t)
+        cur.clear()
+
+    def run(tag: str, p: dict) -> None:
+        if tag == "at":
+            key = str(p.get("userID") or p.get("userId") or p.get("user_id") or p.get("id") or "").strip()
+            if key in ("all", "@all", "everyone") or p.get("isAll") is True:
+                ats.add("all")
+                cur.append("@所有人")
+                return
+            info = at_users.get(key) or {}
+            uid = _id(info.get("id")) or (key if key.isdigit() else "")
+            if uid:
+                ats.add(uid)
+            name = str(info.get("name") or p.get("content") or "").strip().lstrip("@") or (
+                names.get(uid, "") if names is not None and uid else "")
+            if name:
+                cur.append("@" + name)
+            return
+        content = p.get("content")
+        if isinstance(content, str):
+            cur.append(content)
+        elif isinstance(p.get("text"), dict):
+            walk(p["text"], 0)
+
+    def walk(el, depth: int) -> None:
+        if depth > 40 or not isinstance(el, dict):
+            return
+        tag = str(el.get("tag") or "")
+        p = el.get("property") if isinstance(el.get("property"), dict) else {}
+        if tag in _CARD_NOT_WORDS:
+            if tag == "hr":
+                flush()
+            return
+        if tag == "br":
+            flush()
+            return
+        if tag in _CARD_RUNS:
+            run(tag, p)
+            return
+        if tag == "code_block":
+            flush()
+            for row in p.get("contents") or []:
+                if isinstance(row, dict):
+                    lines.append("".join(str(c.get("content") or "") for c in row.get("contents") or []
+                                         if isinstance(c, dict)).rstrip())
+            return
+        if tag == "list":
+            flush()
+            n = 0
+            for item in p.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                n += 1
+                level = max(0, min(_int(item.get("level")), 8))
+                cur.append("  " * level + ("%d. " % n if item.get("type") == "ol" else "- "))
+                for x in item.get("elements") or []:
+                    walk(x, depth + 1)
+                flush()
+            return
+        for key in ("title", "subtitle", "header"):  # a header's, a panel's
+            if isinstance(p.get(key), dict):
+                walk(p[key], depth + 1)
+                flush()
+        for x in p.get("elements") or (el.get("elements") if "property" not in el else None) or []:
+            walk(x, depth + 1)  # (a body may hold its elements itself)
+        for col in p.get("columns") or []:
+            walk(col, depth + 1)
+        if isinstance(p.get("text"), dict):
+            walk(p["text"], depth + 1)
+        flush()
+
+    for part in ("header", "body"):
+        walk(card.get(part), 0)
+        flush()
+    return lines, ats
+
+
+def card_json_lines(raw, at_users: Optional[Dict[str, dict]] = None, names=None) -> Tuple[List[str], Set[str]]:
+    """A card's JSON (a text or a decoded dict): Feishu's own format read as inner_card_lines, the one bots write as
+    card_json_texts (an @ there is read by card_words)."""
+    card = raw
+    if isinstance(raw, str):
+        if not raw.strip().startswith(("{", "[")):
+            return [], set()
+        try:
+            card = json.loads(raw)
+        except ValueError:
+            return [], set()
+    if is_inner_card(card):
+        return inner_card_lines(card, at_users, names)
+    return (card_json_texts(card) if isinstance(card, (dict, list)) else []), set()
+
+
+def at_users_of(m) -> Dict[str, dict]:
+    """A map of @s as a card's attachment has it ({key: AtProperty}, a protobuf map or its dict) as {key: {id, name}}."""
+    out: Dict[str, dict] = {}
+    try:
+        items = list(m.items()) if m is not None else []
+    except AttributeError:
+        return out
+    for k, v in items[:200]:
+        uid = _id(v.get("userId") or v.get("user_id")) if isinstance(v, dict) else _id(getattr(v, "userId", ""))
+        name = str((v.get("content") if isinstance(v, dict) else getattr(v, "content", "")) or "").strip().lstrip("@")
+        out[str(k)] = {"id": uid, "name": name}
+    return out
+
+
+def universal_parts(entity) -> dict:
+    """A universal card entity (its bytes, their base64, or the dict LarkClient.api gives): {"card": its card JSON,
+    "at_users": its attachment's @s} ({} when it says nothing or cannot be read)."""
+    if isinstance(entity, dict):
+        content = entity.get("content") or {}
+        if not isinstance(content, dict):
+            return {}
+        attach = content.get("attachment") or {}
+        return {"card": str(content.get("card") or ""),
+                "at_users": at_users_of(attach.get("atUsers") if isinstance(attach, dict) else None)}
+    buf = _as_bytes(entity)
+    if not buf:
+        return {}
+    try:
+        from larkx.proto import lark_all_pb2
+
+        e = lark_all_pb2.entities.UniversalCardEntity()
+        e.ParseFromString(buf)
+    except Exception:
+        return {}
+    return {"card": e.content.card, "at_users": at_users_of(e.content.attachment.atUsers)}
+
+
+def card_extras(content) -> dict:
+    """What LarkAgentX's own CardContent leaves out of a card, read from its bytes with the full classes: the @s of its
+    attachment (jsonAttachment.atUsers: an @'s key → the user's id and name), the host of a card whose content is kept
+    apart (universalHostCardId), and its pack (cardPackInfo: its words, the card with its values put in, its @s). {}
+    when the bytes cannot be read."""
+    buf = _as_bytes(content)
+    if not buf:
+        return {}
+    try:
+        from larkx.proto import lark_all_pb2
+
+        cc = lark_all_pb2.entities.CardContent()
+        cc.ParseFromString(buf)
+    except Exception:
+        return {}
+    out: dict = {"host": cc.universalHostCardId or "", "card_id": cc.cardId or ""}
+    if cc.HasField("jsonAttachment"):
+        out["at_users"] = at_users_of(cc.jsonAttachment.atUsers)
+    if cc.HasField("cardPackInfo"):
+        pack = cc.cardPackInfo
+        out["pack_text"] = [str(x) for x in pack.cardText][:200]
+        out["pack_json"] = pack.replacedJsonCard or ""
+        out["pack_at"] = [_id(x) for x in pack.atUserIds if _id(x)][:MENTIONS_MOST]
+        out["pack_at_all"] = bool(pack.isAtAll)
+    return out
+
+
+def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tuple[str, bool, Set[str]]:
+    """A card's text, whether it has words besides its header (False: its content is kept apart, read by its message
+    id), and the ids it @-mentions. Its header, description, rich text, then its JSON (Feishu's own format with the
+    attachment's @s, or the one bots write); else its pack (the card with its values put in, its words); else its
+    universal entity; else the strings of its bytes fields, best effort. A newer card (JSON 2.0) hands older clients
+    a stand-in (CARD_TOO_NEW, in its rich text or description), never its text. Links read as their words, an @ as
+    @name (card_words). data["_extras"]: card_extras of its bytes, when they were there to read."""
+    extras = data.get("_extras") if isinstance(data.get("_extras"), dict) else {}
+    at_users = dict(extras.get("at_users") or {})
     header = data.get("cardHeader") or {}
     head = [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or "")]
     body: List[str] = []
+    ats: Set[str] = set(extras.get("pack_at") or ())
+    if extras.get("pack_at_all"):
+        ats.add("all")
     desc = str(data.get("cardDesc") or "")
     stand_in = bool(CARD_TOO_NEW.search(desc))
     if desc and not stand_in:
@@ -3559,18 +3847,32 @@ def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str
             stand_in = True
             words = ""
         body.append(words)
-    raw = data.get("jsonCard")
-    if isinstance(raw, str) and raw.strip().startswith(("{", "[")):
-        try:
-            body += card_json_texts(json.loads(raw))
-        except ValueError:
-            pass
     titles = {_TAGS.sub("", x).strip() for x in head if x.strip()}
-    if not any(str(x).strip() and _TAGS.sub("", str(x)).strip() not in titles for x in body):
-        # a newer card: its content is in a bytes field (also when its header or a stand-in said something)
+
+    def has_words() -> bool:
+        return any(str(x).strip() and _TAGS.sub("", str(x)).strip() not in titles for x in body)
+
+    got, a = card_json_lines(data.get("jsonCard"), at_users, names)
+    body += got
+    ats |= a
+    if not has_words() and extras.get("pack_json"):
+        got, a = card_json_lines(extras["pack_json"], at_users, names)
+        body += got
+        ats |= a
+    if not has_words() and extras.get("pack_text"):
+        body += [str(x) for x in extras["pack_text"]]
+    if not has_words() and data.get("universalCardEntity"):
+        parts = universal_parts(data.get("universalCardEntity"))
+        if parts.get("card"):
+            got, a = card_json_lines(parts["card"], dict(at_users, **(parts.get("at_users") or {})), names)
+            body += got
+            ats |= a
+    if not has_words():
+        # a newer card the full classes could not read: the strings of its bytes fields, best effort
         for key in ("universalCardEntity", "openCardContent"):
             words, _ = loose_texts(data.get(key), decode=True)
             body += [w for w in words if not CARD_TOO_NEW.fullmatch(w.strip())]
+    has_body = has_words()
     lines = []
     for x in head + body:
         x = CARD_TOO_NEW.sub("", card_words(str(x), names))
@@ -3578,8 +3880,14 @@ def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str
     text = clip_lines(lines, CARD_TEXT_MOST)
     if not text:  # LarkAgentX handed over nothing of it (or only its link or a stand-in): say it is there
         url = _URL_PARAMS.sub(r"\1", str(data.get("actionUrl") or "").strip())
-        text = "[卡片] " + url if url.startswith("https://") else "[卡片]（内容请在飞书里查看）"
-    return text
+        useful = url.startswith("https://") and not _CARD_ACTION_URL.search(url)
+        text = "[卡片] " + url if useful else "[卡片]（内容请在飞书里查看）"
+    return text, has_body, ats
+
+
+def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str:
+    """card_read's text."""
+    return card_read(data, rich_reader, names)[0]
 
 
 def card_json_texts(node, out: Optional[List[str]] = None) -> List[str]:

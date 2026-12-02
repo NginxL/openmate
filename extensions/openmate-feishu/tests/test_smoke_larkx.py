@@ -327,6 +327,50 @@ for cmd, payload in ((larkagentx.PUSH_TOPIC_CMD, topic.SerializeToString()),
     frame = P.Frame(payload=P.Packet(cmd=cmd, payload=payload).SerializePartialToString())
     asyncio.run(b._frame(None, None, frame.SerializePartialToString(), inbox))
 out["thread_frames"] = sorted(k for _ in range(2) for k in inbox.get_nowait())
+# a card in Feishu's own format with its attachment's @s, and one whose content is kept apart (read with the full classes)
+inner = {"body": {"id": "_1", "tag": "body", "property": {"elements": [{"id": "m", "tag": "markdown", "property": {
+    "elements": [{"id": "r", "tag": "plain_text", "property": {"content": "第 2 步用哪个环境？发送给："}},
+                 {"id": "a", "tag": "at", "property": {"userID": "ou_example_key"}}]}}]}},
+         "header": {"id": "h", "tag": "card_header", "property": {"title": {"id": "t", "tag": "plain_text",
+                                                                           "property": {"content": "示例答复"}}}}}
+full = LA.entities.CardContent()
+full.cardHeader.title = "示例答复"
+full.jsonCard = json.dumps(inner, ensure_ascii=False)
+full.jsonAttachment.atUsers["ou_example_key"].userId = "7001"
+full.jsonAttachment.atUsers["ou_example_key"].content = "示例用户"
+full.universalHostCardId = "host_example"
+full.cardPackInfo.cardText.append("示例卡片文字")
+full.cardPackInfo.atUserIds.append(7001)
+ex = larkagentx.card_extras(full.SerializeToString())
+push = LA.messages.PushMessagesRequest()
+x = push.messages["401"]; x.id = "401"; x.type = 14; x.status = 1; x.chatId = "900"; x.fromId = "7050"
+x.content = full.SerializeToString()
+pmarks = larkagentx.pushed_threads(push.SerializeToString())
+s4, d4 = dec.decode_message_content(14, full.SerializeToString())
+card = b._message({"msg_id": "401", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s4, "content_data": d4,
+                   "position": 30, "create_time": 1764660000, "_placement": pmarks["401"]}, "7001", None)
+apart = LA.entities.CardContent(); apart.cardHeader.title = "只有标题"; apart.universalHostCardId = "host_2"
+s5, d5 = dec.decode_message_content(14, apart.SerializeToString())
+b._message({"msg_id": "402", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s5, "content_data": d5,
+            "position": 31, "create_time": 1764660001,
+            "_placement": {"card": larkagentx.card_extras(apart.SerializeToString())}}, "7001", None)
+ue = LA.entities.UniversalCardEntity(); ue.bizId = "402"; ue.content.card = json.dumps(inner, ensure_ascii=False)
+ue.content.attachment.atUsers["ou_example_key"].userId = "7001"; ue.content.attachment.atUsers["ou_example_key"].content = "示例用户"
+cmd, req_cls, resp_cls = gateway.resolve_cmd("entities.BatchPullUniversalCardsByBizRequest")
+req = gateway.request_from_dict(req_cls, {"bizId": [{"bizId": "402", "hostCardId": "host_2"}], "bizType": 1})
+resp = LA.entities.BatchPullUniversalCardsByBizResponse(); resp.bizResults["402"].card.CopyFrom(ue)
+answer = gateway.response_to_dict(resp_cls, resp.SerializeToString())
+class Asked:
+    def api(self, name, d):
+        out["asked"] = [name, d]
+        return answer
+later = b._message({"msg_id": "402", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s5, "content_data": d5,
+                    "position": 31, "create_time": 1764660001,
+                    "_placement": {"card": larkagentx.card_extras(apart.SerializeToString())}}, "7001", None)
+b._fill_cards(Asked(), [later], "7001")
+out["full_cards"] = [sorted(ex), ex["at_users"], ex["host"], ex["pack_text"], ex["pack_at"], sorted(pmarks["401"]["card"]),
+                     card.text, card.at_me, card.mention_ids, cmd, [b.bizId for b in req.bizId], req.bizType,
+                     larkagentx.universal_parts(ue.SerializeToString())["at_users"], later.text, later.at_me]
 files = [f for _, _, fs in os.walk(data) for f in fs]
 out["files"] = files
 from loguru import logger
@@ -412,6 +456,14 @@ class RealLarkAgentXTest(unittest.TestCase):
             "a bot's newer card in a thread, from a real thread push: its entity's words (not the upgrade stand-in, not"
             " its button), @ the account by the push and the entity's @ list; a recalled one goes to on_recalled")
         self.assertEqual(out["thread_notice"], {"threadId": "80", "lastMessageId": "303"})
+        users = {"ou_example_key": {"id": "7001", "name": "示例用户"}}
+        self.assertEqual(out["full_cards"], [
+            ["at_users", "card_id", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"], users, "host_example",
+            ["示例卡片文字"], ["7001"], ["at_users", "card_id", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"],
+            "示例答复\n第 2 步用哪个环境？发送给：@示例用户", True, ["7001"], 1109003, ["402"], 1, users,
+            "只有标题\n示例答复\n第 2 步用哪个环境？发送给：@示例用户", True],
+            "the full classes read what LarkAgentX's leave out of a card: its attachment's @s (an @ of the account), its"
+            " host, its pack; a push's marks carry them; a card kept apart is asked for by its message id and read")
         self.assertEqual(out["thread_frames"], ["thread_notice", "topic"], "both thread pushes are read off the loop")
         self.assertEqual(out["as_image"], [5, "tok_example", False, "900", "80", "80", True, 5],
                          "a picture in the thread a text would go to: type IMAGE, only the upload's token")

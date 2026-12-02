@@ -2872,3 +2872,128 @@ class ThreadHistoryTest(Base):
         S.api_answers["messages.PullMessagesByIdsRequest"] = OSError("offline")
         with self.assertRaises(BackendError):
             self.b.thread_history("500", "90")
+
+
+# ---------------------------------------------------------------- cards in Feishu's own format, kept apart (2026-12-03)
+
+
+def _run(text, tag="plain_text", **prop):
+    return {"id": "r", "property": dict({"content": text, "textAlign": "left"}, **prop), "tag": tag}
+
+
+def inner_card(title, *blocks, header=True):
+    """A card in Feishu's own format (as CardContent.jsonCard and a universal card carry it): blocks of runs."""
+    card = {"body": {"id": "_1", "property": {"elements": list(blocks)}, "tag": "body"},
+            "config": {"widthMode": "fill"}, "schema": "2.0", "source": "json"}
+    if header:
+        card["header"] = {"id": "h", "property": {"template": "grey", "title": _run(title)}, "tag": "card_header"}
+    return card
+
+
+def _md(*runs):
+    return {"id": "m", "property": {"elements": list(runs), "markdownElements": [], "originTag": "markdown"},
+            "tag": "markdown"}
+
+
+ANSWER = inner_card(
+    "示例答复",
+    _md(_run("我可以协助你处理 "), _run("测试全链路", textStyle={"attributes": ["bold"]}), _run("，核心能力包括："),
+        {"id": "b", "property": {}, "tag": "br"}, _run("1. 日志排查")),
+    {"id": "l", "property": {"items": [
+        {"elements": [_run("按 "), _run("request_id", tag="code_span"), _run(" 查日志")], "level": 0, "type": "ul"},
+        {"elements": [_run("压测")], "level": 1, "type": "ul"}]}, "tag": "list"},
+    {"id": "c", "property": {"contents": [{"contents": [{"content": "示例命令 --resume 1", "contentType": "text"}]}],
+                             "language": "plain_text"}, "tag": "code_block"},
+    {"id": "f", "fallback": _md(_run("```plain_text\n示例命令 &#45;&#45;resume 1\n```")),
+     "property": {"elements": [_run("给旧客户端的副本不算")]}, "tag": "markdown_v1"},
+    {"id": "a", "property": {"actions": [{"id": "btn", "property": {"text": _run("▶️ 恢复会话")}, "tag": "button"}]},
+     "tag": "action"},
+    {"id": "hr", "property": {}, "tag": "hr"},
+    _md(_run("示例模型 ·⁣⁣ 等待 3.9 秒 · 发送给："), {"id": "at", "property": {"userID": "ou_example_key"}, "tag": "at"}))
+ANSWER_TEXT = ("示例答复\n我可以协助你处理 测试全链路，核心能力包括：\n1. 日志排查\n- 按 request_id 查日志\n- 压测\n"
+               "示例命令 --resume 1\n给旧客户端的副本不算\n示例模型 · 等待 3.9 秒 · 发送给：@示例用户")
+
+
+class InnerCardTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_feishu_s_own_format_reads_block_by_block_with_its_at(self):
+        at = {"at_users": {"ou_example_key": {"id": ME, "name": "示例用户"}}}
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}, "jsonCard": json.dumps(ANSWER)},
+                      _placement={"card": at})
+        self.assertEqual(card.text, ANSWER_TEXT, "runs make a line; a button, a fallback copy and its language are no words")
+        self.assertTrue(card.at_me, "the attachment names the @ of the account by its id")
+        self.assertEqual(card.mention_ids, [ME])
+        unknown = self.m(msg_type=14, content_data={"jsonCard": json.dumps(ANSWER)})
+        self.assertTrue(unknown.text.endswith("发送给："), "an @ nobody names is left out")
+        self.assertFalse(unknown.at_me)
+
+    def test_a_body_holding_its_elements_itself(self):
+        card = {"body": {"elements": [_md(_run("进程已终止。"), {"id": "b", "property": {}, "tag": "br"}, _run("下一行"))]},
+                "header": {"id": "h", "property": {"title": _run("🛑 会话已关闭")}, "tag": "card_header"}}
+        got = self.m(msg_type=14, content_data={"cardHeader": {"title": "🛑 会话已关闭"}, "jsonCard": json.dumps(card)})
+        self.assertEqual(got.text, "🛑 会话已关闭\n进程已终止。\n下一行")
+
+    def test_a_card_kept_apart_is_asked_for_by_its_message_id(self):
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {"101": {"errCode": 0, "card": {
+            "bizId": "101", "content": {"card": json.dumps(ANSWER), "attachment": {"atUsers": {
+                "ou_example_key": {"userId": ME, "content": "示例用户"}}}}}}}}
+        data = {"cardHeader": {"title": "示例答复"}, "actionUrl": "https://internal-api.feishu.cn/lark/card/api/actionv2"}
+        card = self.m(msg_type=14, content_data=data, _placement={"card": {"host": "host_example"}})
+        self.assertEqual(card.text, "示例答复", "read alone it has only its header")
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(card.text, ANSWER_TEXT)
+        self.assertTrue(card.at_me)
+        asked = [c for c in S.api_calls if c[0] == "entities.BatchPullUniversalCardsByBizRequest"]
+        self.assertEqual(asked, [("entities.BatchPullUniversalCardsByBizRequest",
+                                  {"bizId": [{"bizId": "101", "hostCardId": "host_example"}], "bizType": 1})])
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(len([c for c in S.api_calls if c[0] == "entities.BatchPullUniversalCardsByBizRequest"]), 1,
+                         "asked once")
+
+    def test_a_card_that_still_says_nothing_is_noted_without_its_content(self):
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {"101": {"errCode": 403}}}
+        card = self.m(msg_type=14, content_data={"actionUrl": "https://internal-api.feishu.cn/lark/card/api/actionv2",
+                                                 "cardDesc": "Upgrade to the latest app version to view the content"})
+        self.assertEqual(card.text, "[卡片]（内容请在飞书里查看）", "a button's endpoint is no link to show")
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(card.text, "[卡片]（内容请在飞书里查看）")
+        self.assertIn("card 101 still has no words (fields actionUrl,cardDesc; read with -; asked: error 403)",
+                      "\n".join(logs.output))
+
+    def test_a_pushed_card_kept_apart_is_whole_when_the_core_gets_it(self):
+        from larkx._fake import frame
+
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {"205": {"card": {
+            "bizId": "205", "content": {"card": json.dumps(ANSWER), "attachment": {"atUsers": {
+                "ou_example_key": {"userId": ME, "content": "示例用户"}}}}}}}}
+        got, stop, errors = [], threading.Event(), []
+        self.addCleanup(stop.set)
+        t = threading.Thread(target=lambda: self.b.listen_with_recall(got.append, lambda *a: None, stop, None),
+                             daemon=True)
+        t.start()
+        S.frames.put(frame(messages=[frame_msg("205", "500", 25, {"cardHeader": {"title": "示例答复"}}, msg_type=14)]))
+        wait_until(lambda: got, what="the card")
+        self.assertEqual((got[0].text, got[0].at_me), (ANSWER_TEXT, True))
+        stop.set()
+        t.join(5)
+
+    def test_history_asks_for_its_cards_kept_apart_at_once(self):
+        S.chats["500"] = {"id": "500", "type": 2, "name": "示例项目群", "lastMessagePosition": 3}
+        S.history["500"] = {p: frame_msg(str(300 + p), "500", p, {"cardHeader": {"title": "第%d张" % p}}, msg_type=14)
+                            for p in (1, 2)}
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {
+            "301": {"card": {"content": {"card": json.dumps(inner_card("第1张", _md(_run("第一张的正文"))))}}}}}
+        got = self.b.history("500")
+        self.assertEqual([m.text for m in got], ["第1张\n第一张的正文", "第2张"])
+        asked = [c[1] for c in S.api_calls if c[0] == "entities.BatchPullUniversalCardsByBizRequest"]
+        self.assertEqual(asked, [{"bizId": [{"bizId": "301"}, {"bizId": "302"}], "bizType": 1}], "one ask a page")
+
+    def test_entities_and_invisible_marks_are_not_words(self):
+        self.assertEqual(larkagentx.card_words("示例 &#45;&#45;resume ·⁣⁣ 完成 &amp; 好"),
+                         "示例 --resume · 完成 & 好")
