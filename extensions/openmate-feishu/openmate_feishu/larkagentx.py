@@ -95,7 +95,8 @@ _MD_STYLE_TAGS = re.compile(r"</?(?:font|text_tag|u|i|b|em|strong|del|s|local_da
                             re.I)
 # a link's parameters (they may carry tokens): its path (Chinese in it too) up to a space or a bracket, then its
 # parameters up to a space, a bracket, a Chinese character or a full-width mark (the words after it)
-_URL_PARAMS = re.compile(r"(https?://[^\s?#()<>\[\]]+)[?#][^\s()<>\[\]\u3000-\u303f\uff00-\uffef\u3400-\u9fff]*")
+_URL_PARAMS = re.compile("(https?://[^\\s?#()<>\\[\\]]+)[?#]"
+                         "[^\\s()<>\\[\\]\u3000-\u303f\uff00-\uffef\u3400-\u9fff\U00020000-\U0003134f]*")
 _LEADING_ID = re.compile(r"^(\s*)(\d{15,20}):", re.M)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9_.:#/@%+=-]+$")  # an identifier, a key, a colour or a path: not words
