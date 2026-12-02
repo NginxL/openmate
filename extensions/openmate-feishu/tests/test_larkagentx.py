@@ -2733,6 +2733,14 @@ class BotCardTest(Base):
         self.assertTrue(card.at_me)
         self.assertEqual(card.mention_ids, sorted([ME, "7009"]))
 
+    def test_a_bare_address_keeps_its_path_not_its_parameters(self):
+        card = self.m(msg_type=14, content_data=newer_card(
+            "示例发布", "发布单：https://example.com/delivery/42?viewToken=SECRET&lc=cn 已创建",
+            "[链接](https://example.com/a?t=SECRET2)"))
+        self.assertEqual(card.text, "示例发布\n发布单：https://example.com/delivery/42 已创建\n链接")
+        linked = self.m(msg_type=14, content_data={"actionUrl": "https://example.com/card?viewToken=SECRET3"})
+        self.assertEqual(linked.text, "[卡片] https://example.com/card")
+
     def test_a_stand_in_in_the_description_is_no_text_either(self):
         card = self.m(msg_type=14, content_data={"cardHeader": {"title": "🔑 使用授权"},
                                                   "cardDesc": "Upgrade to the latest app version to view the content"})

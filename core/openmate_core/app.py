@@ -1997,6 +1997,8 @@ class ConnectorApp:
             got = self.backend.thread_history(chat_id, root_id, THREAD_FILL_MOST)
         except BackendError as e:
             log.info("a thread could not be read back: %s", e.kind)
+            with self.lock:  # not read: the next read tries again
+                self.__dict__.get("_threads_filled", {}).pop((chat_id, root_id), None)
             return 0
         if not got:
             return 0

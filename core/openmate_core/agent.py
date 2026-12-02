@@ -69,6 +69,7 @@ GUEST_ROOM = "guest-room"  # the lock an automatic reply's quota check and its r
 # (or one chain of quotes) a day: a bot that @s whoever asked at the end of every reply never goes back and forth with it
 BOT_THREAD_MOST = 3
 BOT_QUOTA = "auto_bot:"  # the ledger's kind for those: "auto_bot:<thread>"
+BOT_CHAIN_MOST = 50  # quotes followed up to find where a chain with a bot began
 DOC_TEXT_MOST = 8000  # characters of a document included in a 文档代答 prompt
 DEFAULT_ACK = "THINKING"  # the reaction that says a request was taken (Feishu's 🤔)
 DEFAULT_DONE = "DONE"  # what replaces it when the turn ended (Feishu's ✅ 完成)
@@ -860,9 +861,11 @@ class AgentRunner:
         text = row.get("text") or ""
         if self.is_agent_text(text) or self._other_ai(text):
             return
-        ours = self._answers_ours(row)  # a person's answer to ours is the user's; a bot's is weighed by its rules
-        if ours and not (getattr(self.app.platform, "auto_reply_bots", False) and self.store.people_kinds(
-                [row.get("sender_id") or ""]).get(row.get("sender_id") or "") == "bot"):
+        # a person's answer to ours is the user's (known as a person here, or once the service says so in _auto_start);
+        # a bot's is weighed by its own rules
+        sender = row.get("sender_id") or ""
+        if self._answers_ours(row) and (not getattr(self.app.platform, "auto_reply_bots", False)
+                                        or self.store.people_kinds([sender]).get(sender) == "user"):
             log.info("自动代答: not answered (it answers an AI's message of ours); left for the user")
             return
         with self.app.owned(epoch) as ok:
@@ -882,18 +885,30 @@ class AgentRunner:
         return ""
 
     def _bot_thread(self, row: dict) -> str:
-        """Where an exchange with a bot goes on: its thread, else the chain of quotes it is in (a bot's message that
-        quotes an answer of ours goes on that answer's run's), else the message it quotes, else itself."""
+        """Where an exchange with a bot goes on: its thread, else the chain of quotes it is in, followed up through
+        the stored messages to the first one (or to an answer of ours whose run knows the chain: an answer the user
+        approved as a draft, or one of a run no longer kept, is followed like any message), else itself."""
         root = row.get("root_id") or row.get("thread_id") or ""
         if root:
             return root
-        parent = row.get("parent_id") or ""
-        if parent:
-            run = self.store.run_that_sent(row["chat_id"], parent)
-            if run is not None:
-                return run.get("bot_thread") or run.get("thread_key") or parent
-            return parent
-        return row["id"]
+        chat_id, cur, seen = row["chat_id"], row.get("parent_id") or "", {row["id"]}
+        if not cur:
+            return row["id"]
+        while len(seen) <= BOT_CHAIN_MOST:
+            seen.add(cur)
+            run = self.store.run_that_sent(chat_id, cur)
+            if run is not None and run.get("bot_thread"):
+                return run["bot_thread"]
+            m = self.store.message(chat_id, cur)
+            if m is None:
+                return cur
+            if m.get("root_id") or m.get("thread_id"):
+                return m.get("root_id") or m.get("thread_id")
+            up = m.get("parent_id") or ""
+            if not up or up in seen:
+                return cur
+            cur = up
+        return cur
 
     def _answers_ours(self, row: dict) -> bool:
         """Whether the message replies to (quotes) an AI's message of ours: one an /agent or a 自动代答 of ours sent,
@@ -3054,6 +3069,9 @@ class AgentRunner:
             raise RPCError("这里已经不再以你的身份回复（连接器关了，或者由另一个 hub 负责）")
         if run.get("kind") == "auto" and run.get("chat_id") not in set(self.store.autoreply_chats()):
             raise RPCError("这个群的自动代答已经关了，不再回复")
+        if run.get("asker_kind") == "bot" and self._asker_at(run) is None:
+            # the settings changed meanwhile: an answer to a bot goes only with the 代答 mark and a real @ of it
+            raise RPCError("现在的设置下回复不会带“AI 代答”标记或不会 @ 这个机器人，不再回复它；留给我处理")
         if progress and run.get("kind") == "doc":
             return "文档评论不发进度；做完后不带 progress 回复一次最终结果"
         if progress and run.get("kind") == "auto" and not run.get("guest", True):

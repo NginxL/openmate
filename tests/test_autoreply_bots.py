@@ -8,7 +8,7 @@ import dataclasses
 import time
 import unittest
 
-from harness import Harness, wait_until  # first: it puts the extensions on the path
+from harness import Harness, HubSideError, wait_until  # first: it puts the extensions on the path
 import openmate_feishu  # noqa: E402
 from openmate_core.agent import BOT_QUOTA, BOT_THREAD_MOST, bot_asks
 
@@ -106,6 +106,42 @@ class BotAutoReplyTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(runs_for(h, person), [], "a person's answer to ours stays the user's")
 
+    def test_a_bot_not_known_yet_that_answers_ours_is_asked_about_first(self):
+        h = make(self, auto_reply_hourly_most=20)
+        h.app.store.autoreply_set(TEAM, True)
+        run = running(h, h.world.push(TEAM, "user_example_b", "@示例用户 这个接口什么时候能好？", at_me=True))
+        h.tool("agent_reply", request=run["id"], text="周五。")
+        ours = h.sent()[-1]["id"]
+        h.world.bots["bot_example_new"] = h.world.people["bot_example_new"] = "示例新机器人"
+        self.assertEqual(h.app.store.people_kinds(["bot_example_new"]), {}, "nobody said yet it is a bot")
+        new = h.world.push(TEAM, "bot_example_new", "@示例用户 周五几点？", at_me=True, parent_id=ours)
+        self.assertEqual(running(h, new)["asker_kind"], "bot", "the service is asked, then its rules weigh it")
+
+    def test_a_chain_through_a_draft_i_approved_is_one_chain(self):
+        h = make(self, auto_reply_hourly_most=20)
+        h.app.store.autoreply_set(TEAM, True)
+        mine = h.world.push(TEAM, "me", "@示例通知机器人 帮我测一下")
+        msgs = [bot_at(h, "@示例用户 用哪个环境？", parent_id=mine.id)]
+        for i in range(BOT_THREAD_MOST):
+            r = running(h, msgs[-1])
+            self.assertEqual(r["bot_thread"], mine.id)
+            h.tool("agent_reply", request=r["id"], text="停一下") if i == 0 else None
+            # the answer: the user's own (a draft they approved through the send tool), not a run's reply
+            approved = h.world.push(TEAM, "me", "测试环境。", parent_id=msgs[-1].id)
+            wait_until(lambda: h.app.store.message(TEAM, approved.id), what="the answer stored")
+            msgs.append(bot_at(h, "@示例用户 第 %d 步用哪个账号？" % (i + 2), parent_id=approved.id))
+        time.sleep(0.5)
+        self.assertEqual(runs_for(h, msgs[-1]), [], "the chain's most, followed through the user's own answers")
+
+    def test_an_answer_to_a_bot_needs_the_mark_and_the_at_when_it_goes(self):
+        h = make(self)
+        h.app.store.autoreply_set(TEAM, True)
+        run = running(h, bot_at(h))
+        h.app.agent.auto_header = []  # the settings changed meanwhile: no 代答 mark now
+        with self.assertRaisesRegex(HubSideError, "不再回复它"):
+            h.tool("agent_reply", request=run["id"], text="用测试环境。")
+        self.assertEqual(h.sent(), [])
+
     def test_never_a_direct_chat_or_all_and_never_without_the_mark(self):
         h = make(self, auto_reply_header="")
         h.app.store.autoreply_set(TEAM, True)
@@ -168,6 +204,16 @@ class ThreadReadBackTest(unittest.TestCase):
         self.assertEqual(h.app.store.runs_in_chat(TEAM), [], "read back as history: never answered by itself")
         h.tool("messages", chat=TEAM, thread=root.id)
         self.assertEqual(len(h.world.thread_calls), 1, "a thread is read back at most every couple of minutes")
+
+    def test_a_thread_read_back_that_failed_is_tried_again(self):
+        h = make(self)
+        root = h.world.push(TEAM, "me", "@示例通知机器人 你有哪些能力？")
+        wait_until(lambda: h.app.store.message(TEAM, root.id), what="the root stored")
+        h.world.history_fail = True
+        h.tool("messages", chat=TEAM, thread=root.id)
+        h.world.history_fail = False
+        h.tool("messages", chat=TEAM, thread=root.id)
+        self.assertEqual(len(h.world.thread_calls), 2)
 
 
 if __name__ == "__main__":

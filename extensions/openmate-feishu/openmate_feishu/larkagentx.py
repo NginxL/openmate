@@ -93,7 +93,7 @@ _MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
 _MD_LINK = re.compile(r"\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))+\)")
 _MD_STYLE_TAGS = re.compile(r"</?(?:font|text_tag|u|i|b|em|strong|del|s|local_datetime|number_tag|link|person)\b[^>]*>",
                             re.I)
-_APPLINK = re.compile(r"(https?://applink\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/[^\s?#)]*)\?[^\s)]*")
+_URL_PARAMS = re.compile(r"(https?://[^\s?#()<>\[\]]+)[?#][^\s()<>\[\]]*")  # a link's parameters (may carry tokens)
 _LEADING_ID = re.compile(r"^(\s*)(\d{15,20}):", re.M)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9_.:#/@%+=-]+$")  # an identifier, a key, a colour or a path: not words
@@ -3452,9 +3452,9 @@ def clip_lines(lines: List[str], most: int) -> str:
 
 
 def card_words(line: str, names=None) -> str:
-    """A line of a card's Markdown as words: an @ as "@name" (its own words, else the name names gives its id, else
-    "@"), a link as its words (the address left out: it may carry tokens and parameters), an image left out, the
-    style tags and the ** of bold dropped; an app link's parameters dropped from a bare address too."""
+    """A line of a card's Markdown as words: an @ as "@name" (its own words, else the name names gives its id; one
+    not known by name left out), a link as its words (the address left out: it may carry tokens and parameters), an
+    image left out, the style tags and the ** of bold dropped; a bare address keeps its path, not its parameters."""
     def at(m) -> str:
         attrs = m.group(1) if m.group(1) is not None else (m.group(3) or "")
         shown = _TAGS.sub("", m.group(2) or "").strip().lstrip("@")
@@ -3469,7 +3469,7 @@ def card_words(line: str, names=None) -> str:
     t = _MD_IMAGE.sub("", t)
     t = _MD_LINK.sub(lambda m: m.group(1).strip(), t)
     t = _MD_STYLE_TAGS.sub("", t)
-    t = _APPLINK.sub(r"\1", t)
+    t = _URL_PARAMS.sub(r"\1", t)
     return t.replace("**", "")
 
 
@@ -3574,7 +3574,7 @@ def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str
         lines += x.split("\n")
     text = clip_lines(lines, CARD_TEXT_MOST)
     if not text:  # LarkAgentX handed over nothing of it (or only its link or a stand-in): say it is there
-        url = str(data.get("actionUrl") or "").strip()
+        url = _URL_PARAMS.sub(r"\1", str(data.get("actionUrl") or "").strip())
         text = "[卡片] " + url if url.startswith("https://") else "[卡片]（内容请在飞书里查看）"
     return text
 
@@ -3708,8 +3708,8 @@ def _proto_strings(buf: bytes, out: List[str], times: List[int], depth: int = 0)
 def _wordy(s: str) -> bool:
     """A string people read: not an id, a link, a key, a colour or a JSON text."""
     t = s.strip()
-    if len(t) < 2 or _ID_LIKE.match(t) or t.startswith(("{", "[", "http")):
-        return False
+    if len(t) < 2 or _ID_LIKE.match(t) or t.startswith(("{", "http")) or (t.startswith("[") and not _MD_LINK.match(t)):
+        return False  # (a line of Markdown may start with a link: its words count)
     return bool(_CJK.search(t)) or (" " in t and not _ASCII_WORD.match(t.replace(" ", "")))
 
 
