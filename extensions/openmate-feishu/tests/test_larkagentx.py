@@ -2740,6 +2740,18 @@ class BotCardTest(Base):
         self.assertEqual(card.text, "示例发布\n发布单：https://example.com/delivery/42 已创建\n链接")
         linked = self.m(msg_type=14, content_data={"actionUrl": "https://example.com/card?viewToken=SECRET3"})
         self.assertEqual(linked.text, "[卡片] https://example.com/card")
+        for line, words in (("报告（https://example.com/r?token=yy）已生成", "报告（https://example.com/r）已生成"),
+                            ("订单https://o.example.com/x?id=1已发货", "订单https://o.example.com/x已发货"),
+                            ("见 https://example.com/a?b=1。", "见 https://example.com/a。")):
+            self.assertEqual(larkagentx.card_words(line), words, "the parameters end where the Chinese begins")
+
+    def test_a_shared_event_s_link_shows_its_words_only(self):
+        event = {"summary": "示例周会", "description": "[视频会议](https://vc.example.com/j/123?token=abc) 点这里",
+                 "startTime": "1763620200", "endTime": "1763623800"}
+        shared = self.m(msg_type=16, content="[分享日程] 参与人数=2", content_data={"attendeesCount": 2,
+                                                                               "calendarEvent": event})
+        self.assertIn("视频会议 点这里", shared.text)
+        self.assertNotIn("token", shared.text)
 
     def test_a_stand_in_in_the_description_is_no_text_either(self):
         card = self.m(msg_type=14, content_data={"cardHeader": {"title": "🔑 使用授权"},
