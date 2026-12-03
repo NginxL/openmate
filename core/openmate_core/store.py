@@ -261,6 +261,9 @@ class Store:
         os.chmod(path, 0o600)
         self._lock = threading.RLock()
         self._read_lock = threading.Lock()
+        self._chat_lock = threading.Lock()  # version publication only, never held while running SQL
+        self._chat_generation = 0
+        self._chat_versions: Dict[str, int] = {}
         self.changes = 0
         self.snapshot_scope = (0, "")
         # the /agent runs an account switch wiped (ids are never reused): a thread of the account before that still
@@ -324,10 +327,11 @@ class Store:
 
     # ---- small helpers ----
 
-    def _tx(self, fn, *, count: bool = True):
+    def _tx(self, fn, *, count: bool = True, chat_ids: Optional[Iterable[str]] = None):
         """fn(db) in one write transaction. Whatever fails (fn, or the COMMIT itself: SQLITE_BUSY), the transaction is
         rolled back before the error goes up. A commit that changes rows invalidates cached chat reads unless the
-        caller opts out for bookkeeping that cannot affect those reads."""
+        caller opts out for bookkeeping that cannot affect those reads. chat_ids can be filled by fn: None means
+        the affected chats are unknown, () means the write affects no chat or message rows."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -335,7 +339,13 @@ class Store:
                 out = fn(self._db)
                 self._db.execute("COMMIT")
                 if count and self._db.total_changes != before:
-                    self.changes += 1
+                    with self._chat_lock:
+                        if chat_ids is None:
+                            self._invalidate_chats()
+                        else:
+                            for cid in chat_ids:
+                                self._chat_versions[cid] = self._chat_versions.get(cid, 0) + 1
+                        self.changes += 1
                 return out
             except BaseException:
                 if self._db.in_transaction:
@@ -344,6 +354,16 @@ class Store:
                     except sqlite3.Error:
                         pass  # the original error says more
                 raise
+
+    def _invalidate_chats(self) -> None:
+        # Caller holds _chat_lock.
+        self._chat_generation += 1
+        self._chat_versions.clear()
+
+    def chat_versions(self, chat_ids: Iterable[str]) -> Tuple[int, Dict[str, int]]:
+        """The current generation and committed versions of the requested chats."""
+        with self._chat_lock:
+            return self._chat_generation, {cid: self._chat_versions.get(cid, 0) for cid in chat_ids}
 
     def _all(self, sql: str, args: Iterable = ()) -> List[sqlite3.Row]:
         with self._read_lock:
@@ -387,10 +407,11 @@ class Store:
         return r["value"] if r else default
 
     def meta_set(self, key: str, value: str) -> None:
-        self._tx(lambda db: db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value)))
+        self._tx(lambda db: db.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                                       "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value)), chat_ids=())
 
     def meta_delete(self, key: str) -> None:
-        self._tx(lambda db: db.execute("DELETE FROM meta WHERE key = ?", (key,)))
+        self._tx(lambda db: db.execute("DELETE FROM meta WHERE key = ?", (key,)), chat_ids=())
 
     # ---- chats ----
 
@@ -423,7 +444,7 @@ class Store:
                            "ON CONFLICT(open_id) DO UPDATE SET chat_id = excluded.chat_id, at = excluded.at",
                            (open_id, chat.id, now))
 
-        self._tx(run)
+        self._tx(run, chat_ids=(chat.id,))
 
     def chat_of_open_id(self, open_id: str) -> str:
         """The chat the service said has this open-platform id ("" when none did)."""
@@ -444,7 +465,7 @@ class Store:
         self._tx(lambda db: db.execute(
             "INSERT INTO avatars (chat_id, value, checked) VALUES (?, ?, ?) "
             "ON CONFLICT(chat_id) DO UPDATE SET value = excluded.value, checked = excluded.checked",
-            (str(chat_id), str(value or ""), now or time.time())))
+            (str(chat_id), str(value or ""), now or time.time())), chat_ids=())
 
     def avatars(self, ids: Iterable[str]) -> Dict[str, Tuple[str, float]]:
         """{chat id: (picture, when it was asked)} of those of ids the service was asked about ("": it has none)."""
@@ -474,7 +495,7 @@ class Store:
         self._tx(lambda db: db.execute(
             "INSERT INTO mutes (chat_id, state, checked, owner) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, checked = excluded.checked, owner = excluded.owner",
-            (str(chat_id), state, now or time.time(), owner or "")))
+            (str(chat_id), state, now or time.time(), owner or "")), chat_ids=())
 
     def mutes(self, ids: Iterable[str], owner: str = "") -> Dict[str, Tuple[str, float]]:
         """{chat id: (state, when it was asked)} of those of ids the service was asked about for the account owner."""
@@ -503,7 +524,7 @@ class Store:
         if rows:
             self._tx(lambda db: db.executemany(
                 "INSERT INTO people (id, kind, checked) VALUES (?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, checked = excluded.checked", rows))
+                "ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, checked = excluded.checked", rows), chat_ids=())
 
     def dismissed(self, keys: Iterable[str]) -> Dict[str, str]:
         """{key: version} of those of keys the user marked 处理完."""
@@ -523,10 +544,10 @@ class Store:
                        "ON CONFLICT(key) DO UPDATE SET version = excluded.version, at = excluded.at", (key, version, now))
             db.execute("DELETE FROM dismissed WHERE at < ?", (now - 30 * 86400,))
 
-        self._tx(run)
+        self._tx(run, chat_ids=())
 
     def undismiss(self, key: str) -> None:
-        self._tx(lambda db: db.execute("DELETE FROM dismissed WHERE key = ?", (key,)))
+        self._tx(lambda db: db.execute("DELETE FROM dismissed WHERE key = ?", (key,)), chat_ids=())
 
     def chats_of_messages(self, message_ids: Iterable[str]) -> List[str]:
         """The chats these stored messages are in."""
@@ -553,7 +574,7 @@ class Store:
             db.execute("DELETE FROM dismissed WHERE at < ?", (now - 30 * 86400,))  # as dismiss: a month at most
             out[0] = True
 
-        self._tx(run)
+        self._tx(run, chat_ids=())
         return out[0]
 
     def undismiss_if(self, key: str, expected: str) -> bool:
@@ -563,7 +584,7 @@ class Store:
         def run(db):
             out[0] = db.execute("DELETE FROM dismissed WHERE key = ? AND version = ?", (key, expected)).rowcount > 0
 
-        self._tx(run)
+        self._tx(run, chat_ids=())
         return out[0]
 
     def count_since(self, since: float) -> dict:
@@ -677,12 +698,14 @@ class Store:
         also has the message's placement and same_as when the backend read them, and, with a placement, the thread and
         quote of that same live reading (none of it stored: /agent keeps what it needs with its run)."""
         now = now or time.time()
+        changed = set()
 
         def run(db):
             new = []
             for m in msgs:
                 if not m.id or not m.chat_id:
                     continue
+                before = db.total_changes
                 if m.text and not m.text.strip():
                     m.text = ""  # spaces alone are no text: it stays one to read again
                 cur = db.execute(
@@ -744,7 +767,10 @@ class Store:
                                        (m.chat_id, m.id)).fetchone()
                         if r is not None:
                             new.append(_live_row(r, m))  # its first live delivery
+                    if db.total_changes != before:
+                        changed.add(m.chat_id)
                     continue
+                changed.add(m.chat_id)
                 if (m.type or "").upper() != "SYSTEM":
                     db.execute(
                         "INSERT INTO chats (id, updated, last_at) VALUES (?, ?, ?) "
@@ -755,7 +781,7 @@ class Store:
                 new.append(_live_row(r, m))
             return new
 
-        return self._tx(run)
+        return self._tx(run, chat_ids=changed)
 
     def message(self, chat_id: str, msg_id: str) -> Optional[dict]:
         r = self._one("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ?", (chat_id, msg_id))
@@ -904,7 +930,8 @@ class Store:
                 "INSERT INTO names (user_id, chat_id, name, updated) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(user_id, chat_id) DO UPDATE SET name = excluded.name, updated = excluded.updated",
                 (user_id, chat_id or "", name, now),
-            )
+            ),
+            chat_ids=(),
         )
 
     def name(self, user_id: str, chat_id: str = "") -> str:
@@ -1018,7 +1045,7 @@ class Store:
             )
             return True
 
-        return self._tx(put)
+        return self._tx(put, chat_ids=())
 
     def run_wiped(self, run_id: str) -> bool:
         """The run was the account's signed in before, wiped by the switch: nothing is said or sent for it."""
@@ -1093,7 +1120,7 @@ class Store:
             db.execute("INSERT OR IGNORE INTO gone (chat_id, at) VALUES (?, ?)", (chat_id, at))
             db.execute("DELETE FROM autoreply WHERE chat_id = ?", (chat_id,))
 
-        self._tx(run)
+        self._tx(run, chat_ids=(chat_id,))
 
     def is_gone(self, chat_id: str) -> bool:
         """The account left or deleted this chat (chat_gone), and no newer message brought it back."""
@@ -1105,14 +1132,15 @@ class Store:
         latest = {c: at for c, at in latest.items() if c in gone}  # nearly always none: no write then
         if not latest:
             return 0
-        n = [0]
+        changed = set()
 
         def run(db):
             for cid, at in latest.items():
-                n[0] += db.execute("DELETE FROM gone WHERE chat_id = ? AND at < ?", (cid, at)).rowcount
+                if db.execute("DELETE FROM gone WHERE chat_id = ? AND at < ?", (cid, at)).rowcount:
+                    changed.add(cid)
 
-        self._tx(run)
-        return n[0]
+        self._tx(run, chat_ids=changed)
+        return len(changed)
 
     def chat_ids_named(self, name: str) -> List[str]:
         """The chats (none the account left) with exactly this name."""
@@ -1241,9 +1269,10 @@ class Store:
 
     def autoreply_set(self, chat_id: str, on: bool, now: Optional[float] = None) -> None:
         if on:
-            self._tx(lambda db: db.execute("INSERT OR IGNORE INTO autoreply (chat_id, at) VALUES (?, ?)", (chat_id, now or time.time())))
+            self._tx(lambda db: db.execute("INSERT OR IGNORE INTO autoreply (chat_id, at) VALUES (?, ?)",
+                                           (chat_id, now or time.time())), chat_ids=())
         else:
-            self._tx(lambda db: db.execute("DELETE FROM autoreply WHERE chat_id = ?", (chat_id,)))
+            self._tx(lambda db: db.execute("DELETE FROM autoreply WHERE chat_id = ?", (chat_id,)), chat_ids=())
 
     def runs_prune(self, before: float, keep: int, protect=()) -> None:
         """Forget runs older than before, and all but the newest keep; never one still starting or running, nor one
@@ -1264,7 +1293,7 @@ class Store:
             now = time.time()
             for rid in [r for r, at in self._pruned_runs.items() if now - at > 86400.0]:
                 del self._pruned_runs[rid]
-            for rid in self._tx(run):
+            for rid in self._tx(run, chat_ids=()):
                 self._pruned_runs[rid] = now
 
     def run_count(self) -> int:
@@ -1337,7 +1366,11 @@ class Store:
             return runs
 
         with self._lock:  # no run_put between the wipe and the ids it took out
+            before = self.changes
             self._wiped_runs.update(self._tx(run))
+            if self.changes == before:  # an empty wipe still starts a new generation
+                with self._chat_lock:
+                    self._invalidate_chats()
             self.snapshot_scope = (self.snapshot_scope[0] + 1, owner or self.snapshot_scope[1])
             self._wiped_runs.update(self._pruned_runs)  # pruned lately: a thread may still hold one of those too
             self._pruned_runs.clear()

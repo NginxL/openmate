@@ -44,7 +44,7 @@ def _row(raw):
 class MeetingStore:
     def __init__(self, store):
         self.store = store
-        store._tx(self._setup)
+        store._tx(self._setup, chat_ids=())
 
     @staticmethod
     def _setup(db):
@@ -64,7 +64,7 @@ class MeetingStore:
                 "INSERT INTO meetings(meeting_id, owner, topic, app_link, updated) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(meeting_id) DO NOTHING",
                 [(mid, owner, topic, link, now) for mid, (topic, link) in found.items()])
-        self.store._tx(write)
+        self.store._tx(write, chat_ids=())
 
     def known(self, owner, found):
         if not found:
@@ -103,7 +103,7 @@ class MeetingStore:
             db.execute("UPDATE meetings SET " + ", ".join(key + "=?" for key in values) +
                        " WHERE meeting_id=? AND owner=?", (*values.values(), mid, owner))
             return notify
-        return self.store._tx(write)
+        return self.store._tx(write, chat_ids=())
 
     def recent(self, owner, since, now, limit, *, view="", query=""):
         columns = _BRIEF
@@ -153,4 +153,4 @@ class MeetingStore:
             return False
         return self.store._tx(lambda db: db.executemany(
             "UPDATE meetings SET archive_offered=1 WHERE owner=? AND meeting_id=? AND archive_offered=0",
-            [(owner, mid) for mid in ids]).rowcount > 0)
+            [(owner, mid) for mid in ids]).rowcount > 0, chat_ids=())

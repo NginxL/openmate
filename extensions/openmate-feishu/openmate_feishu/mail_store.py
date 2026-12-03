@@ -50,7 +50,7 @@ class MailStore:
                 db.execute(sql)
             self._prune_reply_cards(db, now)
 
-        store._tx(setup)
+        store._tx(setup, chat_ids=())
 
     def settings(self, owner):
         return json.loads(self.store.meta_get("mail:" + owner, "{}"))
@@ -74,7 +74,7 @@ class MailStore:
                        (_CARD_MOST,))
             return True
 
-        return self.store._tx(write)
+        return self.store._tx(write, chat_ids=())
 
     def reply_card(self, digest, now):
         value = self.store._one("SELECT card FROM mail_reply_cards WHERE digest=? AND saved_at>?",
@@ -132,7 +132,7 @@ class MailStore:
             db.execute("INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value "
                        "WHERE value!=excluded.value", ("mail:" + owner, saved))
             return changed or db.total_changes != before, bool(eligible)
-        return self.store._tx(write)
+        return self.store._tx(write, chat_ids=())
 
     def recent(self, owner, since, now, limit, *, inbox=False, unread_only=False, query=""):
         clauses = ["owner=?", "at BETWEEN ? AND ?"]

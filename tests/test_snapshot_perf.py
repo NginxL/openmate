@@ -2,7 +2,9 @@
 
 import datetime as dt
 import os
+import random
 import stat
+import statistics
 import tempfile
 import threading
 import time
@@ -31,6 +33,12 @@ class StoreCase(unittest.TestCase):
         self.addCleanup(store.close)
         return store
 
+    def chats_today(self, most=200):
+        app = types.SimpleNamespace(store=self.store, tz=dt.timezone.utc, me_name=lambda: "我", backend=None,
+                                    timing=types.SimpleNamespace(inbox_window=86400, inbox_most=most))
+        app.people = People(app)
+        return ui.ChatsToday(app)
+
     def test_default_transaction_write_invalidates_cached_needs(self):
         self.store.upsert_chat(Chat("dm", "dm", "旧会话名", peer_id="person"))
         self.store.add_messages([Message("dm-1", "dm", 1, sender_id="person", text="在吗？", at=time.time())], False)
@@ -39,8 +47,10 @@ class StoreCase(unittest.TestCase):
         page = ui.ChatsToday(app)
         self.assertEqual([t["title"] for t in page.needs()], ["旧会话名"])
         before = self.store.changes
+        generation, _ = self.store.chat_versions(["dm"])
         self.store._tx(lambda db: db.execute("UPDATE chats SET name = '新会话名' WHERE id = 'dm'"))
         self.assertEqual(self.store.changes, before + 1)
+        self.assertEqual(self.store.chat_versions(["dm"]), (generation + 1, {"dm": 0}))
         self.assertEqual([t["title"] for t in page.needs()], ["新会话名"])
 
         now = time.time()
@@ -155,11 +165,8 @@ class StoreCase(unittest.TestCase):
             msgs.extend(Message(str(j), cid, j, sender_id="member", text="请确认", at=now, at_me=j == 1)
                         for j in range(1, 64))
         self.store.add_messages(msgs, False)
-        app = types.SimpleNamespace(store=self.store, tz=dt.timezone.utc, me_name=lambda: "我", backend=None,
-                                    timing=types.SimpleNamespace(inbox_window=86400, inbox_most=200),
-                                    platform=types.SimpleNamespace(name="fixture"))
-        app.people = People(app)
-        one, two = ui.ChatsToday(app), ui.ChatsToday(app)
+        one = self.chats_today()
+        two = ui.ChatsToday(one.app)
         with patch.object(self.store, "_all", wraps=self.store._all) as queries:
             self.assertEqual(len(one.needs()), 21)
             self.assertEqual({t["_version"] for t in one.needs() if t["kind"] == "mention"}, {"1"})
@@ -175,7 +182,7 @@ class StoreCase(unittest.TestCase):
                 (lambda: self.store.set_mute("group-0", "muted"), 0),
                 (lambda: self.store.set_avatar("group-0", "synthetic"), 0),
             ]
-            for write, expected in writes:
+            for i, (write, expected) in enumerate(writes):
                 with self.subTest(write=write):
                     before = self.store.changes
                     write()
@@ -183,9 +190,155 @@ class StoreCase(unittest.TestCase):
                     queries.reset_mock()
                     self.assertEqual(len(two.needs()), expected)
                     self.assertGreater(queries.call_count, 0)
+                    self.assertEqual(self.recent_query_ids(queries), ["dm"] if i == 0 else [])
                     queries.reset_mock()
                     self.assertEqual(one.needs(), two.needs())
                     self.assertEqual(queries.call_count, 0)
+
+    @staticmethod
+    def recent_query_ids(queries):
+        return [cid for sql, args in (call.args for call in queries.call_args_list)
+                if "FROM messages WHERE chat_id = ? ORDER BY position DESC" in sql for cid in args[::2]]
+
+    def test_needs_incremental_matches_full_after_chat_writes(self):
+        now = time.time()
+        rng = random.Random(1703)
+        store = self.store
+        ids = ["dm-%d" % i for i in range(4)] + ["group-%d" % i for i in range(4)]
+        store.wipe_account_data("first")
+        for cid in ids:
+            store.upsert_chat(Chat(cid, cid.split("-")[0], cid))
+            store.add_messages([Message(str(j), cid, j, sender_id="peer", text="请确认？", at=now - 100 + j,
+                                        at_me=cid.startswith("group-") and j == 2) for j in range(1, 65)], False)
+        page, full = self.chats_today(), self.chats_today()
+
+        def compare():
+            got = page.needs()
+            full._cache.clear()  # discard both levels so the same Store reads every chat again
+            self.assertEqual(got, full.needs())
+            self.assertEqual((page.done, page.bots, page.closed, page.expired),
+                             (full.done, full.bots, full.closed, full.expired))
+            return {t["_chat"]["id"]: t for t in got}
+
+        group = rng.choice(ids[4:])
+        self.assertEqual(compare()[group]["_version"], "2")  # older @ outside the 60 recent rows
+        for mode in ("edit", "block", "recall"):
+            row = Message("2", group, 2, sender_id="peer", text=mode, at=now - 98, edited=True,
+                          blocked=mode == "block", type="SYSTEM" if mode == "recall" else "TEXT")
+            with self.subTest(mode=mode), patch.object(store, "_all", wraps=store._all) as queries:
+                store.add_messages([row], False)
+                got = page.needs()
+                self.assertEqual(self.recent_query_ids(queries), [group])
+                compared = compare()
+                self.assertEqual(got, list(compared.values()))
+                if mode == "recall":
+                    self.assertNotIn(group, compared)
+                else:
+                    self.assertEqual(compared[group]["preview"], mode)
+
+        answered = rng.choice([cid for cid in ids[4:] if cid != group])
+        self.assertIn(answered, compare())
+        store.add_messages([Message("old-reply", answered, 3, mine=True, text="已回复", at=now - 97)], True)
+        self.assertNotIn(answered, compare())  # the recovered @ is older than this reply, which is also outside the recent rows
+
+        for pos in range(65, 80):
+            changed = rng.sample(ids, 3)
+            store.add_messages([Message(str(pos), cid, pos, sender_id="peer", text="还有一个问题？", at=now + pos,
+                                        mine=i == 1, at_me=i == 2) for i, cid in enumerate(changed)], False)
+            with patch.object(store, "_all", wraps=store._all) as queries:
+                page.needs()
+                self.assertCountEqual(self.recent_query_ids(queries), changed)
+            compare()
+
+        gone, stays = rng.sample(ids, 2)
+        store.chat_gone(gone, now=now + 100)
+        store.chat_gone(stays, now=now + 100)
+        self.assertNotIn(gone, compare())
+        generation, versions = store.chat_versions([gone, stays])
+        self.assertEqual(store.chats_back({gone: now + 101, stays: now + 99}), 1)
+        self.assertEqual(store.chat_versions([gone, stays]), (generation, {**versions, gone: versions[gone] + 1}))
+        store.upsert_chat(Chat(gone, "dm", "复用会话名"))
+        store.add_messages([Message("back", gone, 100, text="回来了？", at=now + 101)], False)
+        self.assertEqual(compare()[gone]["title"], "复用会话名")
+
+        store.wipe_account_data("second")
+        self.assertEqual(store.chat_versions(ids), (generation + 1, dict.fromkeys(ids, 0)))
+        self.assertEqual(compare(), {})
+        store.upsert_chat(Chat(gone, "dm", "新账号"))
+        store.add_messages([Message("back", gone, 100, text="新账号的消息？", at=now + 101)], False)
+        self.assertEqual(compare()[gone]["preview"], "新账号的消息？")
+
+    def test_needs_message_cache_evicts_least_recently_used_chat_and_keys_by_limit(self):
+        cache = ui._NeedsMessagesCache()
+        with patch.object(ui, "NEEDS_CACHE_CHATS", 3), patch.object(self.store, "_all", wraps=self.store._all) as queries:
+            cache.read(self.store, ["a", "b", "c"])
+            cache.read(self.store, ["a"])
+            cache.read(self.store, ["d"])
+            queries.reset_mock()
+            cache.read(self.store, ["a", "c", "d"])
+            self.assertEqual(self.recent_query_ids(queries), [])
+            cache.read(self.store, ["b"])
+            cache.read(self.store, ["d"], limit=10)
+            self.assertEqual(self.recent_query_ids(queries), ["b", "d"])
+            self.assertEqual(len(cache._entries), 3)
+
+    def test_chat_versions_ignore_rolled_back_and_noop_writes(self):
+        store = self.store
+        msg = Message("1", "dm", 1, text="请确认？", at=time.time())
+        store.add_messages([msg], False)
+        before = store.changes, store.chat_versions(["dm"])
+
+        def fail(db):
+            db.execute("DELETE FROM messages")
+            raise ValueError("synthetic rollback")
+
+        with self.assertRaises(ValueError):
+            store._tx(fail)
+        store.add_messages([msg], False)
+        self.assertEqual((store.changes, store.chat_versions(["dm"])), before)
+        self.assertIsNotNone(store.message("dm", "1"))
+
+    def test_needs_message_cache_keeps_newer_read_when_commit_overlaps(self):
+        now = time.time()
+        store = self.store
+        store.add_messages([Message("before", "dm", 1, text="之前", at=now)], False)
+        cache = ui._NeedsMessagesCache()
+        read = store.inbox_rows_many
+
+        def read_then_commit(chat_ids, limit):
+            before = read(chat_ids, limit)
+            store.add_messages([Message("after", "dm", 2, text="之后", at=now)], False)
+            with patch.object(store, "inbox_rows_many", read):
+                self.assertEqual(cache.read(store, ["dm"])["dm"].last["id"], "after")
+            return before
+
+        with patch.object(store, "inbox_rows_many", side_effect=read_then_commit):
+            self.assertEqual(cache.read(store, ["dm"])["dm"].last["id"], "before")
+        with patch.object(store, "inbox_rows_many", wraps=read) as reads:
+            self.assertEqual(cache.read(store, ["dm"])["dm"].last["id"], "after")
+            reads.assert_not_called()
+
+    def test_needs_recompute_after_single_chat_write_at_scale(self):
+        now = time.time()
+        for i in range(387):
+            cid = "chat-%03d" % i
+            self.store.upsert_chat(Chat(cid, "dm" if i % 5 == 0 else "group", cid, peer_id="peer-%d" % i))
+            self.store.add_messages([
+                Message(str(j), cid, j, sender_id="peer-%d" % i, text="请确认这个测试条目？", at=now - 500 + j,
+                        mine=j == 210, at_me=j == 300 and i % 3 == 0)
+                for j in range(1, 415)
+            ], False)
+        self.assertEqual(self.store.message_count(), 160218)
+        page = self.chats_today(most=387)
+        self.assertTrue(page.needs())
+        timings = []
+        for i in range(9):
+            self.store.add_messages([Message("latest", "chat-%03d" % i, 415, text="还有一个问题？", at=now + i)], False)
+            start = time.perf_counter()
+            page.needs()
+            timings.append((time.perf_counter() - start) * 1000)
+        print("needs() 387 chats / 160218 messages, one chat changed: median %.2f ms, range %.2f–%.2f ms"
+              % (statistics.median(timings), min(timings), max(timings)), flush=True)
 
 
 class RenderDiagnosticsTest(unittest.TestCase):

@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import math
 import sys
-from collections import deque
+from collections import OrderedDict, deque
 import datetime as _dt
 import hashlib
 import json
@@ -19,7 +19,7 @@ import logging
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import views
 from .agent import BOT_THREAD_MOST
@@ -406,6 +406,7 @@ class Fresh:
 
 
 NEEDS_HOURS = 24  # an @me or a direct message older than this no longer needs the user (setting needs_hours)
+NEEDS_CACHE_CHATS = 600
 TALK_GAP = 3600.0  # the other side answered within this of my last message: the talk goes on, it is not a request
 DONE_SLACK = 60.0  # a service's done mark this much older than a need's latest line still covers it (clock, rounding)
 REOPENED = "reopened:"  # a 处理完 mark's version brought back (恢复): the service's done mark leaves that one alone
@@ -440,6 +441,65 @@ def _talk_closed(msgs: List[dict], run: List[dict]) -> bool:
             return False
         prev = at or prev
     return not any(asks_something(r) for r in run)
+
+
+class _NeedsMessages(NamedTuple):
+    last: dict
+    latest_at: float
+    closed: bool
+    mentioned: bool
+    mentions: List[dict]
+    senders: set
+
+    @classmethod
+    def from_rows(cls, rows: List[dict]) -> Optional[_NeedsMessages]:
+        messages = [r for r in rows if not views.is_system(r) and views.has_content(r)]
+        run = views.unanswered_run(messages)
+        if not run:
+            return None
+        return cls(run[-1], max(r.get("at") or 0 for r in rows), _talk_closed(messages, run),
+                   any(r["at_me"] for r in run), [r for r in rows if r.get("at_me") and not r.get("mine")],
+                   {r.get("sender_id") for r in rows if not r.get("mine")})
+
+
+class _NeedsMessagesCache:
+    """Share the message-derived parts of needs(), including the older @me, as read-only data across draws."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._scope = None
+        self._entries: OrderedDict[str, Tuple[int, int, Optional[_NeedsMessages]]] = OrderedDict()
+
+    def read(self, store, chat_ids: Iterable[str], limit: int = 60) -> Dict[str, Optional[_NeedsMessages]]:
+        out, missing = {}, {}
+        with self._lock:
+            generation, versions = store.chat_versions(chat_ids)
+            scope = (store, generation)
+            if scope != self._scope:
+                self._entries.clear()
+                self._scope = scope
+            for cid, version in versions.items():
+                hit = self._entries.get(cid)
+                if hit is not None and hit[:2] == (version, limit):
+                    self._entries.move_to_end(cid)
+                    out[cid] = hit[2]
+                else:
+                    missing[cid] = version
+        if not missing:
+            return out
+
+        loaded = {cid: _NeedsMessages.from_rows(rows) for cid, rows in store.inbox_rows_many(missing, limit).items()}
+        with self._lock:
+            current, versions = store.chat_versions(missing)
+            if scope == self._scope and generation == current:
+                for cid, summary in loaded.items():
+                    if missing[cid] == versions[cid]:  # a newer commit may have landed during the read
+                        self._entries[cid] = (versions[cid], limit, summary)
+                        self._entries.move_to_end(cid)
+                while len(self._entries) > NEEDS_CACHE_CHATS:
+                    self._entries.popitem(last=False)
+        out.update(loaded)
+        return out
 
 
 class ChatsToday:
@@ -511,27 +571,28 @@ class ChatsToday:
         oldest = now - horizon
         chats = app.store.chats_since(now - window, app.timing.inbox_most if only is None else len(only), only=only)
         expires = min((c["last_at"] + window for c in chats), default=float("inf"))
-        batched = app.store.inbox_rows_many(c["id"] for c in chats)
+        cache = self._cache.get("messages")
+        if cache is None:
+            cache = self._cache.setdefault("messages", _NeedsMessagesCache())
+        batched = cache.read(app.store, (c["id"] for c in chats))
         for chat in chats:
-            rows = batched[chat["id"]]
-            messages = [r for r in rows if not views.is_system(r) and views.has_content(r)]
-            run = views.unanswered_run(messages)
+            messages = batched[chat["id"]]
             dm = views.chat_kind(chat) == "dm"
-            if not run or not dm and not any(r["at_me"] for r in run):
+            if messages is None or not dm and not messages.mentioned:
                 continue
-            if dm and _talk_closed(messages, run):
+            if dm and messages.closed:
                 closed += 1
                 continue
-            last = run[-1]
+            last = messages.last
             thing = {"kind": "dm" if dm else "mention", "title": views.chat_name(chat, chat["id"]),
                      "sender": views.sender_of(last, me), "preview": one_line(views.text_of(last), 200), "last": last["id"]}
-            thing["_at"] = max((r.get("at") or 0) for r in rows) if rows else 0
-            thing["_version_at"] = next((r.get("at") or 0 for r in rows if r.get("id") == thing.get("last")), thing["_at"])
+            thing["_at"] = messages.latest_at
+            thing["_version_at"] = last.get("at") or 0
             thing["_chat"] = chat
             if thing["kind"] == "dm":
-                who = {chat.get("peer_id") or ""} if chat.get("peer_id") else {r.get("sender_id") for r in rows if not r.get("mine")}
+                who = {chat["peer_id"]} if chat.get("peer_id") else messages.senders
             else:
-                thing["_ats"] = [r for r in rows if r.get("at_me") and not r.get("mine")]
+                thing["_ats"] = messages.mentions
                 who = {r.get("sender_id") for r in thing["_ats"]}
             thing["_who"] = {w for w in who if w}
             out.append(thing)
