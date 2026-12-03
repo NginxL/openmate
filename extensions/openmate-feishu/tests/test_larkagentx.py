@@ -3169,3 +3169,14 @@ class CardOrderTest(Base):
         self.assertEqual(seen, [(name, {}), (name, {"x-command-version": larkagentx.NEWER_COMMAND_VERSION})])
         self.assertIsNone(getattr(larkagentx._extra_headers, "value", None), "the next request is LarkAgentX's own")
         self.assertIn("cards 101: HTTP 400; asked once more as a newer client", "\n".join(logs.output))
+
+    def test_a_card_not_asked_for_while_asking_is_off_spends_no_try(self):
+        self.b._card_ask_off = time.monotonic() + 60
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        for _ in range(5):
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(self.b._card_holes["101"].get("tries"), 0, "still to be asked for once asking is on again")
+        self.b._card_ask_off = 0.0
+        S.api_answers[larkagentx.CARDS_ASK] = {"bizResults": {"101": {"card": {"content": {"card": json.dumps(ANSWER)}}}}}
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertTrue(card.text.startswith("示例答复\n我可以协助你处理"))

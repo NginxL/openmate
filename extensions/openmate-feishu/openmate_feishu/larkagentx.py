@@ -2328,10 +2328,12 @@ class LarkXBackend(Backend):
                 want.append((m, self._card_holes.pop(m.id)))
         if not want:
             return
-        if client is None or now < self._card_ask_off:
+        with self._lock:
+            off = now < self._card_ask_off
+        if client is None or off:
             for m, h in want:
                 self._card_noted(m.id, h, "not asked (%s)" % ("no connection" if client is None else "asking is off"))
-            self._card_holes_back(want)
+            self._card_holes_back(want, count=False)  # not asked: no try spent
             return
         for i in range(0, len(want), CARDS_ASK_MOST):
             part = want[i:i + CARDS_ASK_MOST]
@@ -2339,7 +2341,8 @@ class LarkXBackend(Backend):
                    "bizType": BIZ_MESSAGE}
             try:
                 ans = self._ask_cards(client, ask, part)
-                self._card_ask_refused = 0
+                with self._lock:
+                    self._card_ask_refused = 0
             except Exception as e:
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 log.info("cards %s could not be asked for (%s%s)", ",".join(m.id for m, _ in part[:5]), type(e).__name__,
@@ -2347,10 +2350,13 @@ class LarkXBackend(Backend):
                 for m, h in part:
                     self._card_noted(m.id, h, "the ask failed")
                 if status:
-                    self._card_ask_refused += 1
-                    if self._card_ask_refused >= 3:
-                        self._card_ask_off = time.monotonic() + CARD_ASK_OFF
-                        self._card_ask_refused = 0
+                    with self._lock:
+                        self._card_ask_refused += 1
+                        stop = self._card_ask_refused >= 3
+                        if stop:
+                            self._card_ask_off = time.monotonic() + CARD_ASK_OFF
+                            self._card_ask_refused = 0
+                    if stop:
                         log.info("asking for cards by their message id is off for %d hours (HTTP %s three times)",
                                  CARD_ASK_OFF // 3600, status)
                 self._card_holes_back(part)
@@ -2414,11 +2420,12 @@ class LarkXBackend(Backend):
                  ",".join(h.get("fields") or []) or "-", ",".join(h.get("extras") or []) or "-",
                  ",".join(h.get("full") or []) or "-", asked)
 
-    def _card_holes_back(self, part) -> None:
-        """Cards that could not be asked for: kept to be asked for at the next read, CARD_ASK_TRIES times in all."""
+    def _card_holes_back(self, part, count: bool = True) -> None:
+        """Cards that could not be asked for: kept to be asked for at the next read, CARD_ASK_TRIES times in all (count:
+        an ask went out and failed; one not asked at all spends no try)."""
         with self._lock:
             for m, h in part:
-                tries = int(h.get("tries") or 0) + 1
+                tries = int(h.get("tries") or 0) + (1 if count else 0)
                 if tries < CARD_ASK_TRIES and m.id not in self._card_holes:
                     self._card_holes[m.id] = dict(h, tries=tries)
             while len(self._card_holes) > CARD_HOLES_KEEP:
