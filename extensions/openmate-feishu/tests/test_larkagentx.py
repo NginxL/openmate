@@ -275,7 +275,7 @@ class MappingTest(Base):
             {"tag": "markdown", "content": "行%d" % i * 50} for i in range(200)]})})
         self.assertLessEqual(len(long.text), larkagentx.CARD_TEXT_MOST)
         self.assertTrue(long.text.endswith("…"))
-        bad = self.m(msg_type=14, content_data={"cardHeader": {"title": "审批"}, "jsonCard": "{not json"})
+        bad = self.m(msg_id="102", msg_type=14, content_data={"cardHeader": {"title": "审批"}, "jsonCard": "{not json"})
         self.assertEqual(bad.text, "审批")
 
     def test_calendar_card(self):
@@ -3098,7 +3098,7 @@ class CardOrderTest(Base):
         card = self.m(msg_type=14, content_data=data, _placement={"card": pack})
         self.assertEqual(card.text, ANSWER_TEXT, "block by block, not the flat words with a button's")
         self.assertTrue(card.at_me, "the entity's attachment says whom it @s")
-        only = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"card": pack})
+        only = self.m(msg_id="102", msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"card": pack})
         self.assertEqual(only.text, "示例答复\n▶️ 恢复会话\n终端执行：plain_text", "the flat words when nothing says more")
 
     def test_an_entity_is_read_by_hand_when_the_classes_cannot(self):
@@ -3298,3 +3298,59 @@ class CardRereadTest(Base):
         self.assertEqual(len([k for k, _ in self.seen if k == larkagentx.CARDS_REREAD]), 3)
         self.assertIn("reading cards again as a newer client is off for 6 hours (HTTP 400 three times)",
                       "\n".join(logs.output))
+
+
+class CardKeptTest(Base):
+    """2026-12-03, 0.11.72 on the real account: a card read again with its content (21:05:50) showed the stand-in all the
+    same: a later reading of it without its body (an edit pushed in its wait) replaced the text the core had."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_a_later_reading_without_the_body_shows_the_last_one_with_it(self):
+        at = {"at_users": {"ou_example_key": {"id": ME, "name": "示例用户"}}}
+        whole = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}, "jsonCard": json.dumps(ANSWER)},
+                       _placement={"card": at})
+        self.assertEqual((whole.text, whole.at_me), (ANSWER_TEXT, True))
+        bare = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        self.assertEqual((bare.text, bare.at_me, bare.mention_ids), (ANSWER_TEXT, True, [ME]), "never less than before")
+        self.assertIn("101", self.b._card_holes, "still read again for a newer body")
+        other = self.m(msg_id="102", msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        self.assertEqual(other.text, "示例答复", "another card: its own")
+
+    def test_an_edit_pushed_in_its_wait_is_read_once_more_when_it_is_over(self):
+        import base64 as _b64
+
+        name = larkagentx.CARDS_REREAD
+        asked = []
+        real = self.b._client.api
+        version = [inner_card("示例答复", _md(_run("进行中")))]
+
+        def api(kind, data=None, raw=None):
+            asked.append((kind, dict(getattr(larkagentx._extra_headers, "value", None) or {})))
+            if kind == name:
+                content = {"cardHeader": {"title": "示例答复"}, "jsonCard": json.dumps(version[0])}
+                return {"messages": {"101": {"id": "101", "type": 14, "fromId": "7050", "chatId": "500", "chatType": 2,
+                                             "status": 1, "content": _b64.b64encode(json.dumps(content).encode()).decode()}}}
+            return real(kind, data, raw)
+
+        self.b._client.api = api
+        first = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        self.b._fill_cards(self.b._client, [first], ME, pushed=True)
+        self.assertEqual(first.text, "示例答复\n进行中")
+        version[0] = ANSWER  # the bot edits its card: the push of it comes within the wait
+        edit = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"edited": True})
+        self.b._fill_cards(self.b._client, [edit], ME, pushed=True)
+        self.assertEqual(edit.text, "示例答复\n进行中", "in its wait: the last one with its body")
+        self.assertIn("101", self.b._card_due)
+        got = []
+        self.b._cards_due(self.b._client, self.b._me, got.append)
+        self.assertEqual(got, [], "not before its wait is over")
+        self.b._card_due["101"] = ("500", time.monotonic() - 1)
+        self.b._card_asked.clear()
+        self.b._cards_due(self.b._client, self.b._me, got.append)
+        self.assertEqual([m.text for m in got], [ANSWER_TEXT.replace("@示例用户", "")], "the edited card, read as it is now")
+        self.assertNotIn("101", self.b._card_due)

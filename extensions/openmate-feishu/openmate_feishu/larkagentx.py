@@ -138,6 +138,9 @@ CARDS_ASK = "entities.BatchPullUniversalCardsByBizRequest"  # a message's univer
 CARDS_REREAD = "messages.PullMessagesByIdsRequest"  # a card's message read again as a newer client (newer_api)
 CARD_REREAD_AGAIN = 600.0  # a card read again with no body is not read again before this long (an edit's push may)…
 CARD_REREAD_TRIES = 3  # …and at most this often in CARD_ASK_OFF; HTTP errors 3 times in a row: not read again that long
+CARD_KEEP = 2000  # cards whose last reading with a body is kept (one read later without it shows that, never less)
+CARD_DUE_MOST = 50  # pushed cards (an edit as it goes) left for after their wait, to be read once more then…
+CARD_DUE_EVERY = 5.0  # …looked at this often while some are waiting
 CARDS_ASK_MOST = 50  # cards asked for at once (CARDS_ASK)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
 CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
@@ -1095,6 +1098,8 @@ class LarkXBackend(Backend):
         self._card_asked: Dict[str, float] = {}  # pushed card → when it was asked for (CARD_PUSH_AGAIN)
         self._card_ask_off = 0.0  # time.monotonic() until which cards are not asked for (CARD_ASK_OFF)
         self._card_reread: Dict[str, Tuple[int, float]] = {}  # card → (readings again with no body, the last's time)
+        self._card_kept: Dict[str, Tuple[str, Tuple[str, ...]]] = {}  # card → (its text, its @s) with a body, newest last
+        self._card_due: Dict[str, Tuple[str, float]] = {}  # pushed card skipped in its wait → (its chat, when to read)
         self._card_reread_off = 0.0  # time.monotonic() until which no card is read again (HTTP errors)
         self._card_reread_refused = 0
         self._card_ask_refused = 0  # HTTP errors in a row asking for cards
@@ -1524,7 +1529,11 @@ class LarkXBackend(Backend):
         while True:
             self._refresh_groups(client, me)  # cheap unless due: due ones read in a thread of their own
             try:
-                item = inbox.get(timeout=GROUPS_SPACING)
+                self._cards_due(client, me, on_message)  # pushed cards whose wait is over, read as they are now
+            except Exception as e:
+                log.info("cards due could not be read (%s)", type(e).__name__)
+            try:
+                item = inbox.get(timeout=CARD_DUE_EVERY if self._card_due else GROUPS_SPACING)
             except queue.Empty:
                 continue
             if item is None:
@@ -2141,6 +2150,16 @@ class LarkXBackend(Backend):
                 data = dict(data, _extras=extras)
             text, has_body, card_ats = card_read(data, self._rich_reader, self._known_names(chat_id, me_id))
             mentions |= {u for u in card_ats if u == "all" or u.isdigit()}
+            if has_body:
+                self._card_keep(msg_id, text, mentions)
+            else:
+                # a reading without its body (an edit pushed in its wait, a reading the service gave less) never shows
+                # less than one before did: the text and @s of the last reading with its body, until a newer one comes
+                with self._lock:
+                    kept = self._card_kept.get(msg_id)
+                if kept is not None:
+                    text = kept[0]
+                    mentions |= set(kept[1])
             if not has_body:  # its content is kept apart: asked for by its message id (_fill_cards)
                 header = data.get("cardHeader") or {}
                 with self._lock:
@@ -2330,6 +2349,8 @@ class LarkXBackend(Backend):
                     for k in [k for k, t in asked.items() if now - t > CARD_PUSH_AGAIN]:
                         del asked[k]
                     if len(self._card_pushes) >= CARD_PUSH_ASKS_PER_MINUTE or m.id in asked:
+                        if m.id in asked and (m.id in self._card_due or len(self._card_due) < CARD_DUE_MOST):
+                            self._card_due[m.id] = (m.chat_id, asked[m.id] + CARD_PUSH_AGAIN)  # read then, as it is
                         continue
                     self._card_pushes.append(now)
                     asked[m.id] = now
@@ -2401,6 +2422,7 @@ class LarkXBackend(Backend):
                     continue
                 m.text = clip_lines(h["head"] + words, CARD_TEXT_MOST)
                 got = set(sorted(u for u in ats if u.isdigit())[:MENTIONS_MOST]) | ({"all"} & set(ats))
+                self._card_keep(m.id, m.text, got)
                 if "all" in got:
                     m.at_all = True
                 m.mention_ids = sorted(set(m.mention_ids or []) | (got - {"all"}))
@@ -2482,6 +2504,46 @@ class LarkXBackend(Backend):
                 log.info("cards %s read again as a newer client: %d of %d with their content", ",".join(read[:5]),
                          len(read), len(part))
         return left
+
+    def _card_keep(self, mid: str, text: str, mentions) -> None:
+        """A card's reading with its body: what a later one without it shows (CARD_KEEP of them, the newest last)."""
+        with self._lock:
+            self._card_kept.pop(mid, None)
+            self._card_kept[mid] = (text, tuple(sorted(mentions)))
+            while len(self._card_kept) > CARD_KEEP:
+                del self._card_kept[next(iter(self._card_kept))]
+
+    def _cards_due(self, client, me: Account, on_message) -> None:
+        """Pushed cards skipped in their wait (an edit as it goes: CARD_PUSH_AGAIN) are read once more when it is
+        over, as the card is then, and handed to the core again: the last edit's content, not the one before. Off
+        the connection's loop, from _deliver, at most CARD_DUE_MOST at a time."""
+        now = time.monotonic()
+        with self._lock:
+            due = [(mid, chat) for mid, (chat, at) in self._card_due.items() if at <= now][:CARD_DUE_MOST]
+            for mid, _ in due:
+                del self._card_due[mid]
+        if not due or client is None:
+            return
+        try:
+            ans = client.api("messages.PullMessagesByIdsRequest", {"messageIds": [mid for mid, _ in due]}) or {}
+        except Exception as e:
+            log.info("cards %s could not be read once more (%s)", ",".join(mid for mid, _ in due[:5]), type(e).__name__)
+            return
+        chats = dict(due)
+        for k, v in ((ans.get("messages") if isinstance(ans, dict) else None) or {}).items():
+            mid = _id(v.get("id")) if isinstance(v, dict) else ""
+            mid = mid or _id(k)
+            if mid not in chats or str(v.get("status") or "") in ("2", "DELETED"):
+                continue
+            try:
+                d = self._entity_dict(dict(v, id=mid), chat_id=chats[mid])
+                msg = self._message(d, me.id, client) if d is not None and d.get("from_id") else None
+                if msg is None or msg.type != "CARD":
+                    continue
+                self._fill_cards(client, [msg], me.id)
+                on_message(msg)
+            except Exception as e:
+                log.info("card %s read once more could not be taken (%s)", mid, type(e).__name__)
 
     def _card_reread_noted(self, part, now: float) -> None:
         """Cards read again with no body (or not read): one more try each, at now (bounded like _card_holes)."""
