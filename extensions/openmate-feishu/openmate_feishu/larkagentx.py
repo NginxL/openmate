@@ -2559,11 +2559,17 @@ class LarkXBackend(Backend):
         except Exception as e:
             log.info("cards %s could not be read once more (%s)", ",".join(mid for mid, _ in due[:5]), type(e).__name__)
             with self._lock:  # a few times more, a while apart (CARD_DUE_TRIES)
+                if not self._still(me):
+                    return  # signed out or another account meanwhile: nothing of the one before is kept
                 for mid, v in due:
                     tries = (v[2] if len(v) > 2 else 0) + 1
                     if tries < CARD_DUE_TRIES and mid not in self._card_due and len(self._card_due) < CARD_DUE_MOST:
                         self._card_due[mid] = (v[0], now + CARD_DUE_AGAIN, tries)
             return
+        with self._lock:
+            still = self._still(me)
+        if not still:
+            return  # signed out or another account meanwhile: its cards are none of the next one's
         chats = {mid: v[0] for mid, v in due}
         for k, v in ((ans.get("messages") if isinstance(ans, dict) else None) or {}).items():
             mid = _id(v.get("id")) if isinstance(v, dict) else ""
