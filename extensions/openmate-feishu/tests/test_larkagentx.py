@@ -3365,3 +3365,72 @@ class CardKeptTest(Base):
                                                                 "jsonCard": json.dumps(ANSWER)})
         self.b._fill_cards(self.b._client, [whole], ME)
         self.assertFalse(whole.keep_text, "a card read with its body replaces what is stored")
+
+    def due_api(self, version, fail=None):
+        """The service as it is: an old client's reading of a newer card has no body, a newer client's has it."""
+        import base64 as _b64
+
+        real = self.b._client.api
+        calls = []
+
+        def api(kind, data=None, raw=None):
+            newer = bool(getattr(larkagentx._extra_headers, "value", None))
+            calls.append((kind, newer))
+            if kind == "messages.PullMessagesByIdsRequest":
+                if fail is not None and not newer:
+                    raise fail
+                content = {"cardHeader": {"title": "示例答复"}}
+                if newer:
+                    content["jsonCard"] = json.dumps(version[0])
+                return {"messages": {"101": {"id": "101", "type": 14, "fromId": "7050", "chatId": "500", "chatType": 2,
+                                             "status": 1, "content": _b64.b64encode(json.dumps(content).encode()).decode()}}}
+            return real(kind, data, raw)
+
+        self.b._client.api = api
+        return calls
+
+    def test_a_card_due_is_read_again_as_a_newer_client_whatever_waited(self):
+        version = [ANSWER]
+        calls = self.due_api(version)
+        self.b._card_reread["101"] = (larkagentx.CARD_REREAD_TRIES, time.monotonic())  # its readings spent
+        self.b._card_ask_off = time.monotonic() + 3600
+        self.b._card_due["101"] = ("500", time.monotonic() - 1)
+        got = []
+        self.b._cards_due(self.b._client, self.b._me, got.append)
+        self.assertEqual([m.text for m in got], [ANSWER_TEXT.replace("@示例用户", "")])
+        self.assertIn(("messages.PullMessagesByIdsRequest", True), calls, "read again as a newer client")
+
+    def test_a_card_due_that_could_not_be_read_is_tried_again_a_few_times(self):
+        self.due_api([ANSWER], fail=OSError("offline"))
+        for n in range(larkagentx.CARD_DUE_TRIES + 1):
+            self.b._card_due.setdefault("101", ("500", 0.0))
+            if "101" in self.b._card_due:
+                v = self.b._card_due["101"]
+                self.b._card_due["101"] = (v[0], time.monotonic() - 1) + tuple(v[2:])
+            self.b._cards_due(self.b._client, self.b._me, lambda m: None)
+            if n < larkagentx.CARD_DUE_TRIES - 1:
+                self.assertIn("101", self.b._card_due, n)
+                self.assertGreater(self.b._card_due["101"][1], time.monotonic() + 20, "a while later")
+            else:
+                self.assertNotIn("101", self.b._card_due, "given up after a few tries")
+                break
+
+    def test_signing_out_or_another_account_forgets_what_was_known_of_cards(self):
+        from openmate_core.backend import Account
+
+        def fill():
+            self.b._card_kept["101"] = ("示例答复\\n正文", (ME,))
+            self.b._card_due["101"] = ("500", 0.0)
+            self.b._card_reread["101"] = (1, 0.0)
+            self.b._card_holes["101"] = {"head": []}
+            self.b._card_ask_off = self.b._card_reread_off = time.monotonic() + 60
+
+        fill()
+        self.b._set_session(self.b._auth, self.b._client, Account(ME, self.b._me.name), {})
+        self.assertIn("101", self.b._card_kept, "the same account signed in again keeps them")
+        self.b._set_session(self.b._auth, self.b._client, Account("7999", "另一个账号"), {})
+        self.assertEqual((self.b._card_kept, self.b._card_due, self.b._card_reread, self.b._card_holes), ({}, {}, {}, {}))
+        self.assertEqual((self.b._card_ask_off, self.b._card_reread_off), (0.0, 0.0))
+        fill()
+        self.b.logout()
+        self.assertEqual((self.b._card_kept, self.b._card_due), ({}, {}))

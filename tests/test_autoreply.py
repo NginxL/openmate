@@ -560,9 +560,11 @@ class AutoReplyAtTest(unittest.TestCase):
         run = running(h, at_me(h))
         cur = h.app.store.run_get(run["id"])
         self.assertEqual(h.app.agent._asker_at(dict(cur, asker_id=h.world.me.id)), None, "never the account itself")
-        for k in ("asker_id", "asker_at"):
-            cur.pop(k, None)
-        h.app.store.run_put(cur)  # a run started before this version
+        with h.app.agent._lock(run["id"]):  # as the runner writes it: its poll never puts back a copy read before
+            cur = h.app.store.run_get(run["id"])
+            for k in ("asker_id", "asker_at"):
+                cur.pop(k, None)
+            h.app.store.run_put(cur)  # a run started before this version
         h.tool("agent_reply", request=run["id"], text="接口周五前上线。")
         self.assertEqual(h.sent()[-1]["mentions"], [])
 

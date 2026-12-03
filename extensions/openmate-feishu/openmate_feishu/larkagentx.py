@@ -140,7 +140,9 @@ CARD_REREAD_AGAIN = 600.0  # a card read again with no body is not read again be
 CARD_REREAD_TRIES = 3  # …and at most this often in CARD_ASK_OFF; HTTP errors 3 times in a row: not read again that long
 CARD_KEEP = 2000  # cards whose last reading with a body is kept (one read later without it shows that, never less)
 CARD_DUE_MOST = 50  # pushed cards (an edit as it goes) left for after their wait, to be read once more then…
-CARD_DUE_EVERY = 5.0  # …looked at this often while some are waiting
+CARD_DUE_EVERY = 5.0  # …looked at this often while some are waiting; one that could not be read is tried again
+CARD_DUE_AGAIN = 30.0  # this long after…
+CARD_DUE_TRIES = 3  # …this many times in all
 CARDS_ASK_MOST = 50  # cards asked for at once (CARDS_ASK)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
 CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
@@ -1099,7 +1101,7 @@ class LarkXBackend(Backend):
         self._card_ask_off = 0.0  # time.monotonic() until which cards are not asked for (CARD_ASK_OFF)
         self._card_reread: Dict[str, Tuple[int, float]] = {}  # card → (readings again with no body, the last's time)
         self._card_kept: Dict[str, Tuple[str, Tuple[str, ...]]] = {}  # card → (its text, its @s) with a body, newest last
-        self._card_due: Dict[str, Tuple[str, float]] = {}  # pushed card skipped in its wait → (its chat, when to read)
+        self._card_due: Dict[str, tuple] = {}  # pushed card skipped in its wait → (its chat, when to read[, tries])
         self._card_reread_off = 0.0  # time.monotonic() until which no card is read again (HTTP errors)
         self._card_reread_refused = 0
         self._card_ask_refused = 0  # HTTP errors in a row asking for cards
@@ -1207,6 +1209,7 @@ class LarkXBackend(Backend):
                     self._person_avatars.clear()
                     self._peers.clear()
                     self._doc_writer = None
+                    self._forget_cards()
                 self._auth, self._client, self._me, self._creds = auth, client, acct, creds
                 self._session_no += 1
                 self._members.clear()  # a sign-in reads every chat's members anew
@@ -1352,6 +1355,7 @@ class LarkXBackend(Backend):
             self._peers.clear()
             self._members.clear()
             self._doc_writer = None
+            self._forget_cards()
         with self._groups_mu:
             self._groups, self._groups_join, self._groups_owner, self._groups_at = [], {}, "", 0.0
             self._groups_whole_ids = set()
@@ -2329,19 +2333,20 @@ class LarkXBackend(Backend):
     def _rich_reader(self, rich: dict) -> str:
         return str(self.lx.decoders.extract_rich_text(rich) or "")
 
-    def _fill_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False) -> None:
-        """_fill_some_cards, then: a card still without its body is marked keep_text (the core keeps a text it has)."""
+    def _fill_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False, force: bool = False) -> None:
+        """_fill_some_cards, then: a card still without its body is marked keep_text (the core keeps a text it has).
+        force: read again whatever waited before (a pushed card due after its wait, _cards_due)."""
         with self._lock:
             bodiless = [m for m in msgs if m is not None and m.type == "CARD" and m.id in self._card_holes]
         before = {m.id: m.text for m in bodiless}
         try:
-            self._fill_some_cards(client, msgs, me_id, pushed)
+            self._fill_some_cards(client, msgs, me_id, pushed, force)
         finally:
             for m in bodiless:
                 if m.text == before[m.id]:  # not filled: what it shows is less than a reading with its body
                     m.keep_text = True
 
-    def _fill_some_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False) -> None:
+    def _fill_some_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False, force: bool = False) -> None:
         """Cards read with no words besides their header (their content is kept apart: a long one, a newer one, as
         _message noted): asked for by their message ids at once (entities.BatchPullUniversalCardsByBizRequest: the
         message's universal card entity), and their text, @s and at_me taken from it. One that still says nothing is
@@ -2370,7 +2375,7 @@ class LarkXBackend(Backend):
         if not want:
             return
         if client is not None:
-            want = self._reread_cards(client, want, me_id, pushed)
+            want = self._reread_cards(client, want, me_id, pushed, force)
             if not want:
                 return
         with self._lock:
@@ -2441,7 +2446,7 @@ class LarkXBackend(Backend):
                 if me_id and me_id in got and not m.mine:
                     m.at_me = True
 
-    def _reread_cards(self, client, want: list, me_id: str, pushed: bool = False) -> list:
+    def _reread_cards(self, client, want: list, me_id: str, pushed: bool = False, force: bool = False) -> list:
         """Cards with no body read again by their message ids as a newer client (newer_api, CARDS_REREAD: one request
         for them all): Feishu leaves a newer card's content out for the version LarkAgentX names and sends the
         "upgrade" stand-in instead (seen 2026-12-03: such a card's entity had only its card id, version and that rich
@@ -2458,7 +2463,8 @@ class LarkXBackend(Backend):
                 del self._card_reread[k]
             for m, h in want:
                 tries, at = self._card_reread.get(m.id, (0, 0.0))
-                if tries and not (pushed and m.edited) and (tries >= CARD_REREAD_TRIES or now - at < CARD_REREAD_AGAIN):
+                if tries and not force and not (pushed and m.edited) and (
+                        tries >= CARD_REREAD_TRIES or now - at < CARD_REREAD_AGAIN):
                     left.append((m, h))
                 else:
                     go.append((m, h))
@@ -2517,6 +2523,18 @@ class LarkXBackend(Backend):
                          len(read), len(part))
         return left
 
+    def _forget_cards(self) -> None:
+        """Under self._lock: what this session knew of cards (signed out, or another account): none of the next's."""
+        self._card_holes.clear()
+        self._card_pushes.clear()
+        self._card_asked.clear()
+        self._card_reread.clear()
+        self._card_kept.clear()
+        self._card_due.clear()
+        self._cards_noted.clear()
+        self._card_ask_off = self._card_reread_off = 0.0
+        self._card_ask_refused = self._card_reread_refused = 0
+
     def _card_keep(self, mid: str, text: str, mentions) -> None:
         """A card's reading with its body: what a later one without it shows (CARD_KEEP of them, the newest last)."""
         with self._lock:
@@ -2531,7 +2549,7 @@ class LarkXBackend(Backend):
         the connection's loop, from _deliver, at most CARD_DUE_MOST at a time."""
         now = time.monotonic()
         with self._lock:
-            due = [(mid, chat) for mid, (chat, at) in self._card_due.items() if at <= now][:CARD_DUE_MOST]
+            due = [(mid, v) for mid, v in self._card_due.items() if v[1] <= now][:CARD_DUE_MOST]
             for mid, _ in due:
                 del self._card_due[mid]
         if not due or client is None:
@@ -2540,8 +2558,13 @@ class LarkXBackend(Backend):
             ans = client.api("messages.PullMessagesByIdsRequest", {"messageIds": [mid for mid, _ in due]}) or {}
         except Exception as e:
             log.info("cards %s could not be read once more (%s)", ",".join(mid for mid, _ in due[:5]), type(e).__name__)
+            with self._lock:  # a few times more, a while apart (CARD_DUE_TRIES)
+                for mid, v in due:
+                    tries = (v[2] if len(v) > 2 else 0) + 1
+                    if tries < CARD_DUE_TRIES and mid not in self._card_due and len(self._card_due) < CARD_DUE_MOST:
+                        self._card_due[mid] = (v[0], now + CARD_DUE_AGAIN, tries)
             return
-        chats = dict(due)
+        chats = {mid: v[0] for mid, v in due}
         for k, v in ((ans.get("messages") if isinstance(ans, dict) else None) or {}).items():
             mid = _id(v.get("id")) if isinstance(v, dict) else ""
             mid = mid or _id(k)
@@ -2552,7 +2575,7 @@ class LarkXBackend(Backend):
                 msg = self._message(d, me.id, client) if d is not None and d.get("from_id") else None
                 if msg is None or msg.type != "CARD":
                     continue
-                self._fill_cards(client, [msg], me.id)
+                self._fill_cards(client, [msg], me.id, force=True)  # read again as it is now, whatever waited before
                 on_message(msg)
             except Exception as e:
                 log.info("card %s read once more could not be taken (%s)", mid, type(e).__name__)
