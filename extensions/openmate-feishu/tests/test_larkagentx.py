@@ -3246,11 +3246,12 @@ class CardRereadTest(Base):
     def test_a_reading_that_fails_or_brings_nothing_leaves_the_card_as_it_was(self):
         refusal = R.HTTPError("400 Client Error")
         refusal.response = types.SimpleNamespace(status_code=400)
-        for answer in (refusal, {"messages": {}}, self.card(jsonCard="")):
+        for n, answer in enumerate((refusal, {"messages": {}}, self.card(jsonCard=""))):
             self.answer = answer
             self.seen.clear()
-            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
+            card = self.m(msg_id="101", msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
                           _placement={"card": {"pack_text": ["示例答复", "▶️ 恢复会话"]}})
+            self.b._card_reread.clear()  # (each answer on its own: no wait from the one before)
             self.b._card_ask_off = time.monotonic() + 60  # (the ask after it is off: only the reading counts here)
             if answer is refusal:
                 with self.assertLogs("openmate.larkx", "INFO") as logs:
@@ -3260,3 +3261,37 @@ class CardRereadTest(Base):
                 self.b._fill_cards(self.b._client, [card], ME)
             self.assertEqual(card.text, "示例答复\n▶️ 恢复会话", answer)
             self.assertEqual(self.seen[0][0], larkagentx.CARDS_REREAD)
+
+    def test_a_card_that_stays_without_a_body_is_read_again_a_few_times_only(self):
+        self.answer = {"messages": {}}  # the newer reading brings nothing either
+        self.b._card_ask_off = time.monotonic() + 3600  # (the ask is off: only the readings count)
+        rereads = lambda: len([k for k, _ in self.seen if k == larkagentx.CARDS_REREAD])  # noqa: E731
+        for _ in range(5):
+            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(rereads(), 1, "not again within CARD_REREAD_AGAIN")
+        for _ in range(5):  # time goes on: each reading again is later than the last by more than the wait
+            tries, at = self.b._card_reread["101"]
+            self.b._card_reread["101"] = (tries, at - larkagentx.CARD_REREAD_AGAIN - 1)
+            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(rereads(), larkagentx.CARD_REREAD_TRIES, "at most a few times")
+        edited = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"edited": True})
+        self.answer = self.card()
+        self.b._fill_cards(self.b._client, [edited], ME)
+        self.assertEqual(rereads(), larkagentx.CARD_REREAD_TRIES + 1, "an edit's push reads it again")
+        self.assertIn("第 2 步用哪个环境？", edited.text)
+        self.assertNotIn("101", self.b._card_reread, "read with its body: forgotten")
+
+    def test_reading_again_is_off_for_a_while_once_refused_three_times(self):
+        refusal = R.HTTPError("400 Client Error")
+        refusal.response = types.SimpleNamespace(status_code=400)
+        self.answer = refusal
+        self.b._card_ask_off = time.monotonic() + 3600
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            for i in range(5):
+                card = self.m(msg_id=str(600 + i), msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+                self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(len([k for k, _ in self.seen if k == larkagentx.CARDS_REREAD]), 3)
+        self.assertIn("reading cards again as a newer client is off for 6 hours (HTTP 400 three times)",
+                      "\n".join(logs.output))

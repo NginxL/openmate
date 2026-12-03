@@ -136,6 +136,8 @@ PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of on
 THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
 CARDS_ASK = "entities.BatchPullUniversalCardsByBizRequest"  # a message's universal card, by its message id
 CARDS_REREAD = "messages.PullMessagesByIdsRequest"  # a card's message read again as a newer client (newer_api)
+CARD_REREAD_AGAIN = 600.0  # a card read again with no body is not read again before this long (an edit's push may)…
+CARD_REREAD_TRIES = 3  # …and at most this often in CARD_ASK_OFF; HTTP errors 3 times in a row: not read again that long
 CARDS_ASK_MOST = 50  # cards asked for at once (CARDS_ASK)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
 CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
@@ -1092,6 +1094,9 @@ class LarkXBackend(Backend):
         self._card_pushes: List[float] = []  # when pushed cards were asked for (CARD_PUSH_ASKS_PER_MINUTE)
         self._card_asked: Dict[str, float] = {}  # pushed card → when it was asked for (CARD_PUSH_AGAIN)
         self._card_ask_off = 0.0  # time.monotonic() until which cards are not asked for (CARD_ASK_OFF)
+        self._card_reread: Dict[str, Tuple[int, float]] = {}  # card → (readings again with no body, the last's time)
+        self._card_reread_off = 0.0  # time.monotonic() until which no card is read again (HTTP errors)
+        self._card_reread_refused = 0
         self._card_ask_refused = 0  # HTTP errors in a row asking for cards
         self._cards_noted: Dict[str, None] = {}  # cards whose lack of words is in the log already
         self.cli = None  # agenda.LarkCLI for a reply in a document's comment (create sets it)
@@ -2406,16 +2411,43 @@ class LarkXBackend(Backend):
         """Cards with no body read again by their message ids as a newer client (newer_api, CARDS_REREAD: one request
         for them all): Feishu leaves a newer card's content out for the version LarkAgentX names and sends the
         "upgrade" stand-in instead (seen 2026-12-03: such a card's entity had only its card id, version and that rich
-        text). A card read so with a body takes its text, @s and at_me; the others are left to ask for."""
-        left = []
-        for i in range(0, len(want), CARDS_ASK_MOST):
-            part = want[i:i + CARDS_ASK_MOST]
+        text). A card read so with a body takes its text, @s and at_me; the others are left to ask for. Bounded: a card
+        read again with no body waits CARD_REREAD_AGAIN (an edit's push need not) and is read again at most
+        CARD_REREAD_TRIES times in CARD_ASK_OFF; HTTP errors 3 times in a row stop it all for CARD_ASK_OFF."""
+        now = time.monotonic()
+        left, go = [], []
+        with self._lock:
+            if now < self._card_reread_off:
+                return list(want)
+            for k in [k for k, (_, at) in self._card_reread.items() if now - at > CARD_ASK_OFF]:
+                del self._card_reread[k]
+            for m, h in want:
+                tries, at = self._card_reread.get(m.id, (0, 0.0))
+                if tries and not m.edited and (tries >= CARD_REREAD_TRIES or now - at < CARD_REREAD_AGAIN):
+                    left.append((m, h))
+                else:
+                    go.append((m, h))
+        for i in range(0, len(go), CARDS_ASK_MOST):
+            part = go[i:i + CARDS_ASK_MOST]
             try:
                 ans = newer_api(client, CARDS_REREAD, {"messageIds": [m.id for m, _ in part]}) or {}
+                with self._lock:
+                    self._card_reread_refused = 0
             except Exception as e:
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 log.info("cards %s could not be read again as a newer client (%s%s)",
                          ",".join(m.id for m, _ in part[:5]), type(e).__name__, " %s" % status if status else "")
+                self._card_reread_noted(part, now)
+                if status:
+                    with self._lock:
+                        self._card_reread_refused += 1
+                        stop = self._card_reread_refused >= 3
+                        if stop:
+                            self._card_reread_off = now + CARD_ASK_OFF
+                            self._card_reread_refused = 0
+                    if stop:
+                        log.info("reading cards again as a newer client is off for %d hours (HTTP %s three times)",
+                                 CARD_ASK_OFF // 3600, status)
                 left += part
                 continue
             entities: Dict[str, dict] = {}
@@ -2435,8 +2467,11 @@ class LarkXBackend(Backend):
                 with self._lock:
                     still = self._card_holes.pop(m.id, None)  # what this reading noted, if it had no body either
                 if fresh is None or still is not None or fresh.type != "CARD":
+                    self._card_reread_noted([(m, h)], now)
                     left.append((m, dict(h, full=(still or {}).get("full") or h.get("full"))))
                     continue
+                with self._lock:
+                    self._card_reread.pop(m.id, None)
                 m.text = fresh.text
                 m.mention_ids = sorted(set(m.mention_ids or []) | set(fresh.mention_ids or []))
                 m.at_all = m.at_all or fresh.at_all
@@ -2446,6 +2481,15 @@ class LarkXBackend(Backend):
                 log.info("cards %s read again as a newer client: %d of %d with their content", ",".join(read[:5]),
                          len(read), len(part))
         return left
+
+    def _card_reread_noted(self, part, now: float) -> None:
+        """Cards read again with no body (or not read): one more try each, at now (bounded like _card_holes)."""
+        with self._lock:
+            for m, _ in part:
+                tries, _at = self._card_reread.pop(m.id, (0, 0.0))
+                self._card_reread[m.id] = (tries + 1, now)
+            while len(self._card_reread) > CARD_HOLES_KEEP:
+                del self._card_reread[next(iter(self._card_reread))]
 
     def _ask_cards(self, client, ask: dict, part) -> dict:
         """CARDS_ASK; one the gateway refuses (an HTTP error, seen 2026-12-03 for every one) once more as a newer
