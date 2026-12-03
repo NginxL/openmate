@@ -236,7 +236,10 @@ class AgendaTest(unittest.TestCase):
         now[0] += 61
         self.assertEqual(section(page.render({"ui_version": 6}), "今天")[0]["title"], "站会", "the last read stays")
         now[0] += 900
-        self.assertIn("auth login", items(page.render({"ui_version": 6}))[0]["detail"], "too old: says why")
+        view = page.render({"ui_version": 6})
+        self.assertEqual(section(view, "今天")[0]["title"], "站会")
+        self.assertEqual(view["refresh_after"], 5)
+        self.assertIn("16 分钟前的数据，正在更新", str(view))
 
     def test_a_comment_reply(self):
         runner = Runner({"ok": True, "data": {"reply_id": "r7"}})

@@ -1642,6 +1642,23 @@ class ReadTest(Base):
             self.b._groups_owner = me.id
             self.b._groups = [larkagentx.Chat(id=i, kind="group", name=n, members=m, topic=t) for i, n, m, t in groups]
             self.b._groups_join = {g[0]: 100 - k for k, g in enumerate(groups)}
+            self.b._groups_view = (me.id, tuple(self.b._groups))
+
+    def test_group_candidates_uses_published_list_without_adapter_locks(self):
+        _, me = self.b._signed_in()
+        self.set_groups(me, [("fixture", "示例群", 2, False)])
+        done, result = threading.Event(), []
+
+        def read():
+            result.extend(g.id for g in self.b.group_candidates(5))
+            done.set()
+
+        with self.b._lock, self.b._groups_mu:
+            worker = threading.Thread(target=read, daemon=True)
+            worker.start()
+            self.assertTrue(done.wait(1))
+        worker.join(1)
+        self.assertEqual(result, ["fixture"])
 
     def test_groups_change_with_pushes_and_messages(self):
         client, me = self.b._signed_in()

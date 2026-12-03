@@ -389,6 +389,9 @@ class ConnectorApp:
         self._done_wake.set()
         with self.lock:  # no hand-over begins after this (_take_in checks closing under this lock)
             self._handed.set()  # nothing waits on a sign-in's hand-over any more (closing says no to all of it)
+            ui = self.ui
+        if ui is not None:
+            ui.close()
         held = self._done_mu.acquire(timeout=5.0)  # a round touching the store finishes first
         if self.today_api is not None:
             try:
@@ -763,9 +766,13 @@ class ConnectorApp:
             return today.service_done(needs, marked, states)
 
     def _ui(self) -> "UI":
+        if self.ui is not None:
+            return self.ui
         with self.lock:
             if self.ui is None:
                 self.ui = UI(self, self.platform.ui_pages)
+                if self.closing.is_set():
+                    self.ui.close()
             return self.ui
 
     def mark_changed(self, *scopes: str) -> None:
@@ -887,8 +894,7 @@ class ConnectorApp:
         service is asked (a read) or listened to (the live link), it says whose the answer is: the adapter takes the
         next account's session before the store is wiped for it, so what was asked under one generation is never the
         next account's own."""
-        with self.lock:
-            return self._account_epoch
+        return self._account_epoch
 
     def settle(self) -> bool:
         """While a sign-in's account is being taken in (the adapter may answer as it already), wait until the store is
@@ -1311,7 +1317,8 @@ class ConnectorApp:
         return new
 
     def me_name(self) -> str:
-        return self.account.name if self.account and self.account.name else "我"
+        account = self.account
+        return account.name if account is not None and account.name else "我"
 
     # ------------------------------------------------------------------ status
 

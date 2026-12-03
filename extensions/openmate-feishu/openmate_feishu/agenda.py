@@ -12,7 +12,7 @@ import datetime as _dt
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from openmate_core.ui import Fresh, NotYet, Page, day_start, empty, row, stat
+from openmate_core.ui import Fresh, NotYet, Page, day_start, empty, row, snapshot_notice, snapshot_source, stat
 
 from .larkcli import CalendarError, LarkCLI
 from .meetings import ACTION as MEETING_OPEN
@@ -21,7 +21,7 @@ PAGE = "calendar"
 CARD = "calendar-today"
 DAYS = 7
 AHEAD = 30.0  # older than this, read again in the background (the page shows the last read meanwhile)
-STALE = 900.0  # older than this, a draw shows a loading state until the new read arrives
+STALE = 900.0
 KEEP = 300.0  # while running, read this often anyway, so that a draw after a long while does not wait
 REFRESH = 120
 LATER_MOST = 30
@@ -103,8 +103,10 @@ class Agenda:
         self.app = app
         self.clock = clock
         self.cli = cli or LarkCLI(app.config)
-        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, key=lambda: day_start(self.app.tz, self.clock()),
-                            spawn=spawn, name="calendar")
+        source = snapshot_source(str(app.tz), self.cli.setting, self.cli.profile)
+        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock,
+                            key=lambda: (source, day_start(self.app.tz, self.clock())), spawn=spawn, name="calendar",
+                            persist=(getattr(app, "store", None), "calendar"))
 
     def _read(self) -> List[dict]:
         begin = _dt.datetime.fromtimestamp(day_start(self.app.tz, self.clock()), self.app.tz)
@@ -187,7 +189,7 @@ class CalendarPage(Page):
         if self.card:
             nxt = [e for e in today if e.all_day or (e.end or e.start) > now][:3]
             sections.append({"items": [self._row(e, False, False, "next") for e in nxt] or [empty("今天没有日程了", "", version)]})
-            return {"sections": sections, "refresh_after": REFRESH}
+            return snapshot_notice({"sections": sections, "refresh_after": REFRESH}, ("", self.agenda._fresh))
         pending = [e for e in events if e.rsvp == "needs_action"]
         if pending:
             sections.append({"title": "待回复的邀请", "items": [self._row(e, True, True, "pending") for e in pending[:PENDING_MOST]],
@@ -201,7 +203,8 @@ class CalendarPage(Page):
                              **({"footer": "还有 %d 个" % (len(later) - LATER_MOST)} if len(later) > LATER_MOST else {})})
         if recent:
             sections.append(recent)
-        return {"title": "日程", "sections": sections, "refresh_after": REFRESH}
+        return snapshot_notice({"title": "日程", "sections": sections, "refresh_after": REFRESH},
+                               ("", self.agenda._fresh))
 
     def action(self, params: dict) -> dict:
         a = params.get("action")

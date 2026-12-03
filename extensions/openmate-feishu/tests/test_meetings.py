@@ -516,7 +516,7 @@ class MeetingsTest(unittest.TestCase):
 
     def test_meeting_block_reads_one_indexed_query(self):
         self.service.sync()
-        db = self.app.store._db
+        db = self.app.store._reader
         queries = []
         db.set_trace_callback(queries.append)
         try:

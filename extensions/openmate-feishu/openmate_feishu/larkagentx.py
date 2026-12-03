@@ -1111,6 +1111,7 @@ class LarkXBackend(Backend):
         self._done_heard = False
         # every group the account is in (group_candidates): newest joined first, for the account that read them
         self._groups: List[Chat] = []
+        self._groups_view: Tuple[str, Tuple[Chat, ...]] = ("", ())
         self._groups_join: Dict[str, int] = {}
         self._groups_owner = ""
         self._groups_at = 0.0  # time.monotonic() of the last whole read (0: none yet)
@@ -1358,6 +1359,7 @@ class LarkXBackend(Backend):
             self._forget_cards()
         with self._groups_mu:
             self._groups, self._groups_join, self._groups_owner, self._groups_at = [], {}, "", 0.0
+            self._groups_view = ("", ())
             self._groups_whole_ids = set()
             self._groups_tried, self._groups_soon, self._groups_delta = 0.0, False, []
         if old is not None:
@@ -1701,11 +1703,10 @@ class LarkXBackend(Backend):
     # ------------------------------------------------------------ every group (自动代答's list)
 
     def group_candidates(self, limit: int) -> List[Chat]:
-        _, me = self._session()
-        with self._groups_mu:
-            if me is None or self._groups_owner != me.id:
-                return []
-            return list(self._groups[: max(0, limit)])
+        # The background reader publishes the list and owner together. Rendering never takes either adapter lock.
+        me = self._me
+        owner, groups = self._groups_view
+        return list(groups[:max(0, limit)]) if me is not None and me.id == owner and me is self._me else []
 
     def _refresh_groups(self, client, me: Account) -> None:
         """Read every group again when due (GROUPS_EVERY, never read for this account, or a push named one the list
@@ -1758,6 +1759,7 @@ class LarkXBackend(Backend):
                     # only onto this read's list: the core heard of these when they were pushed (this account's only)
                     if owner == me.id:
                         self._apply_chats_locked(infos, gone, me)
+                self._groups_view = (me.id, tuple(self._groups))
                 self._groups_delta = []
                 self._groups_busy = False
             self._report_gone(left, me)
@@ -1871,6 +1873,7 @@ class LarkXBackend(Backend):
             if self._groups_busy:
                 self._groups_delta.append((me.id, infos, list(gone)))  # put on the read's result too, when it comes
             left = self._apply_chats_locked(infos, gone, me)
+            self._groups_view = (self._groups_owner, tuple(self._groups))
         self._report_gone(left, me)
 
     def _report_gone(self, chat_ids, me: Account) -> None:

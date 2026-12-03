@@ -45,7 +45,7 @@ class FreshTest(unittest.TestCase):
         self.assertEqual(f.get(), "v1", "older than ahead: the last one, and a read behind it")
         self.assertEqual((self.src.n, f.get()), (2, "v2"))
 
-    def test_a_failed_read_keeps_the_last_one_until_stale(self):
+    def test_a_failed_read_keeps_the_last_one_after_stale(self):
         f = self.make()
         f.get()
         self.src.fail = True
@@ -53,8 +53,9 @@ class FreshTest(unittest.TestCase):
         self.assertEqual(f.get(), "v1")
         self.assertEqual(f.get(), "v1", "kept after the failed read behind it")
         self.now[0] += 900
-        with self.assertRaises(RuntimeError, msg="stale: a draw waits, and says it failed"):
-            f.get()
+        self.assertEqual(f.get(0), "v1")
+        self.assertEqual(f.age(), 960)
+        self.assertEqual(f.stale_age(), 960)
 
     def test_a_new_day_waits(self):
         f = self.make()
@@ -81,8 +82,9 @@ class FreshTest(unittest.TestCase):
             return slow()
 
         f.read = read
-        self.now[0] += 60
-        self.assertEqual(f.get(), "v1")
+        self.now[0] += 960
+        self.assertEqual(f.get(0), "v1")
+        self.assertEqual(f.age(), 960)
         self.assertTrue(started.wait(5))
         self.assertEqual(f.get(), "v1", "while the read behind is still going")
         gate.set()
@@ -111,6 +113,7 @@ class FreshTest(unittest.TestCase):
         f.warm(every=0.02, stop=stop)
         f.warm(every=0.02, stop=stop)  # another page asks too
         self.assertEqual(len([x for x in loops if x.__name__ == "run"]), 1, "one loop")
+        f.get()  # the loop keeps reading while looked at
         wait_until(lambda: self.src.n >= 2, what="reads while looked at")
         self.now[0] += ui_mod.WARM_IDLE + 1  # nobody looked for a long while
         time.sleep(0.1)
@@ -126,6 +129,7 @@ class FreshTest(unittest.TestCase):
         f.ahead = 0  # each get reads again (behind, in place below)
         f.spawn = lambda fn: threading.Thread(target=fn, daemon=True).start()
         f.warm(every=0.02, stop=stop)
+        f.get()
         wait_until(lambda: self.src.n >= 3, what="read again and again")
         stop.set()
         time.sleep(0.1)

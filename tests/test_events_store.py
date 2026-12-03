@@ -26,15 +26,13 @@ class CommitFailureTest(unittest.TestCase):
         path = os.path.join(d, "t.db")
         st = Store(path)
         self.addCleanup(st.close)
-        st._db.execute("PRAGMA busy_timeout=50")
-        other = sqlite3.connect(path, isolation_level=None)
-        other.execute("BEGIN")
-        other.execute("SELECT * FROM meta").fetchall()  # a reader's lock: the writer's COMMIT is refused (busy)
-        with self.assertRaises(sqlite3.OperationalError):
-            st.meta_set("k", "v")
+        st._db.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        st._db.execute("CREATE TABLE child (pid REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            st._tx(lambda db: db.execute("INSERT INTO child VALUES (42)"))
         self.assertFalse(st._db.in_transaction, "rolled back: not left open")
-        other.execute("COMMIT")
-        other.close()
+        self.assertEqual(st.changes, 0)
+        self.assertEqual(st._all("SELECT * FROM child"), [])
         st.meta_set("k", "v2")  # the next write works
         self.assertEqual(st.meta_get("k"), "v2")
 

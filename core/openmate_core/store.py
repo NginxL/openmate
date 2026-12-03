@@ -12,13 +12,17 @@ import os
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .backend import Chat, Message
 
 SCHEMA_VERSION = 2  # 2: messages.blocked
 
+SNAPSHOT_MAX_BYTES = 1024 * 1024
+
 _SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS chats (
         id TEXT PRIMARY KEY,
@@ -202,8 +206,9 @@ def _message_row(r: sqlite3.Row) -> dict:
     d = dict(r)
     for k in ("mine", "at_me", "at_all", "from_history", "blocked"):
         d[k] = bool(d[k])
+    media = d["media"]
     try:
-        d["media"] = json.loads(d["media"] or "[]")
+        d["media"] = json.loads(media) if media and media != "[]" else []
     except ValueError:
         d["media"] = []
     return d
@@ -241,7 +246,7 @@ def _chat_row(r: sqlite3.Row) -> dict:
 
 
 class Store:
-    """Thread-safe: one connection behind one lock."""
+    """A serialized writer and a separate read-only WAL connection."""
 
 
     def __init__(self, path: str, legacy_blocked_texts: Iterable[str] = ()):
@@ -255,6 +260,9 @@ class Store:
         os.close(fd)
         os.chmod(path, 0o600)
         self._lock = threading.RLock()
+        self._read_lock = threading.Lock()
+        self.changes = 0
+        self.snapshot_scope = (0, "")
         # the /agent runs an account switch wiped (ids are never reused): a thread of the account before that still
         # holds one never writes it back into the next account's store (run_put)
         self._wiped_runs: set = set()
@@ -262,7 +270,8 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
         self._db.row_factory = sqlite3.Row
         with self._lock:
-            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.execute("PRAGMA foreign_keys=ON")
             self._migrate([str(t) for t in legacy_blocked_texts if t])
             for stmt in _SCHEMA:
@@ -272,6 +281,11 @@ class Store:
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 # a new store; an older one's version is _migrate's to set (with what it marks), never set over here
                 self._db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+
+        self._reader = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                                       check_same_thread=False, isolation_level=None, timeout=30)
+        self._reader.row_factory = sqlite3.Row
+        self.snapshot_scope = (0, self.meta_get("account_id"))
 
     def _migrate(self, legacy_blocked_texts: List[str]) -> None:
         """An older store's messages table gains the columns of this version, in one transaction. A version before
@@ -301,22 +315,27 @@ class Store:
         self._tx(run)
 
     def close(self) -> None:
-        with self._lock:
+        with self._lock, self._read_lock:
             try:
+                self._reader.close()
                 self._db.close()
             except sqlite3.Error:
                 pass
 
     # ---- small helpers ----
 
-    def _tx(self, fn):
+    def _tx(self, fn, *, count: bool = True):
         """fn(db) in one write transaction. Whatever fails (fn, or the COMMIT itself: SQLITE_BUSY), the transaction is
-        rolled back before the error goes up, so the next write starts clean."""
+        rolled back before the error goes up. A commit that changes rows invalidates cached chat reads unless the
+        caller opts out for bookkeeping that cannot affect those reads."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                before = self._db.total_changes
                 out = fn(self._db)
                 self._db.execute("COMMIT")
+                if count and self._db.total_changes != before:
+                    self.changes += 1
                 return out
             except BaseException:
                 if self._db.in_transaction:
@@ -327,12 +346,39 @@ class Store:
                 raise
 
     def _all(self, sql: str, args: Iterable = ()) -> List[sqlite3.Row]:
-        with self._lock:
-            return self._db.execute(sql, tuple(args)).fetchall()
+        with self._read_lock:
+            return self._reader.execute(sql, tuple(args)).fetchall()
 
     def _one(self, sql: str, args: Iterable = ()) -> Optional[sqlite3.Row]:
-        with self._lock:
-            return self._db.execute(sql, tuple(args)).fetchone()
+        with self._read_lock:
+            return self._reader.execute(sql, tuple(args)).fetchone()
+
+    # ---- persisted read models ----
+
+    def snapshot(self, key: str):
+        r = self._one("SELECT at, value FROM snapshots WHERE key = ? AND length(CAST(value AS BLOB)) <= ?",
+                      (key, SNAPSHOT_MAX_BYTES))
+        if r is None:
+            return None
+        data = json.loads(r["value"])
+        return (r["at"], data["snapshot"]) if data.get("owner") == self.snapshot_scope[1] else None
+
+    def save_snapshot(self, key: str, at: float, value, scope: tuple, valid) -> None:
+        encoded = json.dumps({"owner": scope[1], "snapshot": value}, ensure_ascii=False,
+                             separators=(",", ":"), allow_nan=False)
+        if len(encoded.encode("utf-8")) > SNAPSHOT_MAX_BYTES:
+            return
+
+        def run(db):
+            if scope == self.snapshot_scope and valid():
+                db.execute("INSERT INTO snapshots (key, at, value) VALUES (?, ?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET at = excluded.at, value = excluded.value",
+                           (key, at, encoded))
+
+        self._tx(run, count=False)
+
+    def drop_snapshot(self, key: str) -> None:
+        self._tx(lambda db: db.execute("DELETE FROM snapshots WHERE key = ?", (key,)), count=False)
 
     # ---- meta ----
 
@@ -753,27 +799,53 @@ class Store:
         return [_message_row(r) for r in reversed(rows)]
 
     def inbox_rows(self, chat_id: str, limit: int = 60) -> List[dict]:
-        """The chat's last limit messages (oldest first), and before them its newest @me the account has not answered
-        when later chatter pushed it out of them: a mention stays a mention however busy the group is."""
-        rows = self.messages_before(chat_id, None, limit)
-        if not rows or len(rows) < limit or any(r.get("mine") and r.get("type") != "SYSTEM" for r in rows):
-            return rows  # the whole chat, or the account spoke in it: the window says it all
+        """The recent inbox rows and, if still unanswered, the older @me displaced by chatter."""
+        return self.inbox_rows_many([chat_id], limit)[chat_id]
 
-        def order(r) -> tuple:  # a place in the chat: its position, then when (a thread reply shares a position)
+    def inbox_rows_many(self, chat_ids: Iterable[str], limit: int = 60) -> Dict[str, List[dict]]:
+        """Batch bounded index seeks even for chats with very long histories."""
+        ids = list(dict.fromkeys(chat_ids))
+        out: Dict[str, List[dict]] = {cid: [] for cid in ids}
+
+        def order(r) -> tuple:
+            # A thread reply can share a position with its root.
             return (int(r["position"]), float(r["at"] or 0), int(r["seq"]))
 
-        first = min(rows, key=order)
-        mine = self._one("SELECT position, at, seq FROM messages INDEXED BY messages_chat_mine WHERE chat_id = ? "
-                         "AND mine = 1 AND type != 'SYSTEM' ORDER BY position DESC, seq DESC LIMIT 1", (chat_id,))
-        lo = order(mine) if mine is not None else (-1, -1.0, -1)
-        found = self._all(
-            "SELECT " + _MESSAGE_COLUMNS + " FROM messages INDEXED BY messages_chat_at_me WHERE chat_id = ? "
-            "AND at_me = 1 AND mine = 0 AND position <= ? AND position >= ? ORDER BY position DESC, seq DESC LIMIT 20",
-            (chat_id, int(first["position"]), max(lo[0], 0)))
-        cands = [r for r in found if lo < order(r) < order(first)]
-        if not cands:
-            return rows
-        return [_message_row(max(cands, key=order))] + rows
+        for offset in range(0, len(ids), 200):  # below SQLite's compound SELECT and bind limits
+            batch = ids[offset:offset + 200]
+            recent = ("SELECT * FROM (SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? "
+                      "ORDER BY position DESC, seq DESC LIMIT ?)")
+            for r in self._all(" UNION ALL ".join([recent] * len(batch)), [v for cid in batch for v in (cid, limit)]):
+                out[r["chat_id"]].append(_message_row(r))
+            recover = {}
+            for cid in batch:
+                rows = out[cid]
+                rows.sort(key=lambda r: (r["position"], r["seq"]))
+                if rows and len(rows) == limit and not any(r["mine"] and r["type"] != "SYSTEM" for r in rows):
+                    recover[cid] = min(map(order, rows))
+            if not recover:
+                continue
+
+            bounds = self._all(
+                "WITH wanted(id) AS (VALUES " + ",".join(["(?)"] * len(recover)) + ") "
+                "SELECT m.chat_id, m.position, m.at, m.seq FROM wanted JOIN messages m ON m.seq = ("
+                "SELECT seq FROM messages INDEXED BY messages_chat_mine WHERE chat_id = wanted.id "
+                "AND mine = 1 AND type != 'SYSTEM' ORDER BY position DESC, seq DESC LIMIT 1)", recover)
+            lows = {r["chat_id"]: order(r) for r in bounds}
+            mentions = ("SELECT * FROM (SELECT " + _MESSAGE_COLUMNS + " FROM messages INDEXED BY messages_chat_at_me "
+                        "WHERE chat_id = ? AND at_me = 1 AND mine = 0 AND position <= ? AND position >= ? "
+                        "ORDER BY position DESC, seq DESC LIMIT 20)")
+            args = []
+            for cid, first in recover.items():
+                args.extend((cid, first[0], max(lows.get(cid, (-1,))[0], 0)))
+            best = {}
+            for r in self._all(" UNION ALL ".join([mentions] * len(recover)), args):
+                cid, pos = r["chat_id"], order(r)
+                if lows.get(cid, (-1, -1.0, -1)) < pos < recover[cid] and (cid not in best or pos > order(best[cid])):
+                    best[cid] = r
+            for cid, r in best.items():
+                out[cid].insert(0, _message_row(r))
+        return out
 
     def messages_after(self, chat_id: str, position: int, limit: int) -> List[dict]:
         rows = self._all(
@@ -866,7 +938,8 @@ class Store:
                 "INSERT OR IGNORE INTO sends (key, kind, state, result, created, updated) VALUES (?, ?, 'sending', '{}', ?, ?)",
                 (key, kind, now, now),
             ).rowcount
-            == 1
+            == 1,
+            count=False,
         )
 
     def send_finish(self, key: str, state: str, result: Dict, now: Optional[float] = None) -> None:
@@ -875,17 +948,19 @@ class Store:
             lambda db: db.execute(
                 "UPDATE sends SET state = ?, result = ?, updated = ? WHERE key = ?",
                 (state, json.dumps(result, ensure_ascii=False), now, key),
-            )
+            ),
+            count=False,
         )
 
     def send_release(self, key: str) -> None:
         """Drop a claim whose send surely did not go out: the same key may try again."""
-        self._tx(lambda db: db.execute("DELETE FROM sends WHERE key = ? AND state = 'sending'", (key,)))
+        self._tx(lambda db: db.execute("DELETE FROM sends WHERE key = ? AND state = 'sending'", (key,)), count=False)
 
     def sends_interrupted(self, now: Optional[float] = None) -> int:
         """At start: a send still 'sending' was cut off by a crash; it may have gone out."""
         now = now or time.time()
-        return self._tx(lambda db: db.execute("UPDATE sends SET state = 'uncertain', updated = ? WHERE state = 'sending'", (now,)).rowcount)
+        return self._tx(lambda db: db.execute("UPDATE sends SET state = 'uncertain', updated = ? WHERE state = 'sending'",
+                                              (now,)).rowcount, count=False)
 
     def sends_done(self, prefix: str, since: float) -> List[Tuple[str, dict]]:
         """(key, result) of the sends done since then whose key starts with prefix."""
@@ -904,7 +979,7 @@ class Store:
         # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
         # sends has none)
         self._tx(lambda db: db.execute("DELETE FROM sends WHERE updated < ? AND state != 'sending' "
-                                       "AND key NOT LIKE 'outbound:%'", (before,)))
+                                       "AND key NOT LIKE 'outbound:%'", (before,)), count=False)
 
     def sent_message(self, msg_id: str, kind: str) -> bool:
         """Whether a completed send of this kind returned the service's message ID."""
@@ -1058,7 +1133,7 @@ class Store:
             "INSERT INTO channel_msgs (chat_id, id, dir, owner, placement, root_id, ref, text, quote, parent, unsupported, "
             "state, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)" + (tail or " ON CONFLICT (chat_id, id) DO NOTHING"),
             (chat_id, msg_id, direction, owner or "", placement or "", root_id or "", ref or "", text or "",
-             quote or "", parent or "", unsupported or "", state or "", now or time.time())).rowcount == 1)
+             quote or "", parent or "", unsupported or "", state or "", now or time.time())).rowcount == 1, count=False)
 
     def channel_msg(self, chat_id: str, msg_id: str) -> Optional[dict]:
         r = self._one("SELECT * FROM channel_msgs WHERE chat_id = ? AND id = ?", (chat_id, msg_id))
@@ -1072,7 +1147,7 @@ class Store:
         """A pending line's end (False when it is no longer pending: wiped, or settled already)."""
         return self._tx(lambda db: db.execute(
             "UPDATE channel_msgs SET state = ? WHERE chat_id = ? AND id = ? AND dir = 'in' AND state = 'pending'",
-            (state, chat_id, msg_id)).rowcount == 1)
+            (state, chat_id, msg_id)).rowcount == 1, count=False)
 
     def channel_asked_since(self, chat_id: str, since: float, other_than: str = "") -> bool:
         """Whether a question (other than other_than) was first put in the chat after then (by its first piece)."""
@@ -1090,12 +1165,12 @@ class Store:
         self._tx(lambda db: db.execute(
             "UPDATE channel_asks SET here = ? WHERE chat_id = ? AND state = 'open' AND at <= ? AND (here = '' OR here NOT IN "
             "(SELECT id FROM channel_msgs WHERE chat_id = channel_asks.chat_id AND dir = 'in' "
-            "AND state IN ('pending', 'handed')))", (line_id, chat_id, until)))
+            "AND state IN ('pending', 'handed')))", (line_id, chat_id, until)), count=False)
 
     def channel_forget_pending(self) -> int:
         """Signed out: the lines not handed over yet go nowhere."""
         return self._tx(lambda db: db.execute(
-            "UPDATE channel_msgs SET state = 'expired' WHERE dir = 'in' AND state = 'pending'").rowcount)
+            "UPDATE channel_msgs SET state = 'expired' WHERE dir = 'in' AND state = 'pending'").rowcount, count=False)
 
     def channel_ref_bind(self, key: str, owner: str, now: Optional[float] = None) -> str:
         """The account key was first tried under (this one, when it is new)."""
@@ -1103,13 +1178,13 @@ class Store:
             db.execute("INSERT OR IGNORE INTO channel_refs (key, owner, at) VALUES (?, ?, ?)", (key, owner, now or time.time()))
             return db.execute("SELECT owner FROM channel_refs WHERE key = ?", (key,)).fetchone()["owner"]
 
-        return self._tx(run)
+        return self._tx(run, count=False)
 
     def channel_ask_put(self, ix: str, ref: str, chat_id: str, message_id: str, now: Optional[float] = None) -> bool:
         """Follow a question's piece (once: False when it was followed already)."""
         return self._tx(lambda db: db.execute(
             "INSERT OR IGNORE INTO channel_asks (ix, ref, chat_id, message_id, at) VALUES (?, ?, ?, ?, ?)",
-            (ix, ref, chat_id, message_id or "", now or time.time())).rowcount == 1)
+            (ix, ref, chat_id, message_id or "", now or time.time())).rowcount == 1, count=False)
 
     def channel_ask(self, ix: str, ref: str) -> Optional[dict]:
         r = self._one("SELECT * FROM channel_asks WHERE ix = ? AND ref = ?", (ix, ref))
@@ -1136,11 +1211,12 @@ class Store:
             return False
         sql = "UPDATE channel_asks SET %s WHERE ix = ? AND ref = ? AND state = 'open'" % ", ".join(
             "%s = ?" % k for k in cols)
-        return self._tx(lambda db: db.execute(sql, [fields[k] for k in cols] + [ix, ref]).rowcount == 1)
+        return self._tx(lambda db: db.execute(sql, [fields[k] for k in cols] + [ix, ref]).rowcount == 1, count=False)
 
     def channel_ask_end(self, ix: str, ref: str, state: str) -> None:
         """How a question being taken back ended."""
-        self._tx(lambda db: db.execute("UPDATE channel_asks SET state = ? WHERE ix = ? AND ref = ?", (state, ix, ref)))
+        self._tx(lambda db: db.execute("UPDATE channel_asks SET state = ? WHERE ix = ? AND ref = ?", (state, ix, ref)),
+                 count=False)
 
     def channel_restart(self, fresh_since: float, now: Optional[float] = None) -> None:
         """At the start: a question cut off while being taken back is looked at again; a line not handed over is
@@ -1150,7 +1226,7 @@ class Store:
             db.execute("UPDATE channel_msgs SET state = 'expired' WHERE dir = 'in' AND state = 'pending' AND at < ?",
                        (fresh_since,))
 
-        self._tx(run)
+        self._tx(run, count=False)
 
     def channel_prune(self, before: float, refs_before: float) -> None:
         def run(db):
@@ -1158,7 +1234,7 @@ class Store:
             db.execute("DELETE FROM channel_asks WHERE at < ?", (before,))
             db.execute("DELETE FROM channel_refs WHERE at < ?", (refs_before,))  # as long as the send journal keeps one
 
-        self._tx(run)
+        self._tx(run, count=False)
 
     def autoreply_chats(self) -> List[str]:
         return [r["chat_id"] for r in self._all("SELECT chat_id FROM autoreply ORDER BY at")]
@@ -1203,12 +1279,13 @@ class Store:
     def seen_add(self, key: str, now: Optional[float] = None) -> bool:
         """Record key; False when it was recorded already (the thing was handled)."""
         now = now or time.time()
-        return self._tx(lambda db: db.execute("INSERT OR IGNORE INTO seen (key, at) VALUES (?, ?)", (key, now)).rowcount == 1)
+        return self._tx(lambda db: db.execute("INSERT OR IGNORE INTO seen (key, at) VALUES (?, ?)", (key, now)).rowcount == 1,
+                        count=False)
 
     def seen_prune(self, before: float) -> None:
-        self._tx(lambda db: db.execute("DELETE FROM seen WHERE at < ?", (before,)))
+        self._tx(lambda db: db.execute("DELETE FROM seen WHERE at < ?", (before,)), count=False)
 
-    # ---- another account ----
+    # ---- guest quota ----
 
     def quota_backfill(self) -> None:
         """Once: the guest runs still kept count in the new ledger (so an upgrade never resets a group's quota)."""
@@ -1226,14 +1303,14 @@ class Store:
                                (r["chat_id"], kind, r["created"]))
             db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('guest_quota_backfilled', '1')")
 
-        self._tx(run)
+        self._tx(run, count=False)
 
     def quota_add(self, chat_id: str, kind: str, at: float) -> None:
         def run(db):
             db.execute("INSERT INTO guest_quota (chat_id, kind, at) VALUES (?, ?, ?)", (chat_id, kind, at))
             db.execute("DELETE FROM guest_quota WHERE at < ?", (at - 3 * 86400,))
 
-        self._tx(run)
+        self._tx(run, count=False)
 
     def quota_count(self, chat_id: str, kind: str, since: float) -> int:
         r = self._one("SELECT COUNT(*) AS n FROM guest_quota WHERE chat_id = ? AND kind = ? AND at >= ?",
@@ -1249,7 +1326,7 @@ class Store:
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone",
-                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids"):
+                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)
@@ -1261,5 +1338,6 @@ class Store:
 
         with self._lock:  # no run_put between the wipe and the ids it took out
             self._wiped_runs.update(self._tx(run))
+            self.snapshot_scope = (self.snapshot_scope[0] + 1, owner or self.snapshot_scope[1])
             self._wiped_runs.update(self._pruned_runs)  # pruned lately: a thread may still hold one of those too
             self._pruned_runs.clear()

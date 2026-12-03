@@ -204,11 +204,30 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual(again["toast"], "有新消息，已刷新")
         self.assertEqual(again["view"]["title"], "示例家庭群", "the chat drawn again, not a toast alone")
         hub.answers[BASE + "chat"] = HubError(404, "gone", "not_found")
+        page.wechat.invalidate()
         gone = page.render({"ui_version": 6, "state": out["push"]["state"]})
         self.assertEqual(gone["sections"][0]["items"][0]["title"], "这个会话现在没有要处理的了")
         other = page.render({"ui_version": 6, "state": json.dumps({"wx": "w1@chatroom", "acct": "wxid_old"})})
         self.assertEqual((other["title"], other["sections"][0]["items"][0]["title"]), ("微信", "微信换了账号，这一件不在了"),
                          "a page drawn for the account before shows nothing of this one's")
+
+    def test_chat_detail_render_schedules_hub_reads(self):
+        page, _, hub, _ = make()
+        jobs = []
+        page.wechat = today.PeerToday(page.app, clock=lambda: NOW, spawn=jobs.append)
+        hub.answers[BASE + "chat"] = {"chat": "w1@chatroom", "title": "示例家庭群", "kind": "mention",
+                                      "lines": [{"who": "示例亲戚", "text": "周末吃饭吗"}]}
+        params = {"ui_version": 6, "state": json.dumps({"wx": "w1@chatroom", "acct": "wxid_me"})}
+        loading = page.render(params)
+        self.assertIn("正在读取会话", str(loading))
+        self.assertEqual(loading["refresh_after"], 5)
+        self.assertEqual(hub.calls, [])
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            job()
+        self.assertIn("周末吃饭吗", str(page.render(params)))
+        self.assertEqual(len(hub.calls), 2)
+        self.assertEqual(len(jobs), 2)
 
     def test_more_than_twelve_needs_open_here(self):
         many = json.loads(json.dumps(WX))

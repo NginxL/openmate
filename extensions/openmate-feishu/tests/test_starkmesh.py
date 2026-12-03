@@ -334,7 +334,7 @@ class UsageTest(unittest.TestCase):
         together = [dict(ACCOUNTS[0], id=i) for i in (21, 22)]
         snap = starkmesh.Snapshot(together, {"21": {"five_hour": win(40, 3600)}, "22": {"five_hour": win(60, 3630)}}, {}, NOW)
         page.mesh.read = lambda wait=None: snap
-        page.mesh.state = (snap, None)  # as a read that came in
+        page.mesh._observed = (page.mesh._fresh._key(), (snap, None), None)  # as a read that came in
         self.assertEqual(page.usage({"lang": "zh-Hans"})["accounts"][0]["windows"][0]["resets_at"], starkmesh._iso(NOW + 3630),
                          "resetting together: one window with the last one's end, so it never ends early")
         page.mesh.read = starkmesh.StarkMesh.read.__get__(page.mesh)
@@ -419,16 +419,16 @@ class UsageTest(unittest.TestCase):
         # the read and its failure mark are one state: the newer read with no failure, or the old one with it
         old, new = (starkmesh.Snapshot(ACCOUNTS, USAGE, {}, x) for x in (NOW + 200, NOW + 210))
         mesh.read = lambda wait=None: old
-        mesh.state = (new, None)
+        mesh._observed = (mesh._fresh._key(), (new, None), None)
         self.assertEqual(page.usage({})["accounts"][0]["sampled_at"], starkmesh._iso(NOW + 210))
-        mesh.state = (old, NOW + 205)
+        mesh._observed = (mesh._fresh._key(), (old, NOW + 205), None)
         with self.assertRaises(RPCError):
             page.usage({})
-        mesh.state = (old, NOW + 100)  # failed by a clock that stepped back: the newest read failed all the same
+        mesh._observed = (mesh._fresh._key(), (old, NOW + 100), None)  # failed by a clock that stepped back: the newest read failed all the same
         with self.assertRaises(RPCError):
             page.usage({})
         stepped = starkmesh.Snapshot(ACCOUNTS, USAGE, {}, NOW + 150)  # read in after the clock stepped back
-        mesh.state = (stepped, None)
+        mesh._observed = (mesh._fresh._key(), (stepped, None), None)
         self.assertEqual(page.usage({})["accounts"][0]["sampled_at"], starkmesh._iso(NOW + 150), "the newest, not the latest clock")
 
     def test_a_part_of_the_pool_is_not_the_whole(self):
@@ -675,7 +675,7 @@ class UsageTest(unittest.TestCase):
         snap = starkmesh.Snapshot([a], {"51": {"five_hour": win(80, 60)}}, {}, NOW + 120)
         page, _ = make()
         page.mesh.read = lambda wait=None: snap
-        page.mesh.state = (snap, None)
+        page.mesh._observed = (page.mesh._fresh._key(), (snap, None), None)
         w = page.usage({"lang": "zh-Hans"})["accounts"][0]["windows"][0]
         self.assertEqual((round(w["used_percent"], 6), w.get("resets_at")), (80.0, starkmesh._iso(NOW + 60)))
 

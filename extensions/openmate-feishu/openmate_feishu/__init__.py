@@ -194,6 +194,7 @@ def _agenda_pages(app):
 
     shared._fresh.on_ready = drawn_again(agenda.PAGE, agenda.CARD, today.PAGE, today.CARD)
     persona._fresh.on_ready = drawn_again(today.PAGE, today.CARD)
+    wechat._fresh.on_ready = drawn_again(today.PAGE, today.CARD)
     mesh.mesh._fresh.on_ready = drawn_again(starkmesh.PAGE, starkmesh.CARD, today.PAGE)
     board._fresh.on_ready = drawn_again(agents.PAGE, agents.CARD, today.PAGE)
     return {

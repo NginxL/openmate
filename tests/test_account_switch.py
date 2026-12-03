@@ -981,7 +981,7 @@ class PeopleAcrossSwitchTest(unittest.TestCase):
         people = People(App(), spawn=later.append)
         people._can = lambda: True
         people._epoch = lambda: 1  # the draw began for the account before; forget ran before it queued them
-        people._ask({"user_example_shared"})
+        people.ask_unknown({"user_example_shared"})
         self.assertEqual((people._want, people._asking), ({}, set()), "queued for the next account, never let go")
 
 

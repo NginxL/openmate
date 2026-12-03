@@ -44,15 +44,19 @@ class People:
     def bots(self, ids: Iterable[str], epoch: Optional[int] = None) -> Set[str]:
         """Those of ids known to be programs. The unknown ones are asked about behind, for the account generation the
         caller read them for (epoch; None: now)."""
+        bots, unknown = self.classify(ids)
+        if unknown:
+            self.ask_unknown(unknown, epoch)
+        return bots
+
+    def classify(self, ids: Iterable[str]):
+        """Known bots and unchecked ids, which a cached view can requeue without reading the store again."""
         ids = {str(i) for i in ids if i}
         store = getattr(self.app, "store", None)
         if not ids or store is None:
-            return set()
+            return set(), set()
         known = store.people_kinds(ids)
-        unknown = ids - set(known)
-        if unknown:
-            self._ask(unknown, epoch)
-        return {i for i, k in known.items() if k == "bot"}
+        return {i for i, k in known.items() if k == "bot"}, ids - set(known)
 
     def _epoch(self) -> Optional[int]:
         get = getattr(self.app, "account_epoch", None)  # the connector's account generation (a stand-in may have none)
@@ -93,7 +97,7 @@ class People:
             return kind
         return ""
 
-    def _ask(self, ids: Set[str], epoch: Optional[int] = None) -> None:
+    def ask_unknown(self, ids: Set[str], epoch: Optional[int] = None) -> None:
         if not self._can():
             return
         if epoch is None:

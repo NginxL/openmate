@@ -17,14 +17,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .agent import model_label
 from .hub import HubError
 from .textutil import clip, one_line
-from .ui import Fresh, Page, day_start, empty, row, stat, state_of, state_text, tile, when
+from .ui import Fresh, NotYet, Page, day_start, empty, row, snapshot_notice, snapshot_source, stat, state_of, state_text, tile, when
 
 log = logging.getLogger("openmate.agents")
 
 PAGE = "openmate-agents"
 CARD = "agents-card"
 AHEAD = 20.0  # older than this, read again in the background
-STALE = 600.0  # older than this, a draw waits for a new read
+STALE = 600.0
 KEEP = 120.0  # while running, read this often anyway
 WAIT = 8.0
 REFRESH = 60
@@ -113,7 +113,9 @@ class AgentsRead:
     def __init__(self, app, clock: Callable[[], float] = time.time, spawn: Optional[Callable] = None):
         self.app = app
         self.clock = clock
-        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, spawn=spawn, name="Agents")
+        source = snapshot_source(getattr(getattr(app, "hub", None), "base", ""))
+        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, key=lambda: source, spawn=spawn, name="Agents",
+                            persist=(getattr(app, "store", None), "agents"))
 
     def warm(self) -> None:
         self._fresh.warm(every=KEEP, stop=getattr(self.app, "closing", None))
@@ -200,7 +202,9 @@ class AgentsPage(Page):
 
     def _board(self) -> Tuple[Optional[Board], str]:
         try:
-            sessions = self.agents.read()
+            sessions = self.agents.read(0)
+        except NotYet:
+            return None, ""
         except HubError as e:
             return None, e.message
         except Exception as e:  # never the page
@@ -212,15 +216,17 @@ class AgentsPage(Page):
         version = int(params.get("ui_version") or 1)
         board, missing = self._board()
         if board is None:
-            note = empty("暂时读不到 Agent", missing + "，稍后自动重试", version)
-            return {"sections": [{"items": [note]}], "refresh_after": REFRESH} if self.card else \
-                {"title": "Agent 进度", "sections": [{"items": [note]}], "refresh_after": REFRESH}
-        if self.card:
-            return self._card(board, version)
-        st = state_of(params)
-        if st.get("session"):
-            return self._detail(board, str(st["session"]), version)
-        return self._page(board, version)
+            note = (empty("暂时读不到 Agent", missing + "，稍后自动重试", version) if missing
+                    else empty("正在读取 Agent", "稍后自动刷新", version))
+            view = {"sections": [{"items": [note]}], "refresh_after": REFRESH}
+            if not self.card:
+                view["title"] = "Agent 进度"
+        elif self.card:
+            view = self._card(board, version)
+        else:
+            st = state_of(params)
+            view = self._detail(board, str(st["session"]), version) if st.get("session") else self._page(board, version)
+        return snapshot_notice(view, ("", self.agents._fresh))
 
     # ---- pieces
 

@@ -9,7 +9,11 @@ The page's badge (ui.badge) is how many chats need the user; it is sent again wh
 from __future__ import annotations
 
 import contextlib
+import math
+import sys
+from collections import deque
 import datetime as _dt
+import hashlib
 import json
 import logging
 import threading
@@ -20,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import views
 from .agent import BOT_THREAD_MOST
 from .textutil import one_line
+from .wire import RPCError
 
 
 def account_epoch(app) -> Optional[int]:
@@ -32,7 +37,6 @@ def owned(app, epoch: Optional[int]):
     """The connector's owned(epoch) (a write for the account the action began for), or always yes for a stand-in."""
     fn = getattr(app, "owned", None)
     return fn(epoch) if fn is not None else contextlib.nullcontext(True)
-from .wire import RPCError
 
 log = logging.getLogger("openmate.ui")
 
@@ -190,164 +194,213 @@ def day_start(tz, now: Optional[float] = None) -> float:
     return d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+FAST_REFRESH = 5
+FIRST_WAIT = 12.0
+
+
+def snapshot_source(*parts: str) -> str:
+    """Distinguish configured sources on disk without storing the settings in the cache."""
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def snapshot_minutes(age: float) -> str:
+    return "%d 分钟前" % int(max(0.0, age) // 60)
+
+
+def snapshot_notice(view: dict, *sources) -> dict:
+    """Add a caption to an existing section, and poll sooner while it is loading or stale."""
+    notes = []
+    for label, fresh in sources:
+        age = fresh.stale_age()
+        if age is not None:
+            notes.append((label + " " if label else "") + snapshot_minutes(age) + "的数据，正在更新")
+        elif fresh.age() is not None:
+            continue
+        view["refresh_after"] = min(view.get("refresh_after", FAST_REFRESH), FAST_REFRESH)
+    if notes:
+        view["sections"][0]["items"].append({"type": "text", "style": "caption", "text": " · ".join(notes)})
+    return view
+
+
 class Fresh:
-    """A value kept fresh behind the pages: get() answers the last read at once and reads again in the background once
-    it is older than ahead; only a first read, one for another key (a new day) or one older than stale waits for it.
-    A failed read keeps the last value (until stale) and raises only when there is nothing to show. spawn runs a
-    background read (a thread; tests run it in place)."""
+    """One read model per key. Draws can ask without waiting; a cold consumer can wait up to a fixed budget.
+
+    The store epoch scopes both the memory and disk copies. An in-flight read can only publish for the key and
+    epoch it began with. Holding the snapshot lock never involves I/O or waiting on a worker.
+    """
 
     def __init__(self, read: Callable[[], Any], ahead: float, stale: float, clock: Callable[[], float] = time.time,
                  key: Optional[Callable[[], Any]] = None, spawn: Optional[Callable[[Callable[[], None]], None]] = None,
-                 name: str = "", remember_failures: bool = True):
+                 name: str = "", persist=None, encode=None, decode=None):
         self.read, self.ahead, self.stale, self.clock = read, ahead, stale, clock
         self.key = key or (lambda: None)
         self.spawn = spawn or (lambda fn: threading.Thread(target=fn, name="openmate-fresh", daemon=True).start())
         self.name = name
-        self.remember_failures = remember_failures  # off: a read that fails with what it could read is tried each draw
-        self._mu = threading.Lock()  # the kept value
-        self._reading = threading.Lock()  # one read at a time
-        self._kept: Optional[Tuple[float, Any, Any]] = None  # (read at, key, value)
-        self._busy = False
-        self._cold: Optional[Tuple[Any, threading.Event, dict]] = None  # (key, done, its result) of a bounded read
-        self._failed: Optional[Tuple[Any, float, BaseException]] = None  # (key, when, error) of the last failed one
-        self._warming = False  # one warm loop per value, however many pages share it
-        self._looked = 0.0  # when a draw (or a tool) last asked: the warm loop rests while nobody does
-        self.on_ready: Optional[Callable[[], None]] = None  # told when a read a page did not wait for is in
+        self._store, self._disk_key = persist or (None, "")
+        self._encode = encode or (lambda v: v)
+        self._mu = threading.Lock()
+        self._reading = threading.Lock()  # one read at a time, also used by observers that need a fresh outcome
+        self._kept: Optional[Tuple[float, Any, Any]] = None
+        self._restored = False
+        self._pending: Dict[Any, threading.Event] = {}
+        self._failed: Optional[Tuple[Any, float, Exception]] = None
+        self._generation = 0
+        self._warming = False
+        self._looked: Optional[float] = None
+        self.on_ready: Optional[Callable[[], None]] = None
+        if self._store is not None:
+            k = self._key()
+            try:
+                saved = self._store.snapshot(self._disk_key)
+                if saved is not None and saved[1]["key"] == self._disk_scope(k):
+                    v = saved[1]["value"]
+                    self._kept = (saved[0], k, decode(v) if decode is not None else v)
+                    self._restored = True
+            except (AttributeError, KeyError, TypeError, ValueError):
+                log.debug("%s: saved snapshot could not be decoded", self.name)
+
+    def _key(self):
+        scope = self._store.snapshot_scope if self._store is not None else None
+        return scope, self._generation, self.key()
+
+    @staticmethod
+    def _disk_scope(k) -> str:
+        return json.dumps(k[2], separators=(",", ":"), sort_keys=True)
 
     def _usable(self, k, within: float) -> bool:
+        kept = self._snapshot(k)
+        return kept is not None and not self._restored and self.clock() - kept[0] < within
+
+    def _snapshot(self, k):
         kept = self._kept
-        return kept is not None and kept[1] == k and self.clock() - kept[0] < within
+        return kept if kept is not None and kept[1] == k else None
+
+    def peek(self) -> Any:
+        kept = self._snapshot(self._key())
+        return kept[2] if kept is not None else None
+
+    def age(self) -> Optional[float]:
+        kept = self._snapshot(self._key())
+        return max(0.0, self.clock() - kept[0]) if kept is not None else None
+
+    def stale_age(self) -> Optional[float]:
+        age = self.age()
+        return age if age is not None and (self._restored or age >= self.stale) else None
+
+    def invalidate(self) -> None:
+        """Forget the copy and refuse a read already on its way (an action changed its remote data)."""
+        with self._mu:
+            self._generation += 1
+            self._kept = self._failed = None
+        if self._store is not None:
+            self._store.drop_snapshot(self._disk_key)
 
     def get(self, wait: Optional[float] = None) -> Any:
-        """The value. With wait, a read that has to be waited for is waited for that long at most (the page has 20
-        seconds in all): NotYet when it is still on its way (it goes on in the background), its error when it failed."""
-        self._looked = self.clock()  # someone looks (a draw, a tool): the warm loop keeps reading
-        return self._get(wait)
+        self._looked = self.clock()
+        return self._get(FIRST_WAIT if wait is None else wait)
 
-    def _get(self, wait: Optional[float] = None) -> Any:
-        k = self.key()
-        again = False
+    def _get(self, wait: float, inline: bool = False) -> Any:
+        k = self._key()
         with self._mu:
-            if self._usable(k, self.ahead):
-                return self._kept[2]
-            if self._usable(k, self.stale):
-                value = self._kept[2]
-                if not self._busy:
-                    self._busy = again = True
-            else:
-                value = None
-        if again:
-            self.spawn(self._again)
-            return value
-        if value is not None:
-            return value
-        if wait is not None:
-            return self._bounded(k, wait)
-        with self._reading:
-            with self._mu:  # read by someone else meanwhile
-                if self._usable(k, self.ahead):
-                    return self._kept[2]
-            value = self.read()
-            self._keep(k, value)
-            return value
-
-    def _bounded(self, k, wait: float) -> Any:
-        with self._mu:
+            kept = self._snapshot(k)
+            if self._usable(k, self.ahead) and k == self._key():
+                return kept[2]
             failed = self._failed
             if failed is not None and failed[0] == k and self.clock() - failed[1] < FAILED_KEEP:
-                raise failed[2].with_traceback(None)  # failed a moment ago: said, not tried again at once
-            cold = self._cold
-            start = cold is None or cold[0] != k  # a read for another key (yesterday's) is not this one
+                if kept is not None:
+                    return kept[2]
+                raise failed[2].with_traceback(None)
+            done = self._pending.get(k)
+            start = done is None
             if start:
-                cold = self._cold = (k, threading.Event(), {})
-        _, ev, box = cold
-
-        def run():
-            waited = [False]
-            try:
-                with self._reading:
-                    with self._mu:
-                        done = self._usable(k, self.ahead)
-                    if not done:
-                        self._keep(k, self.read())
-                with self._mu:
-                    if self._failed is not None and self._failed[0] == k:
-                        self._failed = None
-            except BaseException as e:
-                box["error"] = e
-                if self.remember_failures:
-                    with self._mu:
-                        self._failed = (k, self.clock(), e)
-            finally:
-                with self._mu:
-                    if self._cold is not None and self._cold[1] is ev:
-                        self._cold = None
-                    waited[0] = not box.get("taken")
-                ev.set()
-            if waited[0] and "error" not in box and self.on_ready is not None:
-                try:
-                    self.on_ready()  # a page showed 正在读取: it draws again now
-                except Exception:
-                    pass
-
+                done = self._pending[k] = threading.Event()
         if start:
-            self.spawn(run)
-        done = ev.wait(max(0.0, wait))
+            if inline:
+                self._run(k, done)
+            else:
+                self.spawn(lambda: self._run(k, done))
+        if kept is not None and k == self._key():
+            return kept[2]
+        done.wait(max(0.0, wait))
         with self._mu:
-            if done:
-                box["taken"] = True
-            if self._usable(k, self.stale):
-                return self._kept[2]
-        if done and box.get("error") is not None:
-            raise box["error"].with_traceback(None)
+            if k == self._key():
+                kept = self._snapshot(k)
+                if kept is not None:
+                    return kept[2]
+                failed = self._failed
+                if failed is not None and failed[0] == k:
+                    raise failed[2].with_traceback(None)
         raise NotYet(self.name)
 
-    def _again(self) -> None:
-        k = self.key()
+    def _run(self, k, done) -> None:
         try:
             with self._reading:
-                with self._mu:
-                    if self._usable(k, self.ahead):
-                        return
+                if k != self._key() or self._usable(k, self.ahead):
+                    return
                 value = self.read()
-            self._keep(k, value)
-        except Exception as e:  # the last value stays
-            log.debug("%s: reading again failed (%s); the last read stays", self.name, e.__class__.__name__)
+                self._keep(k, value, done)
+        except Exception as e:
+            with self._mu:
+                if k == self._key():
+                    self._failed = (k, self.clock(), e.with_traceback(None))
+            log.debug("%s: read failed (%s)", self.name, type(e).__name__)
         finally:
             with self._mu:
-                self._busy = False
+                self._pending.pop(k, None)
+            done.set()
 
-    def _keep(self, k, value) -> None:
+    def _keep(self, k, value, done: Optional[threading.Event] = None) -> None:
+        at = self.clock()
         with self._mu:
-            self._kept = (self.clock(), k, value)
+            if k != self._key():
+                return
+            self._kept = (at, k, value)
+            self._restored = False
+            self._failed = None
+        if done is not None:
+            done.set()
+        # Invalidation and persistence may have to wait on other threads. The memory copy is visible already.
+        if self.on_ready is not None and self._looked is not None:
+            try:
+                self.on_ready()
+            except Exception:
+                pass
+        if self._store is not None:
+            try:
+                self._store.save_snapshot(self._disk_key, at, {"key": self._disk_scope(k), "value": self._encode(value)},
+                                          k[0], lambda: k == self._key())
+            except Exception as e:
+                log.debug("%s: snapshot could not be saved (%s)", self.name, type(e).__name__)
 
     def warm(self, every: float = 0.0, stop: Optional[threading.Event] = None) -> None:
-        """Read now in the background, so that the first draw does not wait; with every, keep reading that often (a
-        page opened after a long while then shows a read at most that old, and does not wait either). One loop per
-        value however many pages ask; while nobody has looked for WARM_IDLE it rests (a draw then reads, bounded)."""
-        owner = False
+        """Warm once on startup, and periodically while a view or tool is looking."""
         with self._mu:
             if every and self._warming:
                 return
             if every:
-                self._warming = owner = True  # this loop owns the flag; a one-off warm never clears it
+                self._warming = True
 
         def run():
             first = True
-            while True:
-                if stop is not None and stop.is_set():
-                    break
-                if first or self.clock() - self._looked < WARM_IDLE:
-                    try:
-                        self._get()  # its own read is not someone looking
-                    except Exception as e:
-                        log.debug("%s: a read failed (%s)", self.name, e.__class__.__name__)
-                first = False
-                if not every or (stop.wait(every) if stop is not None else time.sleep(every)):
-                    break
-            if owner:
-                with self._mu:
-                    self._warming = False
+            try:
+                while stop is None or not stop.is_set():
+                    if first or self._looked is not None and self.clock() - self._looked < WARM_IDLE:
+                        try:
+                            self._get(0, inline=True)
+                        except Exception:
+                            pass  # _run records the failure and throttles retries
+                    first = False
+                    if not every:
+                        break
+                    if stop is not None:
+                        if stop.wait(every):
+                            break
+                    else:
+                        time.sleep(every)
+            finally:
+                if every:
+                    with self._mu:
+                        self._warming = False
 
         self.spawn(run)
 
@@ -371,7 +424,10 @@ def talk_closed(rows: List[dict]) -> bool:
     """A direct chat where the user spoke last and the other side only answered (a few lines, soon after, asking
     nothing): "27层" after "几楼呀" needs no answer."""
     msgs = [r for r in rows if not views.is_system(r) and views.has_content(r)]
-    run = views.unanswered_run(msgs)
+    return _talk_closed(msgs, views.unanswered_run(msgs))
+
+
+def _talk_closed(msgs: List[dict], run: List[dict]) -> bool:
     if not run or len(run) == len(msgs) or len(run) > CLOSER_MOST:
         return False
     mine = msgs[len(msgs) - len(run) - 1]
@@ -391,8 +447,24 @@ class ChatsToday:
 
     def __init__(self, app):
         self.app = app
-        self.expired = 0  # left out by needs(): older than needs_hours
-        self.closed = 0  # left out by needs(): direct chats where the other side only answered
+        self._cache = vars(app).setdefault("_chats_today_cache", {})
+        self._last = threading.local()  # counts and marks for this draw, including a filtered action's read
+
+    @property
+    def bots(self) -> int:
+        return getattr(self._last, "bots", 0)
+
+    @property
+    def done(self) -> List[dict]:
+        return getattr(self._last, "done", [])
+
+    @property
+    def expired(self) -> int:
+        return getattr(self._last, "expired", 0)
+
+    @property
+    def closed(self) -> int:
+        return getattr(self._last, "closed", 0)
 
     def needs_hours(self) -> int:
         try:
@@ -406,27 +478,53 @@ class ChatsToday:
         notices: left out, and counted in self.bots. The ones marked 处理完 and still the same are left out too, in
         self.done. With only, just those chats are looked at (the counts then cover only them)."""
         app = self.app
+        store = app.store
+        self._last.bots, self._last.done, self._last.expired, self._last.closed = 0, [], 0, 0
+        if store is None:
+            return []
+        epoch, scope, changes = account_epoch(app), store.snapshot_scope, store.changes
+        now, hours, me = time.time(), self.needs_hours(), app.me_name()
+        key = (store, changes, scope, epoch, me, hours, app.timing.inbox_window, app.timing.inbox_most)
+        cached = self._cache.get("needs") if only is None else None
+        people = getattr(app, "people", None)
+        if cached is not None and cached[0] == key and cached[1] <= now <= cached[2]:
+            needs, done, bot_count, expired, closed, unknown = cached[3]
+        else:
+            until, result = self._read_needs(now, hours, me, only)
+            needs, done, bot_count, expired, closed, unknown = result
+            if only is None and changes == store.changes:
+                self._cache["needs"] = (key, now, until, result)
+        if scope != store.snapshot_scope or epoch != account_epoch(app):
+            return []
+        if people is not None and unknown:
+            people.ask_unknown(unknown, epoch)
+        self._last.bots, self._last.done = bot_count, list(done)
+        self._last.expired, self._last.closed = expired, closed
+        return list(needs)
+
+    def _read_needs(self, now, hours, me, only):
+        app = self.app
         out = []
-        self.bots = 0
-        self.done = []
-        self.expired = self.closed = 0
-        if app.store is None:
-            return out
-        epoch = account_epoch(app)  # the account the chats are read for: who is a bot is asked for it only
-        oldest = time.time() - self.needs_hours() * 3600.0
-        since = min(time.time() - app.timing.inbox_window, oldest)  # needs_hours may go back further (7 days)
-        chats = app.store.chats_since(since, app.timing.inbox_most if only is None else len(only), only=only)
+        closed = bot_count = 0
+        horizon = hours * 3600.0
+        window = max(app.timing.inbox_window, horizon)
+        oldest = now - horizon
+        chats = app.store.chats_since(now - window, app.timing.inbox_most if only is None else len(only), only=only)
+        expires = min((c["last_at"] + window for c in chats), default=float("inf"))
+        batched = app.store.inbox_rows_many(c["id"] for c in chats)
         for chat in chats:
-            if only is not None and chat["id"] not in only:
+            rows = batched[chat["id"]]
+            messages = [r for r in rows if not views.is_system(r) and views.has_content(r)]
+            run = views.unanswered_run(messages)
+            dm = views.chat_kind(chat) == "dm"
+            if not run or not dm and not any(r["at_me"] for r in run):
                 continue
-            rows = app.store.inbox_rows(chat["id"], 60)
-            thing = views.inbox_thing(chat, rows, platform=app.platform.name, tz=app.tz, me=app.me_name(), rules="",
-                                      can_reply=False)
-            if thing is None or thing.get("done") or thing["kind"] not in ("dm", "mention"):
+            if dm and _talk_closed(messages, run):
+                closed += 1
                 continue
-            if thing["kind"] == "dm" and talk_closed(rows):
-                self.closed += 1
-                continue
+            last = run[-1]
+            thing = {"kind": "dm" if dm else "mention", "title": views.chat_name(chat, chat["id"]),
+                     "sender": views.sender_of(last, me), "preview": one_line(views.text_of(last), 200), "last": last["id"]}
             thing["_at"] = max((r.get("at") or 0) for r in rows) if rows else 0
             thing["_version_at"] = next((r.get("at") or 0 for r in rows if r.get("id") == thing.get("last")), thing["_at"])
             thing["_chat"] = chat
@@ -438,13 +536,12 @@ class ChatsToday:
             thing["_who"] = {w for w in who if w}
             out.append(thing)
         people = getattr(app, "people", None)
-        bots: set = set()
+        bots, unknown = set(), set()
         if people is not None and out:
-            bots = people.bots(set().union(*(t["_who"] for t in out)), epoch)
+            bots, unknown = people.classify(set().union(*(t["_who"] for t in out)))
             kept = [t for t in out if not (t["_who"] and t["_who"] <= bots)]
-            self.bots = len(out) - len(kept)
+            bot_count = len(out) - len(kept)
             out = kept
-        me = app.me_name()
         for t in out:
             # an @me says what asked for me, from whom and when, not the chat's last line (often a bot's)
             ats = [r for r in t.get("_ats") or [] if r.get("sender_id") not in bots]
@@ -457,14 +554,16 @@ class ChatsToday:
                 t["_version_at"] = r.get("at") or t["_at"]
             t["_done_key"] = "chat:" + t["_chat"]["id"]
         fresh = [t for t in out if t["_at"] >= oldest]  # the @me itself (a group) or the last line (a direct chat)
-        self.expired = len(out) - len(fresh)
+        expired = len(out) - len(fresh)
         out = fresh
+        expires = min(expires, min((t["_at"] + horizon for t in out), default=float("inf")))
         out.sort(key=lambda t: -t["_at"])
         marked = app.store.dismissed(t["_done_key"] for t in out) if out else {}
         for t in out:
             t["_mark"] = marked.get(t["_done_key"])
-        self.done = [t for t in out if marked.get(t["_done_key"]) == t["_version"]]
-        return [t for t in out if marked.get(t["_done_key"]) != t["_version"]]
+        done = [t for t in out if t["_mark"] == t["_version"]]
+        needs = [t for t in out if t["_mark"] != t["_version"]]
+        return expires, (needs, done, bot_count, expired, closed, unknown)
 
     def dismiss(self, chat_id: str, version: Optional[str] = None) -> str:
         """Mark a chat's need 处理完 (until a newer message, or a newer @me in a group). With version, only the need
@@ -545,7 +644,16 @@ class ChatsToday:
     def counts(self, needs: List[dict]) -> Dict[str, int]:
         app = self.app
         start = day_start(app.tz)
-        today = app.store.count_since(start) if app.store is not None else {"messages": 0, "chats": 0}
+        store = app.store
+        today = {"messages": 0, "chats": 0}
+        if store is not None:
+            key = (store, store.changes, start)
+            cached = self._cache.get("counts")
+            if cached is not None and cached[0] == key:
+                today = cached[1]
+            else:
+                today = store.count_since(start)
+                self._cache["counts"] = (key, today)
         return {"needs": len(needs), "mentions": sum(1 for t in needs if t["kind"] == "mention"),
                 "dms": sum(1 for t in needs if t["kind"] == "dm"), "messages": today["messages"], "chats": today["chats"],
                 "bots": getattr(self, "bots", 0), "done": len(getattr(self, "done", []))}
@@ -555,6 +663,10 @@ class ChatsToday:
         if app.store is None:
             return []
         start = day_start(app.tz)
+        key = (app.store, app.store.changes, start)
+        cached = self._cache.get("groups")
+        if cached is not None and cached[0] == key:
+            return cached[1]
         out = []
         for chat in app.store.chats_since(start, 50):
             if views.chat_kind(chat) == "dm":
@@ -564,6 +676,7 @@ class ChatsToday:
                 out.append((chat, rows[-1]))
             if len(out) >= GROUPS_MOST:
                 break
+        self._cache["groups"] = (key, out)
         return out
 
 
@@ -708,12 +821,13 @@ class ChatsPage(Page):
             if not c.get("name"):  # an unnamed group shows a stand-in here only; nothing is stored under it
                 c["name"] = "未命名的群（%s）" % c["id"].split("@", 1)[0][-4:]
         total = len(pool)
-        on = sorted((c for c in pool.values() if c["id"] in set(marked)), key=lambda c: -float(c.get("mine_at") or 0))
-        groups = on + [c for c in pool.values() if c["id"] not in set(marked)]
+        marked = set(marked)
+        on = sorted((c for c in pool.values() if c["id"] in marked), key=lambda c: -float(c.get("mine_at") or 0))
+        groups = on + [c for c in pool.values() if c["id"] not in marked]
         if q:
             needle = q.casefold()
             groups = [c for c in groups if needle in views.chat_name(c, c["id"]).casefold() or c["id"] == q]
-        return groups, set(marked), total
+        return groups, marked, total
 
     def _switch_rows(self, chats: List[dict], marked: set, version: int) -> List[dict]:
         agent = getattr(self.app, "agent", None)
@@ -864,6 +978,103 @@ class ChatsPage(Page):
                 "sections": [{"items": top}, {"title": views.where(app.platform.name, chat, chat_id), "items": items}]}
 
 
+class RenderStats:
+    def __init__(self, interval: float = 3600):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._samples: Dict[str, List[float]] = {}
+
+    def record(self, contribution: str, elapsed: float) -> None:
+        with self._lock:
+            if not self._samples:
+                timer = threading.Timer(self.interval, self.flush)
+                timer.daemon = True
+                timer.start()
+            self._samples.setdefault(contribution, []).append(elapsed * 1000)
+
+    def flush(self) -> None:
+        with self._lock:
+            samples, self._samples = self._samples, {}
+        parts = []
+        for name, times in sorted(samples.items()):
+            times.sort()
+            n = len(times)
+            parts.append("%s n=%d p50=%.2fms p95=%.2fms max=%.2fms" %
+                         (name, n, times[math.ceil(n * 0.50) - 1], times[math.ceil(n * 0.95) - 1], times[-1]))
+        if parts:
+            log.info("render stats: %s", " | ".join(parts))
+
+
+class RenderWatchdog:
+    def __init__(self, delay: float = 2.0, clock=time.monotonic):
+        self.delay, self.clock = delay, clock
+        self._condition = threading.Condition()
+        self._active: Dict[object, Tuple[str, float]] = {}
+        self._thread: Optional[threading.Thread] = None
+        self._closed = False
+        self._dumps = deque()
+
+    def start(self, contribution: str) -> object:
+        token = object()
+        with self._condition:
+            if not self._closed:
+                idle = not self._active
+                # Take the timestamp here so insertion order is also deadline order.
+                self._active[token] = (contribution, self.clock())
+                if self._thread is None:
+                    self._thread = threading.Thread(target=self._run, name="openmate-render-watchdog", daemon=True)
+                    self._thread.start()
+                elif idle:
+                    self._condition.notify()
+        return token
+
+    def finish(self, token: object) -> None:
+        with self._condition:
+            first = next(iter(self._active), None)
+            self._active.pop(token, None)
+            if first is token:
+                self._condition.notify()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._active.clear()
+            self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                if self._closed:
+                    return
+                first = next(iter(self._active), None)
+                if first is None:
+                    self._condition.wait()
+                    continue
+                contribution, started = self._active[first]
+                remaining = started + self.delay - self.clock()
+                if remaining > 0:
+                    self._condition.wait(remaining)
+                    continue
+                del self._active[first]  # check each render once, even when the dump is rate-limited
+            self._dump(contribution)
+
+    def _dump(self, contribution: str) -> None:
+        now = self.clock()
+        while self._dumps and now - self._dumps[0] >= 3600:
+            self._dumps.popleft()
+        if len(self._dumps) >= 3:
+            return
+        self._dumps.append(now)
+        lines = []
+        for ident, frame in sys._current_frames().items():
+            lines.append("Thread %s (most recent call first):" % ident)
+            while frame is not None:
+                code = frame.f_code
+                lines.append('  File "%s", line %d in %s' % (code.co_filename, frame.f_lineno, code.co_name))
+                frame = frame.f_back
+        log.warning("ui.render %s watchdog\n%s", contribution, "\n".join(lines))
+
+
 class UI:
     """The contributions this program draws, and the navigation badge."""
 
@@ -878,6 +1089,8 @@ class UI:
                 self.pages.update(extra(app) or {})
             except Exception:
                 log.exception("the platform's pages could not be made")
+        self._render_stats = RenderStats()
+        self._watchdog = RenderWatchdog()
         self._badge: Optional[str] = None
         self._mu = threading.Lock()
 
@@ -889,13 +1102,20 @@ class UI:
 
     def render(self, params: dict) -> dict:
         page = self._page(params)
+        contribution = str(params.get("contribution") or "")
         t0 = time.monotonic()
+        watched = self._watchdog.start(contribution)
         try:
             return page.render(params)
         finally:
             took = time.monotonic() - t0
-            if took > SLOW_RENDER:  # the hub and the apps wait on it: say which page was slow
-                log.info("ui.render %s took %dms", params.get("contribution"), took * 1000)
+            self._watchdog.finish(watched)
+            self._render_stats.record(contribution, took)
+            if took > SLOW_RENDER:
+                log.info("ui.render %s took %dms", contribution, took * 1000)
+
+    def close(self) -> None:
+        self._watchdog.close()
 
     def action(self, params: dict) -> dict:
         return self._page(params).action(params)

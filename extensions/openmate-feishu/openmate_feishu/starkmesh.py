@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from openmate_core.ui import Fresh, NotYet, Page, empty, row, stat, tile, when
+from openmate_core.ui import Fresh, NotYet, Page, empty, row, snapshot_notice, snapshot_source, stat, tile, when
 
 log = logging.getLogger("openmate.starkmesh")
 
@@ -42,8 +42,6 @@ ACCOUNTS_MOST = 40  # accounts listed on the page (four items each at most): a p
 ACCOUNT_PAGES = 10  # pages of PAGE_SIZE accounts read at most (1000 accounts)
 PAGE_SIZE = 100  # the most the read-only key gets a page (StarkMesh answers a larger page_size with 20)
 USAGE_BATCH = 100  # the most accounts the read-only key may ask the usage of at once (more: HTTP 400)
-PAGE_WAIT = 12.0  # the page waits this long at most for a first read; the 今天 page's block CARD_WAIT
-CARD_WAIT = 2.0
 SUBSCRIPTION_TYPES = ("oauth", "setup-token")  # the account types with 5 小时 and weekly windows (API Key, Bedrock, Vertex: none)
 USAGE_ID = "starkmesh"  # the usage contribution (manifest contributes.usage): the sidebar's usage bars
 USAGE_WAIT = 20.0  # usage.query waits this long at most for a first read (the manager gives a source 45 s)
@@ -328,6 +326,42 @@ class PoolUsage:
                 self.windows[key] = w
 
 
+def _snapshot_json(s: Snapshot) -> dict:
+    """Persist quota and display fields only. Raw gateway accounts can contain credentials."""
+    def fields(d, keys):
+        return {k: d[k] for k in keys if k in d and isinstance(d[k], (str, int, float, bool))}
+
+    accounts = []
+    for account in s.accounts:
+        saved = fields(account, ("id", "name", "platform", "type", "status", "schedulable", "rate_limit_reset_at",
+                                 "overload_until", "temp_unschedulable_until", "session_window_end", "expires_at",
+                                 "auto_pause_on_expired"))
+        extra = account.get("extra")
+        if isinstance(extra, dict) and isinstance(extra.get("model_rate_limits"), dict):
+            hold = extra["model_rate_limits"].get(FABLE_MODEL)
+            if isinstance(hold, dict):
+                saved["extra"] = {"model_rate_limits": {FABLE_MODEL: fields(hold, ("rate_limit_reset_at",))}}
+        accounts.append(saved)
+    usage = {}
+    for aid, report in s.usage.items():
+        saved = fields(report, ("updated_at",))
+        for key in WINDOW_SECONDS:
+            win = report.get(key)
+            if isinstance(win, dict):
+                saved[key] = fields(win, ("resets_at", "utilization", "remaining_seconds"))
+        usage[aid] = saved
+    stats = fields(s.stats, ("today_requests", "today_tokens", "today_actual_cost", "today_cost", "rpm"))
+    return {"accounts": accounts, "usage": usage, "stats": stats, "now": s.now, "stats_failed": s.stats_failed,
+            "total": s.total, "usage_missed": s.usage_missed, "usage_failed": sorted(s.usage_failed), "cut": s.cut}
+
+
+def _snapshot_from_json(data: dict) -> Snapshot:
+    s = Snapshot(data["accounts"], data["usage"], data["stats"], data["now"], data["stats_failed"])
+    s.total, s.usage_missed, s.cut = data["total"], data["usage_missed"], data["cut"]
+    s.usage_failed = set(data["usage_failed"])
+    return s
+
+
 class MeshFresh(Fresh):
     def current(self, stop, failure) -> Snapshot:
         """An observer needs the outcome of the read, even when a page can show the older value."""
@@ -340,13 +374,14 @@ class MeshFresh(Fresh):
                 failed = failure()
                 if failed is not None and self.clock() - failed[1] < self.ahead:
                     raise failed[2].with_traceback(None)
-                k = self.key()
+                k = self._key()
                 with self._mu:
                     if self._usable(k, self.ahead):
                         return self._kept[2]
                 value = self.read()
                 self._keep(k, value)
-                return value
+                if k == self._key():
+                    return value
             finally:
                 self._reading.release()
         raise NotYet(self.name)
@@ -360,11 +395,12 @@ class StarkMesh:
         self.app = app
         self.api = api or StarkMeshAPI(app)
         self.clock = clock
-        self._fresh = MeshFresh(self._read, AHEAD, STALE, clock=clock, spawn=spawn, name="StarkMesh")
-        # (the newest read that came in, when a read last failed or None once one is in again), for usage.query: one
-        # tuple, set at once and read at once, so a read coming in between never pairs the old read with no failure
-        self.state: Tuple[Optional[Snapshot], Optional[float]] = (None, None)
-        self.failure: Optional[Tuple[float, float, Exception]] = None  # first, latest, error of consecutive failed reads
+        source = snapshot_source(self.api.url, self.api.key)
+        self._fresh = MeshFresh(self._read, AHEAD, STALE, clock=clock, key=lambda: source, spawn=spawn, name="StarkMesh",
+                                persist=(getattr(app, "store", None), "starkmesh"), encode=_snapshot_json,
+                                decode=_snapshot_from_json)
+        # Publish the observation and its key together for usage.query and the alerts.
+        self._observed = (self._fresh._key(), (self._fresh.peek(), None), None)  # first, latest, error of consecutive failed reads
 
     @property
     def configured(self) -> bool:
@@ -383,6 +419,16 @@ class StarkMesh:
             raise StarkMeshError("正在读取 StarkMesh，稍后自动刷新", "loading")
 
     @property
+    def state(self):
+        key, state, _ = self._observed
+        return state if key == self._fresh._key() else (None, None)
+
+    @property
+    def failure(self):
+        key, _, failure = self._observed
+        return failure if key == self._fresh._key() else None
+
+    @property
     def failed_at(self) -> Optional[float]:
         return self.state[1]
 
@@ -392,15 +438,16 @@ class StarkMesh:
 
     def _read(self) -> Snapshot:
         # reads take turns (Fresh's lock), so the failure below changes a state no other read is changing
+        k = self._fresh._key()
+        prior, failure = self.state, self.failure
         try:
             snap = self._read_once()
         except Exception as e:
             at = self.clock()
-            self.failure = (self.failure[0] if self.failure is not None else at, at, e.with_traceback(None))
-            self.state = (self.state[0], at)
+            failed = (failure[0] if failure is not None else at, at, e.with_traceback(None))
+            self._observed = (k, (prior[0], at), failed)
             raise
-        self.failure = None
-        self.state = (snap, None)
+        self._observed = (k, (snap, None), None)
         return snap
 
     def _call(self, *args, **kwargs):
@@ -506,7 +553,7 @@ class StarkMeshPage(Page):
                                "在这个扩展的设置里填“StarkMesh 地址”（例如 %s）和“StarkMesh 只读管理密钥”（在 StarkMesh 后台 设置 › 管理密钥 新建，权限只勾 %s）" % (EXAMPLE_URL, PERMISSIONS),
                                version)
         try:
-            return self.mesh.read(PAGE_WAIT), None
+            return self.mesh.read(0), None
         except StarkMeshError as e:
             if e.kind == "loading":
                 return None, empty("正在读取 StarkMesh", "稍后自动刷新", version)
@@ -627,14 +674,14 @@ class StarkMeshPage(Page):
             quota.update(icon="gauge", icon_color="teal")
             accounts.update(icon="list", icon_color="blue")
             view["sections"][3]["span"] = "full"
-        return view
+        return snapshot_notice(view, ("", self.mesh._fresh))
 
     def card(self, version: int, links: bool, icons: bool) -> Optional[dict]:
         """The 今天 page's StarkMesh block: None until a key is set."""
         if not self.mesh.configured:
             return None
         try:
-            s = self.mesh.read(CARD_WAIT)
+            s = self.mesh.read(0)
         except StarkMeshError as e:
             if e.kind == "loading":
                 return {"title": CARD_TITLE, "items": [empty("正在读取 StarkMesh", "稍后自动刷新", version)]}
@@ -664,7 +711,7 @@ class StarkMeshPage(Page):
         if not self.mesh.configured:
             return None
         try:
-            s = self.mesh.read(CARD_WAIT)
+            s = self.mesh.read(0)
         except StarkMeshError as e:
             if e.kind == "loading":
                 return ("中转站", "—", "正在读取", "gauge", "gray", {"text": "读取中", "tone": "neutral"}, "b:mesh")
@@ -875,7 +922,7 @@ class StarkMeshCard(Page):
         version = int(params.get("ui_version") or 1)
         s, note = self.page._snapshot(version)
         if s is None:
-            return {"sections": [{"items": [note]}], "refresh_after": REFRESH}
+            return {"sections": [{"items": [note]}], "refresh_after": 5 if "正在读取" in str(note) else REFRESH}
         word, tone = standing(s)
         head: Dict[str, Any] = {"type": "row", "key": "sm:head", "title": "可用号 %d/%d" % (len(s.ok_claude), len(s.claude)),
                                 "subtitle": "Claude 账号 · 数据读于 %s" % when(s.now, self.page.app.tz),
@@ -892,4 +939,4 @@ class StarkMeshCard(Page):
         note = stats_notice(s, params.get("lang"))
         if note:
             items.append({"type": "text", "style": "caption", "text": note})
-        return {"sections": [{"items": items}], "refresh_after": REFRESH}
+        return snapshot_notice({"sections": [{"items": items}], "refresh_after": REFRESH}, ("", self.page.mesh._fresh))

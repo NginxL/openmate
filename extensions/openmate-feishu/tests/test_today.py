@@ -268,8 +268,10 @@ class TodayTest(unittest.TestCase):
         answers["/api/v1/inbox"] = {"items": [dict(PERSONA["/api/v1/inbox"]["items"][0], updated_at="2026-11-16T03:00:00Z")]}
         answers["/api/v1/sessions?state=needs_you"] = {"sessions": [dict(PERSONA["/api/v1/sessions?state=needs_you"]["sessions"][0],
                                                                         state_since="2026-11-16T03:00:00Z")]}
-        now[0] += 700  # past STALE: a fresh read
-        view = page.render({"ui_version": 6})
+        now[0] += 700
+        stale = page.render({"ui_version": 6})
+        self.assertNotIn("修复登录问题", str(stale))
+        view = page.render({"ui_version": 6})  # the refreshed versions are visible on the next draw
         self.assertEqual([r["title"] for r in rows(body(view)[0])][:2], ["修复登录问题", "示例告警"])
         self.assertIn("已处理 2", texts(body(view)[0])[0])
 
@@ -405,6 +407,25 @@ class TodayTest(unittest.TestCase):
         self.assertFalse(any("action" in it and it["action"]["id"].startswith(("go:", "chat:"))
                              for s in v2["sections"] for it in s["items"]), "no pages on top before 3")
         self.assertEqual(card.render({"ui_version": 1})["sections"][0]["items"][0]["type"], "text")
+
+    def test_persona_reuses_only_the_failed_part_and_throttles_draws(self):
+        now = [NOW]
+        answers = dict(PERSONA)
+        page, card, hub = make(answers=answers, clock=lambda: now[0])
+        page.render({"ui_version": 6})
+        answers["/api/v1/inbox"] = HubError(503, "fixture offline")
+        answers["/api/v1/todos"] = {"todos": [{"id": "new", "title": "新待办"}]}
+        now[0] += 700
+        page.render({"ui_version": 6})  # returns the older value and refreshes
+        view = page.render({"ui_version": 6})
+        self.assertIn("Persona 收件箱（沿用 11 分钟前的数据）", str(view))
+        self.assertIn("示例告警", str(view))
+        self.assertIn("新待办", str(view))
+        self.assertNotIn("下周的事", str(view))
+        self.assertEqual(len(hub.calls), 8)
+        card.render({"ui_version": 6})
+        page.render({"ui_version": 6})
+        self.assertEqual(len(hub.calls), 8)
 
     def test_a_slow_draw_says_where_the_time_went(self):
         page, _, _ = make()

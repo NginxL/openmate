@@ -11,15 +11,17 @@ Feishu's parts are the chats page's and the calendar page's own (the store; one 
 from __future__ import annotations
 
 import datetime as _dt
+from itertools import islice
 import logging
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from openmate_core.hub import HubError
 from openmate_core import views
-from openmate_core.ui import (CHATS_PAGE, ChatsToday, Fresh, NotYet, Page, day_start, done_action, empty, parse_done, row, stat, state_of,
+from openmate_core.ui import (CHATS_PAGE, FAST_REFRESH, ChatsToday, Fresh, NotYet, Page, day_start, done_action, empty,
+                              parse_done, row, snapshot_minutes, snapshot_notice, snapshot_source, stat, state_of,
                               state_text, tile, when)
 
 from openmate_core import agents as agents_mod
@@ -37,7 +39,7 @@ log = logging.getLogger("openmate.today")
 PAGE = "openmate-today"
 CARD = "today-card"
 AHEAD = 30.0  # older than this, read again in the background
-STALE = 600.0  # older than this, a draw waits for a new read
+STALE = 600.0  # older than this, a draw marks the data as stale
 KEEP = 300.0  # while running, read this often anyway
 WAIT = 8.0
 REFRESH = 120
@@ -51,32 +53,22 @@ NEEDS_TIERS = ("action", "needs_you")
 NEEDS_ALL = 200  # 展开全部: at most this many (as many as WeChat lists)
 PEER = "openmate-wechat"  # the extension whose chats 今天 shows too
 PEER_NAME = "微信"
-PEER_WAIT = 3.0  # a draw waits this long at most for WeChat's read (the rest of the page does not wait for it)
 PAGE_WAIT_OPEN = 12.0  # an 打开 waits this long at most for the calendar
-RENDER_BUDGET = 14.0  # every read of one draw together: started at once, each waited for out of what is left
-PERSONA_WAIT = 9.0
-AGENTS_WAIT = 6.0
 LINES_MOST = 20  # a WeChat chat's lines on its page here
 
 
-class Partial(Exception):
-    """A read of Persona with parts missing: shown when there is nothing better, never kept."""
-
-    def __init__(self, out: dict):
-        super().__init__("parts missing: " + ", ".join(out["missing"]))
-        self.out = out
+PARTS = {"waiting": ("等你的 Agent", "sessions"), "working": ("在跑的 Agent", "sessions"),
+         "inbox": ("Persona 收件箱", "items"), "todos": ("待办", "todos")}
 
 
 class PersonaToday:
-    """Persona's side of today, through the hub API: {"waiting": [...], "working": [...], "inbox": [...],
-    "todos": [...], "missing": [sentences]}. A draw shows the last whole read and reads again behind it (Fresh); a read
-    with a part missing is shown only when there is no whole one younger than STALE."""
+    """Each hub part keeps its most recent successful value and the time it was read."""
 
     def __init__(self, app, clock: Callable[[], float] = time.time, spawn: Optional[Callable] = None):
-        self.app = app
-        self.clock = clock
-        # a read with a part missing (Partial) carries the rest: tried again at the next draw, never kept as a failure
-        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, spawn=spawn, name="Persona", remember_failures=False)
+        self.app, self.clock = app, clock
+        source = snapshot_source(getattr(getattr(app, "hub", None), "base", ""))
+        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, key=lambda: source, spawn=spawn, name="Persona",
+                            persist=(getattr(app, "store", None), "persona-today"))
 
     def _get(self, path: str, query: Optional[dict] = None) -> Any:
         return self.app.hub.request("GET", path, query=query, timeout=WAIT)
@@ -87,68 +79,65 @@ class PersonaToday:
     def read(self, wait: Optional[float] = None) -> dict:
         """Persona's side; with wait, a first read is waited for that long at most (then it says it is reading)."""
         try:
-            return self._fresh.get(wait)
-        except Partial as p:
-            return p.out
+            out = self._fresh.get(wait)
         except NotYet:
-            return {"waiting": [], "working": [], "inbox": [], "todos": [], "missing": ["Persona（正在读取）"],
-                    "degraded": []}
-
-    @property
-    def last_missing(self) -> List[str]:
-        """What the latest read (this draw's, or the one behind it) could not read: a kept whole read is not 清空."""
-        return list(getattr(self, "_last_missing", []))
+            return dict({k: [] for k in PARTS}, missing=["Persona（正在读取）"], degraded=[])
+        reuse = ["%s（沿用 %s的数据）" % (PARTS[k][0], snapshot_minutes(self.clock() - out["times"][k]))
+                 for k in out["reused"]]
+        return dict(out, degraded=out["degraded"] + reuse)
 
     def _read(self) -> dict:
-        parts: Dict[str, Any] = {}
+        previous = self._fresh.peek() or {}
+        times = dict(previous.get("times") or {})
+        out = {"missing": [], "degraded": [], "reused": [], "times": times}
         jobs = {
             "waiting": lambda: self._get("/api/v1/sessions", {"state": "needs_you", "summary": 1, "roots": 1, "limit": 20}),
             "working": lambda: self._get("/api/v1/sessions", {"state": "working", "summary": 1, "roots": 1, "limit": 20}),
             "inbox": lambda: self._get("/api/v1/inbox"),
             "todos": lambda: self._get("/api/v1/todos"),
         }
-        names = {"waiting": "等你的 Agent", "working": "在跑的 Agent", "inbox": "Persona 收件箱", "todos": "待办"}
+        parts: Dict[str, Any] = {}
 
         def run(key, fn):
             try:
-                parts[key] = fn()
-            except HubError as e:
-                parts[key] = e
-            except Exception as e:  # never the page
-                parts[key] = e
+                data = fn()
+                if isinstance(data, dict):
+                    field = PARTS[key][1]
+                    rows = data.get(field)
+                    if rows is None or isinstance(rows, list):
+                        parts[key] = self.clock(), data
+            except Exception:
+                pass  # isolated to this part
 
-        if getattr(self.app, "hub", None) is None or not getattr(self.app.hub, "available", False):
-            self._last_missing = ["拿不到 Persona hub 的地址或令牌"]
-            raise Partial({"waiting": [], "working": [], "inbox": [], "todos": [], "missing": ["拿不到 Persona hub 的地址或令牌"],
-                           "degraded": []})
-        threads = [threading.Thread(target=run, args=(k, f), daemon=True) for k, f in jobs.items()]
-        for t in threads:
-            t.start()
-        deadline = time.monotonic() + WAIT + 1
-        for t in threads:
-            t.join(max(0.0, deadline - time.monotonic()))
-        out: Dict[str, Any] = {"missing": []}
-        for key in jobs:
-            v = parts.get(key)
-            if v is None or isinstance(v, Exception):
-                out[key] = []
-                out["missing"].append(names[key])
+        available = getattr(getattr(self.app, "hub", None), "available", False)
+        if available:
+            threads = [threading.Thread(target=run, args=(k, f), daemon=True) for k, f in jobs.items()]
+            for thread in threads:
+                thread.start()
+            deadline = time.monotonic() + WAIT + 1
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+        else:
+            out["missing"].append("拿不到 Persona hub 的地址或令牌")
+        for key, (name, field) in PARTS.items():
+            answer = parts.get(key)
+            if answer is None:
+                out[key] = previous.get(key, [])
+                if key in times:
+                    out["reused"].append(key)
+                elif available:
+                    out["missing"].append(name)
                 continue
-            if key in ("waiting", "working"):
-                out[key] = [s for s in (v.get("sessions") or []) if isinstance(s, dict)]
-            elif key == "inbox":
-                out[key] = [i for i in (v.get("items") or []) if isinstance(i, dict)]
-                triage = v.get("triage") if isinstance(v.get("triage"), dict) else {}
-                unread = [str(s.get("name") or s.get("source") or "") for s in triage.get("sources") or []
-                          if isinstance(s, dict) and s.get("read_error")]
-                if unread:  # the list came, but a mail account in it was not read this round
-                    out.setdefault("degraded", []).append("收件箱的 %s" % "、".join(x for x in unread if x) or "部分来源")
-            else:
-                out[key] = [t for t in (v.get("todos") or []) if isinstance(t, dict) and not t.get("done_at")]
-        out.setdefault("degraded", [])
-        self._last_missing = list(out["missing"]) + list(out["degraded"])
-        if out["missing"]:
-            raise Partial(out)
+            at, data = answer
+            out[key] = [row for row in data.get(field) or [] if isinstance(row, dict)
+                        and (key != "todos" or not row.get("done_at"))]
+            times[key] = at
+            if key == "inbox":
+                triage = data.get("triage") if isinstance(data.get("triage"), dict) else {}
+                unread = [str(source.get("name") or source.get("source") or "部分来源")
+                          for source in triage.get("sources") or [] if isinstance(source, dict) and source.get("read_error")]
+                if unread:
+                    out["degraded"].append("收件箱的 %s" % "、".join(unread))
         return out
 
 
@@ -161,13 +150,36 @@ class PeerToday:
 
     def __init__(self, app, ext: str = PEER, clock: Callable[[], float] = time.time, spawn: Optional[Callable] = None):
         self.app, self.ext, self.clock = app, ext, clock
-        self._gen = 0
         self._denied_said = False
-        self._spawn = spawn or (lambda fn: threading.Thread(target=fn, name="openmate-peer", daemon=True).start())
-        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, key=self._key, spawn=spawn, name=PEER_NAME)
+        self._spawn = spawn
+        self._detail_mu = threading.Lock()
+        self._details: Dict[tuple, Fresh] = {}
+        source = snapshot_source(getattr(getattr(app, "hub", None), "base", ""), ext)
+        self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock,
+                            key=lambda: (source, day_start(app.tz, self.clock())), spawn=spawn, name=PEER_NAME,
+                            persist=(getattr(app, "store", None), "peer-today"))
 
-    def _key(self):
-        return (self._gen, day_start(self.app.tz, self.clock()))
+    def detail(self, chat: str, account: str) -> Fresh:
+        store = getattr(self.app, "store", None)
+        key = (store.snapshot_scope if store is not None else None, account, chat)
+        with self._detail_mu:
+            fresh = self._details.pop(key, None)
+            if fresh is None:
+                def read():
+                    try:
+                        return self.call("GET", "chat", query={"id": chat, "account": account, "n": LINES_MOST})
+                    except HubError as e:
+                        if e.status in (403, 404, 409):
+                            return {"error": e.code or "not_found"}
+                        raise
+
+                fresh = Fresh(read, AHEAD, STALE, clock=self.clock, spawn=self._spawn, name="WeChat chat",
+                              key=lambda: store.snapshot_scope if store is not None else None)
+                fresh.on_ready = self._fresh.on_ready
+            self._details[key] = fresh
+            if len(self._details) > 8:
+                self._details.pop(next(iter(self._details)))
+            return fresh
 
     def path(self, route: str) -> str:
         return "/api/v1/extensions/%s/%s" % (self.ext, route)
@@ -199,25 +211,22 @@ class PeerToday:
     def warm(self) -> None:
         self._fresh.warm(every=KEEP, stop=getattr(self.app, "closing", None))
 
-    def read(self, wait: float = PEER_WAIT) -> dict:
+    def read(self, wait: float = 0) -> dict:
         """The last read of today: at once when one is kept, else waiting at most wait (the read goes on behind)."""
-        box: Dict[str, Any] = {}
-        done = threading.Event()
-
-        def run():
-            try:
-                box["v"] = self._fresh.get()
-            except Exception as e:
-                log.debug("%s: a read failed (%s)", self.ext, e.__class__.__name__)
-            finally:
-                done.set()
-
-        self._spawn(run)
-        done.wait(wait)
-        return box.get("v") or {"state": "unreachable"}
+        try:
+            return self._fresh.get(wait)
+        except NotYet:
+            return {"state": "loading"}
+        except Exception as e:
+            log.debug("%s: a read failed (%s)", self.ext, type(e).__name__)
+            return {"state": "unreachable"}
 
     def invalidate(self) -> None:
-        self._gen += 1
+        self._fresh.invalidate()
+        with self._detail_mu:
+            for fresh in self._details.values():
+                fresh.invalidate()
+            self._details.clear()
 
     def call(self, method: str, route: str, body: Optional[dict] = None, query: Optional[dict] = None) -> Any:
         return self.app.hub.request(method, self.path(route), body, query=query, timeout=WAIT)
@@ -359,34 +368,8 @@ class TodayPage(Page):
         if not self.card and state.get("mail") and self.mail is not None:
             return self._mail_message(str(state["mail"]), version, now, str(state.get("acct") or ""))
         t0 = time.monotonic()
-        deadline = t0 + RENDER_BUDGET
-
-        def left() -> float:
-            return max(0.0, deadline - time.monotonic())
-
-        wx_box: Dict[str, Any] = {}
-        wx_thread = None
-        if self.wechat is not None:  # read beside Persona's, not after it
-            wx_thread = threading.Thread(target=lambda: wx_box.update(v=self.wechat.read()), name="openmate-peer-read",
-                                         daemon=True)
-            wx_thread.start()
-        # every slow read starts now, side by side (each answers at once from what it keeps, or reads behind)
-        kicks = [lambda: self.agenda.events(0.0)]
-        if self.mesh is not None and not self.card and self.mesh.mesh.configured:
-            kicks.append(lambda: self.mesh.mesh.read(0.0))
-        if self.agents is not None and not self.card:
-            kicks.append(lambda: self.agents.read(0.0))
-        for kick in kicks:
-            try:
-                kick()
-            except Exception:
-                pass
-        p = self.persona.read(min(PERSONA_WAIT, left()))
-        if wx_thread is not None:
-            wx_thread.join(min(PEER_WAIT + 0.5, left()))
-        wx = wx_box.get("v") if self.wechat is not None else None
-        if self.wechat is not None and wx is None:
-            wx = {"state": "unreachable"}
+        wx = self.wechat.read(0) if self.wechat is not None else None
+        p = self.persona.read(0)
         t1 = time.monotonic()
         chat_needs = self._safe(self.chats.needs, None)
         chats_failed = chat_needs is None  # this draw's own: never another draw's
@@ -403,8 +386,14 @@ class TodayPage(Page):
             log.info("%s took %dms: Persona %dms, chats %dms, calendar %dms", CARD if self.card else PAGE,
                      (t3 - t0) * 1000, (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000)
         d = Day(self, version, now, p, chat_needs, counts, groups, today, pending, later, cal_missing, wx=wx,
-                all_needs=bool(state.get("all")), chats_failed=chats_failed, deadline=deadline)
-        return d.card() if self.card else d.full(state)
+                all_needs=bool(state.get("all")), chats_failed=chats_failed)
+        sources = [("Persona", self.persona._fresh), ("日程", self.agenda._fresh)]
+        if self.wechat is not None:
+            sources.append((PEER_NAME, self.wechat._fresh))
+        view = d.card() if self.card else d.full(state)
+        if p.get("reused"):
+            view["refresh_after"] = FAST_REFRESH
+        return snapshot_notice(view, *sources, *d.sources.items())
 
     @staticmethod
     def _safe(fn, default):
@@ -529,14 +518,14 @@ class TodayPage(Page):
             absent.add("approvals")
         if self.mail is None or not self.mail.enabled:
             absent.add("mail")
-        if self.wechat is None or self.wechat.read(1.0).get("state") in ("absent", "denied"):
+        if self.wechat is None or self.wechat.read(0).get("state") in ("absent", "denied"):
             absent.add("wechat")
         return absent
 
     # ---- WeChat's chats
 
     def _wx_title(self, chat_id: str) -> str:
-        kept = self.wechat.read(0.5) if self.wechat is not None else {}
+        kept = self.wechat.read(0) if self.wechat is not None else {}
         for n in kept.get("needs") or []:
             if n.get("chat") == chat_id:
                 return str(n.get("title") or PEER_NAME)
@@ -584,15 +573,26 @@ class TodayPage(Page):
     def _wx_chat(self, chat_id: str, version: int, now, account: str = "") -> dict:
         """A WeChat chat that needs the user, opened from 今天: its latest lines and 处理完 (WeChat's own page is
         another extension's: 今天 cannot open it)."""
-        kept = self.wechat.read()
+        kept = self.wechat.read(0)
         st = state_text({"wx": chat_id, "acct": account})
         title = next((str(n.get("title") or "") for n in kept.get("needs") or [] if n.get("chat") == chat_id), "") or PEER_NAME
+        fresh = self.wechat.detail(chat_id, account)
         try:
-            d = self.wechat.call("GET", "chat", query={"id": chat_id, "account": account, "n": LINES_MOST})
+            if kept.get("account") and kept["account"] != account:
+                raise HubError(409, "", "account_changed")
+            if kept.get("state") == "signed_out":
+                raise HubError(409, "", "signed_out")
+            d = fresh.get(0)
+            if isinstance(d, dict) and d.get("error"):
+                raise HubError(404, "", d["error"])
+        except NotYet:
+            return {"title": title, "sections": [{"items": [empty("正在读取会话", "稍后自动刷新", version)]}],
+                    "state": st, "refresh_after": 5}
         except HubError as e:
             why = {"account_changed": "微信换了账号，这一件不在了", "signed_out": "微信没有登录"}.get(
                 e.code, "这个会话现在没有要处理的了" if e.status in (404, 409) else "微信扩展暂时连不上，稍后再试")
-            return {"title": PEER_NAME, "sections": [{"items": [empty(why, "", version)]}], "state": st}
+            return {"title": PEER_NAME, "sections": [{"items": [empty(why, "", version)]}], "state": st,
+                    "refresh_after": 5}
         if not isinstance(d, dict):
             return {"title": title, "sections": [{"items": [empty("微信的回答看不懂", "", version)]}], "state": st}
         title = str(d.get("title") or title)
@@ -609,7 +609,8 @@ class TodayPage(Page):
                                            key="wxdone", **({"icon": "check", "icon_color": "green"} if version >= 6 else {}))]})
         else:
             sections.append({"items": [self._note("已标记处理完（在微信页可以恢复）")]})
-        return {"title": title, "sections": sections, "state": st, "refresh_after": REFRESH}
+        return snapshot_notice({"title": title, "sections": sections, "state": st, "refresh_after": REFRESH},
+                               ("", fresh))
 
     @staticmethod
     def _note(text: str) -> dict:
@@ -635,8 +636,9 @@ class Day:
     需要我 across, then 日程 | 飞书今天, 正在跑的 Agent | 待办 once the apps lay sections out in columns)."""
 
     def __init__(self, page: TodayPage, version, now, p, chat_needs, counts, groups, today, pending, later, cal_missing,
-                 wx: Optional[dict] = None, all_needs: bool = False, chats_failed: bool = False, deadline: Optional[float] = None):
+                 wx: Optional[dict] = None, all_needs: bool = False, chats_failed: bool = False):
         self.page, self.version, self.now, self.p = page, version, now, p
+        self.sources: Dict[str, Fresh] = {}
         self.approvals = page._safe(page.approvals.view, ({}, {})) if page.approvals else None
         self.all_needs = all_needs
         # WeChat: None when it is not installed here (or the hub refused the call); else its read (state …)
@@ -656,10 +658,8 @@ class Day:
         self.inbox_needs = [i for i in p["inbox"] if not (i.get("done_at") or i.get("dismissed") or i.get("superseded"))
                             and (str(i.get("status") or "") == "action" if "status" in i
                                  else str(i.get("tier") or "") in NEEDS_TIERS)]
-        self.partial_names = list(p.get("missing") or []) + list(p.get("degraded") or []) + \
-            [x for x in page.persona.last_missing if x not in (p.get("missing") or [])] + (["飞书会话"] if chats_failed else [])
+        self.partial_names = p["missing"] + p.get("degraded", []) + (["飞书会话"] if chats_failed else [])
         self.partial = bool(self.partial_names)
-        self.deadline = deadline
         self.asks = [t for t in p["todos"] if t.get("ask")]
         self.todos = [t for t in p["todos"] if not t.get("ask")]
         self.done = len(getattr(page.chats, "done", []) or [])
@@ -736,19 +736,18 @@ class Day:
             return "读到的来源暂时没有要你处理的事；%s暂时读不到" % "、".join(dict.fromkeys(unread))
         return "没有要你处理的事"
 
-    def needs_rows(self) -> List[dict]:
-        out = []
+    def needs_rows(self) -> Iterator[dict]:
         for s in self.p["waiting"]:
-            out.append(row(agent_title(s), agent_detail(s) or "在等你回答", "", key="wait:" + str(s.get("session_id")),
-                           badge={"text": "Agent 等你", "tone": "danger"}, **self._icon("robot", "red"),
-                           actions=self._done("wait:" + str(s.get("session_id")), version_of(s, *DONE_KINDS["wait"][2]))))
+            yield row(agent_title(s), agent_detail(s) or "在等你回答", "", key="wait:" + str(s.get("session_id")),
+                     badge={"text": "Agent 等你", "tone": "danger"}, **self._icon("robot", "red"),
+                     actions=self._done("wait:" + str(s.get("session_id")), version_of(s, *DONE_KINDS["wait"][2])))
         for i in self.inbox_needs:
-            out.append(row(str(i.get("title") or "收件箱"), str(i.get("summary") or i.get("preview") or ""), "",
-                           key="inbox:" + str(i.get("id")), badge={"text": "收件箱", "tone": "caution"},
-                           **self._icon("mail", "amber"),
-                           actions=self._done("inbox:" + str(i.get("id")), version_of(i, *DONE_KINDS["inbox"][2]))))
+            yield row(str(i.get("title") or "收件箱"), str(i.get("summary") or i.get("preview") or ""), "",
+                     key="inbox:" + str(i.get("id")), badge={"text": "收件箱", "tone": "caution"},
+                     **self._icon("mail", "amber"),
+                     actions=self._done("inbox:" + str(i.get("id")), version_of(i, *DONE_KINDS["inbox"][2])))
         for t in self.asks:
-            out.append(self._todo_row(t, "ask:"))
+            yield self._todo_row(t, "ask:")
         chats = [(float(t.get("_at") or 0), 0, str((t.get("_chat") or {}).get("id") or t.get("thread") or ""), t)
                  for t in self.chat_needs]
         chats += [(float(n.get("at") or 0), 1, str(n["chat"]), n) for n in self.wx_needs]
@@ -758,20 +757,19 @@ class Day:
             mention = t["kind"] == "mention"
             stamp = when(at, tz, now) if at else ""
             if not wechat:
-                out.append(row(t["title"], "%s：%s" % (t["sender"], t["preview"]), stamp,
-                               "chat:" + chat_id if self.links and chat_id else "", key="chat:" + str(t.get("thread") or chat_id),
-                               badge={"text": "@我" if mention else "私聊", "tone": "caution" if mention else "neutral"},
-                               **self._icon("chat", "orange" if mention else "indigo"),
-                               actions=self._done("chat:" + chat_id, t.get("_version")) if chat_id else None))
+                yield row(t["title"], "%s：%s" % (t["sender"], t["preview"]), stamp,
+                         "chat:" + chat_id if self.links and chat_id else "", key="chat:" + str(t.get("thread") or chat_id),
+                         badge={"text": "@我" if mention else "私聊", "tone": "caution" if mention else "neutral"},
+                         **self._icon("chat", "orange" if mention else "indigo"),
+                         actions=self._done("chat:" + chat_id, t.get("_version")) if chat_id else None)
                 continue
             q = urllib.parse.quote(chat_id, safe="")
             acct = urllib.parse.quote(str(self.wx.get("account") or ""), safe="")
-            out.append(row(str(t.get("title") or PEER_NAME), "%s：%s" % (t.get("sender") or "", t.get("preview") or ""), stamp,
-                           "wx:%s:%s" % (q, acct) if self.links else "", key="wx:" + chat_id,
-                           badge={"text": "微信 @我" if mention else "微信私聊", "tone": "caution" if mention else "neutral"},
-                           **self._icon("chat", "green"),
-                           actions=self._done("wx:%s:%s:%s" % (q, urllib.parse.quote(str(t["version"]), safe=""), acct))))
-        return out
+            yield row(str(t.get("title") or PEER_NAME), "%s：%s" % (t.get("sender") or "", t.get("preview") or ""), stamp,
+                     "wx:%s:%s" % (q, acct) if self.links else "", key="wx:" + chat_id,
+                     badge={"text": "微信 @我" if mention else "微信私聊", "tone": "caution" if mention else "neutral"},
+                     **self._icon("chat", "green"),
+                     actions=self._done("wx:%s:%s:%s" % (q, urllib.parse.quote(str(t["version"]), safe=""), acct)))
 
     # ---- the card
 
@@ -782,8 +780,10 @@ class Day:
             head = [self._tiles(blocks[:3], "blocks"), self._tiles(blocks[3:], "blocks2")]
         else:
             head = [self._tiles(blocks, "blocks")]
-        rows = [{k: x for k, x in r.items() if k not in ("action", "actions")} for r in self.needs_rows()[:3]]  # a card only shows
+        rows = [{k: x for k, x in r.items() if k not in ("action", "actions")} for r in islice(self.needs_rows(), 3)]  # a card only shows
         nothing = empty(self.nothing_words(), "", v)
+        if self.p.get("degraded") and rows:
+            head.append(self._caption("暂时读不到：%s（稍后自动重试）" % "、".join(self.p["degraded"])))
         return {"sections": [{"items": head}, {"items": rows or [nothing]}], "refresh_after": REFRESH}
 
     # ---- the page
@@ -815,7 +815,7 @@ class Day:
                     sec.pop("span", None)
                     sec.pop("columns", None)
             sections.append(sec)
-        missing = list(self.p["missing"]) + ([PEER_NAME] if self.wx_unknown else [])
+        missing = self.p["missing"] + self.p.get("degraded", []) + ([PEER_NAME] if self.wx_unknown else [])
         if missing:
             note: Dict[str, Any] = {"items": [self._caption("暂时读不到：%s（稍后自动重试）" % "、".join(missing))]}
             if self.v8:
@@ -870,6 +870,7 @@ class Day:
         if mesh and page is not None:
             t = page.status_tile()
             if t is not None:
+                self.sources["中转站"] = page.mesh._fresh
                 out.append(t)
         return out
 
@@ -908,9 +909,11 @@ class Day:
         read = getattr(self.page, "agents", None)
         if read is None:
             return self.agents_card()
+        self.sources["Agent"] = read._fresh
         try:
-            left = max(0.0, (self.deadline or time.monotonic() + AGENTS_WAIT) - time.monotonic())
-            board = agents_mod.Board(read.read(min(AGENTS_WAIT, left)), self.now.timestamp(), self.page.app.tz)
+            board = agents_mod.Board(read.read(0), self.now.timestamp(), self.page.app.tz)
+        except NotYet:
+            return self.agents_card()
         except Exception as e:
             log.info("the Agent block could not be read: %s", e.__class__.__name__)
             return self.agents_card()
@@ -968,16 +971,16 @@ class Day:
             parts.append("已聊完 %d" % chats.closed)
         if getattr(chats, "expired", 0):
             parts.append("超过 %d 小时的 %d 条不算" % (chats.needs_hours(), chats.expired))
-        rows = self.needs_rows()
         most = NEEDS_ALL if self.all_needs else NEEDS_MOST
+        rows = list(islice(self.needs_rows(), most))
         sec: Dict[str, Any] = {"title": "需要我 · %d" % self.needs_total if self.needs_total else "需要我",
                                "items": [self._caption(" · ".join(parts))]
-                               + (rows[:most] or [empty("微信暂时读不到，其他的没有要你处理的事" if self.wx_unknown
+                               + (rows or [empty("微信暂时读不到，其他的没有要你处理的事" if self.wx_unknown
                                                         else "没有要你处理的事", "", self.version)])}
-        if len(rows) > most:
-            sec["footer"] = "还有 %d 件" % (len(rows) - most)
-        if len(rows) > NEEDS_MOST and not self.all_needs and self.links:  # Feishu's and WeChat's together, here
-            sec["items"].append(row("展开全部 %d 件" % len(rows), "", "", "needs:all", key="link:needs-all"))
+        if self.needs_total > most:
+            sec["footer"] = "还有 %d 件" % (self.needs_total - most)
+        if self.needs_total > NEEDS_MOST and not self.all_needs and self.links:
+            sec["items"].append(row("展开全部 %d 件" % self.needs_total, "", "", "needs:all", key="link:needs-all"))
         if self.v8:
             sec["span"], sec["columns"] = "full", 2
             link = ("全部", "needs:all") if self.wx_needs else ("全部", "go:chats") if self.chat_needs else None
@@ -1064,7 +1067,10 @@ class Day:
         if page is None:
             return None
         sec = page.card(self.version, self.links, self.icons)
-        return self._card(sec, "gauge", "teal", ("打开", "go:starkmesh")) if sec is not None else None
+        if sec is None:
+            return None
+        self.sources["中转站"] = page.mesh._fresh
+        return self._card(sec, "gauge", "teal", ("打开", "go:starkmesh"))
 
     def auto_card(self) -> Optional[dict]:
         """What the Agent answered as the user today without being asked each time (自动代答 in a marked group, a
