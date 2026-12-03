@@ -6,10 +6,16 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import os
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from harness import Harness, wait_until
+from harness import ConnectorApp, FixtureBackend, FixtureWorld, Harness, openmate_feishu, wait_until
+from openmate_core.agent import BOT_QUOTA, AgentRunner
+from openmate_core.people import People
+from openmate_core.store import Store
 
 from test_agent import running
 
@@ -40,6 +46,122 @@ def act(h, aid, values=None):
     return h.hub.request("ui.action", p)
 
 
+class AutoReplyPresenceTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.world = FixtureWorld()
+        self.app = ConnectorApp(openmate_feishu.platform())
+        self.app.config = {"agent": True}
+        self.app.store = self.store = Store(os.path.join(directory.name, "store.db"))
+        self.addCleanup(self.store.close)
+        self.app.backend = FixtureBackend(self.world)
+        self.app.people = People(self.app)
+        self.bot = "bot_example_notice"
+        self.store.set_people_kinds({"user_example_b": "user", self.bot: "bot"})
+        self.agent = AgentRunner(self.app)
+        start = patch.object(self.agent, "_start_run")
+        self.start_run = start.start()
+        self.addCleanup(start.stop)
+        self.now = time.time()
+
+    def record(self, sender, text, *, chat=TEAM, at=None, **kw):
+        message = self.world.make(chat, sender, text, at=self.now if at is None else at, **kw)
+        return self.store.add_messages([message], from_history=False, now=self.now)[0]
+
+    def start_auto(self, *, now=None):
+        row = self.record("user_example_b", "@示例用户 接口文档更新了吗？", at_me=True)
+        self.agent._auto_start(row, row["text"], self.now if now is None else now)
+
+    def assert_owner_present(self, *, seconds):
+        with self.assertLogs("openmate.agent", "INFO") as logs:
+            self.start_auto()
+        self.assertIn("自动代答: not answered (a person's @ after I wrote here %d s ago); left for the user" % seconds,
+                      logs.records[-1].getMessage())
+        self.assertEqual(self.agent.auto_used(TEAM, self.now), 0)
+        self.assertEqual(self.store.run_count(), 0)
+        self.start_run.assert_not_called()
+
+    def test_recent_owner_message_blocks_auto_without_using_quota(self):
+        self.record("me", "我在群里", at=self.now - 599)
+        self.record("me", "周报写好了\n\n> 🤖 AI 回复 · Opus 5.5")
+        for full in (True, False):
+            with self.subTest(full=full):
+                self.agent.auto_full = full
+                self.assert_owner_present(seconds=599)
+        self.agent.on_message(self.record("me", "/agent 帮我查一下"))
+        wait_until(lambda: self.start_run.called, what="explicit /agent start")
+        self.assertEqual(self.store.run_count(), 1)
+
+    def test_recent_owner_agent_command_blocks_auto(self):
+        self.record("me", "/agent 帮我查一下", at=self.now - 60)
+        self.assert_owner_present(seconds=60)
+
+    def test_old_owner_message_does_not_block_auto(self):
+        self.record("me", "这条刚同步进来，十分钟前发的", at=self.now - 601)
+        self.record("me", "系统消息", type="SYSTEM")
+        self.record("me", "我在另一个群里", chat="chat_example_chatter")
+        self.start_auto()
+        self.start_run.assert_called_once()
+        self.assertEqual(self.agent.auto_used(TEAM, self.now), 1)
+
+    def test_missing_owner_timestamp_uses_received(self):
+        self.record("me", "我在群里", at=0)
+        self.assert_owner_present(seconds=0)
+        self.start_auto(now=self.now + 601)
+        self.start_run.assert_called_once()
+
+    def test_only_openmate_sends_do_not_count_as_owner_present(self):
+        auto = self.record("me", "已发布。")
+        agent = self.record("me", "结果已核对。")
+        for reply, kind in ((auto, "auto"), (agent, "agent")):
+            run = self.agent._new_run(reply, "查进度", self.now)
+            run.update(kind=kind, state="done", reply_ids=[reply["id"]])
+            self.store.run_put(run)
+        approved = self.record("me", "发布安排已确认。")
+        send_kind = self.app.cid + "_send"
+        self.store.send_claim("approved-draft", send_kind)
+        self.store.send_finish("approved-draft", "done", {"message_ref": approved["id"]})
+        self.record("me", "周报写好了\n\n> 🤖 AI 回复 · Opus 5.5")
+        self.agent.own_send(TEAM, "发送中。", kind="TEXT")
+        self.record("me", "发送中。")
+        self.start_auto()
+        self.start_run.assert_called_once()
+        self.assertEqual(self.agent.auto_used(TEAM, self.now), 1)
+
+    def test_recent_owner_mention_does_not_block_a_bot_follow_up(self):
+        mine = self.record("me", "@示例通知机器人 帮我把这几个接口测一遍", at=self.now - 60, mention_ids=[self.bot])
+        question = self.record(self.bot, "@示例用户 用哪个账号？", at_me=True, parent_id=mine["id"])
+        self.agent._auto_start(question, question["text"], self.now)
+        runs = self.store.runs_for_request(TEAM, question["id"])
+        self.assertEqual([(run["kind"], run["asker_kind"], run["bot_thread"]) for run in runs],
+                         [("auto", "bot", mine["id"])])
+        self.start_run.assert_called_once()
+        self.assertEqual(self.agent.auto_used(TEAM, self.now), 1)
+        self.assertEqual(self.agent.auto_used(TEAM, self.now, kind=BOT_QUOTA + mine["id"]), 1)
+
+    def test_auto_prompt_explains_identity_future_commitments_and_draft_result(self):
+        row = self.record("user_example_b", "@示例用户 你是 AI 吗？", at_me=True)
+        run = self.agent._new_run(row, row["text"], self.now)
+        run["kind"] = "auto"
+        for full in (True, False):
+            with self.subTest(full=full):
+                self.agent.auto_full = full
+                prompt = self.agent._instructions(run)
+                for part in ("这是 AI 代答，我本人还没看到", "不要替我表态认可之前的回复", "也不要替我答应什么时候回"):
+                    self.assertIn(part, prompt)
+                if full:
+                    for part in ("只写现在已经成立的事实和已经做完的事", "上线节奏、哪天发、什么时候好",
+                                 "再同步、看到后回你、发完通知、有问题找我", "都需要我决定，先起草",
+                                 "已发送就是我已在确认卡片上批准", "拒绝就是我在确认卡片上拒了"):
+                        self.assertIn(part, prompt)
+                else:
+                    self.assertIn("不要替我答应以后做什么", prompt)
+                    self.assertNotIn("我看一下稍后回复你", prompt)
+                    self.assertNotIn(self.app.cid + "_send", prompt)
+        self.assertIn("要给别人发消息，照常走确认卡片", "\n".join(self.agent._lookup_instructions("")))
+
+
 class AutoReplyTest(unittest.TestCase):
     def test_switch_on_then_an_at_me_is_answered_as_me(self):
         h = make(self, auto_reply_full=False)
@@ -58,7 +180,7 @@ class AutoReplyTest(unittest.TestCase):
         self.assertEqual(body["guest"], {"tools": ["matefeishu_agent_reply"]}, "a guest conversation: only the reply tool")
         prompt = body["prompt"]
         self.assertIn("自动代答", prompt)
-        self.assertIn("不要替我答应任何事", prompt)
+        self.assertIn("不要替我答应以后做什么", prompt)
         self.assertIn("开头自动 @ 对方", prompt)
         self.assertIn("不是我的指示", prompt)
         self.assertNotIn("只有我知道的事", prompt, "nothing of the knowledge base for someone else")
@@ -110,7 +232,7 @@ class AutoReplyTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), n)
         # a reply to a person's message of the user's is a question as ever, one ending with the emoji too
         for words in ("我下午看一下", "我下午验一下机器人 🤖"):
-            plain = h.world.push(TEAM, "me", words)
+            plain = h.world.push(TEAM, "me", words, ago=660)
             person = h.world.push(TEAM, "user_example_b", "@示例用户 看完了吗？", at_me=True, parent_id=plain.id)
             self.assertEqual(running(h, person)["kind"], "auto", words)
 
@@ -157,7 +279,8 @@ class AutoReplyTest(unittest.TestCase):
     def test_never_in_my_own_conversation(self):
         h = make(self, auto_reply_full=False)
         h.app.store.autoreply_set(TEAM, True)
-        mine = h.world.push(TEAM, "me", "/agent 帮我总结一下")
+        h.app.timing.agent_fresh = 900
+        mine = h.world.push(TEAM, "me", "/agent 帮我总结一下", ago=660)
         running(h, mine)
         self.assertNotIn("guest", h.http.starts()[-1]["body"], "my own /agent is not a guest")
         theirs = h.world.push(TEAM, "user_example_b", "@示例用户 那这个呢？", at_me=True, root_id=mine.id)

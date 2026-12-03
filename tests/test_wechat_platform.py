@@ -122,7 +122,8 @@ class AckOnlyForAgentTest(unittest.TestCase):
         h = wechat(self, agent_ack_reaction="🤖 贾维斯处理中...")
         reacted = []
         h.app.backend.react = lambda chat, mid, reaction: reacted.append((mid, reaction)) or "ack_%d" % len(reacted)
-        msg = ask(h, "/agent 你好")
+        h.app.timing.agent_fresh = 900
+        msg = ask(h, "/agent 你好", ago=660)
         running(h, msg)
         wait_until(lambda: reacted, what="the /agent taken line")
         self.assertEqual(reacted, [(msg.id, "🤖 贾维斯处理中...")])
@@ -567,7 +568,8 @@ class FeishuUnchangedTest(unittest.TestCase):
         h = Harness(self, config={"agent": True, "agent_reply_header": " ", "agent_ack_reaction": ""})
         h.sign_in()
         wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
-        msg = ask(h, "/agent 两件事")
+        h.app.timing.agent_fresh = 900
+        msg = ask(h, "/agent 两件事", ago=660)
         run = running(h, msg)
         h.tool("agent_reply", request=run["id"], text="第一件做完了。")
         h.tool("agent_reply", request=run["id"], text="第二件也做完了。")

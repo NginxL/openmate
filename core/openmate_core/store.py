@@ -717,6 +717,13 @@ class Store:
         r = self._one("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE id = ? ORDER BY seq LIMIT 1", (msg_id,))
         return _message_row(r) if r else None
 
+    def recent_own_messages(self, chat_id: str, since: float, until: float) -> List[dict]:
+        """The account's own non-system messages in the time window, newest first, with their effective time."""
+        rows = self._all(f"SELECT id, chat_id, type, text, parent_id, root_id, {_WHEN} AS sent_at FROM messages "
+                         f"WHERE chat_id = ? AND mine = 1 AND type != 'SYSTEM' AND {_WHEN} BETWEEN ? AND ? "
+                         "ORDER BY sent_at DESC", (chat_id, since, until))
+        return [dict(r) for r in rows]
+
     def messages_before(self, chat_id: str, before_position: Optional[int], limit: int) -> List[dict]:
         """Up to limit messages of chat before before_position (the newest when None), oldest first."""
         if before_position is None:

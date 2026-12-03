@@ -126,10 +126,11 @@ class BotAutoReplyTest(unittest.TestCase):
             r = running(h, msgs[-1])
             self.assertEqual(r["bot_thread"], mine.id)
             h.tool("agent_reply", request=r["id"], text="停一下") if i == 0 else None
-            # the answer: the user's own (a draft they approved through the send tool), not a run's reply
-            approved = h.world.push(TEAM, "me", "测试环境。", parent_id=msgs[-1].id)
-            wait_until(lambda: h.app.store.message(TEAM, approved.id), what="the answer stored")
-            msgs.append(bot_at(h, "@示例用户 第 %d 步用哪个账号？" % (i + 2), parent_id=approved.id))
+            approved = h.c("actions.do", name=h.cid + "_send", request_id="approved-draft-%d" % i,
+                           args={"chat": TEAM, "reply_to": msgs[-1].id, "text": "测试环境。"})
+            mid = approved["message_ref"]
+            wait_until(lambda: h.app.store.message(TEAM, mid), what="the approved draft stored")
+            msgs.append(bot_at(h, "@示例用户 第 %d 步用哪个账号？" % (i + 2), parent_id=mid))
         time.sleep(0.5)
         self.assertEqual(runs_for(h, msgs[-1]), [], "the chain's most, followed through the user's own answers")
 

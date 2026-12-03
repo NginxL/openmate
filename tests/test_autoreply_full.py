@@ -106,13 +106,14 @@ class FullAutoReplyTest(unittest.TestCase):
     def test_full_auto_continues_only_automatic_replies_in_the_same_thread(self):
         h = make(self)
         h.app.store.autoreply_set(TEAM, True)
-        initial = ask(h, "/agent 总结进度")
+        h.app.timing.agent_fresh = 900  # take /agent requests older than the owner-presence window
+        initial = ask(h, "/agent 总结进度", ago=660)
         personal = running(h, initial)
         first = h.world.push(TEAM, "user_example_b", "@示例用户 进度如何？", at_me=True, root_id=initial.id)
         automatic = running(h, first)
         self.assertNotEqual(automatic["session_id"], personal["session_id"])
         self.assertNotIn("guest", h.http.starts()[-1]["body"])
-        mine = running(h, ask(h, "/agent 还有一件事", root_id=initial.id))
+        mine = running(h, ask(h, "/agent 还有一件事", root_id=initial.id, ago=660))
         self.assertEqual(mine["session_id"], personal["session_id"])
         second = h.world.push(TEAM, "user_example_b", "@示例用户 文档更新了吗？", at_me=True, root_id=initial.id)
         again = running(h, second)
@@ -350,15 +351,15 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
         msg, run = self.auto(h)
         h.http.end_turn(run["session_id"])
         wait_until(lambda: run_of(h, msg)["state"] == "done", what="ended")
+        h.app.agent.auto_full = False
+        guest, _ = self.auto(h)
+        h.app.agent.auto_full = True  # an existing guest stays a guest when the setting changes
         ask(h, "我来处理。", parent_id=msg.id)
         self.assertEqual(run_of(h, msg)["state"], "done")
         personal = ask(h, "/agent 查一下发布安排")
         running(h, personal)
         ask(h, "我来处理。", parent_id=personal.id)
         self.assert_running(h, personal)
-        h.app.agent.auto_full = False
-        guest, _ = self.auto(h)
-        h.app.agent.auto_full = True  # an existing guest stays a guest when the setting changes
         ask(h, "我来处理。", parent_id=guest.id)
         self.assert_running(h, guest)
         self.assertEqual(run_of(h, msg)["state"], "done")
