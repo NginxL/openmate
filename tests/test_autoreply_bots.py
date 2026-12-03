@@ -206,6 +206,27 @@ class ThreadReadBackTest(unittest.TestCase):
         h.tool("messages", chat=TEAM, thread=root.id)
         self.assertEqual(len(h.world.thread_calls), 1, "a thread is read back at most every couple of minutes")
 
+    def test_a_reading_that_says_less_keeps_the_stored_text(self):
+        from openmate_core.backend import Message
+
+        h = make(self)
+        root = h.world.push(TEAM, "me", "@示例通知机器人 你有哪些能力？")
+        wait_until(lambda: h.app.store.message(TEAM, root.id), what="the root stored")
+
+        def card(mid, text, keep):
+            return Message(id=mid, chat_id=TEAM, position=root.position, sender_id=BOT, sender_name="示例通知机器人",
+                           text=text, at=time.time(), type="CARD", root_id=root.id, thread_id=root.id, parent_id=root.id,
+                           keep_text=keep)
+
+        h.app.ingest([card("m_card", "示例答复\n我可以协助你处理测试。", False)], live=False)
+        h.app.ingest([card("m_card", "[卡片]（内容请在飞书里查看）", True)], live=True)
+        self.assertEqual(h.app.store.message(TEAM, "m_card")["text"], "示例答复\n我可以协助你处理测试。",
+                         "a reading without the card's body never replaces what is stored")
+        h.app.ingest([card("m_card", "示例答复\n新的正文", False)], live=False)
+        self.assertEqual(h.app.store.message(TEAM, "m_card")["text"], "示例答复\n新的正文", "a reading with it does")
+        h.app.ingest([card("m_new", "[卡片]（内容请在飞书里查看）", True)], live=False)
+        self.assertEqual(h.app.store.message(TEAM, "m_new")["text"], "[卡片]（内容请在飞书里查看）", "a new one is kept as read")
+
     def test_a_thread_read_back_that_failed_is_tried_again(self):
         h = make(self)
         root = h.world.push(TEAM, "me", "@示例通知机器人 你有哪些能力？")

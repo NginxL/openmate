@@ -2330,6 +2330,18 @@ class LarkXBackend(Backend):
         return str(self.lx.decoders.extract_rich_text(rich) or "")
 
     def _fill_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False) -> None:
+        """_fill_some_cards, then: a card still without its body is marked keep_text (the core keeps a text it has)."""
+        with self._lock:
+            bodiless = [m for m in msgs if m is not None and m.type == "CARD" and m.id in self._card_holes]
+        before = {m.id: m.text for m in bodiless}
+        try:
+            self._fill_some_cards(client, msgs, me_id, pushed)
+        finally:
+            for m in bodiless:
+                if m.text == before[m.id]:  # not filled: what it shows is less than a reading with its body
+                    m.keep_text = True
+
+    def _fill_some_cards(self, client, msgs: List[Message], me_id: str, pushed: bool = False) -> None:
         """Cards read with no words besides their header (their content is kept apart: a long one, a newer one, as
         _message noted): asked for by their message ids at once (entities.BatchPullUniversalCardsByBizRequest: the
         message's universal card entity), and their text, @s and at_me taken from it. One that still says nothing is

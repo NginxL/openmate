@@ -671,7 +671,9 @@ class Store:
                                    "type = CASE WHEN ? != '' THEN ? ELSE type END, blocked = 1 "
                                    "WHERE chat_id = ? AND id = ? AND (text != ? OR blocked = 0)",
                                    (m.text or "", m.text or "", m.text or "", kind, m.chat_id, m.id, m.text or ""))
-                    elif m.text:
+                    elif m.text and not (m.keep_text and blank is None):
+                        # (a reading that says less than one before keeps the stored text: blank is None here means it
+                        # has one)
                         # a blocked message stays so (a later reading that is not the note, a decode failure's
                         # placeholder, never brings it to the archive); only a recall's notice replaces its note
                         db.execute("UPDATE messages SET text = ?, type = ? WHERE chat_id = ? AND id = ? AND text != ? "

@@ -3354,3 +3354,14 @@ class CardKeptTest(Base):
         self.b._cards_due(self.b._client, self.b._me, got.append)
         self.assertEqual([m.text for m in got], [ANSWER_TEXT.replace("@示例用户", "")], "the edited card, read as it is now")
         self.assertNotIn("101", self.b._card_due)
+
+    def test_a_card_left_without_its_body_says_so_to_the_core(self):
+        S.api_answers[larkagentx.CARDS_ASK] = {"bizResults": {}}
+        self.b._card_reread_off = time.monotonic() + 60  # (reading again is off: nothing fills it)
+        bare = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        self.b._fill_cards(self.b._client, [bare], ME)
+        self.assertTrue(bare.keep_text, "the core keeps a text it has")
+        whole = self.m(msg_id="102", msg_type=14, content_data={"cardHeader": {"title": "示例答复"},
+                                                                "jsonCard": json.dumps(ANSWER)})
+        self.b._fill_cards(self.b._client, [whole], ME)
+        self.assertFalse(whole.keep_text, "a card read with its body replaces what is stored")

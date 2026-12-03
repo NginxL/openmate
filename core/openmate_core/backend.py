@@ -85,6 +85,9 @@ class Message:
     title: str = ""
     #: User IDs from the service's real @ elements, for live handling only.
     mention_ids: List[str] = field(default_factory=list)
+    #: this reading says less than one before may have (a card read without its body, Feishu 2026-12-03): a text the
+    #: store has already stays; a message new to the store is kept with this one. Not stored.
+    keep_text: bool = False
 
 
 @dataclass
