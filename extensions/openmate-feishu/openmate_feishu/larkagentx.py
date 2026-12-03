@@ -2320,13 +2320,19 @@ class LarkXBackend(Backend):
                 self._card_holes_back(part)
                 continue
             results: Dict[str, dict] = {}
+            every: List[dict] = []
             for group in ("bizResults", "staticCardsResult"):
                 for k, r in ((ans.get(group) if isinstance(ans, dict) else None) or {}).items():
                     if isinstance(r, dict):
+                        every.append(r)
                         card = r.get("card") if isinstance(r.get("card"), dict) else {}
-                        results.setdefault(_id(card.get("bizId")) or _id(k), r)
+                        for key in (_id(k), _id(card.get("bizId")), _id(card.get("hostCardId")), _id(card.get("cardId"))):
+                            if key:
+                                results.setdefault(key, r)
             for m, h in part:
-                r = results.get(m.id) or {}
+                # by the message's id, else by its host card's; one asked and one answered: that one
+                r = results.get(m.id) or (results.get(h["host"]) if h["host"] else None) or (
+                    every[0] if len(part) == 1 and len(every) == 1 else {})
                 parts = universal_parts(r.get("card") or {})
                 names = self._known_names(m.chat_id, me_id)
                 lines, ats = card_json_lines(parts.get("card") or "", parts.get("at_users"), names)
@@ -3835,9 +3841,46 @@ def universal_parts(entity) -> dict:
 
         e = lark_all_pb2.entities.UniversalCardEntity()
         e.ParseFromString(buf)
+        if e.content.card:
+            return {"card": e.content.card, "at_users": at_users_of(e.content.attachment.atUsers)}
     except Exception:
+        pass
+    return universal_by_hand(buf)
+
+
+def universal_by_hand(buf: bytes) -> dict:
+    """universal_parts read field by field (UniversalCardEntity: 3 content → 1 card, 3 attachment → 3 atUsers, each
+    an entry of 1 key and 2 AtProperty: 1 userId, 2 content), for an entity the full classes cannot read."""
+    def fields(b: bytes, no: int) -> List[bytes]:
+        return [v for f, v in _proto_fields(b) if f == no and isinstance(v, (bytes, bytearray))]
+
+    def text(b: bytes) -> str:
+        try:
+            return bytes(b).decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+
+    try:
+        return _universal_fields(buf, fields, text)
+    except Exception:  # not one: nothing (the strings of its bytes are read best effort after)
         return {}
-    return {"card": e.content.card, "at_users": at_users_of(e.content.attachment.atUsers)}
+
+
+def _universal_fields(buf: bytes, fields, text) -> dict:
+    for content in fields(buf, 3):
+        card = next((text(c) for c in fields(content, 1) if text(c).lstrip().startswith("{")), "")
+        if not card:
+            continue
+        users: Dict[str, dict] = {}
+        for attach in fields(content, 3):
+            for entry in fields(attach, 3)[:200]:
+                key = next((text(k) for k in fields(entry, 1)), "")
+                prop = next(iter(fields(entry, 2)), b"")
+                if key:
+                    users[key] = {"id": _id(next((text(x) for x in fields(prop, 1)), "")),
+                                  "name": next((text(x) for x in fields(prop, 2)), "").strip().lstrip("@")}
+        return {"card": card, "at_users": users}
+    return {}
 
 
 def card_extras(content) -> dict:
@@ -3905,18 +3948,19 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
     got, a = card_json_lines(data.get("jsonCard"), at_users, names)
     body += got
     ats |= a
-    if not has_words() and extras.get("pack_json"):
-        got, a = card_json_lines(extras["pack_json"], at_users, names)
-        body += got
-        ats |= a
-    if not has_words() and extras.get("pack_text"):
-        body += [str(x) for x in extras["pack_text"]]
-    if not has_words() and data.get("universalCardEntity"):
+    if not has_words() and data.get("universalCardEntity"):  # the card itself, block by block
         parts = universal_parts(data.get("universalCardEntity"))
         if parts.get("card"):
             got, a = card_json_lines(parts["card"], dict(at_users, **(parts.get("at_users") or {})), names)
             body += got
             ats |= a
+    if not has_words() and extras.get("pack_json"):
+        got, a = card_json_lines(extras["pack_json"], at_users, names)
+        body += got
+        ats |= a
+    if not has_words() and extras.get("pack_text"):
+        # its words for search, flat: a button's among them (seen 2026-12-03), so only when nothing else says more
+        body += [str(x) for x in extras["pack_text"]]
     if not has_words():
         # a newer card the full classes could not read: the strings of its bytes fields, best effort
         for key in ("universalCardEntity", "openCardContent"):

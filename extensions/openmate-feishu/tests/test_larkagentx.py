@@ -3069,3 +3069,50 @@ class InnerCardReviewTest(Base):
         larkagentx.card_words("<at id=1>" * 20000)
         self.assertLess(time.monotonic() - started, 1.0, "unclosed tags take no time")
         self.assertEqual(len(larkagentx.card_mentions({"jsonCard": json.dumps(apart)}) - {"all"}), larkagentx.MENTIONS_MOST)
+
+
+def universal_bytes(card, at_key="", at_id="", at_name=""):
+    """A universal card entity as Feishu sends it inline (3 content: 1 card, 3 attachment: 3 atUsers entries)."""
+    attach = b""
+    if at_key:
+        attach = _pb_field(3, _pb_field(3, _pb_field(1, at_key) + _pb_field(2, _pb_field(1, at_id) + _pb_field(2, at_name))))
+    return _pb_field(1, "card_example") + _pb_field(3, _pb_field(1, json.dumps(card, ensure_ascii=False)) + attach)
+
+
+class CardOrderTest(Base):
+    """2026-12-03: a card with its universal entity inline read from its pack's flat words (a button among them)."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_the_card_itself_before_its_words_for_search(self):
+        import base64 as _b64
+
+        ent = universal_bytes(ANSWER, "ou_example_key", ME, "示例用户")
+        data = {"cardHeader": {"title": "示例答复"}, "universalCardEntity": _b64.b64encode(ent).decode()}
+        pack = {"pack_text": ["示例答复", "▶️ 恢复会话", "终端执行：plain_text"]}
+        card = self.m(msg_type=14, content_data=data, _placement={"card": pack})
+        self.assertEqual(card.text, ANSWER_TEXT, "block by block, not the flat words with a button's")
+        self.assertTrue(card.at_me, "the entity's attachment says whom it @s")
+        only = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"card": pack})
+        self.assertEqual(only.text, "示例答复\n▶️ 恢复会话\n终端执行：plain_text", "the flat words when nothing says more")
+
+    def test_an_entity_is_read_by_hand_when_the_classes_cannot(self):
+        parts = larkagentx.universal_by_hand(universal_bytes(ANSWER, "ou_example_key", ME, "@示例用户"))
+        self.assertEqual(json.loads(parts["card"]), ANSWER)
+        self.assertEqual(parts["at_users"], {"ou_example_key": {"id": ME, "name": "示例用户"}})
+        self.assertEqual(larkagentx.universal_by_hand(b"\x1a\x03abc"), {}, "no card in it: nothing")
+
+    def test_an_answer_keyed_otherwise_is_still_its_card(self):
+        name = "entities.BatchPullUniversalCardsByBizRequest"
+        for answer in ({"bizResults": {"host_example": {"card": {"content": {"card": json.dumps(ANSWER)}}}}},
+                       {"bizResults": {"0": {"card": {"hostCardId": "host_example", "content": {"card": json.dumps(ANSWER)}}}}},
+                       {"staticCardsResult": {"x": {"card": {"content": {"card": json.dumps(ANSWER)}}}}}):
+            S.api_answers[name] = answer
+            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
+                          _placement={"card": {"host": "host_example"}})
+            self.b._fill_cards(self.b._client, [card], ME)
+            self.assertTrue(card.text.startswith("示例答复\n我可以协助你处理"), (answer, card.text))
