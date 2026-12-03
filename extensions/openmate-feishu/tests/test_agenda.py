@@ -112,7 +112,7 @@ class AgendaTest(unittest.TestCase):
         _, _, runner2, fake2 = pages(config={"lark_cli_profile": ""})
         pages_default = agenda.CalendarPage(types.SimpleNamespace(config={}, tz=TZ), agenda.Agenda(
             types.SimpleNamespace(config={"lark_cli": fake2}, tz=TZ), clock=lambda: NOW,
-            cli=agenda.LarkCLI({"lark_cli": fake2}, run=runner2)))
+            cli=agenda.LarkCLI({"lark_cli": fake2}, run=runner2), spawn=INPLACE))
         pages_default.render({"ui_version": 6})
         self.assertNotIn("--profile", runner2.calls[0][0])
 
@@ -145,9 +145,7 @@ class AgendaTest(unittest.TestCase):
         app = types.SimpleNamespace(config=cfg, tz=TZ)
         shared = agenda.Agenda(app, clock=lambda: NOW, cli=agenda.LarkCLI(cfg, run=Slow()))
         page = agenda.CalendarPage(app, shared)
-        old = agenda.PAGE_WAIT
-        agenda.PAGE_WAIT = 0.2
-        self.addCleanup(setattr, agenda, "PAGE_WAIT", old)
+        self.addCleanup(gate.set)
         view = page.render({"ui_version": 6})
         self.assertEqual(view["refresh_after"], 5)
         self.assertIn("正在读取日程", str(view))
@@ -234,7 +232,7 @@ class AgendaTest(unittest.TestCase):
         runner = Runner()
         page, _, _, _ = pages(runner=runner, clock=lambda: now[0])
         page.render({"ui_version": 6})
-        runner.answer = {"ok": False, "error": {"type": "authorization"}}
+        runner.answer = {"ok": False, "error": {"type": "authorization", "subtype": "token_expired"}}
         now[0] += 61
         self.assertEqual(section(page.render({"ui_version": 6}), "今天")[0]["title"], "站会", "the last read stays")
         now[0] += 900
@@ -317,6 +315,11 @@ class AgendaTest(unittest.TestCase):
         now[0] += 61
         page.render({"ui_version": 6})
         self.assertEqual(len(runner.calls), 2)
+
+    def test_fetch_doc_accepts_nested_document_content(self):
+        runner = Runner({"ok": True, "data": {"document": {"content": "  # 总结\n\n周会  "}}})
+        cli = agenda.LarkCLI({"lark_cli": "/bin/sh"}, run=runner)
+        self.assertEqual(cli.fetch_doc("doxexample1", 100), "# 总结\n\n周会")
 
 
 if __name__ == "__main__":

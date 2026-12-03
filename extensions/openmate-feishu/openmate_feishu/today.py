@@ -27,6 +27,7 @@ from openmate_core import agents as agents_mod
 from . import layout as layout_mod
 from .agenda import PAGE as CALENDAR_PAGE
 from .agenda import Agenda, CalendarError, Event
+from .meetings import ACTION as MEETING_OPEN
 
 log = logging.getLogger("openmate.today")
 
@@ -49,7 +50,6 @@ NEEDS_ALL = 200  # 展开全部: at most this many (as many as WeChat lists)
 PEER = "openmate-wechat"  # the extension whose chats 今天 shows too
 PEER_NAME = "微信"
 PEER_WAIT = 3.0  # a draw waits this long at most for WeChat's read (the rest of the page does not wait for it)
-CAL_WAIT = 5.0  # …and for a first read of the calendar (Persona gives a page 20 seconds in all)
 PAGE_WAIT_OPEN = 12.0  # an 打开 waits this long at most for the calendar
 RENDER_BUDGET = 14.0  # every read of one draw together: started at once, each waited for out of what is left
 PERSONA_WAIT = 9.0
@@ -302,7 +302,7 @@ def todo_due(t: dict, tz) -> Tuple[Optional[_dt.datetime], str]:
 class TodayPage(Page):
     def __init__(self, app, agenda: Agenda, persona: PersonaToday, chats: Optional[ChatsToday] = None,
                  card: bool = False, mesh=None, agents: Optional[agents_mod.AgentsRead] = None,
-                 wechat: Optional[PeerToday] = None):
+                 wechat: Optional[PeerToday] = None, meetings=None):
         self.app = app
         self.agenda = agenda
         self.persona = persona
@@ -311,6 +311,7 @@ class TodayPage(Page):
         self.mesh = mesh  # starkmesh.StarkMeshPage: its block on the page once a key is set
         self.agents = agents  # the Agent progress read: the Agent block sorts by it (else Persona's working / waiting)
         self.wechat = wechat  # WeChat's chats (one read shared by the page and the card)
+        self.meetings = meetings
 
     def warm(self) -> None:
         self.agenda.warm()
@@ -326,11 +327,11 @@ class TodayPage(Page):
     def title(self, now) -> str:
         return "今天 · %s 周%s" % (now.strftime("%m月%d日").lstrip("0"), WEEKDAYS[now.weekday()])
 
-    def _calendar(self, now, wait: float = CAL_WAIT) -> Tuple[List[Event], List[Event], int, str]:
+    def _calendar(self, now) -> Tuple[List[Event], List[Event], int, str]:
         """(today's events still to come or on now, invitations waiting for an answer, how many in the next six days,
         why it is missing or "")."""
         try:
-            events = self.agenda.events(wait)
+            events = self.agenda.events(0.0)
         except CalendarError as e:
             return [], [], 0, e.message
         tomorrow = _dt.datetime.fromtimestamp(day_start(self.app.tz, now.timestamp()), self.app.tz) + _dt.timedelta(days=1)
@@ -340,6 +341,8 @@ class TodayPage(Page):
 
     def render(self, params: dict) -> dict:
         version = int(params.get("ui_version") or 1)
+        if self.meetings is not None and not self.card:
+            self.meetings.look()
         tz = self.app.tz
         now = _dt.datetime.fromtimestamp(self.agenda.clock(), tz)
         state = state_of(params)
@@ -386,7 +389,7 @@ class TodayPage(Page):
             "dms": sum(1 for t in chat_needs if t["kind"] == "dm"), "messages": 0, "chats": 0}
         groups = [] if self.card else self._safe(self.chats.active_groups, [])
         t2 = time.monotonic()
-        today, pending, later, cal_missing = self._calendar(now, min(CAL_WAIT, left()))
+        today, pending, later, cal_missing = self._calendar(now)
         t3 = time.monotonic()
         if t3 - t0 > SLOW:
             log.info("%s took %dms: Persona %dms, chats %dms, calendar %dms", CARD if self.card else PAGE,
@@ -406,6 +409,8 @@ class TodayPage(Page):
     def action(self, params: dict) -> dict:
         a = params.get("action")
         aid = str(a.get("id") if isinstance(a, dict) else a or "")
+        if self.meetings is not None and aid.startswith(MEETING_OPEN):
+            return self.meetings.open(aid)
         if aid.startswith("open:"):
             try:
                 events = self.agenda.events(PAGE_WAIT_OPEN)
@@ -495,9 +500,12 @@ class TodayPage(Page):
 
     def absent(self) -> set:
         """The blocks with nothing to show on this manager: 微信今天 without WeChat beside this extension."""
+        absent = set()
+        if self.meetings is None or not self.meetings.enabled:
+            absent.add("meetings")
         if self.wechat is None or self.wechat.read(1.0).get("state") in ("absent", "denied"):
-            return {"wechat"}
-        return set()
+            absent.add("wechat")
+        return absent
 
     # ---- WeChat's chats
 
@@ -750,6 +758,7 @@ class Day:
     def full(self, state: Optional[dict] = None) -> dict:
         lay = self.page.layout()
         build = {"status": self.status_block, "needs": self.needs_card, "calendar": self.calendar_card,
+                 "meetings": lambda: self.page.meetings.section(self.version, today=True) if self.page.meetings else None,
                  "feishu": self.feishu_card, "wechat": self.wechat_card, "agents": self.agents_block,
                  "mesh": self.mesh_card, "auto": self.auto_card,
                  "todos": self.todos_card, "shortcuts": self.shortcuts_block, "bookmarks": self.bookmarks_block}

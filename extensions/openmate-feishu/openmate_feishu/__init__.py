@@ -52,9 +52,13 @@ def platform(manifest_path: str = "") -> Platform:
         login_hint_scanned="已扫码，请在飞书手机 App 上点“确认登录”",
         login_hint_expired="二维码过期了，已换一张新的，请重新扫码",
         ui_pages=_agenda_pages,
+        start_services=_start_meetings,
+        archive_feeds={"meetings": _archive_meetings},
+        items_list=_meeting_items,
+        items_doc_title=_meeting_doc_title,
         usage_query=_starkmesh_usage,  # the sidebar's usage bars: the StarkMesh pool, from the 中转站 page's read
         legacy_blocked_texts=(DLP_BLOCKED_TEXT,),  # what told a blocked message before 0.11.29 stored the mark
-        tools=_media_tools,  # matefeishu_media and matefeishu_members (read-only)
+        tools=_read_tools,
         media_tool=CONNECTOR_ID + "_media",
         inbox_topics=True,
         agent_task_wait=True,  # a request whose conversation handed out work stays open until the answer comes
@@ -71,12 +75,44 @@ def _verify_at(app, chat_id, wanted):
     return verify(app, chat_id, wanted)
 
 
-def _media_tools(app):
-    # matefeishu_media (a message's pictures and files) and matefeishu_members (a chat's people and bots, for real @s)
+def _read_tools(app):
     from .media import media_tools
+    from .meetings import tools as meeting_tools
     from .members import members_tools
 
-    return dict(media_tools(app), **members_tools(app))
+    return {**media_tools(app), **members_tools(app), **meeting_tools(app)}
+
+
+def _start_meetings(app):
+    from openmate_core.fixture import FixtureBackend
+
+    from .meetings import Meetings
+    from .today import PAGE
+
+    def redraw():
+        if app.peer is not None:
+            for page in (PAGE, "calendar"):
+                app.peer.notify("ui.invalidate", {"contribution": page})
+
+    meetings = Meetings(app, on_change=redraw)
+    if app.connector_on and not isinstance(app.backend, FixtureBackend):
+        meetings.start()
+    app.meetings = meetings
+
+
+def _archive_meetings(app, after, limit):
+    service = getattr(app, "meetings", None)
+    return service.archive(after, limit) if service else ([], after, False)
+
+
+def _meeting_items(app, params):
+    service = getattr(app, "meetings", None)
+    return service.items(params) if service else {"items": []}
+
+
+def _meeting_doc_title(app, params):
+    service = getattr(app, "meetings", None)
+    return service.doc_title(params) if service else {"title": ""}
 
 
 def _starkmesh_usage(ui, params):
@@ -100,6 +136,7 @@ def _agenda_pages(app):
     from . import agenda, starkmesh, starkmesh_alerts, today
 
     shared = agenda.Agenda(app)
+    meetings = getattr(app, "meetings", None)
     persona = today.PersonaToday(app)
     wechat = today.PeerToday(app)  # openmate-wechat's chats, when it is installed beside this one
     mesh_read = starkmesh.StarkMesh(app)
@@ -123,8 +160,9 @@ def _agenda_pages(app):
     mesh.mesh._fresh.on_ready = drawn_again(starkmesh.PAGE, starkmesh.CARD, today.PAGE)
     board._fresh.on_ready = drawn_again(agents.PAGE, agents.CARD, today.PAGE)
     return {
-        agenda.PAGE: agenda.CalendarPage(app, shared), agenda.CARD: agenda.CalendarPage(app, shared, card=True),
-        today.PAGE: today.TodayPage(app, shared, persona, mesh=mesh, agents=board, wechat=wechat),
+        agenda.PAGE: agenda.CalendarPage(app, shared, meetings=meetings),
+        agenda.CARD: agenda.CalendarPage(app, shared, card=True),
+        today.PAGE: today.TodayPage(app, shared, persona, mesh=mesh, agents=board, wechat=wechat, meetings=meetings),
         today.CARD: today.TodayPage(app, shared, persona, card=True, wechat=wechat),
         starkmesh.PAGE: mesh, starkmesh.CARD: starkmesh.StarkMeshCard(mesh),
         agents.PAGE: agents.AgentsPage(app, board), agents.CARD: agents.AgentsPage(app, board, card=True),

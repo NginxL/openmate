@@ -16,8 +16,8 @@
       {
         "id": "matefeishu",
         "name": "飞书（OpenMate）",
-        "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads", "outbound_send"],
-        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members"],
+        "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads", "outbound_send", "items"],
+        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_meetings"],
         "confirm_always": ["matefeishu_*"],
         "sends_as_user": true,
         "poll_seconds": 60,
@@ -275,6 +275,30 @@
         "type": "string",
         "title": "lark-cli 配置档",
         "description": "lark-cli 的 --profile：你为 Persona 登录的那个飞书应用。留空用 lark-cli 的默认配置档。需要日历只读权限（calendar:calendar.event:read）。"
+      },
+      "meetings": {
+        "type": "boolean",
+        "title": "会议和妙记",
+        "description": "通过 lark-cli 只读读取你参加过的飞书视频会议的智能纪要和妙记，在今天页和日程页显示，并存进知识库。",
+        "default": true
+      },
+      "meetings_kb": {
+        "type": "boolean",
+        "title": "会议纪要进知识库",
+        "default": true
+      },
+      "meeting_transcript": {
+        "type": "boolean",
+        "title": "逐字稿也进知识库",
+        "description": "逐字稿很长，会多占知识库整理用的模型额度。",
+        "default": false
+      },
+      "meetings_days": {
+        "type": "integer",
+        "title": "会议回看天数",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 14
       },
       "starkmesh_url": {
         "type": "string",

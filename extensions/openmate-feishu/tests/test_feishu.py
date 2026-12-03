@@ -52,7 +52,7 @@ class ManifestTest(unittest.TestCase):
     def test_connector(self):
         self.assertEqual(CONN["id"], openmate_feishu.CONNECTOR_ID)
         self.assertEqual(CONN["capabilities"], ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads",
-                                                 "outbound_send"])
+                                                 "outbound_send", "items"])
         self.assertEqual(CONN["kinds"], ["dm", "mention", "group"])
         self.assertEqual(sorted(CONN["kind_descriptions"]), sorted(CONN["kinds"]))
         descs = list(CONN["kind_descriptions"].values())
@@ -64,6 +64,7 @@ class ManifestTest(unittest.TestCase):
         self.assertIs(CONN["sends_as_user"], True)  # /agent replies go out unconfirmed and are put in the ledger
         self.assertNotIn("matefeishu_send", CONN["agent_tools"])
         self.assertNotIn("matefeishu_send_dm", CONN["agent_tools"])
+        self.assertIn("matefeishu_meetings", CONN["agent_tools"])
 
     def test_permissions(self):
         perms = MANIFEST["permissions"]
@@ -97,7 +98,8 @@ class ManifestTest(unittest.TestCase):
                                        "auto_reply_header", "auto_reply_at_asker", "auto_reply_full",
                                        "agent_reply_suffix",
                                        "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
-                                       "lark_cli", "lark_cli_profile", "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
+                                       "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
+                                       "meetings_days", "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
                                        "needs_hours", "bookmarks"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]], [("starkmesh_key", "last4")])
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])

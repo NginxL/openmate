@@ -299,7 +299,7 @@ class UndeclaredTest(unittest.TestCase):
         import openmate_wechat
 
         h = Harness(self, platform=openmate_wechat.platform())
-        for method in ("history.chats", "archive.history"):
+        for method in ("history.chats", "archive.history", "items.list", "items.doc_title"):
             with self.assertRaises(HubSideError) as e:
                 h.c(method, chat="x")
             self.assertEqual(e.exception.code, "no_capability")

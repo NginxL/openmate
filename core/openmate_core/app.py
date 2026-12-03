@@ -205,6 +205,11 @@ class ConnectorApp:
             # only for a connector whose manifest declares it (the hub asks no other, and the method stays off then)
             self._methods["history.chats"] = self.m_history_chats
             self._methods["archive.history"] = self.m_archive_history
+        if "items" in self._capabilities():
+            if platform.items_list is not None:
+                self._methods["items.list"] = lambda p: platform.items_list(self, p)
+            if platform.items_doc_title is not None:
+                self._methods["items.doc_title"] = lambda p: platform.items_doc_title(self, p)
         self.outbound: Optional[Outbound] = None
         if OUTBOUND in self._capabilities():  # Persona's outbound sends (outbound.py): declared ones only, as history
             self.outbound = Outbound(self)
@@ -338,6 +343,11 @@ class ConnectorApp:
                 self.setup_error = e.message
                 self.setup_kind = e.kind
                 log.warning("backend not available: %s", e.kind)
+            if self.platform.start_services is not None:
+                try:
+                    self.platform.start_services(self)
+                except Exception:
+                    log.exception("the platform's optional services could not start")
             self.agent = AgentRunner(self)
             if not self.connector_on or self.hub_role == "member":
                 # the user turned the connector off, or another hub does the chat-driven work: nothing answers or
@@ -2152,9 +2162,8 @@ class ConnectorApp:
 
     def m_archive_changes(self, params: dict) -> dict:
         cursor = str(params.get("cursor") or "")
-        if cursor and not cursor.isdigit():
-            raise RPCError("cursor 不是这个连接器给出的")
-        after = int(cursor) if cursor else 0
+        feeds = self.platform.archive_feeds
+        after, checkpoints = _archive_cursor(cursor, bool(feeds))
         most_chats = _int(params.get("limit"), 100, 1, 500)
         if self.store is None:
             return {"batches": [], "next": cursor, "more": False}
@@ -2216,7 +2225,14 @@ class ConnectorApp:
             chat = self.store.get_chat(chat_id)
             out.append({"chat": views.archive_chat(chat, chat_id),
                         "messages": [views.archive_message(r, me, self.platform.handle_kind) for r in msgs]})
-        return {"batches": out, "next": str(scanned), "more": more}
+        next_cursor = str(scanned)
+        if feeds:
+            for name, read in feeds.items():
+                extra, checkpoints[name], pending = read(self, checkpoints.get(name, 0), most_chats - len(out))
+                out.extend(extra)
+                more = more or pending
+            next_cursor = "v1:" + next_cursor + "".join(":%s=%d" % entry for entry in sorted(checkpoints.items()))
+        return {"batches": out, "next": next_cursor, "more": more}
 
     # ------------------------------------------------------------------ history (the knowledge base's import and its
     # per-chat settings: Persona lists history.chats in 设置 → 知识库选择 → 添加聊天)
@@ -2348,6 +2364,26 @@ class ConnectorApp:
 
 
 _SEQ_MOST = (1 << 63) - 1  # SQLite's integers
+
+
+# 飞书从此版本开始使用 v1: 组合游标，手动回滚后旧程序会拒绝这个游标，须在 Persona 删除此连接器的知识库内容后重新归档。
+# 自动回滚只在新版未能启动时发生，此时尚未发出组合游标。
+def _archive_cursor(raw: str, compound: bool) -> tuple:
+    def seq(value):
+        if not (len(value) <= 19 and value.isascii() and value.isdigit()) or int(value) > _SEQ_MOST:
+            raise RPCError("cursor 不是这个连接器给出的")
+        return int(value)
+
+    if not compound or not raw.startswith("v1:"):
+        return seq(raw) if raw else 0, {}
+    _, first, *feeds = raw.split(":")
+    checkpoints = {}
+    for feed in feeds:
+        key, _, value = feed.partition("=")
+        if not (key.isascii() and key.isidentifier()) or key in checkpoints:
+            raise RPCError("cursor 不是这个连接器给出的")
+        checkpoints[key] = seq(value)
+    return seq(first), checkpoints
 
 
 def _cursor(key: tuple) -> str:

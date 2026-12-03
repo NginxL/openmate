@@ -19,6 +19,7 @@ BLOCKS = (
     ("status", "状态", True, "需要我、日程、飞书、微信、Agent、中转站，各一块，带状态标签"),
     ("needs", "需要我", True, "要你回复、决定或验收的事"),
     ("calendar", "日程", False, "今天的会和待回复的邀请"),
+    ("meetings", "会议", False, "最近开完的会：纪要有没有进知识库、会上分给我的待办"),
     ("feishu", "飞书今天", False, "今天活跃的群"),
     ("wechat", "微信今天", False, "今天活跃的微信群（装了微信扩展才有）"),
     ("agents", "Agent", False, "等你、可能卡住、在跑的 Agent"),

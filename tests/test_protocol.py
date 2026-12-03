@@ -53,10 +53,25 @@ class HandshakeTest(unittest.TestCase):
         p = h.c("login.step", step="")  # waits for the program to be ready instead of refusing
         self.assertEqual(p["kind"], "qr")
 
+    def test_optional_service_start_failure_leaves_agent_and_pages_available(self):
+        def fail(app):
+            raise RuntimeError("示例会议表建表失败")
+
+        platform = dataclasses.replace(openmate_feishu.platform(), start_services=fail)
+        with self.assertLogs("openmate", level="ERROR") as logs:
+            h = Harness(self, platform=platform, config={"lark_cli": "/example/missing-lark-cli"})
+        self.assertIn("示例会议表建表失败", "\n".join(logs.output))
+        self.assertIsNotNone(h.app.agent)
+        self.assertEqual(h.app.setup_error, "")
+        for page in ("chats", "calendar", "openmate-today"):
+            response = h.hub.request("ui.render", {"contribution": page, "ui_version": 6})
+            self.assertTrue(response["sections"], page)
+        self.assertEqual(h.c("items.list"), {"items": []})
+
     def test_unknown_and_undeclared(self):
         h = Harness(self)
         for method, code in (("nonexistent.method", "unknown_method"), ("connector.nonexistent_method", "unknown_method"),
-                             ("connector.history.anchors", "no_capability"), ("connector.items.list", "no_capability"),
+                             ("connector.history.anchors", "no_capability"),
                              ("connector.recall.do", "no_capability")):
             with self.assertRaises(HubSideError) as e:
                 h.hub.request(method, {"contribution": CID})
@@ -66,6 +81,8 @@ class HandshakeTest(unittest.TestCase):
         self.assertEqual(e.exception.code, "no_contribution")
         # the contribution may be left out when there is only one
         self.assertIn("state", h.hub.request("connector.status", {}))
+        self.assertEqual(h.c("items.list"), {"items": []})
+        self.assertEqual(h.c("items.doc_title", url="https://example.com/"), {"title": ""})
 
     def test_usage_query(self):
         # the sidebar's usage bars (contributes.usage): Feishu answers for its StarkMesh pool (here not set up, so it

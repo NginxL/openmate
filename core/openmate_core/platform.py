@@ -37,6 +37,13 @@ class Platform:
     #: the sidebar's usage bars (manifest contributes.usage; the hub's usage.query): (the UI, params) → {"accounts": [...]}
     #: as docs/extensions/extensions.md "Usage extensions" has it; None: the platform contributes no usage
     usage_query: Optional[Callable[[Any, dict], dict]] = None
+    #: Optional platform services started after the store and change notifier are available.
+    start_services: Optional[Callable[[Any], None]] = None
+    #: Additional archive feeds, with independent cursors. A feed takes (app, after, available batches).
+    archive_feeds: Dict[str, Callable[[Any, int, int], tuple]] = field(default_factory=dict)
+    #: Knowledge item RPCs, advertised only with the manifest's items capability.
+    items_list: Optional[Callable[[Any, dict], dict]] = None
+    items_doc_title: Optional[Callable[[Any, dict], dict]] = None
     #: the contribution ids of the core's chats page and its card. Contribution ids are one namespace per hub, so a
     #: second platform installed beside another needs its own (Feishu keeps "chats", the id its users' layouts know)
     chats_page: str = "chats"
