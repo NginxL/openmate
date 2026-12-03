@@ -28,7 +28,7 @@ LAUNCHER = os.path.join(EXT_DIR, "bin", "openmate-feishu")
 PYTHON = os.environ.get("OPENMATE_LARKX_PYTHON", "")
 
 INSIDE = r'''
-import asyncio, json, os, queue, sys, tempfile
+import asyncio, json, os, queue, sys, tempfile, time
 sys.path[:0] = [sys.argv[1], sys.argv[2]]
 from openmate_feishu import larkagentx, pin
 out = {"commit": pin.verify(larkagentx.DEFAULT_COMMIT)}
@@ -252,6 +252,28 @@ api_answers = [fake_client.api(larkagentx.CARDS_ASK, {"bizId": [{"bizId": "402"}
 out["newer_api"] = [[h.get("x-command-version") for h in sent_headers[before:]],
                     sorted({h.get("x-command") for h in sent_headers[before:]}), [type(a).__name__ for a in api_answers]]
 del sent_headers[before:]
+# a card's message read again as a newer client (_reread_cards): the real answer, read by LarkClient.api
+whole = LA.entities.CardContent(); whole.cardHeader.title = "示例答复"
+whole.jsonCard = json.dumps({"body": {"tag": "body", "property": {"elements": [{"tag": "markdown", "property": {"elements": [
+    {"tag": "plain_text", "property": {"content": "第 2 步用哪个环境？发送给："}},
+    {"tag": "at", "property": {"userID": "ou_example_key"}}]}}]}}}, ensure_ascii=False)
+whole.jsonAttachment.atUsers["ou_example_key"].userId = "7001"; whole.jsonAttachment.atUsers["ou_example_key"].content = "示例用户"
+reread = LA.messages.PullMessagesByIdsResponse()
+x = reread.messages["405"]; x.id = "405"; x.type = 14; x.fromId = "7050"; x.chatId = "900"; x.status = 1
+x.createTime = 1764660005; x.content = whole.SerializeToString()
+packet = P.Packet(); packet.cmd = 8; packet.payload = reread.SerializeToString()
+_Answer.content = packet.SerializeToString()
+stand = P.CardContent(); stand.cardHeader.title = "示例答复"; stand.cardId = "7714"
+s7, d7 = dec.decode_message_content(14, stand.SerializeToString())
+held = b._message({"msg_id": "405", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s7, "content_data": d7,
+                   "position": 33, "create_time": 1764660005}, "7001", None)
+before = len(sent_headers)
+b._card_ask_off = time.monotonic() + 60  # (only the reading here)
+b._fill_cards(fake_client, [held], "7001")
+out["reread"] = [held.text, held.at_me, held.mention_ids, [h.get("x-command-version") for h in sent_headers[before:]],
+                 sorted({h.get("x-command") for h in sent_headers[before:]})]
+b._card_ask_off = 0.0
+del sent_headers[before:]
 _Answer.content = b"ok"
 lxc.requests._real = real_requests
 out["newer_post"] = [headered, [p.decode() for p in posted], [h.get("x-command-version") for h in sent_headers],
@@ -469,6 +491,8 @@ class RealLarkAgentXTest(unittest.TestCase):
             [5, 5], [6], [49, 49], [["fontWeight", "bold"]], {"fontWeight": [0]}, words, 1, words, words, words, 5],
             "a formatted text: a POST in the place a text would go, its tree as the web client's, read back the same")
         self.assertEqual(out["recall"], [9, ["id"], "101"], "the delete-message request: the message's id alone")
+        self.assertEqual(out["reread"], ["示例答复\n第 2 步用哪个环境？发送给：@示例用户", True, ["7001"], ["8.7.11"], ["8"]],
+                         "a card with no body read again by its id as a newer client (that post only): its content and @")
         self.assertEqual(out["newer_api"], [["5.7.0", "8.7.11", "5.7.0"], ["1109003"], ["dict", "dict", "dict"]],
                          "the card ask once more as a newer client: that post only, through LarkAgentX's own api")
         self.assertEqual(out["newer_post"], [True, ["ok", "ok", "ok"], ["5.7.0", "8.7.11", "5.7.0"], ["3.9.32"], ["5"]],

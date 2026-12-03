@@ -135,6 +135,7 @@ THREAD_FETCH_PER_MINUTE = 20  # at most this many such reads a minute
 PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of one of them asks for nothing)
 THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
 CARDS_ASK = "entities.BatchPullUniversalCardsByBizRequest"  # a message's universal card, by its message id
+CARDS_REREAD = "messages.PullMessagesByIdsRequest"  # a card's message read again as a newer client (newer_api)
 CARDS_ASK_MOST = 50  # cards asked for at once (CARDS_ASK)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
 CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
@@ -262,8 +263,10 @@ def newer_post(client, pkt):
 
 
 def newer_api(client, name: str, data: dict):
-    """client.api(name, data) as a newer client, this request only. Only for asking for cards by their message id
-    (CARDS_ASK) once more after the gateway refused it to the version LarkAgentX names (the user, 2026-12-03)."""
+    """client.api(name, data) as a newer client, this request only. Only for a card with no body: reading its message
+    again by id (CARDS_REREAD: Feishu leaves a newer card's content out for the version LarkAgentX names, the
+    "upgrade" stand-in in its place), and asking for it (CARDS_ASK) once more after the gateway refused it to that
+    version (the user's choices, 2026-12-03)."""
     with _as_newer_client():
         return client.api(name, data)
 
@@ -2328,6 +2331,10 @@ class LarkXBackend(Backend):
                 want.append((m, self._card_holes.pop(m.id)))
         if not want:
             return
+        if client is not None:
+            want = self._reread_cards(client, want, me_id)
+            if not want:
+                return
         with self._lock:
             off = now < self._card_ask_off
         if client is None or off:
@@ -2394,6 +2401,51 @@ class LarkXBackend(Backend):
                 m.mention_ids = sorted(set(m.mention_ids or []) | (got - {"all"}))
                 if me_id and me_id in got and not m.mine:
                     m.at_me = True
+
+    def _reread_cards(self, client, want: list, me_id: str) -> list:
+        """Cards with no body read again by their message ids as a newer client (newer_api, CARDS_REREAD: one request
+        for them all): Feishu leaves a newer card's content out for the version LarkAgentX names and sends the
+        "upgrade" stand-in instead (seen 2026-12-03: such a card's entity had only its card id, version and that rich
+        text). A card read so with a body takes its text, @s and at_me; the others are left to ask for."""
+        left = []
+        for i in range(0, len(want), CARDS_ASK_MOST):
+            part = want[i:i + CARDS_ASK_MOST]
+            try:
+                ans = newer_api(client, CARDS_REREAD, {"messageIds": [m.id for m, _ in part]}) or {}
+            except Exception as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                log.info("cards %s could not be read again as a newer client (%s%s)",
+                         ",".join(m.id for m, _ in part[:5]), type(e).__name__, " %s" % status if status else "")
+                left += part
+                continue
+            entities: Dict[str, dict] = {}
+            for k, v in ((ans.get("messages") if isinstance(ans, dict) else None) or {}).items():
+                if isinstance(v, dict):
+                    entities[_id(v.get("id")) or _id(k)] = v
+            read = []
+            for m, h in part:
+                v = entities.get(m.id)
+                fresh = None
+                if v is not None and str(v.get("status") or "") not in ("2", "DELETED"):
+                    try:
+                        d = self._entity_dict(dict(v, id=m.id), chat_id=m.chat_id)
+                        fresh = self._message(d, me_id, client) if d is not None else None
+                    except Exception as e:
+                        log.info("card %s read again could not be read (%s)", m.id, type(e).__name__)
+                with self._lock:
+                    still = self._card_holes.pop(m.id, None)  # what this reading noted, if it had no body either
+                if fresh is None or still is not None or fresh.type != "CARD":
+                    left.append((m, dict(h, full=(still or {}).get("full") or h.get("full"))))
+                    continue
+                m.text = fresh.text
+                m.mention_ids = sorted(set(m.mention_ids or []) | set(fresh.mention_ids or []))
+                m.at_all = m.at_all or fresh.at_all
+                m.at_me = (m.at_me or fresh.at_me) and not m.mine
+                read.append(m.id)
+            if read:
+                log.info("cards %s read again as a newer client: %d of %d with their content", ",".join(read[:5]),
+                         len(read), len(part))
+        return left
 
     def _ask_cards(self, client, ask: dict, part) -> dict:
         """CARDS_ASK; one the gateway refuses (an HTTP error, seen 2026-12-03 for every one) once more as a newer
@@ -4043,6 +4095,8 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
         got, a = card_json_lines(extras["pack_json"], at_users, names)
         body += got
         ats |= a
+    # (a card with words so far has its body; what follows is a stand-in for one, read when nothing else says more)
+    has_body = has_words()
     if not has_words() and extras.get("pack_text"):
         # its words for search, flat: a button's among them (seen 2026-12-03), so only when nothing else says more
         body += [str(x) for x in extras["pack_text"]]
@@ -4051,7 +4105,6 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
         for key in ("universalCardEntity", "openCardContent"):
             words, _ = loose_texts(data.get(key), decode=True)
             body += [w for w in words if not CARD_TOO_NEW.fullmatch(w.strip())]
-    has_body = has_words()
     if len(ats) > MENTIONS_MOST:
         ats = set(sorted(ats)[:MENTIONS_MOST]) | ({"all"} & ats)
     lines = []

@@ -2818,7 +2818,8 @@ class ThreadPushTest(Base):
     def test_a_thread_notice_reads_the_newest_message_no_push_brought(self):
         from larkx._fake import frame, text_data
 
-        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"303": _entity("303", at_users=None)}}
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"303": _entity("303", at_users=None, content={
+            "cardHeader": {"title": "示例答复"}, "jsonCard": json.dumps(ANSWER)})}}
         t = self.start()
         S.frames.put(frame(messages=[frame_msg("304", "500", 30, text_data("已经推过的"))]))
         wait_until(lambda: self.got, what="the pushed message")
@@ -3166,7 +3167,9 @@ class CardOrderTest(Base):
         with self.assertLogs("openmate.larkx", "INFO") as logs:
             self.b._fill_cards(self.b._client, [card], ME)
         self.assertEqual(card.text, ANSWER_TEXT)
-        self.assertEqual(seen, [(name, {}), (name, {"x-command-version": larkagentx.NEWER_COMMAND_VERSION})])
+        newer = {"x-command-version": larkagentx.NEWER_COMMAND_VERSION}
+        self.assertEqual(seen, [(larkagentx.CARDS_REREAD, newer), (name, {}), (name, newer)],
+                         "read again as a newer client first; the ask, then once more as one")
         self.assertIsNone(getattr(larkagentx._extra_headers, "value", None), "the next request is LarkAgentX's own")
         self.assertIn("cards 101: HTTP 400; asked once more as a newer client", "\n".join(logs.output))
 
@@ -3180,3 +3183,80 @@ class CardOrderTest(Base):
         S.api_answers[larkagentx.CARDS_ASK] = {"bizResults": {"101": {"card": {"content": {"card": json.dumps(ANSWER)}}}}}
         self.b._fill_cards(self.b._client, [card], ME)
         self.assertTrue(card.text.startswith("示例答复\n我可以协助你处理"))
+
+
+class CardRereadTest(Base):
+    """2026-12-03, 0.11.70 on the real account: a newer card's entity had only its card id, version and the "upgrade"
+    stand-in (Feishu leaves the content out for the version LarkAgentX names): read again as a newer client."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        self.seen = []
+        real = self.b._client.api
+        self.answer = {}
+
+        def api(kind, data=None, raw=None):
+            newer = dict(getattr(larkagentx._extra_headers, "value", None) or {})
+            self.seen.append((kind, newer))
+            if kind == larkagentx.CARDS_REREAD and newer:
+                if isinstance(self.answer, BaseException):
+                    raise self.answer
+                return self.answer
+            return real(kind, data, raw)
+
+        self.b._client.api = api
+
+    m = MappingTest.m
+
+    def card(self, **extra):
+        import base64 as _b64
+
+        card = inner_card("示例答复", _md(_run("第 2 步用哪个环境？发送给："), {"id": "at", "tag": "at", "property": {"userID": ME}}))
+        content = dict({"cardHeader": {"title": "示例答复"}, "jsonCard": json.dumps(card)}, **extra)
+        return {"messages": {"101": {"id": "101", "type": 14, "fromId": "7050", "chatId": "500", "chatType": 2,
+                                     "content": _b64.b64encode(json.dumps(content).encode()).decode(), "status": 1}}}
+
+    def test_a_stand_in_is_read_again_as_a_newer_client(self):
+        from larkx._fake import text_data
+
+        self.answer = self.card()
+        stand_in = {"cardHeader": {"title": "示例答复"}, "richtext": text_data(
+            "[图片]", "Upgrade to the latest app version to view the content")["richText"], "cardId": "7714", "version": 3}
+        card = self.m(msg_type=14, content_data=stand_in)
+        self.assertEqual((card.text, card.at_me), ("示例答复", False))
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual((card.text, card.at_me, card.mention_ids), ("示例答复\n第 2 步用哪个环境？发送给：@" + self.b._me.name,
+                                                                   True, [ME]))
+        newer = {"x-command-version": larkagentx.NEWER_COMMAND_VERSION}
+        self.assertEqual(self.seen, [(larkagentx.CARDS_REREAD, newer)], "one read, as a newer client; nothing asked")
+        self.assertIsNone(getattr(larkagentx._extra_headers, "value", None))
+        self.assertIn("cards 101 read again as a newer client: 1 of 1 with their content", "\n".join(logs.output))
+
+    def test_flat_words_for_search_are_no_body_and_go_when_the_card_comes(self):
+        self.answer = self.card()
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
+                      _placement={"card": {"pack_text": ["示例答复", "▶️ 恢复会话"]}})
+        self.assertEqual(card.text, "示例答复\n▶️ 恢复会话")
+        self.b._fill_cards(self.b._client, [card], ME)
+        self.assertNotIn("恢复会话", card.text)
+        self.assertTrue(card.text.startswith("示例答复\n第 2 步用哪个环境？"))
+
+    def test_a_reading_that_fails_or_brings_nothing_leaves_the_card_as_it_was(self):
+        refusal = R.HTTPError("400 Client Error")
+        refusal.response = types.SimpleNamespace(status_code=400)
+        for answer in (refusal, {"messages": {}}, self.card(jsonCard="")):
+            self.answer = answer
+            self.seen.clear()
+            card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
+                          _placement={"card": {"pack_text": ["示例答复", "▶️ 恢复会话"]}})
+            self.b._card_ask_off = time.monotonic() + 60  # (the ask after it is off: only the reading counts here)
+            if answer is refusal:
+                with self.assertLogs("openmate.larkx", "INFO") as logs:
+                    self.b._fill_cards(self.b._client, [card], ME)
+                self.assertIn("cards 101 could not be read again as a newer client (HTTPError 400)", "\n".join(logs.output))
+            else:
+                self.b._fill_cards(self.b._client, [card], ME)
+            self.assertEqual(card.text, "示例答复\n▶️ 恢复会话", answer)
+            self.assertEqual(self.seen[0][0], larkagentx.CARDS_REREAD)
