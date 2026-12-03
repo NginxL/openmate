@@ -53,7 +53,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(CONN["id"], openmate_feishu.CONNECTOR_ID)
         self.assertEqual(CONN["capabilities"], ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads",
                                                  "outbound_send", "items"])
-        self.assertEqual(CONN["kinds"], ["dm", "mention", "group"])
+        self.assertEqual(CONN["kinds"], ["dm", "mention", "group", "mail"])
         self.assertEqual(sorted(CONN["kind_descriptions"]), sorted(CONN["kinds"]))
         descs = list(CONN["kind_descriptions"].values())
         self.assertEqual(len(set(descs)), len(descs))
@@ -99,7 +99,8 @@ class ManifestTest(unittest.TestCase):
                                        "agent_reply_suffix",
                                        "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
-                                       "meetings_days", "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
+                                       "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb",
+                                       "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
                                        "needs_hours", "bookmarks"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]], [("starkmesh_key", "last4")])
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])

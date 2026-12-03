@@ -3,7 +3,7 @@
   "id": "openmate-feishu",
   "name": "飞书（OpenMate）",
   "version": "0.11.74",
-  "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，手机确认后以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
+  "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
   "publisher": "NginxL",
   "homepage": "https://github.com/NginxL/openmate",
   "icon": "assets/icon.png",
@@ -17,15 +17,16 @@
         "id": "matefeishu",
         "name": "飞书（OpenMate）",
         "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads", "outbound_send", "items"],
-        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_meetings"],
+        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_meetings", "matefeishu_mail", "matefeishu_mail_reply"],
         "confirm_always": ["matefeishu_*"],
         "sends_as_user": true,
         "poll_seconds": 60,
-        "kinds": ["dm", "mention", "group"],
+        "kinds": ["dm", "mention", "group", "mail"],
         "kind_descriptions": {
           "dm": "类型：飞书私聊里别人发给我、我还没回的消息",
           "mention": "类型：飞书群里有人 @我、我还没回的消息",
-          "group": "类型：飞书群里的新消息，没有 @我"
+          "group": "类型：飞书群里的新消息，没有 @我",
+          "mail": "类型：飞书邮箱里发给我、标为重要、还没读的邮件"
         }
       }
     ],
@@ -299,6 +300,28 @@
         "minimum": 1,
         "maximum": 30,
         "default": 14
+      },
+      "approvals": {
+        "type": "boolean",
+        "title": "审批和飞书任务",
+        "description": "只读显示等你审批的单子和分给你的飞书任务，点开到飞书里处理。OpenMate 不替你同意、拒绝或完成。",
+        "default": true
+      },
+      "mail": {
+        "type": "boolean",
+        "title": "飞书邮箱",
+        "description": "通过 lark-cli 只读同步飞书邮箱里最近的邮件，在今天页显示，重要邮件进收件箱和知识库。回复邮件要你在确认卡片上批准。",
+        "default": true
+      },
+      "mail_inbox": {
+        "type": "boolean",
+        "title": "重要邮件进收件箱",
+        "default": true
+      },
+      "mail_kb": {
+        "type": "boolean",
+        "title": "邮件进知识库",
+        "default": true
       },
       "starkmesh_url": {
         "type": "string",

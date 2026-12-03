@@ -1807,6 +1807,11 @@ class ConnectorApp:
                                                  if th["_chat"] not in known or known[th["_chat"]][1] < now - t.avatar_ttl)))
         for th in things:
             del th["_chat"]
+        if self.platform.inbox_extra is not None:
+            try:
+                things.extend(self.platform.inbox_extra(self))
+            except Exception as e:
+                log.warning("the platform Inbox source failed (%s)", type(e).__name__)
         if epoch != self.account_epoch():
             return {"things": []}  # read partly for another account (its rows, its pictures): none of it is handed over
         return {"things": things}

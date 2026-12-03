@@ -7,6 +7,7 @@ selects the core's deterministic fixture instead (tests, conformance runs); noth
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Dict
 
@@ -52,13 +53,15 @@ def platform(manifest_path: str = "") -> Platform:
         login_hint_scanned="已扫码，请在飞书手机 App 上点“确认登录”",
         login_hint_expired="二维码过期了，已换一张新的，请重新扫码",
         ui_pages=_agenda_pages,
-        start_services=_start_meetings,
-        archive_feeds={"meetings": _archive_meetings},
+        start_services=_start_services,
+        archive_feeds={"meetings": _archive_meetings, "mail": _archive_mail},
         items_list=_meeting_items,
         items_doc_title=_meeting_doc_title,
         usage_query=_starkmesh_usage,  # the sidebar's usage bars: the StarkMesh pool, from the 中转站 page's read
         legacy_blocked_texts=(DLP_BLOCKED_TEXT,),  # what told a blocked message before 0.11.29 stored the mark
         tools=_read_tools,
+        write_tools=_write_tools,
+        inbox_extra=_inbox_extra,
         media_tool=CONNECTOR_ID + "_media",
         inbox_topics=True,
         agent_task_wait=True,  # a request whose conversation handed out work stays open until the answer comes
@@ -76,33 +79,65 @@ def _verify_at(app, chat_id, wanted):
 
 
 def _read_tools(app):
+    from .mail import tools as mail_tools
     from .media import media_tools
     from .meetings import tools as meeting_tools
     from .members import members_tools
 
-    return {**media_tools(app), **members_tools(app), **meeting_tools(app)}
+    return {**media_tools(app), **members_tools(app), **meeting_tools(app), **mail_tools(app)}
 
 
-def _start_meetings(app):
+def _write_tools(app):
+    from .mail import write_tools
+
+    return write_tools(app)
+
+
+def _start_services(app):
     from openmate_core.fixture import FixtureBackend
 
+    from .approvals import Approvals
+    from .mail import Mail
     from .meetings import Meetings
-    from .today import PAGE
+    from .today import CARD, PAGE
 
-    def redraw():
-        if app.peer is not None:
-            for page in (PAGE, "calendar"):
-                app.peer.notify("ui.invalidate", {"contribution": page})
+    def redraw(*pages):
+        def notify():
+            if app.peer is not None:
+                for page in pages:
+                    try:
+                        app.peer.notify("ui.invalidate", {"contribution": page})
+                    except Exception:
+                        pass
+        return notify
 
-    meetings = Meetings(app, on_change=redraw)
-    if app.connector_on and not isinstance(app.backend, FixtureBackend):
-        meetings.start()
-    app.meetings = meetings
+    for name, service_class, pages in (
+        ("meetings", Meetings, (PAGE, "calendar")),
+        ("approvals", Approvals, (PAGE, CARD)),
+        ("mail", Mail, (PAGE,)),
+    ):
+        try:
+            service = service_class(app, on_change=redraw(*pages))
+            setattr(app, name, service)
+            if app.connector_on and not isinstance(app.backend, FixtureBackend):
+                service.start()
+        except Exception as error:
+            logging.getLogger("openmate.feishu").warning("could not start %s (%s)", name, type(error).__name__)
 
 
 def _archive_meetings(app, after, limit):
     service = getattr(app, "meetings", None)
     return service.archive(after, limit) if service else ([], after, False)
+
+
+def _archive_mail(app, after, limit):
+    service = getattr(app, "mail", None)
+    return service.archive(after, limit) if service else ([], after, False)
+
+
+def _inbox_extra(app):
+    service = getattr(app, "mail", None)
+    return service.inbox() if service else []
 
 
 def _meeting_items(app, params):
@@ -137,6 +172,8 @@ def _agenda_pages(app):
 
     shared = agenda.Agenda(app)
     meetings = getattr(app, "meetings", None)
+    approvals = getattr(app, "approvals", None)
+    mail = getattr(app, "mail", None)
     persona = today.PersonaToday(app)
     wechat = today.PeerToday(app)  # openmate-wechat's chats, when it is installed beside this one
     mesh_read = starkmesh.StarkMesh(app)
@@ -162,8 +199,9 @@ def _agenda_pages(app):
     return {
         agenda.PAGE: agenda.CalendarPage(app, shared, meetings=meetings),
         agenda.CARD: agenda.CalendarPage(app, shared, card=True),
-        today.PAGE: today.TodayPage(app, shared, persona, mesh=mesh, agents=board, wechat=wechat, meetings=meetings),
-        today.CARD: today.TodayPage(app, shared, persona, card=True, wechat=wechat),
+        today.PAGE: today.TodayPage(app, shared, persona, mesh=mesh, agents=board, wechat=wechat, meetings=meetings,
+                                    approvals=approvals, mail=mail),
+        today.CARD: today.TodayPage(app, shared, persona, card=True, wechat=wechat, approvals=approvals),
         starkmesh.PAGE: mesh, starkmesh.CARD: starkmesh.StarkMeshCard(mesh),
         agents.PAGE: agents.AgentsPage(app, board), agents.CARD: agents.AgentsPage(app, board, card=True),
     }

@@ -1,0 +1,114 @@
+"""Background timing and identity checks for the local Feishu caches."""
+
+import logging
+import threading
+import time
+
+from .larkcli import CalendarError, LarkCLI
+
+ACTIVE = 300
+IDLE = 900
+OWNER_KEY = "lark_cli_open_id"
+log = logging.getLogger("openmate.feishu.sync")
+
+
+class Stopped(Exception):
+    pass
+
+
+class SyncWorker:
+    def __init__(self, app, cli=None, clock=time.time, on_change=None):
+        self.app = app
+        self.cli = cli or LarkCLI(app.config, store=app.store)
+        self.clock = clock
+        self.on_change = on_change or (lambda: None)
+        self.looked = float("-inf")
+        self.owner = app.store.meta_get(OWNER_KEY)
+        self._identity_at = float("-inf")
+        self._round = threading.Lock()
+
+    @property
+    def current_owner(self):
+        # A different service may discover the account change before this one.
+        owner = self.owner
+        return owner if owner and self.app.store.meta_get(OWNER_KEY) == owner else ""
+
+    def start(self):
+        threading.Thread(target=self._loop, name="openmate-" + self.setting, daemon=True).start()
+
+    def look(self):
+        if self.enabled:
+            self.looked = self.clock()
+
+    @property
+    def enabled(self):
+        return self.app.config.get(self.setting, True)
+
+    def running(self):
+        return self.enabled and not self.app.closing.is_set()
+
+    def _loop(self):
+        last = float("-inf")
+        while not self.app.closing.is_set():
+            now = self.clock()
+            interval = ACTIVE if now - self.looked < IDLE else IDLE
+            if self.enabled and now - last >= interval:
+                last = now
+                self.sync()
+            elif self.enabled and now - self._identity_at >= IDLE:
+                self._background(self.refresh_owner)
+            self.app.closing.wait(15)
+
+    def sync(self):
+        self._background(self._sync)
+
+    def _background(self, work):
+        if not self.running() or not self._round.acquire(blocking=False):
+            return
+        try:
+            work()
+        except Stopped:
+            pass
+        except CalendarError as error:
+            if self.running():
+                self.on_error(error)
+        except Exception as error:
+            if self.running():
+                log.warning("%s synchronization failed (%s)", self.setting, type(error).__name__)
+        finally:
+            self._round.release()
+
+    def read(self, args):
+        if not self.running():
+            raise Stopped()
+        return self.cli.read(args)
+
+    def refresh_owner(self):
+        if not self.running():
+            raise Stopped()
+        self._identity_at = self.clock()
+        try:
+            owner = self.cli.user_open_id(refresh=True)
+        except CalendarError as error:
+            if error.kind in ("auth", "missing"):
+                self.set_owner("")
+            raise
+        self.set_owner(owner)
+        if not owner:
+            raise CalendarError("还没授权：在这台电脑上运行 %s，按提示在飞书里确认" %
+                                self.cli.login_hint(), "auth", refused=True)
+        return owner
+
+    def set_owner(self, owner):
+        if owner != self.owner:
+            self.owner = owner
+            self.owner_changed()
+
+    def sync_owner(self):
+        return self.current_owner if self._identity_at != float("-inf") and self.current_owner else self.refresh_owner()
+
+    def owner_changed(self):
+        self.on_change()
+
+    def on_error(self, error):
+        log.info("%s synchronization paused (%s)", self.setting, error.kind)

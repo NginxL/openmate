@@ -27,6 +27,8 @@ from openmate_core import agents as agents_mod
 from . import layout as layout_mod
 from .agenda import PAGE as CALENDAR_PAGE
 from .agenda import Agenda, CalendarError, Event
+from .approvals import ACTION as APPROVAL_OPEN
+from .mail import BACK as MAIL_BACK, OPEN as MAIL_OPEN
 from .meetings import ACTION as MEETING_OPEN
 
 log = logging.getLogger("openmate.today")
@@ -302,7 +304,7 @@ def todo_due(t: dict, tz) -> Tuple[Optional[_dt.datetime], str]:
 class TodayPage(Page):
     def __init__(self, app, agenda: Agenda, persona: PersonaToday, chats: Optional[ChatsToday] = None,
                  card: bool = False, mesh=None, agents: Optional[agents_mod.AgentsRead] = None,
-                 wechat: Optional[PeerToday] = None, meetings=None):
+                 wechat: Optional[PeerToday] = None, meetings=None, approvals=None, mail=None):
         self.app = app
         self.agenda = agenda
         self.persona = persona
@@ -312,6 +314,8 @@ class TodayPage(Page):
         self.agents = agents  # the Agent progress read: the Agent block sorts by it (else Persona's working / waiting)
         self.wechat = wechat  # WeChat's chats (one read shared by the page and the card)
         self.meetings = meetings
+        self.approvals = approvals
+        self.mail = mail
 
     def warm(self) -> None:
         self.agenda.warm()
@@ -341,8 +345,10 @@ class TodayPage(Page):
 
     def render(self, params: dict) -> dict:
         version = int(params.get("ui_version") or 1)
-        if self.meetings is not None and not self.card:
-            self.meetings.look()
+        if not self.card:
+            for service in (self.meetings, self.approvals, self.mail):
+                if service is not None:
+                    service.look()
         tz = self.app.tz
         now = _dt.datetime.fromtimestamp(self.agenda.clock(), tz)
         state = state_of(params)
@@ -350,6 +356,8 @@ class TodayPage(Page):
             return layout_mod.edit_view(self.layout(), version, self.title(now), state_text({"edit": 1}), self.absent())
         if not self.card and state.get("wx") and self.wechat is not None:
             return self._wx_chat(str(state["wx"]), version, now, str(state.get("acct") or ""))
+        if not self.card and state.get("mail") and self.mail is not None:
+            return self._mail_message(str(state["mail"]), version, now, str(state.get("acct") or ""))
         t0 = time.monotonic()
         deadline = t0 + RENDER_BUDGET
 
@@ -411,6 +419,20 @@ class TodayPage(Page):
         aid = str(a.get("id") if isinstance(a, dict) else a or "")
         if self.meetings is not None and aid.startswith(MEETING_OPEN):
             return self.meetings.open(aid)
+        if self.approvals is not None and aid.startswith(APPROVAL_OPEN):
+            return self.approvals.open(aid)
+        if self.mail is not None and not self.card and aid.startswith(MAIL_OPEN):
+            mid, _, owner = aid[len(MAIL_OPEN):].partition(":")
+            if not owner or owner != self.mail.current_owner or not self.mail.enabled:
+                return {"toast": "这封邮件现在看不到"}
+            state = state_text({"mail": mid, "acct": owner})
+            if int(params.get("ui_version") or 1) >= 3:
+                return {"push": {"ui": PAGE, "state": state, "title": "邮件"}}
+            return {"view": self.render(dict(params, state=state))}
+        if not self.card and aid == MAIL_BACK:
+            if int(params.get("ui_version") or 1) >= 3:
+                return {"pop": True}
+            return {"view": self.render(dict(params, state=""))}
         if aid.startswith("open:"):
             try:
                 events = self.agenda.events(PAGE_WAIT_OPEN)
@@ -503,6 +525,10 @@ class TodayPage(Page):
         absent = set()
         if self.meetings is None or not self.meetings.enabled:
             absent.add("meetings")
+        if self.approvals is None or not self.approvals.enabled:
+            absent.add("approvals")
+        if self.mail is None or not self.mail.enabled:
+            absent.add("mail")
         if self.wechat is None or self.wechat.read(1.0).get("state") in ("absent", "denied"):
             absent.add("wechat")
         return absent
@@ -589,6 +615,12 @@ class TodayPage(Page):
     def _note(text: str) -> dict:
         return {"type": "text", "style": "caption", "text": text}
 
+    def _mail_message(self, mid, version, now, owner):
+        owner = owner or self.mail.current_owner
+        title, items = self.mail.detail_items(mid, owner, version, now)
+        return {"title": title, "state": state_text({"mail": mid, "acct": owner}),
+                "sections": [{"items": [row("返回", action=MAIL_BACK, key="mail-back"), *items]}]}
+
     def _chat_title(self, chat_id: str) -> str:
         store = getattr(self.app, "store", None)
         try:
@@ -605,6 +637,7 @@ class Day:
     def __init__(self, page: TodayPage, version, now, p, chat_needs, counts, groups, today, pending, later, cal_missing,
                  wx: Optional[dict] = None, all_needs: bool = False, chats_failed: bool = False, deadline: Optional[float] = None):
         self.page, self.version, self.now, self.p = page, version, now, p
+        self.approvals = page._safe(page.approvals.view, ({}, {})) if page.approvals else None
         self.all_needs = all_needs
         # WeChat: None when it is not installed here (or the hub refused the call); else its read (state …)
         self.wx = wx if wx is not None and wx.get("state") not in ("absent", "denied") else None
@@ -758,8 +791,12 @@ class Day:
     def full(self, state: Optional[dict] = None) -> dict:
         lay = self.page.layout()
         build = {"status": self.status_block, "needs": self.needs_card, "calendar": self.calendar_card,
+                 "approvals": lambda: self.page.approvals.section(self.approvals, self.version, self.now)
+                 if self.approvals else None,
                  "meetings": lambda: self.page.meetings.section(self.version, today=True) if self.page.meetings else None,
                  "feishu": self.feishu_card, "wechat": self.wechat_card, "agents": self.agents_block,
+                 "mail": lambda: self.page._safe(lambda: self.page.mail.section(self.version, self.now), None)
+                 if self.page.mail else None,
                  "mesh": self.mesh_card, "auto": self.auto_card,
                  "todos": self.todos_card, "shortcuts": self.shortcuts_block, "bookmarks": self.bookmarks_block}
         top: Dict[str, Any] = {"items": [row("调整布局", "上移、下移、隐藏每一块，或改成整行、半行", "", "layout:edit", key="layout",
@@ -803,7 +840,13 @@ class Day:
         parts += ["收件箱 %d" % len(self.inbox_needs), "Agent %d" % len(p["waiting"])]
         if self.asks:
             parts.append("待办 %d" % len(self.asks))
-        if self.needs_total:
+        approvals, tasks = self.page.approvals.counts(self.approvals) if self.approvals else (0, 0)
+        if approvals:
+            parts.append("审批 %d" % approvals)
+        if tasks:
+            parts.append("任务 %d" % tasks)
+        has_needs = self.needs_total or approvals or tasks
+        if has_needs:
             needs_badge = {"text": "待处理", "tone": "danger"}
         elif self.wx_unknown:
             needs_badge = {"text": "微信读不到", "tone": "caution"}
@@ -812,7 +855,7 @@ class Day:
         else:
             needs_badge = {"text": "清空", "tone": "positive"}
         out = [
-            ("需要我", str(self.needs_total), " · ".join(parts), "bell", "red" if self.needs_total else "gray", needs_badge, "b:needs"),
+            ("需要我", str(self.needs_total), " · ".join(parts), "bell", "red" if has_needs else "gray", needs_badge, "b:needs"),
             ("日程", "—" if self.cal_missing else str(len(self.today)), self.cal_line, "calendar", "blue",
              {"text": "读不到", "tone": "caution"} if self.cal_missing else
              {"text": "待回复 %d" % len(self.pending), "tone": "caution"} if self.pending else ok, "b:calendar"),

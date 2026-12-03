@@ -1,4 +1,4 @@
-"""Read tools (no gate) and the two writes (send, send_dm): their cards, request ids, uncertain sends."""
+"""Connector read tools and their gated writes, cards, request IDs and uncertain sends."""
 
 try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
@@ -22,8 +22,8 @@ class ToolListTest(unittest.TestCase):
         actions = h.c("actions.list")["tools"]
         names = [t["name"] for t in tools]
         self.assertEqual(names, [CID + "_" + n for n in ("status", "chats", "messages", "search", "docs", "agent_reply",
-                                                         "starkmesh", "media", "members", "meetings")])
-        self.assertEqual([a["name"] for a in actions], [CID + "_send", CID + "_send_dm"])
+                                                         "starkmesh", "media", "members", "meetings", "mail")])
+        self.assertEqual([a["name"] for a in actions], [CID + "_send", CID + "_send_dm", CID + "_mail_reply"])
         for t in tools + actions:
             self.assertTrue(t["description"])
             self.assertEqual(t["input_schema"]["type"], "object")
@@ -31,9 +31,11 @@ class ToolListTest(unittest.TestCase):
         self.assertTrue({"chat", "text", "reply_to", "at"} <= set(send), "the example backend can @")
         self.assertIn("at", actions[0]["description"])
         self.assertIn("开一个新话题", actions[0]["description"])
+        for action in actions[:2]:
+            self.assertIn("每次都要我在确认卡片上确认", action["description"])
         with open(os.path.join(ROOT, "extensions", "openmate-feishu", "persona-extension.json"), encoding="utf-8") as f:
             conn = json.load(f)["contributes"]["connectors"][0]
-        self.assertEqual(conn["agent_tools"], names)  # every read tool and agent_reply; no write
+        self.assertEqual(conn["agent_tools"], names + [CID + "_mail_reply"])
         self.assertEqual(conn["confirm_always"], [CID + "_*"])
 
     def test_empty_args_answer_or_refuse_in_words(self):

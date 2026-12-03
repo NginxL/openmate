@@ -1,4 +1,4 @@
-"""The connector's tools (reads, no gate) and actions (writes: only after the hub's gate, the phone's confirmation).
+"""The connector's read tools and actions (writes after confirmation through the hub).
 
 Names are <connector id>_<what>, so another platform's connector reuses this module with its own prefix.
 """
@@ -127,12 +127,17 @@ def _rich(app, text: str, names=()) -> bool:
     return bool(getattr(app.backend, "can_format", False)) and markup.formatted(text, names)
 
 
+def _platform_writes(app) -> dict:
+    extra = getattr(app.platform, "write_tools", None)
+    return extra(app) if extra is not None else {}
+
+
 def write_tools(app) -> List[dict]:
     c, p = app.cid, app.platform.name
     send = {"chat": {"type": "string", "description": "会话 id"},
             "text": {"type": "string", "description": _text_words(app)},
             "reply_to": {"type": "string", "description": "要回复的消息 id，可选"}}
-    what = "以我的身份在%s会话（私聊或群）里发一条消息，可以回复某条消息。每次都要我在手机上确认全文和发给谁。" % p
+    what = "以我的身份在%s会话（私聊或群）里发一条消息，可以回复某条消息。每次都要我在确认卡片上确认全文和发给谁。" % p
     if getattr(app.backend, "can_mention", False):
         send["at"] = {"type": "array", "items": {"type": "string"}, "maxItems": MENTIONS_MOST,
                       "description": "要 @ 的人的用户 id（%s_search 或消息里给出），可选。正文里写到的「@名字」会变成真正的 @，"
@@ -142,10 +147,10 @@ def write_tools(app) -> List[dict]:
         what += "话题群和开了话题模式的群里，不给 reply_to 会开一个新话题，给 reply_to 就回复到那条所在的话题。"
     return [
         {"name": c + "_send", "description": what, "input_schema": _obj(send, ["chat", "text"])},
-        {"name": c + "_send_dm", "description": "以我的身份私聊一个%s用户（没有私聊会话时先建一个）。每次都要我在手机上确认全文和发给谁。" % p,
+        {"name": c + "_send_dm", "description": "以我的身份私聊一个%s用户（没有私聊会话时先建一个）。每次都要我在确认卡片上确认全文和发给谁。" % p,
          "input_schema": _obj({"user": {"type": "string", "description": "对方的用户 id（%s_search 给出）" % c},
                                "text": {"type": "string", "description": _text_words(app)}}, ["user", "text"])},
-    ]
+    ] + [schema for schema, _, _ in _platform_writes(app).values()]
 
 
 def _args(params: dict) -> dict:
@@ -713,6 +718,10 @@ def describe(app, params: dict) -> dict:
     if name == c + "_send_dm":
         _, _, visible, summary, _ = _dm_card(app, a)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
+    extra = _platform_writes(app).get(name)
+    if extra is not None:
+        visible, summary = extra[1](a)
+        return {"action": {"name": name, "visible": visible}, "summary": summary}
     raise RPCError("没有这个写操作：%s" % name)
 
 
@@ -778,6 +787,10 @@ def do(app, params: dict) -> dict:
             return {"text": "已私聊 %s" % who, "message_ref": mid}
 
         return _result(app.send_once(key, name, send))
+    extra = _platform_writes(app).get(name)
+    if extra is not None:
+        known = app.send_known(key)
+        return _result(known if known is not None else extra[2](a, key, as_asked))
     raise RPCError("没有这个写操作：%s" % name)
 
 

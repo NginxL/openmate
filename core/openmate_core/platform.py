@@ -85,6 +85,10 @@ class Platform:
     #: run may answer {"text", "images"} instead, its pictures for the model (modelimages.Pictures), which go only to a
     #: hub that takes them (tool_images)
     tools: Optional[Callable[[Any], Dict[str, Any]]] = None
+    #: Platform actions: app → {tool name: (schema, describe(args), do(args, key, as_asked))}.
+    write_tools: Optional[Callable[[Any], Dict[str, Any]]] = None
+    #: Additional things for the connector Inbox, using the same wire shape as chat items.
+    inbox_extra: Optional[Callable[[Any], list]] = None
     #: the platform's read tool that fetches a message's pictures and files by its id (Feishu: matefeishu_media). The
     #: chat lines models read (the messages tool, /agent's context) name it after each message that has some; ""
     #: names nothing (WeChat writes its local paths into the text itself)

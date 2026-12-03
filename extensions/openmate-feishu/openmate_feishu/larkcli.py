@@ -30,11 +30,18 @@ _AUTH_MESSAGE = re.compile(
     r"token (?:is |has )?(?:invalid|expired)|not (?:logged in|signed in|authenticated)|(?:log ?in|sign ?in) required)\b"
 )
 # Only these shortcuts return individually identifiable results in a failed envelope.
-_BATCH_RESULTS = {"minutes +detail": ("minutes", "minute_token"), "vc +detail": ("meetings", "meeting_id")}
+_BATCH_RESULTS = {"minutes +detail": ("minutes", "minute_token"), "vc +detail": ("meetings", "meeting_id"),
+                  "mail +messages": ("messages", "message_id")}
+_MAIL_TOP_LEVEL = {
+    "mail +triage": {"messages"},
+    "mail +reply": {"message_id", "draft_id", "automation_send_disable_reason", "automation_send_disable_reference"},
+    "mail +reply-all": {"message_id", "draft_id", "automation_send_disable_reason", "automation_send_disable_reference"},
+}
 
 
 def _command_size(args):
-    return 3 if tuple(args[:2]) in (("drive", "metas"), ("minutes", "minutes")) else 2
+    return 3 if tuple(args[:2]) in (("drive", "metas"), ("minutes", "minutes"),
+                                    ("approval", "tasks"), ("mail", "user_mailboxes")) else 2
 
 
 class CalendarError(Exception):
@@ -124,6 +131,7 @@ class LarkCLI:
         self._bin_lock = threading.Lock()
         self._store = store
         self._user = None
+        self._user_lock = threading.Lock()
 
     def bin(self, timeout: float = 15) -> str:
         deadline = time.monotonic() + timeout
@@ -224,11 +232,22 @@ class LarkCLI:
             if not getattr(p, "returncode", 0) and data is not None:
                 if data.get("ok"):
                     failed = False
+                    if "data" not in data and data.keys() & _MAIL_TOP_LEVEL.get(command, ()):
+                        return data
                     return data.get("data")
                 if list(args[:2]) == ["auth", "status"] and "identities" in data:
                     failed = False
                     return data
+                if "ok" not in data and not data.get("error") and data.keys() & _MAIL_TOP_LEVEL.get(command, ()):
+                    failed = False
+                    return data
             reports = [report for report in (data, _json_object(p.stderr)) if report]
+            if command == "mail +messages":
+                for report in reports:
+                    if report.get("ok") is False:
+                        payload = _batch_payload(command, report.get("data"))
+                        if payload is not None:
+                            return payload
             for report in reports:
                 if report.get("error") or report.get("missing_scopes"):
                     raise self._error(report)
@@ -291,14 +310,15 @@ class LarkCLI:
             return ""
 
     def user_open_id(self, refresh: bool = False) -> str:
-        if self._user is None or refresh:
-            self._user = None
-            user = self._identity()
-            owner = str(user.get("openId") or "").strip()
-            if self._store is not None and self._store.meta_get("lark_cli_open_id") != owner:
-                self._store.meta_set("lark_cli_open_id", owner)
-            self._user = user
-        return str(self._user.get("openId") or "").strip()
+        with self._user_lock:
+            if self._user is None or refresh:
+                self._user = None
+                user = self._identity()
+                owner = str(user.get("openId") or "").strip()
+                if self._store is not None and self._store.meta_get("lark_cli_open_id") != owner:
+                    self._store.meta_set("lark_cli_open_id", owner)
+                self._user = user
+            return str(self._user.get("openId") or "").strip()
 
     @property
     def cached_user_name(self) -> str:

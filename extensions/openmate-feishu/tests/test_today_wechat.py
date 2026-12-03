@@ -250,7 +250,7 @@ class WeChatTodayTest(unittest.TestCase):
         st = json.dumps({"edit": 1})
         page.action({"ui_version": 6, "action": {"id": "layout:down:feishu"}, "state": st})
         page.action({"ui_version": 6, "action": {"id": "layout:up:feishu"}, "state": st})
-        self.assertEqual(page.layout().order[4:7], ["feishu", "wechat", "agents"], "back as it was, 微信今天 in its place")
+        self.assertEqual(page.layout().order, layout.Layout.default().order, "back as it was, 微信今天 in its place")
 
     def test_one_read_for_the_page_and_the_card(self):
         page, card, hub, _ = make()
@@ -259,7 +259,8 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual(len([c for c in hub.calls if c[1] == BASE + "today"]), 1)
 
     def test_layout_block_and_manifest(self):
-        self.assertEqual([b[0] for b in layout.BLOCKS].index("wechat"), [b[0] for b in layout.BLOCKS].index("feishu") + 1)
+        order = [b[0] for b in layout.BLOCKS]
+        self.assertEqual(order[order.index("feishu"):order.index("wechat") + 1], ["feishu", "mail", "wechat"])
         m = json.load(open(os.path.join(os.path.dirname(HERE), "persona-extension.json"), encoding="utf-8"))
         self.assertIn("extensions.call:openmate-wechat", m["permissions"]["hub"])
 
