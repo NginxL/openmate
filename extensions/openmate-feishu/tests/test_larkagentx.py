@@ -2963,7 +2963,7 @@ class InnerCardTest(Base):
         with self.assertLogs("openmate.larkx", "INFO") as logs:
             self.b._fill_cards(self.b._client, [card], ME)
         self.assertEqual(card.text, "[卡片]（内容请在飞书里查看）")
-        self.assertIn("card 101 still has no words (fields actionUrl,cardDesc; read with -; asked: error 403)",
+        self.assertIn("card 101 still has no words (fields actionUrl,cardDesc; read with -; full card -; asked: error 403)",
                       "\n".join(logs.output))
 
     def test_a_pushed_card_kept_apart_is_whole_when_the_core_gets_it(self):
@@ -3116,3 +3116,56 @@ class CardOrderTest(Base):
                           _placement={"card": {"host": "host_example"}})
             self.b._fill_cards(self.b._client, [card], ME)
             self.assertTrue(card.text.startswith("示例答复\n我可以协助你处理"), (answer, card.text))
+
+    def test_a_card_kept_per_language_and_the_other_at_list(self):
+        extras = {"i18n_json": {"en_us": json.dumps(inner_card("Example", _md(_run("English words")))),
+                                "zh_cn": json.dumps(ANSWER)},
+                  "at_users": {"ou_example_key": {"id": ME, "name": "示例用户"}}}
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"card": extras})
+        self.assertEqual(card.text, ANSWER_TEXT, "the Chinese one first")
+        self.assertTrue(card.at_me)
+
+    def test_asking_is_off_for_a_while_once_the_service_refused_it_three_times(self):
+        name = "entities.BatchPullUniversalCardsByBizRequest"
+        response = types.SimpleNamespace(status_code=400)
+        refusal = R.HTTPError("400 Client Error")
+        refusal.response = response
+        S.api_answers[name] = refusal
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            for i in range(5):
+                card = self.m(msg_id=str(500 + i), msg_type=14, content_data={"cardHeader": {"title": "示例答复"}},
+                              _placement={"card": {"fields": ["cardHeader:9", "universalHostCardId:12"]}})
+                self.b._fill_cards(self.b._client, [card], ME)
+        out = "\\n".join(logs.output)
+        self.assertEqual(len([c for c in S.api_calls if c[0] == name]), 6, "each once more as a newer client, then not asked")
+        self.assertIn("cards 500 could not be asked for (HTTPError 400)", out)
+        self.assertIn("asking for cards by their message id is off for 6 hours (HTTP 400 three times)", out)
+        self.assertIn("card 500 still has no words (fields cardHeader; read with -; full card cardHeader:9,"
+                      "universalHostCardId:12; asked: the ask failed)", out)
+        self.assertIn("card 504 still has no words", out)
+        self.assertIn("asked: not asked (asking is off)", out)
+
+    def test_a_refused_ask_goes_once_more_as_a_newer_client_and_that_ask_only(self):
+        name = larkagentx.CARDS_ASK
+        refusal = R.HTTPError("400 Client Error")
+        refusal.response = types.SimpleNamespace(status_code=400)
+        seen = []
+        real = self.b._client.api
+
+        def api(kind, data=None, raw=None):
+            seen.append((kind, dict(getattr(larkagentx._extra_headers, "value", None) or {})))
+            if kind == name and not seen[-1][1]:
+                raise refusal
+            if kind == name:
+                return {"bizResults": {"101": {"card": {"content": {"card": json.dumps(ANSWER), "attachment": {
+                    "atUsers": {"ou_example_key": {"userId": ME, "content": "示例用户"}}}}}}}}
+            return real(kind, data, raw)
+
+        self.b._client.api = api
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            self.b._fill_cards(self.b._client, [card], ME)
+        self.assertEqual(card.text, ANSWER_TEXT)
+        self.assertEqual(seen, [(name, {}), (name, {"x-command-version": larkagentx.NEWER_COMMAND_VERSION})])
+        self.assertIsNone(getattr(larkagentx._extra_headers, "value", None), "the next request is LarkAgentX's own")
+        self.assertIn("cards 101: HTTP 400; asked once more as a newer client", "\n".join(logs.output))

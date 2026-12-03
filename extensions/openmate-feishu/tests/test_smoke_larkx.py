@@ -241,6 +241,18 @@ fake_client = types.SimpleNamespace(auth=fake_auth)
 fake_client._gateway_post = lambda p: lxc.LarkClient._gateway_post(fake_client, p)
 pkt = b.lx.builders.build_send_message_packet("x", "900", "rid")
 posted = [fake_client._gateway_post(pkt), larkagentx.newer_post(fake_client, pkt), fake_client._gateway_post(pkt)]
+# newer_api: LarkClient.api through the same posts, the card ask only as a newer client
+empty = P.Packet(); empty.cmd = 1109003
+_Answer.content = empty.SerializeToString()
+fake_client.api = lambda name, data=None, raw=None: lxc.LarkClient.api(fake_client, name, data, raw)
+before = len(sent_headers)
+api_answers = [fake_client.api(larkagentx.CARDS_ASK, {"bizId": [{"bizId": "402"}], "bizType": 1}),
+               larkagentx.newer_api(fake_client, larkagentx.CARDS_ASK, {"bizId": [{"bizId": "402"}], "bizType": 1}),
+               fake_client.api(larkagentx.CARDS_ASK, {"bizId": [{"bizId": "402"}], "bizType": 1})]
+out["newer_api"] = [[h.get("x-command-version") for h in sent_headers[before:]],
+                    sorted({h.get("x-command") for h in sent_headers[before:]}), [type(a).__name__ for a in api_answers]]
+del sent_headers[before:]
+_Answer.content = b"ok"
 lxc.requests._real = real_requests
 out["newer_post"] = [headered, [p.decode() for p in posted], [h.get("x-command-version") for h in sent_headers],
                      sorted({h.get("x-web-version") for h in sent_headers}), sorted({h.get("x-command") for h in sent_headers})]
@@ -371,6 +383,15 @@ b._fill_cards(Asked(), [later], "7001")
 out["full_cards"] = [sorted(ex), ex["at_users"], ex["host"], ex["pack_text"], ex["pack_at"], sorted(pmarks["401"]["card"]),
                      card.text, card.at_me, card.mention_ids, cmd, [b.bizId for b in req.bizId], req.bizType,
                      larkagentx.universal_parts(ue.SerializeToString())["at_users"], later.text, later.at_me]
+per = LA.entities.CardContent()
+per.cardHeader.title = "示例"
+per.jsonCardI18nInfo.i18nJsonCard["zh_cn"] = json.dumps(inner, ensure_ascii=False)
+per.attachment.atUsers["ou_example_key"].userId = "7001"; per.attachment.atUsers["ou_example_key"].content = "示例用户"
+pex = larkagentx.card_extras(per.SerializeToString())
+s6, d6 = dec.decode_message_content(14, per.SerializeToString())
+pcard = b._message({"msg_id": "403", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s6, "content_data": d6,
+                    "position": 32, "create_time": 1764660002, "_placement": {"card": pex}}, "7001", None)
+out["per_language"] = [sorted(pex), [f.split(":")[0] for f in pex["fields"]], pcard.text, pcard.at_me]
 files = [f for _, _, fs in os.walk(data) for f in fs]
 out["files"] = files
 from loguru import logger
@@ -448,6 +469,8 @@ class RealLarkAgentXTest(unittest.TestCase):
             [5, 5], [6], [49, 49], [["fontWeight", "bold"]], {"fontWeight": [0]}, words, 1, words, words, words, 5],
             "a formatted text: a POST in the place a text would go, its tree as the web client's, read back the same")
         self.assertEqual(out["recall"], [9, ["id"], "101"], "the delete-message request: the message's id alone")
+        self.assertEqual(out["newer_api"], [["5.7.0", "8.7.11", "5.7.0"], ["1109003"], ["dict", "dict", "dict"]],
+                         "the card ask once more as a newer client: that post only, through LarkAgentX's own api")
         self.assertEqual(out["newer_post"], [True, ["ok", "ok", "ok"], ["5.7.0", "8.7.11", "5.7.0"], ["3.9.32"], ["5"]],
                          "LarkAgentX's own post, through the headered requests: a newer command version on that post only")
         self.assertEqual(out["topic_push"], [
@@ -456,10 +479,15 @@ class RealLarkAgentXTest(unittest.TestCase):
             "a bot's newer card in a thread, from a real thread push: its entity's words (not the upgrade stand-in, not"
             " its button), @ the account by the push and the entity's @ list; a recalled one goes to on_recalled")
         self.assertEqual(out["thread_notice"], {"threadId": "80", "lastMessageId": "303"})
+        self.assertEqual(out["per_language"], [
+            ["at_users", "card_id", "fields", "host", "i18n_json"], ["cardHeader", "attachment", "jsonCardI18nInfo"],
+            "示例\n示例答复\n第 2 步用哪个环境？发送给：@示例用户", True],
+            "a card kept per language, its @s in the other attachment; which fields it has, by name and size")
         users = {"ou_example_key": {"id": "7001", "name": "示例用户"}}
         self.assertEqual(out["full_cards"], [
-            ["at_users", "card_id", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"], users, "host_example",
-            ["示例卡片文字"], ["7001"], ["at_users", "card_id", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"],
+            ["at_users", "card_id", "fields", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"], users,
+            "host_example", ["示例卡片文字"], ["7001"],
+            ["at_users", "card_id", "fields", "host", "pack_at", "pack_at_all", "pack_json", "pack_text"],
             "示例答复\n第 2 步用哪个环境？发送给：@示例用户", True, ["7001"], 1109003, ["402"], 1, users,
             "只有标题\n示例答复\n第 2 步用哪个环境？发送给：@示例用户", True],
             "the full classes read what LarkAgentX's leave out of a card: its attachment's @s (an @ of the account), its"

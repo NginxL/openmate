@@ -134,11 +134,14 @@ THREAD_FETCH_WAIT = 3.0  # a thread's newest message that no push brought this l
 THREAD_FETCH_PER_MINUTE = 20  # at most this many such reads a minute
 PUSHED_KEEP = 4000  # ids of messages pushes brought, remembered (a notice of one of them asks for nothing)
 THREAD_READ_MOST = 50  # messages of a thread read back at once (thread_history)
-CARDS_ASK_MOST = 50  # cards asked for at once (entities.BatchPullUniversalCardsByBizRequest)
+CARDS_ASK = "entities.BatchPullUniversalCardsByBizRequest"  # a message's universal card, by its message id
+CARDS_ASK_MOST = 50  # cards asked for at once (CARDS_ASK)
 CARD_HOLES_KEEP = 500  # cards read with no words, waiting to be asked for by their message id
 CARD_ASK_TRIES = 3  # …asked for at most this often (a failed ask leaves it for the next read)
 CARD_PUSH_ASKS_PER_MINUTE = 30  # pushed cards asked for at once as they come, at most this many a minute…
 CARD_PUSH_AGAIN = 60.0  # …and the same one (a card edited as it goes) at most this often
+CARD_ASK_OFF = 6 * 3600.0  # the service refused asking for cards (an HTTP error) 3 times in a row: not asked this long
+CARD_LOCALES = ("zh_cn", "zh-CN", "zh_CN", "en_us", "en-US", "en_US")  # a card kept per language: the one read first
 BIZ_MESSAGE = 1  # entities.BizType MESSAGE: a card that is a message's
 PUSH_REACTIONS_CMD = 27  # reactions.PushReactions: a message's reactions changed
 REACTIONS_ASK_MOST = 50  # messages asked about in one reactions.PullReactionsRequest
@@ -240,14 +243,29 @@ def _headered(client_module) -> None:
         client_module.requests = _HeaderedRequests(real)
 
 
-def newer_post(client, pkt):
-    """client._gateway_post(pkt) as a newer client: x-command-version NEWER_COMMAND_VERSION on this post only."""
+@contextlib.contextmanager
+def _as_newer_client():
+    """This thread's gateway posts, while it lasts, as a newer client (x-command-version NEWER_COMMAND_VERSION)."""
     old = getattr(_extra_headers, "value", None)
     _extra_headers.value = {"x-command-version": NEWER_COMMAND_VERSION}
     try:
-        return client._gateway_post(pkt)
+        yield
     finally:
         _extra_headers.value = old
+
+
+def newer_post(client, pkt):
+    """client._gateway_post(pkt) as a newer client: x-command-version NEWER_COMMAND_VERSION on this post only. Only
+    for a new message a group in topic mode refused (TOPIC_REFUSAL), once."""
+    with _as_newer_client():
+        return client._gateway_post(pkt)
+
+
+def newer_api(client, name: str, data: dict):
+    """client.api(name, data) as a newer client, this request only. Only for asking for cards by their message id
+    (CARDS_ASK) once more after the gateway refused it to the version LarkAgentX names (the user, 2026-12-03)."""
+    with _as_newer_client():
+        return client.api(name, data)
 
 
 def load_larkx(data_dir: str, region: str) -> types.SimpleNamespace:
@@ -1070,6 +1088,9 @@ class LarkXBackend(Backend):
         self._card_holes: Dict[str, dict] = {}  # message id → a card read with no words: its header and host (newest last)
         self._card_pushes: List[float] = []  # when pushed cards were asked for (CARD_PUSH_ASKS_PER_MINUTE)
         self._card_asked: Dict[str, float] = {}  # pushed card → when it was asked for (CARD_PUSH_AGAIN)
+        self._card_ask_off = 0.0  # time.monotonic() until which cards are not asked for (CARD_ASK_OFF)
+        self._card_ask_refused = 0  # HTTP errors in a row asking for cards
+        self._cards_noted: Dict[str, None] = {}  # cards whose lack of words is in the log already
         self.cli = None  # agenda.LarkCLI for a reply in a document's comment (create sets it)
         self._doc_feeds_heard = False
         self._done_heard = False
@@ -2120,7 +2141,8 @@ class LarkXBackend(Backend):
                         "host": str((extras or {}).get("host") or ""),
                         "head": [str(header.get("title") or header.get("mainTitle") or ""), str(header.get("subtitle") or "")],
                         "fields": sorted(k for k, v in data.items() if v and k != "_extras"),
-                        "extras": sorted(k for k, v in (extras or {}).items() if v)}
+                        "extras": sorted(k for k, v in (extras or {}).items() if v and k != "fields"),
+                        "full": list((extras or {}).get("fields") or [])[:40]}
                     while len(self._card_holes) > CARD_HOLES_KEEP:
                         del self._card_holes[next(iter(self._card_holes))]
         else:
@@ -2306,7 +2328,9 @@ class LarkXBackend(Backend):
                 want.append((m, self._card_holes.pop(m.id)))
         if not want:
             return
-        if client is None:
+        if client is None or now < self._card_ask_off:
+            for m, h in want:
+                self._card_noted(m.id, h, "not asked (%s)" % ("no connection" if client is None else "asking is off"))
             self._card_holes_back(want)
             return
         for i in range(0, len(want), CARDS_ASK_MOST):
@@ -2314,9 +2338,21 @@ class LarkXBackend(Backend):
             ask = {"bizId": [dict({"bizId": m.id}, **({"hostCardId": h["host"]} if h["host"] else {})) for m, h in part],
                    "bizType": BIZ_MESSAGE}
             try:
-                ans = client.api("entities.BatchPullUniversalCardsByBizRequest", ask) or {}
+                ans = self._ask_cards(client, ask, part)
+                self._card_ask_refused = 0
             except Exception as e:
-                log.info("cards %s could not be asked for (%s)", ",".join(m.id for m, _ in part[:5]), type(e).__name__)
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                log.info("cards %s could not be asked for (%s%s)", ",".join(m.id for m, _ in part[:5]), type(e).__name__,
+                         " %s" % status if status else "")
+                for m, h in part:
+                    self._card_noted(m.id, h, "the ask failed")
+                if status:
+                    self._card_ask_refused += 1
+                    if self._card_ask_refused >= 3:
+                        self._card_ask_off = time.monotonic() + CARD_ASK_OFF
+                        self._card_ask_refused = 0
+                        log.info("asking for cards by their message id is off for %d hours (HTTP %s three times)",
+                                 CARD_ASK_OFF // 3600, status)
                 self._card_holes_back(part)
                 continue
             results: Dict[str, dict] = {}
@@ -2341,11 +2377,9 @@ class LarkXBackend(Backend):
                     words += CARD_TOO_NEW.sub("", card_words(x, names)).split("\n")
                 titles = {x.strip() for x in h["head"] if x.strip()}
                 if not any(w.strip() and w.strip() not in titles for w in words):
-                    log.info("card %s still has no words (fields %s; read with %s; asked: %s)", m.id,
-                             ",".join(h["fields"]) or "-", ",".join(h["extras"]) or "-",
-                             ("error %s" % r.get("errCode")) if r.get("errCode") else (
-                                 "a card without content" if r else "no answer for it (%s)" % ",".join(
-                                     sorted(k for k, v in (ans or {}).items() if v)) or "empty"))
+                    self._card_noted(m.id, h, ("error %s" % r.get("errCode")) if r.get("errCode") else (
+                        "a card without content" if r else "no answer for it (%s)" % (",".join(
+                            sorted(k for k, v in (ans or {}).items() if v)) or "empty")))
                     continue
                 m.text = clip_lines(h["head"] + words, CARD_TEXT_MOST)
                 got = set(sorted(u for u in ats if u.isdigit())[:MENTIONS_MOST]) | ({"all"} & set(ats))
@@ -2354,6 +2388,31 @@ class LarkXBackend(Backend):
                 m.mention_ids = sorted(set(m.mention_ids or []) | (got - {"all"}))
                 if me_id and me_id in got and not m.mine:
                     m.at_me = True
+
+    def _ask_cards(self, client, ask: dict, part) -> dict:
+        """CARDS_ASK; one the gateway refuses (an HTTP error, seen 2026-12-03 for every one) once more as a newer
+        client, that ask only (newer_api, the user's choice 2026-12-03)."""
+        try:
+            return client.api(CARDS_ASK, ask) or {}
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if not status:
+                raise
+            log.info("cards %s: HTTP %s; asked once more as a newer client", ",".join(m.id for m, _ in part[:5]), status)
+        return newer_api(client, CARDS_ASK, ask) or {}
+
+    def _card_noted(self, mid: str, h: dict, asked: str) -> None:
+        """A card with no words besides its header, in the log once a card: the fields LarkAgentX's classes and the
+        full ones read (names and sizes, never what they say) and what asking for it gave."""
+        with self._lock:
+            if mid in self._cards_noted:
+                return
+            self._cards_noted[mid] = None
+            while len(self._cards_noted) > CARD_HOLES_KEEP:
+                del self._cards_noted[next(iter(self._cards_noted))]
+        log.info("card %s still has no words (fields %s; read with %s; full card %s; asked: %s)", mid,
+                 ",".join(h.get("fields") or []) or "-", ",".join(h.get("extras") or []) or "-",
+                 ",".join(h.get("full") or []) or "-", asked)
 
     def _card_holes_back(self, part) -> None:
         """Cards that could not be asked for: kept to be asked for at the next read, CARD_ASK_TRIES times in all."""
@@ -3899,8 +3958,20 @@ def card_extras(content) -> dict:
     except Exception:
         return {}
     out: dict = {"host": cc.universalHostCardId or "", "card_id": cc.cardId or ""}
+    users: Dict[str, dict] = {}
+    if cc.HasField("attachment"):
+        users.update(at_users_of(cc.attachment.atUsers))
     if cc.HasField("jsonAttachment"):
-        out["at_users"] = at_users_of(cc.jsonAttachment.atUsers)
+        users.update(at_users_of(cc.jsonAttachment.atUsers))
+    if users:
+        out["at_users"] = users
+    if cc.HasField("jsonCardI18nInfo"):  # the card kept per language (its jsonCard then empty)
+        out["i18n_json"] = {str(k): str(v) for k, v in cc.jsonCardI18nInfo.i18nJsonCard.items() if v}
+    # which fields it has, and how big (never what they say): for a card read with no words, in the log
+    out["fields"] = ["%s:%d" % (f.name, len(v) if isinstance(v, (str, bytes)) else (v.ByteSize() if hasattr(v, "ByteSize")
+                                                                                     else len(v) if hasattr(v, "__len__")
+                                                                                     else 1))
+                     for f, v in cc.ListFields()]
     if cc.HasField("cardPackInfo"):
         pack = cc.cardPackInfo
         out["pack_text"] = [str(x) for x in pack.cardText][:200]
@@ -3948,6 +4019,13 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
     got, a = card_json_lines(data.get("jsonCard"), at_users, names)
     body += got
     ats |= a
+    i18n = extras.get("i18n_json") if isinstance(extras.get("i18n_json"), dict) else {}
+    for locale in [x for x in CARD_LOCALES if x in i18n] + sorted(set(i18n) - set(CARD_LOCALES)):
+        if has_words():
+            break
+        got, a = card_json_lines(i18n[locale], at_users, names)  # the card in one language
+        body += got
+        ats |= a
     if not has_words() and data.get("universalCardEntity"):  # the card itself, block by block
         parts = universal_parts(data.get("universalCardEntity"))
         if parts.get("card"):
