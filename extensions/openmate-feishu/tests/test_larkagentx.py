@@ -3277,8 +3277,11 @@ class CardRereadTest(Base):
             self.b._fill_cards(self.b._client, [card], ME)
         self.assertEqual(rereads(), larkagentx.CARD_REREAD_TRIES, "at most a few times")
         edited = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"edited": True})
+        self.b._fill_cards(self.b._client, [edited], ME)  # an edited one read from history or a thread: waits as well
+        self.assertEqual(rereads(), larkagentx.CARD_REREAD_TRIES, "only an edit as it is pushed reads it again")
+        edited = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}}, _placement={"edited": True})
         self.answer = self.card()
-        self.b._fill_cards(self.b._client, [edited], ME)
+        self.b._fill_cards(self.b._client, [edited], ME, pushed=True)
         self.assertEqual(rereads(), larkagentx.CARD_REREAD_TRIES + 1, "an edit's push reads it again")
         self.assertIn("第 2 步用哪个环境？", edited.text)
         self.assertNotIn("101", self.b._card_reread, "read with its body: forgotten")

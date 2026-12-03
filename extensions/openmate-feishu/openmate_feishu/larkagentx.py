@@ -2337,7 +2337,7 @@ class LarkXBackend(Backend):
         if not want:
             return
         if client is not None:
-            want = self._reread_cards(client, want, me_id)
+            want = self._reread_cards(client, want, me_id, pushed)
             if not want:
                 return
         with self._lock:
@@ -2407,12 +2407,13 @@ class LarkXBackend(Backend):
                 if me_id and me_id in got and not m.mine:
                     m.at_me = True
 
-    def _reread_cards(self, client, want: list, me_id: str) -> list:
+    def _reread_cards(self, client, want: list, me_id: str, pushed: bool = False) -> list:
         """Cards with no body read again by their message ids as a newer client (newer_api, CARDS_REREAD: one request
         for them all): Feishu leaves a newer card's content out for the version LarkAgentX names and sends the
         "upgrade" stand-in instead (seen 2026-12-03: such a card's entity had only its card id, version and that rich
         text). A card read so with a body takes its text, @s and at_me; the others are left to ask for. Bounded: a card
-        read again with no body waits CARD_REREAD_AGAIN (an edit's push need not) and is read again at most
+        read again with no body waits CARD_REREAD_AGAIN (an edit as it is pushed need not: pushed, edited; a reading
+        of an edited message from history or a thread waits all the same) and is read again at most
         CARD_REREAD_TRIES times in CARD_ASK_OFF; HTTP errors 3 times in a row stop it all for CARD_ASK_OFF."""
         now = time.monotonic()
         left, go = [], []
@@ -2423,7 +2424,7 @@ class LarkXBackend(Backend):
                 del self._card_reread[k]
             for m, h in want:
                 tries, at = self._card_reread.get(m.id, (0, 0.0))
-                if tries and not m.edited and (tries >= CARD_REREAD_TRIES or now - at < CARD_REREAD_AGAIN):
+                if tries and not (pushed and m.edited) and (tries >= CARD_REREAD_TRIES or now - at < CARD_REREAD_AGAIN):
                     left.append((m, h))
                 else:
                     go.append((m, h))
