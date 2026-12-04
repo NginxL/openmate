@@ -160,6 +160,44 @@ _SCHEMA = [
     # only a backend whose chats say one writes it
     "CREATE TABLE IF NOT EXISTS open_ids (open_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS open_ids_chat ON open_ids (chat_id)",
+    # Agent 工作台 (workbench.py): one topic per Agent in the user's own group (root_id: the status message it opened,
+    # edited in place; text and state as last shown), the questions put in those topics till they ended, the user's
+    # lines handed to an Agent whose answer goes back into the topic, and every message the workbench sent (its echo is
+    # never one of the user's). Tables of their own: an older version opening the store ignores them.
+    """CREATE TABLE IF NOT EXISTS wb_topics (
+        chat_id TEXT NOT NULL,
+        machine_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        root_id TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT '',
+        data TEXT NOT NULL DEFAULT '{}',
+        created REAL NOT NULL,
+        updated REAL NOT NULL,
+        PRIMARY KEY (chat_id, machine_id, session_id))""",
+    "CREATE INDEX IF NOT EXISTS wb_topics_root ON wb_topics (chat_id, root_id)",
+    """CREATE TABLE IF NOT EXISTS wb_asks (
+        chat_id TEXT NOT NULL,
+        ix TEXT NOT NULL,
+        root_id TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        data TEXT NOT NULL DEFAULT '{}',
+        state TEXT NOT NULL DEFAULT 'open',
+        at REAL NOT NULL,
+        ended REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (chat_id, ix))""",
+    """CREATE TABLE IF NOT EXISTS wb_turns (
+        chat_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        root_id TEXT NOT NULL DEFAULT '',
+        machine_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        data TEXT NOT NULL DEFAULT '{}',
+        at REAL NOT NULL,
+        PRIMARY KEY (chat_id, id))""",
+    "CREATE TABLE IF NOT EXISTS wb_msgs (chat_id TEXT NOT NULL, id TEXT NOT NULL, at REAL NOT NULL, "
+    "PRIMARY KEY (chat_id, id))",
 ]
 
 _MESSAGE_COLUMNS = (
@@ -1264,6 +1302,118 @@ class Store:
 
         self._tx(run, count=False)
 
+    # ---- Agent 工作台 ----
+
+    @staticmethod
+    def _wb_row(r) -> dict:
+        out = dict(r)
+        try:
+            out["data"] = json.loads(out.get("data") or "{}")
+        except ValueError:
+            out["data"] = {}
+        return out
+
+    def wb_topics(self, chat_id: str) -> Dict[Tuple[str, str], dict]:
+        """The workbench's topics in chat, by (machine id, session id)."""
+        rows = self._all("SELECT * FROM wb_topics WHERE chat_id = ?", (chat_id,))
+        return {(r["machine_id"], r["session_id"]): self._wb_row(r) for r in rows}
+
+    def wb_topic_by_root(self, chat_id: str, root_id: str) -> Optional[dict]:
+        if not root_id:
+            return None
+        r = self._one("SELECT * FROM wb_topics WHERE chat_id = ? AND root_id = ?", (chat_id, root_id))
+        return self._wb_row(r) if r else None
+
+    def wb_topic_put(self, row: dict, now: Optional[float] = None) -> None:
+        at = now or time.time()
+        data = json.dumps(row.get("data") or {}, ensure_ascii=False)
+        self._tx(lambda db: db.execute(
+            "INSERT INTO wb_topics (chat_id, machine_id, session_id, root_id, text, state, data, created, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, machine_id, session_id) DO UPDATE SET "
+            "root_id = excluded.root_id, text = excluded.text, state = excluded.state, data = excluded.data, "
+            "updated = excluded.updated",
+            (row["chat_id"], row["machine_id"], row["session_id"], row.get("root_id") or "", row.get("text") or "",
+             row.get("state") or "", data, float(row.get("created") or at), at)), count=False)
+
+    def wb_ask_put(self, chat_id: str, ix: str, root_id: str, message_id: str, data: dict,
+                   now: Optional[float] = None) -> bool:
+        """Follow a question put in a topic (once: False when it was followed already)."""
+        return self._tx(lambda db: db.execute(
+            "INSERT OR IGNORE INTO wb_asks (chat_id, ix, root_id, message_id, data, at) VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, ix, root_id or "", message_id or "", json.dumps(data or {}, ensure_ascii=False),
+             now or time.time())).rowcount == 1, count=False)
+
+    def wb_ask(self, chat_id: str, ix: str) -> Optional[dict]:
+        r = self._one("SELECT * FROM wb_asks WHERE chat_id = ? AND ix = ?", (chat_id, ix))
+        return self._wb_row(r) if r else None
+
+    def wb_asks_open(self, chat_id: str, root_id: Optional[str] = None) -> List[dict]:
+        """The questions still open in chat (in one topic), the newest first."""
+        if root_id is None:
+            rows = self._all("SELECT * FROM wb_asks WHERE chat_id = ? AND state = 'open' ORDER BY at DESC", (chat_id,))
+        else:
+            rows = self._all("SELECT * FROM wb_asks WHERE chat_id = ? AND root_id = ? AND state = 'open' "
+                             "ORDER BY at DESC", (chat_id, root_id))
+        return [self._wb_row(r) for r in rows]
+
+    def wb_ask_end(self, chat_id: str, ix: str, state: str, now: Optional[float] = None) -> bool:
+        """An open question's end (False when it was no longer open)."""
+        return self._tx(lambda db: db.execute(
+            "UPDATE wb_asks SET state = ?, ended = ? WHERE chat_id = ? AND ix = ? AND state = 'open'",
+            (state, now or time.time(), chat_id, ix)).rowcount == 1, count=False)
+
+    def wb_ask_state(self, chat_id: str, ix: str, state: str) -> None:
+        """How a question taken back ended (after wb_ask_end claimed it)."""
+        self._tx(lambda db: db.execute("UPDATE wb_asks SET state = ? WHERE chat_id = ? AND ix = ?", (state, chat_id, ix)),
+                 count=False)
+
+    def wb_turn_state(self, chat_id: str, msg_id: str, state: str) -> None:
+        self._tx(lambda db: db.execute("UPDATE wb_turns SET state = ? WHERE chat_id = ? AND id = ?",
+                                       (state, chat_id, msg_id)), count=False)
+
+    def wb_turn_put(self, row: dict, now: Optional[float] = None) -> bool:
+        """A line handed to an Agent (once: False when it was taken already)."""
+        return self._tx(lambda db: db.execute(
+            "INSERT OR IGNORE INTO wb_turns (chat_id, id, root_id, machine_id, session_id, state, data, at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (row["chat_id"], row["id"], row.get("root_id") or "", row["machine_id"], row["session_id"],
+             row.get("state") or "waiting", json.dumps(row.get("data") or {}, ensure_ascii=False),
+             now or time.time())).rowcount == 1, count=False)
+
+    def wb_turn(self, chat_id: str, msg_id: str) -> Optional[dict]:
+        r = self._one("SELECT * FROM wb_turns WHERE chat_id = ? AND id = ?", (chat_id, msg_id))
+        return self._wb_row(r) if r else None
+
+    def wb_turns_waiting(self) -> List[dict]:
+        return [self._wb_row(r) for r in self._all("SELECT * FROM wb_turns WHERE state = 'waiting' ORDER BY at")]
+
+    def wb_turn_set(self, chat_id: str, msg_id: str, state: str, data: Optional[dict] = None) -> bool:
+        """A waiting line's progress or end (False when it is no longer waiting)."""
+        if data is None:
+            return self._tx(lambda db: db.execute(
+                "UPDATE wb_turns SET state = ? WHERE chat_id = ? AND id = ? AND state = 'waiting'",
+                (state, chat_id, msg_id)).rowcount == 1, count=False)
+        return self._tx(lambda db: db.execute(
+            "UPDATE wb_turns SET state = ?, data = ? WHERE chat_id = ? AND id = ? AND state = 'waiting'",
+            (state, json.dumps(data, ensure_ascii=False), chat_id, msg_id)).rowcount == 1, count=False)
+
+    def wb_msg_add(self, chat_id: str, msg_id: str, now: Optional[float] = None) -> None:
+        if msg_id:
+            self._tx(lambda db: db.execute("INSERT OR IGNORE INTO wb_msgs (chat_id, id, at) VALUES (?, ?, ?)",
+                                           (chat_id, str(msg_id), now or time.time())), count=False)
+
+    def wb_msg_has(self, chat_id: str, msg_id: str) -> bool:
+        return bool(msg_id) and self._one("SELECT 1 FROM wb_msgs WHERE chat_id = ? AND id = ?",
+                                          (chat_id, str(msg_id))) is not None
+
+    def wb_prune(self, before: float) -> None:
+        def run(db):
+            db.execute("DELETE FROM wb_msgs WHERE at < ?", (before,))
+            db.execute("DELETE FROM wb_asks WHERE state != 'open' AND at < ?", (before,))
+            db.execute("DELETE FROM wb_turns WHERE state NOT IN ('waiting', 'posting') AND at < ?", (before,))
+
+        self._tx(run, count=False)
+
     def autoreply_chats(self) -> List[str]:
         return [r["chat_id"] for r in self._all("SELECT chat_id FROM autoreply ORDER BY at")]
 
@@ -1355,7 +1505,8 @@ class Store:
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone",
-                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots"):
+                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
+                          "wb_topics", "wb_asks", "wb_turns", "wb_msgs"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)

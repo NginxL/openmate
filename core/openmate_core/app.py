@@ -23,6 +23,7 @@ from . import tools as toolmod
 from . import views
 from .agent import AgentRunner
 from .channel import ChannelBridge
+from .workbench import Workbench
 from .ui import UI, ChatsToday
 from .backend import Account, BackendError, Chat, CredentialsExpired, Message, SendRejected
 from .events import Changed
@@ -180,6 +181,7 @@ class ConnectorApp:
         self.changed: Optional[Changed] = None
         self.agent: Optional[AgentRunner] = None
         self.channel: Optional[ChannelBridge] = None  # Persona's 渠道 (channel.py), made at the start with the agent
+        self.workbench: Optional[Workbench] = None  # Agent 工作台 (workbench.py), off unless the user turned it on
         self.people: Optional[People] = None  # who is a bot (made at the start, with the store)
         self._avatars_by: Optional[threading.Thread] = None  # the round asking the service for chats' pictures
         self._avatars_tried: Dict[str, float] = {}  # chat id → when its picture was last asked for (monotonic)
@@ -355,6 +357,7 @@ class ConnectorApp:
                 self.agent.enabled = False
                 log.info("/agent and 代答 are off here (%s)", "the connector is off" if not self.connector_on else "a member hub")
             self.channel = ChannelBridge(self)
+            self.workbench = Workbench(self)
             self.people = People(self)
             self._owner = self.store.meta_get("account_id") or ""  # whose this store is
             if self.backend is not None:
@@ -372,6 +375,7 @@ class ConnectorApp:
                     self._start_link(restore=True)  # off: no link, nothing received or sent in the user's name
             self.agent.start()
             self.channel.start()
+            self.workbench.start()
             if self.backend is not None and getattr(self.backend, "done_marks", False):
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
             self._ui().update_badge()  # the hub forgets an extension's badges when it restarts
@@ -405,6 +409,8 @@ class ConnectorApp:
             self.agent.stop()
         if self.channel is not None:
             self.channel.stop()
+        if self.workbench is not None:
+            self.workbench.stop()
         if self.changed is not None:
             self.changed.stop()
         if self.backend is not None:

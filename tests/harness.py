@@ -39,6 +39,8 @@ def fast(**kw) -> Timing:
                 sent_retry=(0.05, 0.05, 0.05), warm_pages=False, agent_model_wait=1.0)
     if "channel_poll" in Timing.__dataclass_fields__:  # the channel's (older code has none: its tests fail elsewhere)
         base.update(channel_poll=0.05, channel_retry=(0.05, 0.05), channel_unseen=0.3)
+    if "workbench_poll" in Timing.__dataclass_fields__:  # Agent 工作台's (older code has none)
+        base.update(workbench_poll=0.05)
     base.update(kw)
     return Timing(**base)
 
@@ -243,6 +245,10 @@ class FakeHubHTTP:
         self.interactions: List[dict] = []  # GET /api/v1/interactions (agents.read): the cards waiting for an answer
         self.interactions_status: Optional[int] = None  # an HTTP status that route answers instead
         self.history: List[dict] = []  # GET /api/v1/interactions/history: [{interaction: {id, machine_id, …}, status}]
+        self.agent_list: List[dict] = []  # GET /api/v1/sessions?agents_only=1 (the Agents page, Agent 工作台): summary rows
+        self.screens: Dict[str, Any] = {}  # session id → GET …/screen's answer ({text, status}), or an HTTP status
+        self.answers: List[dict] = []  # POST /api/v1/interactions/{id}/choose and …/resolve: {id, how, body}
+        self.answer_status: Dict[str, tuple] = {}  # interaction id → (status, code) its answers get instead
         # placement (machines.read, assistant.ask): None leaves the route out (an older hub, or no permission: 404)
         self.assistant_mid: Optional[str] = None  # GET /api/v1/assistant's machine_id
         self.machine_list: Optional[List[dict]] = None  # GET /api/v1/machines: [{id, online}]
@@ -493,6 +499,21 @@ class FakeHubHTTP:
                     rows.append({"session_id": "%s-done" % wmid, "machine_id": wmid, "status": "done",
                                  "state": "working"})
                 return 200, {"sessions": rows, "total": len(rows), "has_more": self.working_more}
+            if method == "GET" and p == "/api/v1/sessions" and query.get("agents_only"):
+                return 200, {"sessions": [dict(r) for r in self.agent_list], "total": len(self.agent_list),
+                             "has_more": False}
+            if method == "POST" and len(parts) == 5 and parts[:3] == ["api", "v1", "interactions"] \
+                    and parts[4] in ("choose", "resolve"):
+                ix = parts[3]
+                self.answers.append({"id": ix, "how": parts[4], "body": body})
+                if ix in self.answer_status:
+                    status, code = self.answer_status[ix]
+                    return status, {"error": "refused (%s)" % code, "code": code}
+                if not any(i.get("id") == ix for i in self.interactions):
+                    return (409, {"error": "not pending", "code": "not_pending"}) if parts[4] == "choose" else \
+                        (410, {"error": "ended", "status": "resolved"})
+                self.interactions = [i for i in self.interactions if i.get("id") != ix]
+                return 200, {"ok": True}
             if method == "GET" and p == "/api/v1/sessions":
                 sid, mid = query.get("session_id"), query.get("machine_id")
                 s = self.sessions.get(sid or "")
@@ -548,6 +569,11 @@ class FakeHubHTTP:
                         status, code = self.lost_send_status
                         return status, {"error": "the answer was lost", "code": code}
                     return 200, {"ok": True}
+                if method == "GET" and rest == ["screen"]:
+                    got = self.screens.get(sid)
+                    if got is None or isinstance(got, int):
+                        return got or 404, {"error": "no terminal", "code": "no_terminal"}
+                    return 200, dict(got, lines=query.get("lines"))
                 if method == "POST" and rest == ["interrupt"]:
                     s["working"] = False
                     s["interrupted"] = True

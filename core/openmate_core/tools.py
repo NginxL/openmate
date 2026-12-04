@@ -235,6 +235,9 @@ def _status(app, a: dict) -> str:
         lines.append("本地记录：%d 个会话，%d 条消息" % (len(app.store.chats_recent(100000)), app.store.message_count()))
     if app.agent is not None:
         lines.append("/agent：" + ("已开启（前缀 %s）" % app.agent.prefix if app.agent.enabled else "没有开启"))
+    wb = getattr(app, "workbench", None)
+    if wb is not None and wb.declared():
+        lines.append("Agent 工作台：" + wb.status_line())
     return "\n".join(lines)
 
 

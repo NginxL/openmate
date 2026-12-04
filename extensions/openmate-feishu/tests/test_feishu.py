@@ -90,7 +90,9 @@ class ManifestTest(unittest.TestCase):
         props = MANIFEST["configuration"]["properties"]
         self.assertEqual(list(props), ["larkx_python", "larkx_commit", "region", "http_proxy", "agent", "agent_prefix",
                                        "agent_self_mention",
-                                       "agent_machine", "agent_balance", "agent_launcher", "agent_forward", "channel_chat", "agent_reply_header", "agent_mark_position",
+                                       "agent_machine", "agent_balance", "agent_launcher", "agent_forward", "channel_chat",
+                                       "workbench", "workbench_chat", "workbench_asks", "workbench_commands",
+                                       "agent_reply_header", "agent_mark_position",
                                        "agent_mark_effort",
                                        "agent_ack_reaction",
                                        "agent_done_reaction", "agent_fail_reaction",
@@ -123,6 +125,9 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue(re.match(props["larkx_commit"]["pattern"], d["larkx_commit"]))
         self.assertEqual([c["const"] for c in props["region"]["oneOf"]], ["feishu", "lark"])
         self.assertIs(d["agent"], False)
+        # Agent 工作台 and its two parts: off until the user turns them on, the group named by the user only
+        self.assertEqual((d["workbench"], d["workbench_asks"], d["workbench_commands"]), (False, False, False))
+        self.assertNotIn("workbench_chat", d)
         self.assertIs(d["agent_forward"], True, "a follow-up goes to the task's Agent unless switched off")
         self.assertEqual(props["agent_machine"]["format"], "machine")
         self.assertEqual(props["agent_launcher"]["format"], "launcher")
