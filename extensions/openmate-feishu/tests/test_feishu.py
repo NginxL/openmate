@@ -99,7 +99,7 @@ class ManifestTest(unittest.TestCase):
                                        "agent_reply_suffix",
                                        "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
-                                       "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb",
+                                       "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
                                        "needs_hours", "bookmarks"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]], [("starkmesh_key", "last4")])

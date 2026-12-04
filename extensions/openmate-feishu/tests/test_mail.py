@@ -341,6 +341,14 @@ class MailTest(unittest.TestCase):
         for action in actions[:2]:
             self.assertIn("每次都要我在确认卡片上确认", action["description"])
 
+    def test_mail_send_setting_defaults_to_false(self):
+        settings = self.app.manifest["configuration"]["properties"]
+        self.assertIs(settings["mail_send"]["default"], False)
+
+    def test_mail_reply_schema_send_defaults_to_false(self):
+        reply = next(tool for tool in self.rpc("actions.list")["tools"] if tool["name"] == REPLY)
+        self.assertIs(reply["input_schema"]["properties"]["send"]["default"], False)
+
     def test_read_tools_list_and_read_thread(self):
         self.fake.add("First==", "Thread==", at=NOW - 7200, body="合" * 600, unread=False)
         self.fake.add("Second==", "Thread==", body="示例关键词")
@@ -363,20 +371,22 @@ class MailTest(unittest.TestCase):
         self.assertEqual(len(self.fake.calls), before)
 
     def test_reply_describe_send_draft_and_dedup_with_default_signature_and_hub_ledger(self):
+        self.app.config["mail_send"] = True
         self.fake.add("Original==", "ThreadReply==", to=(ADDRESS, "to@example.org"), cc=("cc@example.org",),
                       reply_to="reply@example.org")
         self.mail.sync()
-        send = dict(message_id="Original==", body="  <完整正文>\n第二行\n", reply_all=True)
+        send = dict(message_id="Original==", body="  <完整正文>\n第二行\n", reply_all=True, send=True)
         draft = dict(message_id="Original==", body="保存这个文本", send=False)
         self.fake.calls.clear()
         card = self.describe(**send)
         self.assertEqual(card["action"]["visible"], "reply@example.org、to@example.org、cc@example.org")
         self.assertIn("To：reply@example.org\nCc：to@example.org、cc@example.org", card["summary"])
         self.assertIn("主题：Re: 合成主题 Original==", card["summary"])
-        self.assertIn("直接发出", card["summary"])
+        self.assertEqual(card["summary"].splitlines()[0], "直接发出")
         self.assertTrue(card["summary"].endswith(send["body"]))
-        self.assertIn("Cc：—", self.describe(**draft)["summary"])
-        self.assertIn("只存草稿", self.describe(**draft)["summary"])
+        draft_card = self.describe(**draft)
+        self.assertIn("Cc：—", draft_card["summary"])
+        self.assertEqual(draft_card["summary"].splitlines()[0], "只存草稿")
         self.assertFalse(self.fake.calls)
         with self.assertRaisesRegex(RPCError, "request_id"):
             self.do("", **send)
@@ -396,6 +406,52 @@ class MailTest(unittest.TestCase):
         self.assertNotIn("--no-signature", saved)
         self.app.record_sent.assert_not_called()
 
+    def test_reply_saves_draft_when_send_is_omitted(self):
+        self.fake.add("Original==")
+        self.mail.sync()
+        args = dict(message_id="Original==", body="示例回复")
+        self.assertEqual(self.describe(**args)["summary"].splitlines()[0], "只存草稿")
+        self.assertEqual(self.do("draft-default", **args)["text"],
+                         "已保存回复草稿（草稿 id：DraftReply==），到飞书邮箱的草稿箱里检查后发出")
+        saved, = self.fake.commands("mail +reply")
+        self.assertNotIn("--confirm-send", saved)
+
+    def test_reply_saves_draft_when_direct_send_is_disabled(self):
+        self.app.config["mail_send"] = False
+        self.fake.add("Original==")
+        self.mail.sync()
+        args = dict(message_id="Original==", body="示例回复", send=True)
+        self.assertEqual(self.describe(**args)["summary"].splitlines()[0],
+                         "只存草稿（设置里没有打开「回复邮件可以直接发出」）")
+        self.assertIn("DraftReply==", self.do("draft-disabled", **args)["text"])
+        saved, = self.fake.commands("mail +reply")
+        self.assertNotIn("--confirm-send", saved)
+
+    def test_reply_refuses_card_after_enabling_direct_send(self):
+        self.app.config["mail_send"] = False
+        self.fake.add("Original==")
+        self.mail.sync()
+        args = dict(message_id="Original==", body="示例回复", send=True)
+        card = self.describe(**args)
+        self.app.config["mail_send"] = True
+        self.fake.calls.clear()
+        with self.assertRaisesRegex(RPCError, "账号或回复信息有变化，邮件没有发出，请重新打开确认卡片"):
+            self.do("enabled-after-card", **args)
+        self.assertFalse(self.fake.calls)
+        self.assertTrue(card["summary"].startswith("只存草稿"))
+
+    def test_reply_refuses_card_after_disabling_direct_send(self):
+        self.app.config["mail_send"] = True
+        self.fake.add("Original==")
+        self.mail.sync()
+        args = dict(message_id="Original==", body="示例回复", send=True)
+        self.assertEqual(self.describe(**args)["summary"].splitlines()[0], "直接发出")
+        self.app.config["mail_send"] = False
+        self.fake.calls.clear()
+        with self.assertRaisesRegex(RPCError, "账号或回复信息有变化，邮件没有发出，请重新打开确认卡片"):
+            self.do("disabled-after-card", **args)
+        self.assertFalse(self.fake.calls)
+
     def test_reply_refuses_new_account_or_args_changed_since_card(self):
         self.fake.add("Original==")
         self.mail.sync()
@@ -410,9 +466,10 @@ class MailTest(unittest.TestCase):
         self.app.record_sent.assert_not_called()
 
     def test_reply_card_survives_restart_with_different_process_epoch(self):
+        self.app.config["mail_send"] = True
         self.fake.add("Original==")
         self.mail.sync()
-        args = {"message_id": "Original==", "body": "示例回复"}
+        args = {"message_id": "Original==", "body": "示例回复", "send": True}
         self.app._account_epoch = 3
         self.describe(**args)
         self.now += 6 * DAY
@@ -454,9 +511,10 @@ class MailTest(unittest.TestCase):
         self.assertEqual(self.app.store._one("SELECT count(*) FROM mail_reply_cards")[0], 1)
 
     def test_reply_timeout_or_unknown_journals_uncertain_and_rejection_does_not(self):
+        self.app.config["mail_send"] = True
         self.fake.add("Original==")
         self.mail.sync()
-        args = {"message_id": "Original==", "body": "示例回复"}
+        args = {"message_id": "Original==", "body": "示例回复", "send": True}
         self.describe(**args)
         for key, answer in (("timeout", subprocess.TimeoutExpired("lark-cli", 25)), ("unknown", "{}")):
             with self.subTest(key=key):

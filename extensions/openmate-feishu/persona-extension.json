@@ -310,7 +310,7 @@
       "mail": {
         "type": "boolean",
         "title": "飞书邮箱",
-        "description": "通过 lark-cli 只读同步飞书邮箱里最近的邮件，在今天页显示，重要邮件进收件箱和知识库。回复邮件要你在确认卡片上批准。",
+        "description": "通过 lark-cli 只读同步飞书邮箱里最近的邮件，在今天页显示，重要邮件进收件箱和知识库。回复邮件默认只存草稿，要你在确认卡片上批准。",
         "default": true
       },
       "mail_inbox": {
@@ -322,6 +322,12 @@
         "type": "boolean",
         "title": "邮件进知识库",
         "default": true
+      },
+      "mail_send": {
+        "type": "boolean",
+        "title": "回复邮件可以直接发出",
+        "description": "打开后，确认卡片批准即直接发出邮件，需要先给 lark-cli 配置档用的飞书应用授权发信权限（mail:user_mailbox.message:send）。关着时回复只存草稿，到飞书邮箱的草稿箱里检查后再发。",
+        "default": false
       },
       "starkmesh_url": {
         "type": "string",

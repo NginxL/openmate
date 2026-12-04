@@ -151,6 +151,10 @@ class Mail(SyncWorker):
     def inbox_enabled(self):
         return self.enabled and self.app.config.get("mail_inbox", True)
 
+    @property
+    def send_enabled(self):
+        return self.enabled and self.app.config.get("mail_send") is True
+
     def owner_changed(self):
         self._retry = {}
         self._notice = ""
@@ -395,10 +399,10 @@ class Mail(SyncWorker):
         if not self.enabled:
             raise RPCError("飞书邮箱功能没开")
         mid, body = _string(args.get("message_id")).strip(), _string(args.get("body"))
-        reply_all, send = args.get("reply_all", False), args.get("send", True)
+        reply_all, send_requested = args.get("reply_all", False), args.get("send", False)
         if not body.strip() or "\x00" in body:
             raise RPCError("请填写纯文本回复正文")
-        if not isinstance(reply_all, bool) or not isinstance(send, bool):
+        if not isinstance(reply_all, bool) or not isinstance(send_requested, bool):
             raise RPCError("reply_all 和 send 必须是布尔值")
         owner = self.current_owner
         item = self.get(mid, owner)
@@ -414,11 +418,13 @@ class Mail(SyncWorker):
         while _REPLY_PREFIX.match(subject):
             subject = _REPLY_PREFIX.sub("", subject, count=1)
         subject = "Re: " + (subject or "（无主题）")
-        return (mid, body, reply_all, send), dict(owner=owner, thread_id=item["thread_id"], address=address,
-                                                 subject=subject, to=to, cc=cc)
+        send = send_requested and self.send_enabled
+        request = (mid, body, reply_all, send)
+        card = dict(owner=owner, thread_id=item["thread_id"], address=address, subject=subject, to=to, cc=cc)
+        return request, card, send_requested and not send
 
     def describe(self, args):
-        request, card = self._reply_card(args)
+        request, card, send_blocked = self._reply_card(args)
         _, body, _, send = request
         if card["owner"] != self.current_owner:
             raise RPCError("刚换了飞书邮箱账号，请重新生成确认卡片")
@@ -427,13 +433,16 @@ class Mail(SyncWorker):
             raise RPCError("同一回复的账号或收件人有变化，请重新拟一份回复")
         address, subject, to, cc = (card[k] for k in ("address", "subject", "to", "cc"))
         visible = "、".join((*to, *cc))
-        summary = ["直接发出" if send else "只存草稿", "发件邮箱：" + (address or "当前飞书邮箱"),
+        mode = "直接发出" if send else "只存草稿"
+        if send_blocked:
+            mode += "（设置里没有打开「回复邮件可以直接发出」）"
+        summary = [mode, "发件邮箱：" + (address or "当前飞书邮箱"),
                    "To：" + ("、".join(to) or "—"), "Cc：" + ("、".join(cc) or "—"),
                    "主题：" + subject, "飞书会引用原邮件，并按邮箱设置添加默认回复签名。", "——", body]
         return visible, "\n".join(summary)
 
     def do(self, args, key, as_asked):
-        request, card = self._reply_card(args)
+        request, card, _ = self._reply_card(args)
         mid, body, reply_all, send = request
         owner, address, subject = (card[k] for k in ("owner", "address", "subject"))
 
@@ -481,7 +490,7 @@ class Mail(SyncWorker):
                 ref = _string(result.get("message_id" if send else "draft_id"))
                 if _ID.fullmatch(ref):
                     if not send:
-                        return {"text": "已保存回复草稿（草稿 id：%s）" % ref}
+                        return {"text": "已保存回复草稿（草稿 id：%s），到飞书邮箱的草稿箱里检查后发出" % ref}
                     return {"text": "已发送邮件回复", "message_ref": ref}
             return self._uncertain(send, "lark-cli 的回答看不懂")
 
@@ -539,12 +548,13 @@ def tools(app):
 
 def write_tools(app):
     name = app.cid + "_mail_reply"
-    schema = {"name": name, "description": "回复飞书邮件。确认卡片会列出收件人、主题和完整正文。默认批准后直接发出，send=false 只存草稿。",
+    schema = {"name": name, "description": "回复飞书邮件。确认卡片会列出收件人、主题和完整正文。默认只存草稿，用户到飞书邮箱的草稿箱里发；"
+              "send=true 直接发出，只在设置「回复邮件可以直接发出」打开时有效，否则仍只存草稿。",
               "input_schema": {"type": "object", "required": ["message_id", "body"], "properties": {
                   "message_id": {"type": "string", "description": "原邮件 id，由 matefeishu_mail 给出"},
                   "body": {"type": "string", "description": "完整回复正文（纯文本）"},
                   "reply_all": {"type": "boolean", "default": False},
-                  "send": {"type": "boolean", "default": True}}}}
+                  "send": {"type": "boolean", "default": False}}}}
 
     def service():
         value = getattr(app, "mail", None)
