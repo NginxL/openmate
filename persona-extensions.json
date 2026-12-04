@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.77",
+        "version": "0.11.78",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -432,7 +432,7 @@
             "mail": {
               "type": "boolean",
               "title": "飞书邮箱",
-              "description": "通过 lark-cli 只读同步飞书邮箱里最近的邮件，在今天页显示，重要邮件进收件箱和知识库。回复邮件要你在确认卡片上批准。",
+              "description": "通过 lark-cli 只读同步飞书邮箱里最近的邮件，在今天页显示，重要邮件进收件箱和知识库。回复邮件默认只存草稿，要你在确认卡片上批准。",
               "default": true
             },
             "mail_inbox": {
@@ -444,6 +444,12 @@
               "type": "boolean",
               "title": "邮件进知识库",
               "default": true
+            },
+            "mail_send": {
+              "type": "boolean",
+              "title": "回复邮件可以直接发出",
+              "description": "打开后，确认卡片批准即直接发出邮件，需要先给 lark-cli 配置档用的飞书应用授权发信权限（mail:user_mailbox.message:send）。关着时回复只存草稿，到飞书邮箱的草稿箱里检查后再发。",
+              "default": false
             },
             "starkmesh_url": {
               "type": "string",
@@ -534,9 +540,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.77/openmate-feishu-0.11.77.tar.gz",
-          "sha256": "a13063ea58c1c06d7c61075ee5de2e82eefdbc944214c49021033e7f8752f00c",
-          "size": 414856
+          "url": "packages/openmate-feishu/0.11.78/openmate-feishu-0.11.78.tar.gz",
+          "sha256": "2bf0214371c7d1745fa293c49ff38a99771f563948cd68e1afc0dbddf48e0866",
+          "size": 415117
         }
       ]
     },
