@@ -590,10 +590,11 @@ class Workbench:
     def _adopt(self, chat: str, row: dict, epoch: int) -> None:
         """A topic whose opening send is not known: its status, when the group's last messages have it as the user's
         own (the send's echo), is its root from now on."""
-        since = float((row.get("data") or {}).get("unsure") or 0) - 60
-        for m in reversed(self.app.store.messages_before(chat, None, UNSURE_LOOK)):
+        sent = float((row.get("data") or {}).get("unsure") or 0)
+        for m in self.app.store.messages_before(chat, None, UNSURE_LOOK):  # the oldest first: the echo comes at once
+            at = float(m.get("at") or m.get("received") or 0)
             if m.get("mine") and not m.get("root_id") and (m.get("text") or "").strip() == (row.get("text") or "").strip() \
-                    and float(m.get("at") or m.get("received") or 0) >= since:
+                    and sent - 60 <= at <= sent + 300:
                 with self.app.owned(epoch) as ok:
                     if ok and self.app.store.wb_topic_by_root(chat, m["id"]) is None:
                         data = dict(row.get("data") or {})
@@ -1016,6 +1017,9 @@ class Workbench:
                 continue
             if not self.app.owns(epoch) or not store.wb_ask_end(chat, a["ix"], "recalling"):
                 continue  # another account's by now, or answered here meanwhile: never taken back twice
+            if not self.app.owns(epoch):
+                store.wb_ask_state(chat, a["ix"], "open")
+                continue
             how = take_back(self.app, chat, a["message_id"], epoch, "Agent 工作台: a question") \
                 if a.get("message_id") else "ended"
             tries = int(d.get("tries") or 0) + 1
