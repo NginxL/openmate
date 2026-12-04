@@ -148,7 +148,6 @@ class Timing:
     channel_retry: Tuple[float, ...] = (2.0, 5.0)  # waits before a line is handed to Persona again (channel.receive)
     channel_unseen: float = 60.0  # a question never seen waiting this long after it was sent is no longer followed
     channel_resolve: float = 600.0  # how long the channel chat named by its name is trusted before it is checked again
-    workbench_poll: float = 15.0  # Agent 工作台: how often the Agents (and what they wait on) are read
     avatar_ttl: float = 86400.0  # a chat's picture (has_avatars) is asked of the service again when it is this old…
     avatar_retry: float = 3600.0  # …or this long after asking failed…
     avatar_batch: int = 30  # …at most this many chats per round, in the background (an Inbox read never waits for it)

@@ -4,11 +4,8 @@ asks for (docs/extensions/extensions.md "Hub API: scopes"):
 
     assistant.ask   POST /api/v1/assistant/conversations, POST …/conversations/{id}/stop,
                     GET  /api/v1/assistant/reporters (a reporting conversation stopped at the hub)
-    agents.control  POST /api/v1/sessions/{mid}/{sid}/messages (a conversation's, or a task's Agent's), …/interrupt,
-                    POST /api/v1/interactions/{id}/choose, …/resolve (Agent 工作台: a question answered in its topic)
+    agents.control  POST /api/v1/sessions/{mid}/{sid}/messages (a conversation's, or a task's Agent's), …/interrupt
     agents.read     GET  /api/v1/sessions/{mid}/{sid}/items, …/items/{item}/full,
-                    GET  /api/v1/sessions/{mid}/{sid}/screen (Agent 工作台's /tail: the Agent's terminal as text),
-                    GET  /api/v1/sessions?summary=1&roots=1&agents_only=1 (the Agents page, Agent 工作台),
                     GET  /api/v1/sessions?machine_id=&session_id= (the session's status),
                     GET  /api/v1/sessions?state=working&include_hidden=1 (placement: how many sessions each computer
                     has working),
@@ -299,43 +296,6 @@ class HubAPI:
             raise HubError(0, "Persona hub 的问题记录看不懂", NETWORK)
         recs = [i for i in items if isinstance(i, dict) and isinstance(i.get("interaction"), dict)]
         return recs, (str(doc.get("next_before") or ""), str(doc.get("next_before_id") or ""))
-
-    def agent_sessions(self, timeout: float = 10.0) -> List[dict]:
-        """The Agents' conversations as the Agents page lists them (agents.read): summary rows, children folded under
-        their parents, the hub's own assistant conversations left out."""
-        v = self.request("GET", "/api/v1/sessions", query={"summary": 1, "roots": 1, "agents_only": 1, "limit": 200},
-                         timeout=timeout)
-        sessions = v.get("sessions") if isinstance(v, dict) else None
-        if not isinstance(sessions, list):
-            raise HubError(0, "Persona hub 的会话列表看不懂", NETWORK)
-        return [s for s in sessions if isinstance(s, dict) and s.get("session_id") and not s.get("assistant")]
-
-    def screen(self, machine_id: str, session_id: str, lines: int, timeout: float = 15.0) -> dict:
-        """An Agent's terminal as plain text (agents.read; the hub refuses one opened by pane address): {text, status}."""
-        doc = self.request("GET", "/api/v1/sessions/%s/%s/screen" % (_seg(machine_id), _seg(session_id)),
-                           query={"lines": int(lines)}, timeout=timeout)
-        return doc if isinstance(doc, dict) else {}
-
-    def choose(self, interaction_id: str, rev: str, option: Optional[int] = None, options: Optional[List[int]] = None,
-               client_id: str = "") -> dict:
-        """Answer a one-tap question by its options' indexes (agents.control), as a notification does: rev binds the
-        indexes to the question as it was shown (409 ask_changed when it changed, 409 not_pending once it ended,
-        400 not_choosable for one that needs the app)."""
-        body: Dict[str, Any] = {"rev": rev}
-        if options is not None:
-            body["options"] = list(options)
-        else:
-            body["option"] = option
-        if client_id:
-            body["client_id"] = client_id
-        return self.request("POST", "/api/v1/interactions/%s/choose" % _seg(interaction_id), body, timeout=30) or {}
-
-    def resolve(self, interaction_id: str, resolution: dict) -> dict:
-        """Answer, approve or decline a waiting card (agents.control) with a Resolution ({allow}, {approve, feedback},
-        {answers}, {option}); the hub refuses what only the user may decide in the app (only declining is let through),
-        and an ended card answers 410."""
-        return self.request("POST", "/api/v1/interactions/%s/resolve" % _seg(interaction_id), dict(resolution),
-                            timeout=30) or {}
 
     def kb_chat_context(self, kb_chat_id: str) -> Optional[dict]:
         try:

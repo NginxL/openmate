@@ -707,59 +707,48 @@ class ChannelBridge:
                 store.channel_ask_end(ix, ref, how)
 
     def _ended(self, a: dict, history: Dict[tuple, dict]) -> bool:
-        return ended_for_good(self.app.hub, a, history)
+        """Whether the question history says the question ended for good: its session's records since it was raised
+        (as the waiting list said), page after page till it is found (read once a round per session)."""
+        mid, sid = a["machine_id"], a["session_id"]
+        if not sid:
+            return False
+        since = a["raised"] or rfc3339(float(a["at"]) - 86400)
+        h = history.setdefault((mid, sid, since), {"statuses": {}, "cursor": ("", ""), "done": False, "failed": False})
+        pages = 0  # this round's: the next round goes on from where this one stopped
+        while a["ix"] not in h["statuses"] and not h["done"] and not h["failed"] and pages < HISTORY_PAGES:
+            pages += 1
+            try:
+                recs, cursor = self.app.hub.interaction_history(mid, sid, since, *h["cursor"])
+            except HubError as e:
+                log.info("the question history could not be read (%s)", e.code or e.status)
+                h["failed"] = True
+                break
+            for r in recs:  # only how one ended for good is kept: one still waiting is read again later
+                if str(r.get("status") or "") in FINAL:
+                    h["statuses"].setdefault(str(r["interaction"].get("id")), str(r["status"]))
+            h["cursor"] = cursor
+            h["done"] = not cursor[0]
+        status = h["statuses"].get(a["ix"])
+        if status is None and h["done"]:
+            h.update(cursor=("", ""), done=False)  # read to the end without it: from the newest again next round
+        return status in FINAL
 
     def _take_back(self, chat: str, mid: str, epoch: int) -> str:
-        return take_back(self.app, chat, mid, epoch, "a channel question")
-
-
-def ended_for_good(hub, a: dict, history: Dict[tuple, dict]) -> bool:
-    """Whether the question history says the question ended for good (the channel's, and Agent 工作台's): its
-    session's records since it was raised (as the waiting list said), page after page till it is found (read once a
-    round per session)."""
-    mid, sid = a["machine_id"], a["session_id"]
-    if not sid:
-        return False
-    since = a["raised"] or rfc3339(float(a["at"]) - 86400)
-    h = history.setdefault((mid, sid, since), {"statuses": {}, "cursor": ("", ""), "done": False, "failed": False})
-    pages = 0  # this round's: the next round goes on from where this one stopped
-    while a["ix"] not in h["statuses"] and not h["done"] and not h["failed"] and pages < HISTORY_PAGES:
-        pages += 1
+        backend = self.app.backend
         try:
-            recs, cursor = hub.interaction_history(mid, sid, since, *h["cursor"])
-        except HubError as e:
-            log.info("the question history could not be read (%s)", e.code or e.status)
-            h["failed"] = True
-            break
-        for r in recs:  # only how one ended for good is kept: one still waiting is read again later
-            if str(r.get("status") or "") in FINAL:
-                h["statuses"].setdefault(str(r["interaction"].get("id")), str(r["status"]))
-        h["cursor"] = cursor
-        h["done"] = not cursor[0]
-    status = h["statuses"].get(a["ix"])
-    if status is None and h["done"]:
-        h.update(cursor=("", ""), done=False)  # read to the end without it: from the newest again next round
-    return status in FINAL
-
-
-def take_back(app, chat: str, mid: str, epoch: int, what: str) -> str:
-    """A question's message answered elsewhere: taken back (Backend.recall), or edited to say it ended when that fails
-    (the channel's, and Agent 工作台's): "recalled", "edited" or "failed"."""
-    backend = app.backend
-    try:
-        backend.recall(chat, mid)
-        log.info("%s answered elsewhere was taken back", what)
-        return "recalled"
-    except BackendError as e:
-        log.info("%s could not be taken back (%s): marked ended instead", what, e.kind)
-    if not app.owns(epoch):
-        return "failed"
-    try:
-        backend.edit(chat, mid, app.agent.with_suffix(ENDED_NOTE, None, ("", "")))
-        return "edited"
-    except BackendError as e:
-        log.info("%s could not be marked ended either (%s)", what, e.kind)
-        return "failed"
+            backend.recall(chat, mid)
+            log.info("a channel question answered elsewhere was taken back")
+            return "recalled"
+        except BackendError as e:
+            log.info("a channel question could not be taken back (%s): marked ended instead", e.kind)
+        if not self.app.owns(epoch):
+            return "failed"
+        try:
+            backend.edit(chat, mid, self.app.agent.with_suffix(ENDED_NOTE, None, ("", "")))
+            return "edited"
+        except BackendError as e:
+            log.info("a channel question could not be marked ended either (%s)", e.kind)
+            return "failed"
 
 
 _KIND_WORDS = {"IMAGE": "图片", "FILE": "文件", "AUDIO": "语音", "VOICE": "语音", "VIDEO": "视频", "MEDIA": "视频",

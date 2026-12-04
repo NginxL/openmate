@@ -681,9 +681,6 @@ class AgentRunner:
             # the 「Persona 渠道会话」's: handed to Persona's channel flow (channel.py), whether /agent is on or not; its
             # echoes are told by the channel's own record of what was sent there, not /agent's text cache
             return
-        workbench = getattr(self.app, "workbench", None)
-        if workbench is not None and workbench.take(row, body, epoch):
-            return  # a line in an Agent's topic of the Agent 工作台 (workbench.py; off unless the user turned it on)
         if self._echo(text) or self._own_echo(row) or not self.enabled:
             return
         if body.lower() in STOP_WORDS:
