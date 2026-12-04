@@ -60,6 +60,9 @@ TAIL_CHARS = 6000
 REPLY_CHARS = 6500  # one piece of an answer: at most so many characters…
 REPLY_BYTES = 18000  # …and UTF-8 bytes (a message holds about 30 KB), before the AI mark and the piece number
 REPLY_PIECES_MOST = 10
+POST_TRIES = 3  # rounds an answer that did not all go out is tried again in (each piece once: the send journal)
+TAKE_BACK_TRIES = 5  # rounds a question answered elsewhere is tried to be taken back in
+UNSURE_LOOK = 50  # an opening status whose send is not known: looked for among the group's last so many messages
 ASK_TEXT_MOST = 1500
 FAIL_NOTE = "没能发给这个 Agent：%s"
 
@@ -405,6 +408,8 @@ class Workbench:
     def start(self) -> None:
         if not (self.enabled and self.setting):
             return  # off: nothing reads the hub or the group
+        if self.app.store is not None:
+            self.app.store.wb_restart()  # a question cut off while it was being taken back: looked at again
         self._thread = threading.Thread(target=self._loop, name="openmate-workbench", daemon=True)
         self._thread.start()
 
@@ -539,6 +544,10 @@ class Workbench:
                 if self._open(chat, key, s, state, epoch):
                     opened += 1
                 continue
+            if not row.get("root_id"):
+                if (row.get("data") or {}).get("unsure"):
+                    self._adopt(chat, row, epoch)
+                continue
             self._refresh(chat, row, s, state, epoch)
         for key, row in topics.items():
             if key not in live and row.get("root_id") and row.get("state") != "ended":
@@ -547,34 +556,52 @@ class Workbench:
     def _open(self, chat: str, key: Tuple[str, str], s: dict, state: str, epoch: int) -> bool:
         store = self.app.store
         snap = self._snap(s)
-        data = {"snap": snap, "tries": 0}
+        data = {"snap": snap}
         if state in ("working", "stuck", "needs"):
             data["last_cmd"] = self._last_instruction(*key)
         text = self.render(state, snap, data)
-        tries = 0
-        while tries < 3:
-            k = "workbench:topic:%s:%s:%s#%d" % (chat, key[0], key[1], tries)
-            try:
-                res = self._deliver(chat, k, text, summary="Agent 工作台为一个 Agent 开了话题，以你的身份发到", epoch=epoch)
-                break
-            except RPCError as e:
-                if "不确定" in str(e) and tries < 2:  # it may be in the group: another key, one more try at most
-                    tries += 1
-                    continue
+        row = {"chat_id": chat, "machine_id": key[0], "session_id": key[1], "root_id": "", "text": text,
+               "state": state, "data": data}
+        at = time.time()
+        try:
+            res = self._deliver(chat, "workbench:topic:%s:%s:%s" % (chat, key[0], key[1]), text, epoch=epoch,
+                                summary="Agent 工作台为一个 Agent 开了话题，以你的身份发到")
+        except RPCError as e:
+            if "不确定" not in str(e):
                 log.info("Agent 工作台: a topic was not opened (%s)", e.code or "error")
-                return False
-        else:
-            return False
+                return False  # surely not sent: opened again next round
+            # it may be in the group: never sent again; its echo is looked for (_adopt), else it has no topic
+            data["unsure"] = at
+            with self.app.owned(epoch) as ok:
+                if ok:
+                    store.wb_topic_put(row)
+            log.info("Agent 工作台: whether a topic was opened is not known: looked for, not sent again")
+            return True
         root = str(res.get("message_ref") or "")
         if not root:
             return False
         with self.app.owned(epoch) as ok:
             if not ok:
                 return False
-            store.wb_topic_put({"chat_id": chat, "machine_id": key[0], "session_id": key[1], "root_id": root,
-                                "text": text, "state": state, "data": data})
+            store.wb_topic_put(dict(row, root_id=root))
         log.info("Agent 工作台: a topic was opened for an Agent (%s)", state)
         return True
+
+    def _adopt(self, chat: str, row: dict, epoch: int) -> None:
+        """A topic whose opening send is not known: its status, when the group's last messages have it as the user's
+        own (the send's echo), is its root from now on."""
+        since = float((row.get("data") or {}).get("unsure") or 0) - 60
+        for m in reversed(self.app.store.messages_before(chat, None, UNSURE_LOOK)):
+            if m.get("mine") and not m.get("root_id") and (m.get("text") or "").strip() == (row.get("text") or "").strip() \
+                    and float(m.get("at") or m.get("received") or 0) >= since:
+                with self.app.owned(epoch) as ok:
+                    if ok and self.app.store.wb_topic_by_root(chat, m["id"]) is None:
+                        data = dict(row.get("data") or {})
+                        data.pop("unsure", None)
+                        self.app.store.wb_topic_put(dict(row, root_id=m["id"], data=data))
+                        self.app.store.wb_msg_add(chat, m["id"])
+                        log.info("Agent 工作台: a topic whose opening was not known was found in the group")
+                return
 
     def _refresh(self, chat: str, row: dict, s: Optional[dict], state: str, epoch: int) -> None:
         """The topic's status edited when it reads differently: at once when the state changed, else at most every
@@ -628,6 +655,7 @@ class Workbench:
         app = self.app
         epoch = app.account_epoch() if epoch is None else epoch
         owner = getattr(app, "_owner", "")
+        key = "%s@%s" % (key, owner)  # each account's own: the journal outlives an account switch
 
         def go() -> dict:
             if not app.owns(epoch, owner=owner):
@@ -670,9 +698,9 @@ class Workbench:
         except RPCError as e:
             log.info("Agent 工作台: a note was not sent (%s)", e.code or "error")
 
-    def _react(self, chat: str, mid: str, reaction: str, off: str = "") -> None:
+    def _react(self, chat: str, mid: str, reaction: str, off: str = "", epoch: Optional[int] = None) -> None:
         backend = self.app.backend
-        if backend is None:
+        if backend is None or not self.app.owns(epoch):
             return
         try:
             if off:
@@ -760,6 +788,14 @@ class Workbench:
                 lk = self._topic_locks[key] = threading.Lock()
             return lk
 
+    def _still(self, epoch: Optional[int]) -> bool:
+        """Right before the hub is asked to act on a line: it is still the account's that heard it (another account's
+        sign-in since: nothing of the one before is done)."""
+        if self.app.owns(epoch):
+            return True
+        log.info("Agent 工作台: a line of the account signed in before was not acted on")
+        return False
+
     def _hint(self, chat: str, row: dict, text: str, epoch: Optional[int]) -> None:
         self._note(chat, row, "workbench:hint:%s:%s" % (chat, row["id"]), text, epoch)
 
@@ -777,9 +813,12 @@ class Workbench:
                 return  # another account's by now, or taken already (delivered again)
         agent = app.agent
         ack = agent.ack if agent is not None else ""
-        self._react(chat, row["id"], ack)
+        self._react(chat, row["id"], ack, epoch=epoch)
         deadline = time.time() + app.timing.agent_hub_wait
         while True:
+            if not self._still(epoch):
+                store.wb_turn_set(chat, row["id"], "gone")
+                return
             try:
                 hub.send_message(mid, sid, text, cmid)
                 break
@@ -789,7 +828,7 @@ class Workbench:
                 refused = not e.unsent and not e.unreachable and 400 <= e.status < 500 and e.status not in (408, 429)
                 if refused or time.time() >= deadline:
                     store.wb_turn_set(chat, row["id"], "failed")
-                    self._react(chat, row["id"], agent.fail_reaction if agent is not None else "", off=ack)
+                    self._react(chat, row["id"], agent.fail_reaction if agent is not None else "", off=ack, epoch=epoch)
                     why = e.message or "hub 拒绝了"
                     if not refused and not e.unsent:
                         why += "（可能已经发到了，请在 Persona 里看一下）"
@@ -812,7 +851,10 @@ class Workbench:
             if self._stop.is_set() or not self.app.owns(epoch):
                 return
             try:
-                self._follow(t, epoch)
+                if t["state"] == "posting":
+                    self._finish(t, epoch)  # its answer did not all go out (or a restart cut it off): again
+                else:
+                    self._follow(t, epoch)
             except HubError as e:
                 log.info("Agent 工作台: an Agent's answer could not be read (%s)", e.code or e.status)
 
@@ -824,7 +866,7 @@ class Workbench:
         if time.time() - float(t["at"]) > app.timing.agent_timeout:
             if store.wb_turn_set(chat, t["id"], "gone"):
                 self._react(chat, t["id"], agent.fail_reaction if agent is not None else "",
-                            off=agent.ack if agent is not None else "")
+                            off=agent.ack if agent is not None else "", epoch=epoch)
             return
         after = int(data.get("seq") or 0)
         items: List[dict] = []
@@ -864,18 +906,36 @@ class Workbench:
             ended = srow.get("status") in ("done", "idle") or srow.get("state") in ("unread", "idle")
         if not (ended or interrupted):
             return
+        data.update(interrupted=interrupted and not last)
         if not store.wb_turn_set(chat, t["id"], "posting", data):
             return  # claimed once: its answer goes out once (each piece once more by the send journal)
+        self._finish(dict(t, state="posting", data=data), epoch)
+
+    def _finish(self, t: dict, epoch: int) -> None:
+        """A turn ended: its answer into the topic (the pieces not yet out; each goes once by the send journal), then
+        the done mark. One that did not all go out is tried again the next rounds, POST_TRIES at most."""
+        store, agent, chat = self.app.store, self.app.agent, t["chat_id"]
+        data = dict(t.get("data") or {})
         row = {"id": t["id"], "root_id": t["root_id"]}
-        if interrupted and not last:
+        if data.get("interrupted"):
             self._note(chat, row, "workbench:stopped:%s:%s" % (chat, t["id"]), "这一轮被停下了。", epoch)
+            whole = True
         else:
-            self._post_answer(chat, t, last, epoch)
+            whole = self._post_answer(chat, t, data.get("last"), epoch)
+        if not whole:
+            tries = int(data.get("post_tries") or 0) + 1
+            if tries < POST_TRIES:
+                store.wb_turn_data(chat, t["id"], dict(data, post_tries=tries))
+                return
+            store.wb_turn_state(chat, t["id"], "failed")
+            self._react(chat, t["id"], agent.fail_reaction if agent is not None else "",
+                        off=agent.ack if agent is not None else "", epoch=epoch)
+            return
         store.wb_turn_state(chat, t["id"], "posted")
         self._react(chat, t["id"], agent.done_reaction if agent is not None else "",
-                    off=agent.ack if agent is not None else "")
+                    off=agent.ack if agent is not None else "", epoch=epoch)
 
-    def _post_answer(self, chat: str, t: dict, last: Optional[dict], epoch: int) -> None:
+    def _post_answer(self, chat: str, t: dict, last: Optional[dict], epoch: int) -> bool:
         app, hub = self.app, self.app.hub
         mid, sid = t["machine_id"], t["session_id"]
         text = str((last or {}).get("text") or "")
@@ -908,7 +968,8 @@ class Workbench:
                               epoch=epoch, session=(mid, sid))
             except RPCError as e:
                 log.info("Agent 工作台: a piece of an answer was not sent (%s)", e.code or "error")
-                break
+                return False
+        return True
 
     # ---------------------------------------------------------------- questions
 
@@ -942,6 +1003,8 @@ class Workbench:
         now_waiting = {str(i.get("id") or "") for i in waiting}
         open_ = store.wb_asks_open(chat)
         wanted = set()
+        for h in self._history.values():
+            h["failed"] = False  # read again (from where it stopped) this round
         for a in open_:
             if a["ix"] in now_waiting:
                 continue
@@ -955,6 +1018,10 @@ class Workbench:
                 continue  # another account's by now, or answered here meanwhile: never taken back twice
             how = take_back(self.app, chat, a["message_id"], epoch, "Agent 工作台: a question") \
                 if a.get("message_id") else "ended"
+            tries = int(d.get("tries") or 0) + 1
+            if how == "failed" and tries < TAKE_BACK_TRIES:
+                store.wb_ask_reopen(chat, a["ix"], dict(d, tries=tries))  # the service away: again next round
+                continue
             store.wb_ask_state(chat, a["ix"], how)
             log.info("Agent 工作台: a question answered elsewhere (%s)", how)
         for k in [k for k in self._history if k not in wanted]:
@@ -965,7 +1032,9 @@ class Workbench:
         asks = store.wb_asks_open(chat, topic["root_id"])
         if not asks:
             return self._forward(chat, row, topic, text, epoch)
-        a = asks[0]  # the newest one waiting in this topic
+        parent = str(row.get("parent_id") or "")
+        quoted = [x for x in asks if parent and x.get("message_id") == parent]
+        a = quoted[0] if quoted else asks[0]  # the one the reply quotes, else the newest one waiting in this topic
         data = a.get("data") or {}
         ans = parse_answer(text, data)
         key = "workbench:answer-note:%s:%s" % (chat, row["id"])
@@ -988,6 +1057,8 @@ class Workbench:
             self._note(chat, row, key, "这个问题已经结束了（在别处答了、撤了或者过期了），这句没有发出。", epoch)
             return
         cid = "openmate-wb-" + hashlib.sha256(("%s:%s" % (chat, row["id"])).encode("utf-8")).hexdigest()[:24]
+        if not self._still(epoch):
+            return
         try:
             if "choose" in ans:
                 _, now_data = ask_view(ix)
@@ -1028,7 +1099,7 @@ class Workbench:
             if ok:
                 store.wb_ask_end(chat, a["ix"], "answered")
         agent = app.agent
-        self._react(chat, row["id"], agent.done_reaction if agent is not None else "")
+        self._react(chat, row["id"], agent.done_reaction if agent is not None else "", epoch=epoch)
         if a.get("message_id"):
             body = "✅ 已作答：" + answer_words(ans, data)
             self._edit(chat, a["message_id"], body, "Agent 工作台把问题标成已作答", epoch if epoch is not None else
@@ -1049,6 +1120,8 @@ class Workbench:
         elif what == "tail" and topic is not None:
             words, rich = self._tail(topic, arg), True
         elif what == "stop" and topic is not None:
+            if not self._still(epoch):
+                return
             try:
                 self.app.hub.interrupt(topic["machine_id"], topic["session_id"])
                 words = "已经让它停下这一轮。"

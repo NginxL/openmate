@@ -1362,6 +1362,19 @@ class Store:
             "UPDATE wb_asks SET state = ?, ended = ? WHERE chat_id = ? AND ix = ? AND state = 'open'",
             (state, now or time.time(), chat_id, ix)).rowcount == 1, count=False)
 
+    def wb_ask_reopen(self, chat_id: str, ix: str, data: dict) -> None:
+        """A question not taken back yet (the service away): open again, to be tried next round."""
+        self._tx(lambda db: db.execute("UPDATE wb_asks SET state = 'open', ended = 0, data = ? WHERE chat_id = ? AND ix = ?",
+                                       (json.dumps(data, ensure_ascii=False), chat_id, ix)), count=False)
+
+    def wb_restart(self) -> None:
+        """At the start: a question cut off while being taken back is looked at again."""
+        self._tx(lambda db: db.execute("UPDATE wb_asks SET state = 'open' WHERE state = 'recalling'"), count=False)
+
+    def wb_turn_data(self, chat_id: str, msg_id: str, data: dict) -> None:
+        self._tx(lambda db: db.execute("UPDATE wb_turns SET data = ? WHERE chat_id = ? AND id = ?",
+                                       (json.dumps(data, ensure_ascii=False), chat_id, msg_id)), count=False)
+
     def wb_ask_state(self, chat_id: str, ix: str, state: str) -> None:
         """How a question taken back ended (after wb_ask_end claimed it)."""
         self._tx(lambda db: db.execute("UPDATE wb_asks SET state = ? WHERE chat_id = ? AND ix = ?", (state, chat_id, ix)),
@@ -1385,7 +1398,9 @@ class Store:
         return self._wb_row(r) if r else None
 
     def wb_turns_waiting(self) -> List[dict]:
-        return [self._wb_row(r) for r in self._all("SELECT * FROM wb_turns WHERE state = 'waiting' ORDER BY at")]
+        """The lines whose answer is still to go into their topic: waiting for it, or being posted."""
+        return [self._wb_row(r) for r in self._all(
+            "SELECT * FROM wb_turns WHERE state IN ('waiting', 'posting') ORDER BY at")]
 
     def wb_turn_set(self, chat_id: str, msg_id: str, state: str, data: Optional[dict] = None) -> bool:
         """A waiting line's progress or end (False when it is no longer waiting)."""

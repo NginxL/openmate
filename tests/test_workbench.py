@@ -304,7 +304,7 @@ class DeskTest(unittest.TestCase):
 
 
 class AsksTest(unittest.TestCase):
-    def question(self, **kw):
+    def question(self=None, **kw):
         ix = {"id": "ix-q", "kind": "question", "machine_id": MID, "session_id": SID, "created_at": iso(5),
               "questions": [{"question": "用哪个方案？", "options": [{"label": "方案甲"},
                                                                 {"label": "方案乙", "description": "改动小"}]}]}
@@ -417,6 +417,92 @@ class CommandsTest(unittest.TestCase):
         wait_until(lambda: [s for s in h.sent() if s["reply_to"] == stop.id], what="told")
         self.assertEqual(h.http.messages_to(MID, SID), [], "commands never go to the Agent")
         self.assertEqual(h.http.starts(), [], "nor to a model")
+
+
+class RobustnessTest(unittest.TestCase):
+    """What the first review found: nothing done for an account signed out since, no second topic for a send whose
+    outcome is not known, an answer that did not all go out sent again, a take-back tried again."""
+
+    def test_nothing_acted_on_for_the_account_before(self):
+        h = desk(self, workbench_asks=True, workbench_commands=True)
+        t = topic(h)
+        h.http.interactions = [AsksTest.question(None)]
+        wait_until(lambda: h.app.store.wb_ask(DESK, "ix-q"), what="the question")
+        old = h.app.account_epoch() - 1  # as if another account signed in after the line was heard
+        row = {"id": "msg_example_old", "chat_id": DESK, "root_id": t["root_id"], "parent_id": t["root_id"]}
+        wb = h.app.workbench
+        wb._answer(DESK, row, t, "1", old)
+        wb._command(DESK, row, t, "/stop", old)
+        self.assertEqual(h.http.answers, [])
+        self.assertEqual(h.http.posts("/interrupt"), [])
+        self.assertEqual(h.http.messages_to(MID, SID), [])
+
+    def test_a_topic_whose_send_is_not_known_is_not_sent_again(self):
+        world = world_with_desk()
+        world.send_fail_always = "uncertain"
+        h = Harness(self, config={"agent": True, "workbench": True, "workbench_chat": DESK}, world=world,
+                    initialize=False)
+        h.http.add_agent(SID, machine=MID)
+        h.http.agent_list = [agent_row()]
+        h.initialize()
+        h.sign_in()
+        row = wait_until(lambda: h.app.store.wb_topics(DESK).get((MID, SID)), what="the topic noted as unsure")
+        self.assertEqual(row["root_id"], "")
+        self.assertTrue(row["data"].get("unsure"))
+        time.sleep(0.4)
+        world.send_fail_always = None
+        time.sleep(0.3)
+        self.assertEqual([s for s in h.sent() if s["text"].startswith("🟡")], [], "never sent again")
+        echo = world.push(DESK, "me", row["text"])  # the first one did go out after all: its echo
+        got = wait_until(lambda: h.app.store.wb_topics(DESK)[(MID, SID)]["root_id"], what="adopted")
+        self.assertEqual(got, echo.id)
+        self.assertEqual(h.http.messages_to(MID, SID), [], "its echo is not a line for the Agent")
+        owner = h.app._owner
+        self.assertIsNotNone(h.app.store.send_get("workbench:topic:%s:%s:%s@%s" % (DESK, MID, SID, owner)),
+                             "the journal's key is the account's own")
+
+    def test_an_answer_that_did_not_go_out_is_sent_again(self):
+        h = desk(self)
+        root = topic(h)["root_id"]
+        m = say(h, "再看一眼", root=root)
+        wait_until(lambda: h.http.messages_to(MID, SID), what="handed over")
+        h.world.send_fail_always = "rejected"
+        h.http.add(SID, "assistant", "text", "看过了，没问题")
+        h.http.end_turn(SID)
+        wait_until(lambda: (h.app.store.wb_turn(DESK, m.id) or {}).get("data", {}).get("post_tries"),
+                   what="the first try failed")
+        h.world.send_fail_always = None
+        reply = wait_until(lambda: [s for s in sent_in(h, root) if "看过了，没问题" in s["text"]], what="sent again")
+        self.assertEqual(len(reply), 1)
+        wait_until(lambda: h.app.store.wb_turn(DESK, m.id)["state"] == "posted", what="posted")
+        wait_until(lambda: (DESK, m.id, "DONE") in h.world.reactions, what="the done mark")
+
+    def test_a_take_back_that_failed_is_tried_again(self):
+        h = desk(self, workbench_asks=True)
+        topic(h)
+        h.http.interactions = [AsksTest.question(None)]
+        ask = wait_until(lambda: h.app.store.wb_ask(DESK, "ix-q"), what="the question")
+        h.world.recall_fail = h.world.edit_fail = True
+        h.http.history.append({"interaction": AsksTest.question(None), "status": "resolved"})
+        h.http.interactions = []
+        wait_until(lambda: (h.app.store.wb_ask(DESK, "ix-q")["data"] or {}).get("tries"), what="a failed try")
+        self.assertEqual(h.app.store.wb_ask(DESK, "ix-q")["state"], "open")
+        h.world.recall_fail = h.world.edit_fail = False
+        wait_until(lambda: (DESK, ask["message_id"]) in h.world.recalls, what="taken back at last")
+        wait_until(lambda: h.app.store.wb_ask(DESK, "ix-q")["state"] == "recalled", what="marked")
+
+    def test_a_reply_answers_the_question_it_quotes(self):
+        h = desk(self, workbench_asks=True)
+        root = topic(h)["root_id"]
+        first = AsksTest.question(None, id="ix-1")
+        h.http.interactions = [first]
+        a1 = wait_until(lambda: h.app.store.wb_ask(DESK, "ix-1"), what="the first question")
+        second = AsksTest.question(None, id="ix-2", created_at=iso(1))
+        h.http.interactions = [first, second]
+        wait_until(lambda: h.app.store.wb_ask(DESK, "ix-2"), what="the second question")
+        h.world.push(DESK, "me", "1", root_id=root, parent_id=a1["message_id"], placement="thread")
+        ans = wait_until(lambda: h.http.answers, what="answered")
+        self.assertEqual(ans[0]["id"], "ix-1", "the one quoted, not the newest")
 
 
 if __name__ == "__main__":
