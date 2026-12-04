@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.78",
+        "version": "0.11.79",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -248,6 +248,31 @@
               "title": "Persona 渠道会话",
               "description": "「设置 › 渠道」里的飞书（OpenMate）只在这个会话里收发：填会话 id（问 Persona 助手「飞书里 xx 群的 chat id」，它会用 matefeishu_chats 查出 chat=… 那一串），要是这个扩展收到过消息的会话。在这里你自己说的每一句都交给 Persona 的渠道流程（开头的 /agent 可写可不写；默认进主对话，可在「设置 › 渠道」改），回答以你的身份回到提问处；Agent 要你回答或批准的问题也以你的身份发到这里，直接回复就是作答，在 App 里答了会自动撤回。这个会话里别人能看到这些消息，请用只有你自己的群。留空就不用（默认），渠道什么都不收也不发，/agent 照旧。",
               "maxLength": 256
+            },
+            "workbench": {
+              "type": "boolean",
+              "title": "Agent 工作台",
+              "description": "把「工作台话题群」当成 Agent 工作台：Persona 管着的每个 Agent（各台电脑上的 Claude Code、Codex 等）在群里有自己的一个话题，第一条消息原地显示它的状态（🟡 执行中、🟠 等你确认、🟢 待命、⚫ 已结束）、项目、分支、电脑、最近指令和更新时间；你在话题里回复的话直接发给这个 Agent，它这一轮的回复回到话题里（长回复分成几条，代码块不会被切坏）。这些消息都以你的身份发在这个群里。关掉（默认）时什么都不读也不发，/agent、自动代答、收件箱、渠道都和原来一样。",
+              "default": false,
+              "x-confirm": "打开后，扩展会以你的身份在「工作台话题群」里为 Agent 开话题、更新状态，并把你在这些话题里说的话直接发给对应的 Agent（它会用自己的全部权限去做）。请用只有你自己的群。确定打开吗？"
+            },
+            "workbench_chat": {
+              "type": "string",
+              "title": "工作台话题群",
+              "description": "Agent 工作台用的群：填会话 id（问 Persona 助手「飞书里 xx 群的 chat id」，它会用 matefeishu_chats 查出 chat=… 那一串），要是这个扩展收到过消息的会话。建议新建一个只有你自己的话题群；不能和「Persona 渠道会话」是同一个。群里不在 Agent 话题里的消息照旧按 /agent 处理。",
+              "maxLength": 256
+            },
+            "workbench_asks": {
+              "type": "boolean",
+              "title": "工作台：话题里作答",
+              "description": "要先打开 Agent 工作台。Agent 等你回答或批准时，把问题和选项发到它的话题里：回复编号作答，y / n 允许或拒绝（n 后面可以写原因），也可以直接写回答；在别处答了会自动撤回。Persona 不让扩展替你批准的卡片（付款、删除、以你的名义发送、表单和密码等），话题里会提示你去 App 里处理。",
+              "default": false
+            },
+            "workbench_commands": {
+              "type": "boolean",
+              "title": "工作台：指令不过模型",
+              "description": "要先打开 Agent 工作台。在工作台群里发 /ls 列出各个 Agent 的状态；在某个 Agent 的话题里发 /tail [行数] 看它终端的最后几行（读不到终端时给它最近几条记录）、/stop 让它停下这一轮；/help 看说明。都由扩展直接回答，不经过模型。关掉时这些话和别的话一样发给 Agent。",
+              "default": false
             },
             "agent_reply_header": {
               "type": "string",
@@ -540,9 +565,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.78/openmate-feishu-0.11.78.tar.gz",
-          "sha256": "2bf0214371c7d1745fa293c49ff38a99771f563948cd68e1afc0dbddf48e0866",
-          "size": 415117
+          "url": "packages/openmate-feishu/0.11.79/openmate-feishu-0.11.79.tar.gz",
+          "sha256": "7fe18ce92b7dfdc213885f711afdd1c549141b926fe20a462d8fa23ed9708880",
+          "size": 436099
         }
       ]
     },
@@ -551,7 +576,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.71",
+        "version": "0.1.72",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -848,9 +873,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.71/openmate-wechat-0.1.71.tar.gz",
-          "sha256": "dad07dc9350adb22378693049c8bd04e422108d0bb4d4305dbbf2fe62b5daa00",
-          "size": 311944
+          "url": "packages/openmate-wechat/0.1.72/openmate-wechat-0.1.72.tar.gz",
+          "sha256": "d4132bf6bee520c67e58f82378460ff065521dd10d95f359688f2f3b3098b05e",
+          "size": 332063
         }
       ]
     }
