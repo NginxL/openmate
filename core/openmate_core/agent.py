@@ -21,10 +21,9 @@ ended (agent_done_reaction) or ❌ when it failed or timed out (agent_fail_react
 Progress the Agent marks as such (progress=true) goes into one message that is edited in place instead of a new message
 each time, and is marked done once the answer went out; the answer itself is always a new message, so it notifies.
 
-The hub is reached over a network that drops now and then. A request waits for it (`agent_hub_wait`), and a start that
-failed on the way is tried again. A new conversation has no idempotency key, so a start that may have reached the hub
-is tried again under a new request id (`<run id>.<try>`): a conversation the lost start may have opened can then never
-reply into the chat, so the user never gets two answers.
+A conversation start retries under the same hub operation id. An uncertain receipt is reconciled against Persona's
+transcript. If stable, fresh lookups establish absence, a fresh /agent request can re-open once with a new operation
+and reply ref. A follow-up whose send may have reached Persona waits for its input in the transcript.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ from urllib.parse import urlsplit
 
 from . import cards, images, modelimages, placement, views
 from .backend import BackendError
-from .hub import HubError
+from .hub import HubError, hub_time
 from .textutil import clip, local_stamp, mention_spans, strip_leading_mentions
 from .wire import RPCError
 
@@ -179,7 +178,6 @@ STOP_WORDS = ("/stop", "/停止", "/停")
 FORWARDED_NOTE = "已转给正在做这件事的 Agent"
 NOTE_RETRY = 60.0  # seconds between tries of a note that surely did not go out
 HELD_NOTE = "；它那台电脑上有个确认还没处理，处理后它才会看到这条"
-FORWARD_CHECK = "请先在 Persona 里打开这个待办的 Agent 会话，看看有没有收到这条追问；没有的话再重新发送。"
 ASK_ASSISTANT = re.compile(r"问\s*(?:persona|助手)", re.IGNORECASE)  # a follow-up the conversation is asked, not the task
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # what agents.control refuses in a message (newline, tab kept)
 ACTIVE = ("starting", "running")
@@ -427,6 +425,16 @@ class AgentRunner:
 
     def _resume_cut_off(self) -> None:
         """The starts a restart cut off (runs made before this start): those that can go on do, the others are told."""
+        if self.enabled and self.hub.available:
+            now = time.time()
+            for run in self.store.runs_in_state(["starting", "running", "done", "failed", "stopped", "superseded"]):
+                doubt = run.get("start_doubt") or {}
+                if doubt.get("cleanup_until", 0) > now:
+                    self._watch_old_start(run, doubt["cleanup_ref"], doubt["cleanup_until"])
+                if run["state"] == "stopped" and not run.get("session_id") and self._start_uncertain(run):
+                    until = (doubt["at"] or doubt["op_sent_at"]) + self.app.timing.agent_doubt_cleanup
+                    if until > now:
+                        self._watch_old_start(run, doubt["ref"], until)
         lost = []
         for run in sorted(self.store.runs_in_state(["starting"]), key=lambda r: float(r.get("created") or 0)):
             if run["id"] not in self._cut_off if self._cut_off is not None else float(run.get("created") or 0) >= self._born:
@@ -459,9 +467,13 @@ class AgentRunner:
         if not (self.enabled and self.hub.available):
             return ""
         age = time.time() - float(run.get("created") or 0)
+        if run.get("send_pending"):
+            return "send"
+        if run.get("waiting_start") or self._start_needs_lookup(run):
+            return "reconcile"
+        if self._start_uncertain(run):
+            return "op"
         if run.get("forward_pending") and age < self.app.timing.agent_keep:
-            # a follow-up on its way to the task's Agent: sent again under its client_msg_id (the hub sends each
-            # once), so it is never handed on twice and never half handed on
             return "forward"
         if run.get("forwarding") and age < self.app.timing.agent_fresh:
             # cut off while the task's Agent was looked up: nothing went out anywhere, so it starts again
@@ -731,6 +743,9 @@ class AgentRunner:
                 return
             run = self._new_run(row, req, now)
             run["placement"] = row.get("placement") or ""  # where it was asked: the replies go back there (_where)
+            earlier = self._topic_doubt(run)
+            if earlier:
+                run["waiting_start"] = earlier
             self.store.run_put(run)
         self._prune()
         threading.Thread(target=self._start_run, args=(run, row, epoch), name="openmate-agent-start",
@@ -1324,10 +1339,27 @@ class AgentRunner:
         if not self.hub.available:
             self._fail(run["id"], "没能处理 /agent：扩展拿不到 Persona hub 的地址或令牌")
             return
+        if run.get("send_pending"):
+            pending = run["send_pending"]
+            fields = pending["fields"]
+            if self._send_seen(run, fields, fields["client_msg_id"], time.monotonic() + self.app.timing.agent_hub_wait):
+                self._finish_start(run, dict(fields, reconciled_at=time.time()), pending["at"])
+            else:
+                self._start_go(run, row, self.store.run_get(fields["continued"]), epoch)
+            return
+        if self._start_needs_lookup(run):
+            run = self._reconcile_start(run, epoch)
+            if run is None:
+                return
+        if not self._wait_topic_start(run):
+            return
         waited = self._wait_handed(run)  # a follow-up before it being handed on first
         if waited and self._state(run["id"]) != "starting":
             return  # stopped (or wiped) while it waited
         prev = None if run.get("start_op") else self._previous(run)  # one with an operation: a new conversation
+        if prev is None and run.get("waiting_start"):
+            self._fail(run["id"], "这条追问没有发出，上一条 /agent 的会话还没有确认。")
+            return
         if waited and prev is not None and prev.get("session_id") and \
                 self._stopped_since(dict(run, session_id=prev["session_id"]), float(run["created"])):
             # its conversation was stopped after it was asked (it waited its turn meanwhile): stopped with it
@@ -1354,7 +1386,12 @@ class AgentRunner:
         self._start_go(run, row, prev, epoch)
 
     def _start_go(self, run: dict, row: dict, prev: Optional[dict], epoch: Optional[int] = None) -> None:
-        if prev is None and not run.get("start_op"):
+        pending = run.get("send_pending") or {}
+        fields = dict(pending["fields"], reconciled_at=time.time()) if pending else None
+        sending = fields is not None or prev is not None
+        if fields is not None:
+            run = dict(run, remote=fields["remote"])
+        elif prev is None and not run.get("start_op"):
             # where a new conversation starts, chosen before its first message: on another computer it is told what
             # it cannot do there (_instructions); kept with the run at once (another request of its thread follows
             # it) and with the operation (_start_op), so every try asks the same
@@ -1366,7 +1403,9 @@ class AgentRunner:
         elif prev is not None:
             run = dict(run, remote=str(prev.get("remote") or ""))  # the conversation's computer, for its instructions
             self._keep_remote(run["id"], run["remote"])  # before it is sent: a reply may come before the send's answer
-        if run.get("start_prompt"):
+        if pending.get("prompt"):
+            prompt = pending["prompt"]
+        elif run.get("start_prompt"):
             prompt = run["start_prompt"]  # the very request sent before
         else:
             try:
@@ -1376,12 +1415,10 @@ class AgentRunner:
                 prompt = self._instructions(run) + "\n" + (run["request_text"] or self.prefix)
         t = self.app.timing
         deadline = time.time() + t.agent_hub_wait
-        cmid = "openmate-" + run["id"]
         guest = self._guest(run)
         images = [] if guest or row is None else self._request_images(run, row)
-        baseline: Optional[int] = None
         op = ""
-        if prev is not None:
+        if prev is not None and not pending:
             # the runs that wait for the conversation's turn (a follow-up handed to the task's Agent waits for none):
             # prev's, and any other of the thread's waiting on it (one asked while a follow-up was looked up)
             waiting = [self._asked_last(prev)["id"]] + [
@@ -1389,145 +1426,422 @@ class AgentRunner:
                 if r["id"] != run["id"] and r["state"] == "running" and r.get("session_id") == prev.get("session_id")]
             if not all([self._supersede(w, run["id"], epoch) for w in dict.fromkeys(waiting)]):
                 return  # another account's sign-in took the store: prev may be that account's, never gone on in
-        else:
-            # a new conversation is started once: one operation id and the very same request on every try, and after
-            # a restart too (the hub answers a repeat with the first answer), never a second start under a new ref
-            # where it starts is chosen once too, kept with the operation: every try and a resume ask the same
-            run, op, prompt = self._start_op(run, prompt)
+        elif not sending:
+            # The hub answers retries with the receipt for this operation and request body.
+            run, op, prompt = self._start_op(run, prompt, epoch)
+            if not op:
+                return
         # (one kept before start_machine was: agent_machine, agent_launcher as they are now)
         machine = str(run.get("start_machine", self.machine) or "")
         launcher = str(run.get("start_launcher", self.launcher) or "")
-        tries = 1
-        maybe = False
-        first_try = 0.0  # when a try first went to the hub: the conversation may have it from then on
-        refused = ""  # the id the hub answered "nothing ran": the next ask goes under a new one (see the except)
-        while True:
-            if self._stop.is_set():  # shutting down: the next start tells the user to send it again
-                return
-            if self._state(run["id"]) in ("stopped", ""):  # stopped, or wiped by another account's sign-in
-                return
-            if not self._hub_up(run["id"], deadline):
-                if not self._stop.is_set() and self._state(run["id"]) != "stopped":
-                    self._fail(run["id"], "这台电脑和 Persona 之间的网络断了，等了 %s 还没恢复，这个 /agent 请求没有开始处理。"
-                                          "网络恢复后请重新发送。" % _span(t.agent_hub_wait))
-                return
-            attempt = 0.0  # when this try's request went out (right before the call)
-            if refused and prev is None:
-                # Right before asking again, and only within the request's own wait: a new id, kept with the run. One a
-                # restart resumes later (overnight) keeps its old id, whose kept refusal ends it as before; and a stop
-                # during the wait leaves the old id stored, so nothing new is ever asked for a stale request.
-                created = float(run.get("created") or 0)
-                if created <= time.time() < created + t.agent_hub_wait:  # (a clock that went back: never)
+        reopened = bool(run.get("start_doubt", {}).get("reopens"))
+        if reopened and not self._start_uncertain(run):
+            deadline = min(deadline, run["created"] + t.agent_fresh)
+        refused = ""
+        last_error = None
+        while not self._stop.is_set() and self._may_submit(run, epoch):
+            attempt = 0.0
+            if time.time() < deadline and self._hub_up(run["id"], deadline) and time.time() < deadline:
+                retry_until = run["created"] + (t.agent_fresh if reopened else t.agent_hub_wait)
+                if refused and run["created"] <= time.time() < retry_until:
                     nxt = self._new_start_op(run, refused, epoch)
                     if nxt is None:
-                        return  # the other start of this run goes on, or closing, another account, stopped or started
-                    run, op = nxt
-                    tries = 1  # the new id gets its own tries (the deadline stays)
-                refused = ""
-            try:
-                if prev is not None:
-                    mid, sid = prev["machine_id"], prev["session_id"]
-                    if baseline is None:
-                        baseline = self._latest_seq(mid, sid)
-                    if not self._may_submit(run, epoch):
                         return
-                    attempt = time.time()
-                    self.hub.send_message(mid, sid, prompt, cmid, images=images)  # each client_msg_id once
-                    fields = {"machine_id": mid, "session_id": sid, "last_seq": baseline, "client_msg_id": cmid,
-                              "ours_seen": False, "continued": prev["id"], "remote": str(prev.get("remote") or "")}
-                elif guest:
-                    if not self._guest_supported():
-                        log.warning("%s: the hub has no guest conversations; nothing started", run.get("kind"))
+                    run, op = nxt
+                refused = ""
+                timeout = min(120.0, max(0.01, deadline - time.time()))
+                try:
+                    if sending:
+                        if fields is None:
+                            mid, sid = prev["machine_id"], prev["session_id"]
+                            fields = {"machine_id": mid, "session_id": sid, "last_seq": self._latest_seq(mid, sid),
+                                      "client_msg_id": "openmate-" + run["id"], "ours_seen": False,
+                                      "continued": prev["id"], "remote": run["remote"]}
+                        attempt = time.time()
+                        if attempt >= deadline:
+                            continue
+                        if not self._record_submit(run, epoch, send=fields, prompt=prompt, at=attempt):
+                            return
+                        res = self.hub.send_message(fields["machine_id"], fields["session_id"], prompt,
+                                                    fields["client_msg_id"], images=images,
+                                                    timeout=min(timeout, max(0.01, deadline - time.time()))) or {}
+                        if res.get("delivered") in ("later", "unknown"):
+                            self._watch_send(run, fields, attempt, res["delivered"])
+                        else:
+                            self._finish_start(run, fields, attempt)
+                        return
+                    if guest and not self._guest_supported():
                         self._fail(run["id"], "hub 不支持访客会话")
                         return
-                    if not self._may_submit(run, epoch):
-                        return
                     attempt = time.time()
-                    sess = self.hub.start_conversation(prompt, self.purpose, False, machine, launcher,
-                                                       guest_tools=["%s_agent_reply" % self.app.cid], op_id=op)
-                    fields = {"machine_id": sess.get("machine_id") or "", "session_id": sess["session_id"], "last_seq": 0,
-                              "ours_seen": True, "guest": True, "remote": str(run.get("start_remote") or "")}
-                else:
-                    if not self._may_submit(run, epoch):
+                    if attempt >= deadline:
+                        continue
+                    if not self._record_submit(run, epoch, at=attempt):
                         return
-                    attempt = time.time()
-                    sess = self.hub.start_conversation(prompt, self.purpose, True, machine, launcher, op_id=op,
-                                                       images=images)
-                    fields = {"machine_id": sess.get("machine_id") or "", "session_id": sess["session_id"], "last_seq": 0,
-                              "ours_seen": True, "remote": str(run.get("start_remote") or "")}
-                break
-            except HubError as e:
-                log.warning("/agent could not start: HTTP %s %s", e.status, e.code)
-                if op and prev is None and e.delivered == "none" and e.retryable is True:
-                    # The hub's own answer to this operation: nothing ran (the machine was away for a moment). The hub
-                    # keeps that answer as the operation's receipt, so the same id asked again only gets it back until
-                    # the deadline (2026-11-23: a node restarted for 9 s, the request then waited out its 5 minutes).
-                    # The next try goes under a new id (taken right before it): the old one started nothing, so it
-                    # cannot start a second conversation, and nothing asked under it may have run.
-                    refused = op
-                    maybe, first_try = False, 0.0
-                elif not e.unsent and attempt:
-                    first_try = first_try or attempt  # it may have reached the hub
-                if op and e.code in ("unknown", "assistant_in_doubt", "op_id_reused"):
-                    self._fail(run["id"], "Persona 不确定这个 /agent 有没有开始处理（网络中途断了）。请先在 Persona 里看看有没有"
-                                          "新开的会话；没有的话再重新发送。")
+                    sess = self.hub.start_conversation(
+                        prompt, self.purpose, not guest, machine, launcher,
+                        guest_tools=["%s_agent_reply" % self.app.cid] if guest else None, op_id=op,
+                        images=images, timeout=min(timeout, max(0.01, deadline - time.time())))
+                    self._finish_start(run, self._start_fields(run, sess, guest), run["start_doubt"]["op_sent_at"])
                     return
-                if op and e.code == "pending":  # under way at the hub: ask again with the same operation
-                    if time.time() >= deadline:
-                        self._fail(run["id"], "Persona 迟迟没有确认这个 /agent 有没有开始处理。请先在 Persona 里看看有没有"
-                                              "新开的会话；没有的话再重新发送。")
+                except HubError as e:
+                    last_error = e
+                    log.info("/agent submit %s: HTTP %s %s", run["id"], e.status, e.code)
+                    if sending and e.send_uncertain:
+                        self._watch_send(run, fields, attempt, e.code or "unknown")
+                        return
+                    if op and (e.code in ("unknown", "assistant_in_doubt", "op_id_reused") or e.delivered == "unknown"):
+                        break
+                    if op and e.delivered == "none" and e.retryable is True:
+                        # The hub may keep this refusal as its receipt. It establishes that this op did nothing.
+                        refused = op
+                    if sending or e.delivered == "none" or ((e.unsent or e.token_refused) and
+                                                            run["start_doubt"]["op_sent_at"] == attempt):
+                        self._clear_submit(run, sending)
+                    if not (e.transient or e.token_refused or e.code == "pending"):
+                        if op and run["start_doubt"]["op_sent_at"] and (
+                                e.status >= 500 or run["start_doubt"]["op_sent_at"] < attempt):
+                            break
+                        self._clear_submit(run, sending)
+                        self._fail(run["id"], "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
                         return
                     self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
                     continue
-                if not e.transient:
-                    self._fail(run["id"], "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
-                    return
-                if prev is None and not e.unsent:
-                    maybe = True  # this try may have reached the hub
-                if time.time() >= deadline:
-                    if maybe:
-                        self._fail(run["id"], "没能确认 Agent 有没有启动：%s，等了 %s。%s"
-                                   % (_hub_words(e), _span(t.agent_hub_wait), CHECK))
-                    else:
-                        self._fail(run["id"], "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
-                                   % (_hub_words(e), _span(t.agent_hub_wait)))
-                    return
-                if prev is None and not e.unsent:
-                    # it may have reached the hub: the same operation again gets its first answer, never a second start
-                    if tries >= t.agent_start_tries:
-                        self._fail(run["id"], "没能确认 Agent 有没有启动：这台电脑和 Persona 之间的网络不稳定，试了 %d 次。"
-                                              "请先在 Persona 里看看有没有新开的会话；没有的话再重新发送。" % tries)
-                        return
-                    tries += 1
-                self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+            if op and self._start_uncertain(run):
+                break
+            if self._stop.is_set() or not self._may_submit(run, epoch):
+                return
+            if pending and last_error is None:
+                self._watch_send(run, fields, pending["at"], "resume without receipt")
+            elif last_error is not None:
+                self._fail(run["id"], "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
+                           % (_hub_words(last_error), _span(t.agent_hub_wait)))
+            elif reopened:
+                self._fail(run["id"], "已核对 Persona，没找到这个请求开的会话，已过重新启动的时间。")
+            else:
+                self._fail(run["id"], "这台电脑和 Persona 之间的网络断了，等了 %s 还没恢复，这个 /agent 请求没有开始处理。"
+                           "网络恢复后请重新发送。" % _span(t.agent_hub_wait))
+            return
+        if not self._stop.is_set() and op and self._start_uncertain(run):
+            next_run = self._reconcile_start(run, epoch)
+            if next_run is not None:
+                self._start_go(next_run, row, None, epoch)
+
+    def _record_submit(self, run: dict, epoch: Optional[int], *, at: float, send: Optional[dict] = None,
+                       prompt: str = "") -> bool:
+        """Keep what may reach Persona before issuing the write, including a restart during the HTTP call."""
+        with self._lock(run["id"]), self.app.owned(epoch) as ok:
+            cur = self.store.run_get(run["id"]) if ok else None
+            if cur is None or cur["state"] != "starting":
+                return False
+            if send is None:
+                doubt = dict(cur.get("start_doubt") or {}, ref=self._ref(cur))
+                doubt.setdefault("reopens", 0)
+                doubt.setdefault("at", 0.0)
+                doubt["first_sent"] = doubt.get("first_sent") or at
+                doubt["op_sent_at"] = doubt.get("op_sent_at") or at
+                cur["start_doubt"] = run["start_doubt"] = doubt
+            else:
+                cur["send_pending"] = {"fields": send, "at": at, "prompt": prompt}
+            return self.store.run_put(cur)
+
+    def _clear_submit(self, run: dict, sending: bool) -> None:
+        with self._lock(run["id"]):
+            cur = self.store.run_get(run["id"])
+            if cur is None:
+                return
+            if sending:
+                cur.pop("send_pending", None)
+            else:
+                doubt = dict(cur["start_doubt"], op_sent_at=0.0)
+                if not doubt.get("reopens"):
+                    doubt["first_sent"] = 0.0
+                cur["start_doubt"] = run["start_doubt"] = doubt
+            self.store.run_put(cur)
+
+    @staticmethod
+    def _start_fields(run: dict, sess: dict, guest: bool = False) -> dict:
+        fields = {"machine_id": sess.get("machine_id") or "", "session_id": sess["session_id"], "last_seq": 0,
+                  "ours_seen": True, "remote": str(run.get("start_remote") or "")}
+        if guest:
+            fields["guest"] = True
+        return fields
+
+    def _finish_start(self, run: dict, fields: dict, submitted: float) -> None:
         stopped = False
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is not None:
-                cur.update(fields)
-                # when its conversation may first have got it (a try that surely reached nothing does not count)
-                cur["submitted"] = first_try or attempt or time.time()
-                if cur["state"] == "stopped":
-                    stopped = True
-                else:
+                cur.pop("send_pending", None)
+                cur.update(fields, submitted=submitted)
+                stopped = cur["state"] != "starting"
+                if not stopped:
                     cur["state"] = "running"
             if cur is None or not self.store.run_put(cur):
-                stopped = True  # gone meanwhile (another account's sign-in wiped it): nothing here can answer it
-                log.info("an /agent request gone while it started (the account signed out): its conversation is stopped")
-        if stopped:  # a stop arrived while the start was in flight
+                stopped = True  # another account's sign-in wiped it
+        if stopped:
             if cur is not None and cur.get("stop_reason") == USER_REPLY_STOP:
                 self._interrupt_auto(cur)
                 return
             if cur is not None and cur.get("stop_reason") == RECALL_STOP and self._can_have_draft(cur):
                 self._interrupt_auto(cur)
-            try:
-                self.hub.stop_conversation(fields["session_id"])
-            except HubError:
-                pass
+            if not self._stop_found_start(run["id"], fields) and run.get("start_doubt"):
+                self._watch_old_start(run, self._ref(run))
             return
-        log.info("/agent request started (%s%s)", "continued" if prev is not None else "new conversation",
-                 ", try %d" % tries if tries > 1 else "")
+        log.info("/agent request started %s (%s)", run["id"], "continued" if fields.get("continued") else "new conversation")
         self._wake.set()
+
+    def _watch_send(self, run: dict, fields: dict, submitted: float, outcome: str) -> None:
+        log.info("/agent send reconciliation %s: %s", run["id"], outcome)
+        self._finish_start(run, dict(fields, send_wait_until=time.time() + self.app.timing.agent_send_wait), submitted)
+
+    def _send_seen(self, run: dict, target: dict, cmid: str, deadline: float) -> bool:
+        """Check for a pending message before resending it under the same delivery ID."""
+        try:
+            items, _ = self._transcript(target["machine_id"], target["session_id"], target.get("last_seq", 0), deadline)
+        except HubError as e:
+            log.info("/agent send resume %s: lookup HTTP %s", run["id"], e.status)
+            return False
+        return any(_matches_send(it, cmid, self._ref(run)) for it in items)
+
+    def _start_needs_lookup(self, run: dict) -> bool:
+        doubt = run.get("start_doubt") or {}
+        # A change of auto-reply mode also forbids replaying the stored start body.
+        return bool(doubt.get("at") or (doubt.get("op_sent_at") and run.get("kind") in QUIET_KINDS
+                                      and bool(run.get("guest", True)) != self._guest(run)))
+
+    @staticmethod
+    def _start_uncertain(run: dict) -> bool:
+        doubt = run.get("start_doubt") or {}
+        return bool(doubt.get("at") or doubt.get("op_sent_at"))
+
+    def _topic_doubt(self, run: dict) -> str:
+        if run.get("kind") in QUIET_KINDS or self.app.platform.name != "飞书" or not run.get("root_id"):
+            return ""
+        for earlier in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):
+            if earlier["created"] < run["created"] and earlier["state"] == "starting":
+                doubt = earlier.get("start_doubt") or {}
+                if doubt.get("at") or doubt.get("reopens"):
+                    return earlier["id"]
+        return ""
+
+    def _wait_topic_start(self, run: dict) -> bool:
+        earlier = run.get("waiting_start") or self._topic_doubt(run)
+        if not earlier:
+            return True
+        run["waiting_start"] = earlier
+        t = self.app.timing
+        deadline = time.monotonic() + 3 * t.agent_hub_wait
+        log.info("/agent start reconciliation %s: waiting for %s", run["id"], earlier)
+        while not self._stop.is_set() and self._state(run["id"]) == "starting":
+            current = self.store.run_get(earlier)
+            if current is None or time.monotonic() >= deadline or current["state"] in ("failed", "stopped"):
+                self._fail(run["id"], "这条追问没有发出，上一条 /agent 的会话还没有确认。")
+                return False
+            if current.get("session_id"):
+                return True
+            self._stop.wait(t.agent_hub_probe)
+        return False
+
+    @staticmethod
+    def _lookup_timeout(deadline: float) -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise HubError(0, "核对已到期")
+        return min(10.0, left)
+
+    def _find_start(self, run: dict, ref: str, deadline: float) -> tuple:
+        """Match only the first user text. An unreadable or incomplete view cannot establish absence."""
+        created = float(run["created"])
+        cutoff = created - self.app.timing.agent_doubt_lookback
+        candidates = {}  # key by machine and session, keep reporter candidates first
+        complete = True
+        try:
+            for row in self.hub.reporters(self._lookup_timeout(deadline)):
+                if hub_time(row.get("at")) >= created:
+                    candidates[(row.get("machine_id"), row.get("session_id"))] = None
+        except HubError:
+            complete = False
+        try:
+            doc = self.hub.start_candidates(self._lookup_timeout(deadline))
+            rows = doc["sessions"]
+            if doc.get("has_more") and (not rows or hub_time(rows[-1].get("updated_at")) >= cutoff):
+                complete = False  # the first page does not cover the time window
+            for row in rows:
+                if row.get("assistant") and hub_time(row.get("updated_at")) >= cutoff:
+                    candidates[(row.get("machine_id"), row.get("session_id"))] = None
+        except HubError:
+            complete = False
+
+        pending = False
+        for (mid, sid) in candidates:
+            if not mid or not sid:
+                complete = False
+                continue
+            after = 0
+            try:
+                while not self._stop.is_set():
+                    res = self.hub.items(mid, sid, after_seq=after, timeout=self._lookup_timeout(deadline),
+                                         lazy_images=True)
+                    if (not isinstance(res, dict) or not isinstance(res.get("items"), list)
+                            or res.get("partial") or res.get("fallback")):
+                        complete = False
+                        break
+                    page = res["items"]
+                    first = next((it for it in page if it.get("role") == "user" and it.get("kind") == "text"), None)
+                    if first is not None:
+                        if _has_ref(first, ref):
+                            return {"machine_id": mid, "session_id": sid}, "found"
+                        break
+                    if not page or not res.get("more_after"):
+                        pending = True
+                        break
+                    next_seq = max(int(it.get("seq") or 0) for it in page)
+                    if next_seq <= after:
+                        complete = False
+                        break
+                    after = next_seq
+            except HubError:
+                complete = False
+        return None, "incomplete" if not complete else "first item pending" if pending else "clear"
+
+    def _reconcile_start(self, run: dict, epoch: Optional[int]) -> Optional[dict]:
+        t = self.app.timing
+        with self._lock(run["id"]):
+            cur = self.store.run_get(run["id"])
+            doubt = dict((cur or run)["start_doubt"])
+            doubt["at"] = doubt.get("at") or time.time()
+            if cur is not None:
+                cur["start_doubt"] = doubt
+                self.store.run_put(cur)
+        ref = doubt["ref"]
+        log.info("/agent start reconciliation %s: begin (%s)", run["id"], ref)
+        # An overdue resume gets a bounded lookup window. Freshness for re-opening is still based on creation.
+        left = doubt["at"] + t.agent_hub_wait - time.time()
+        deadline = time.monotonic() + (left if left > 0 else t.agent_hub_wait)
+        stable_since = previous_probe = first_clear = next_lookup = None
+        absent = False
+        quiet = run.get("kind") in QUIET_KINDS
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            try:
+                self.hub.assistant_probe(self._lookup_timeout(deadline))
+            except HubError as e:
+                log.info("/agent start reconciliation %s: probe HTTP %s", run["id"], e.status)
+                stable_since = previous_probe = first_clear = next_lookup = None
+                absent = False
+            else:
+                log.info("/agent start reconciliation %s: probe OK", run["id"])
+                now = time.monotonic()
+                if previous_probe is None or now - previous_probe > 2 * t.agent_hub_probe:
+                    stable_since, first_clear, absent = now, None, False
+                previous_probe = now
+                if next_lookup is None or now >= next_lookup:
+                    found, outcome = self._find_start(run, ref, deadline)
+                    checked = time.monotonic()
+                    next_lookup = checked + t.agent_doubt_lookup
+                    log.info("/agent start reconciliation %s: lookup %s", run["id"], outcome)
+                    if found:
+                        if quiet:
+                            if not self._stop_found_start(run["id"], found):
+                                self._watch_old_start(run, ref)
+                            self._fail(run["id"], "启动回执不确定，已找到对应会话。", silent=True)
+                        else:
+                            fields = self._start_fields(run, found)
+                            fields["reconciled_at"] = time.time()
+                            self._finish_start(run, fields, doubt["op_sent_at"])
+                        return None
+                    if outcome != "clear" or checked - now > t.agent_hub_probe:
+                        first_clear, absent = None, False
+                    else:
+                        first_clear = now if first_clear is None else first_clear
+                        absent = (time.time() - doubt["at"] >= t.agent_doubt_age
+                                  and now - stable_since >= t.agent_doubt_stable
+                                  and now - first_clear >= t.agent_doubt_lookup)
+                        if absent and not quiet and not doubt["reopens"]:
+                            reopened = self._reopen_start(run, doubt, epoch)
+                            if reopened is not None:
+                                log.info("/agent start reconciliation %s: re-open", run["id"])
+                                self._watch_old_start(reopened, ref, reopened["start_doubt"]["cleanup_until"])
+                                return reopened
+            self._stop.wait(max(0.0, min(t.agent_hub_probe, deadline - time.monotonic())))
+        if not self._stop.is_set():
+            log.info("/agent start reconciliation %s: deadline (%s)", run["id"], "clear" if absent else "uncertain")
+            current = self.store.run_get(run["id"])
+            if current and current.get("replies"):  # the reply tool already proved this conversation ran
+                with self._lock(run["id"]):
+                    current = self.store.run_get(run["id"])
+                    if current and current["state"] == "starting":
+                        current["state"] = "done"
+                        self.store.run_put(current)
+                return None
+            if current is None or current["state"] == "stopped":
+                until = ((current or {}).get("stopped_at") or doubt["at"]) + t.agent_doubt_cleanup
+                if until > time.time():
+                    self._watch_old_start(run, ref, until)
+                return None
+            absent = absent and not current.get("progress_id")
+            self._fail(run["id"], "网络中断，已核对 Persona，没找到这个请求开的会话。" if absent else
+                       "网络中断，还没法确认 Persona 有没有为这条请求开会话。", silent=quiet)
+        return None
+
+    def _reopen_start(self, run: dict, doubt: dict, epoch: Optional[int]) -> Optional[dict]:
+        with self._lock("progress:" + run["id"]), self._lock(run["id"]), self.app.owned(epoch) as ok:
+            cur = self.store.run_get(run["id"]) if ok else None
+            now = time.time()
+            if (cur is None or cur["state"] != "starting" or cur.get("replies") or cur.get("reply_inflight")
+                    or cur.get("progress_id")
+                    or not cur["created"] <= now < cur["created"] + self.app.timing.agent_fresh):
+                return None
+            old, new = doubt["ref"], run["id"] + ".2"
+            prompt = cur["start_prompt"].replace('request 填 "%s"' % old, 'request 填 "%s"' % new, 1)
+            prompt = prompt.replace("id 是 %s。" % old, "id 是 %s。" % new, 1)
+            cur.update(ref=new, start_op=str(uuid.uuid4()), start_prompt=prompt)
+            cur["start_doubt"] = dict(first_sent=doubt["first_sent"], op_sent_at=0.0, at=0.0, reopens=1, ref=new, cleanup_ref=old,
+                                      cleanup_until=now + self.app.timing.agent_doubt_cleanup)
+            return cur if self.store.run_put(cur) else None
+
+    def _stop_found_start(self, run_id: str, sess: dict) -> bool:
+        sid = sess["session_id"]
+        try:
+            try:
+                self.hub.stop_conversation(sid)
+            except HubError as e:
+                if e.status != 404 or not sess.get("machine_id"):
+                    raise
+                # The stop route only knows registered reporters. Guests and starts cut off before registration
+                # can be interrupted by agents.control once the hub lists them.
+                self.hub.interrupt(sess["machine_id"], sid)
+        except HubError as e:
+            log.info("/agent start reconciliation %s: stop HTTP %s", run_id, e.status)
+            return False
+        log.info("/agent start reconciliation %s: stopped matched conversation", run_id)
+        return True
+
+    def _watch_old_start(self, run: dict, ref: str, until: Optional[float] = None) -> None:
+        t = self.app.timing
+        until = until if until is not None else time.time() + t.agent_doubt_cleanup
+
+        def watch():
+            deadline = time.monotonic() + max(0.0, until - time.time())
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                try:
+                    self.hub.assistant_probe(self._lookup_timeout(deadline))
+                    found, outcome = self._find_start(run, ref, deadline)
+                    log.info("/agent start reconciliation %s: cleanup %s (%s)", run["id"], outcome, ref)
+                    if found and self._stop_found_start(run["id"], found):
+                        with self._lock(run["id"]), self.app.owned(None) as ok:
+                            cur = self.store.run_get(run["id"]) if ok else None
+                            doubt = (cur or {}).get("start_doubt") or {}
+                            if doubt.get("cleanup_ref") == ref:
+                                doubt.pop("cleanup_ref")
+                                doubt.pop("cleanup_until", None)
+                                self.store.run_put(cur)
+                        return
+                except HubError as e:
+                    log.info("/agent start reconciliation %s: cleanup probe HTTP %s", run["id"], e.status)
+                self._stop.wait(min(t.agent_doubt_lookup, max(0.0, deadline - time.monotonic())))
+
+        threading.Thread(target=watch, name="openmate-agent-start-cleanup", daemon=True).start()
 
     def _images_dir(self, run_id: str) -> str:
         return os.path.join(str(getattr(self.app, "data_dir", "") or ""), "agent-images", run_id)
@@ -1666,13 +1980,13 @@ class AgentRunner:
                 return False
             self._stop.wait(min(t.agent_hub_probe, left))
 
-    def _start_op(self, run: dict, prompt: str):
+    def _start_op(self, run: dict, prompt: str, epoch: Optional[int]):
         """(run, op id, prompt) of a new conversation's start: made once and kept with the run, so every try (and a
         resume after a restart) sends the same operation and the same body: with the prompt, the computer _start_go
         placed it on (start_machine, start_remote) and the launcher."""
-        with self._lock(run["id"]):
-            cur = self.store.run_get(run["id"])
-            if cur is None:  # gone (another account's sign-in wiped it): the start loop ends at its first check
+        with self._lock(run["id"]), self.app.owned(epoch) as ok:
+            cur = self.store.run_get(run["id"]) if ok else None
+            if cur is None or cur["state"] != "starting":
                 return run, "", prompt
             if not cur.get("start_op"):
                 cur["start_op"] = str(uuid.uuid4())
@@ -1832,6 +2146,7 @@ class AgentRunner:
         quoted = store.message(chat_id, row["parent_id"]) if row.get("parent_id") else None
         if quoted is not None:
             lines.append("- 引用的消息（id=%s）：%s" % (quoted["id"], clip(views.log_line(quoted, app.tz, app.me_name()), 2000)))
+        lines.append('- 这条追问的编号是 "%s"。' % self._ref(run))
         lines.append("- 做完后照常汇报，Persona 会把结果发回这个话题；不要自己往%s里发消息。" % p)
         text = _block("context", "%s里的追问" % p, "\n".join(lines)) + "\n" + (run["request_text"] or self.prefix)
         return _CONTROL.sub("", text)
@@ -1857,12 +2172,17 @@ class AgentRunner:
         target = self._forward_target(prev)
         if target is not None and self._forward_send(run["id"], row, target, epoch):
             return True
-        with self._lock(run["id"]):  # the conversation is asked: unless a /stop came for it meanwhile
-            cur = self.store.run_get(run["id"])
+        return self._clear_forward(run["id"])
+
+    def _clear_forward(self, run_id: str) -> bool:
+        """Clear the routing to the task's Agent. True if the run cannot go on in its conversation."""
+        with self._lock(run_id):  # the conversation is asked: unless a /stop came for it meanwhile
+            cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "starting":
                 return True
             cur.pop("forwarding", None)
             cur.pop("forward_pending", None)
+            cur.pop("forward_wait_until", None)
             stopped = self._stopped_since(cur, float(cur["created"]))
             for k in ("machine_id", "session_id", "continued", "asked", "remote"):  # its own once it is sent, as before
                 cur.pop(k, None)
@@ -1870,30 +2190,32 @@ class AgentRunner:
                 cur["state"], cur["stopped_at"] = "stopped", time.time()
             self.store.run_put(cur)
         if stopped:
-            self._end_reaction(run["id"], "stopped")
+            self._end_reaction(run_id, "stopped")
             return True
         return False
 
     def _resume_forward(self, run: dict) -> None:
-        row = self.store.message(run["chat_id"], run["request_id"])
+        row = self.store.message(run["chat_id"], run["request_id"]) or {"chat_id": run["chat_id"], "id": run["request_id"]}
         self._handing_add(run)
         try:
-            if not self._forward_send(run["id"], row, run["forward_pending"], None, resumed=True):
-                self._fail(run["id"], "没能确认这条追问有没有转给正在做这件事的 Agent。" + FORWARD_CHECK)
+            if not self._forward_send(run["id"], row, run["forward_pending"], resumed=True):
+                if self._clear_forward(run["id"]):
+                    return
+                prev = self.store.run_get(run.get("continued") or "")
+                if prev is None:
+                    self._fail(run["id"], "没能把这条追问转给 Agent，原 Persona 会话也找不到了。")
+                    return
+                self._start_go(run, row, prev)
         except Exception:
             log.exception("/agent follow-up could not be handed on after a restart")
-            self._fail(run["id"], "没能确认这条追问有没有转给正在做这件事的 Agent：扩展内部错误。" + FORWARD_CHECK)
+            self._fail(run["id"], "没法确认追问有没有送到 Agent 会话，消息可能已经送达。")
         finally:
             self._handing_done(run["id"])
             self._drop_request_images(run["id"])
 
     def _forward_send(self, run_id: str, row: Optional[dict], target: dict, epoch: Optional[int] = None,
                       resumed: bool = False) -> bool:
-        """Send the follow-up to the task's Agent (agents.control) under one client_msg_id, which the hub sends once:
-        a try whose answer was lost, or one cut off by a restart (resumed), is sent again as it is, never twice. The
-        target is kept with the run first, so a restart sends it to the same Agent, and looked at again right before
-        every try (a session moved to another to-do never gets it). False (the conversation is asked) only when
-        nothing can have gone out: the hub surely refused it, or the Agent moved before any try."""
+        """Hand it to the task's Agent. Only a refusal that establishes no delivery allows a fallback."""
         t = self.app.timing
         deadline = time.time() + t.agent_hub_wait
         run = self.store.run_get(run_id)
@@ -1901,121 +2223,92 @@ class AgentRunner:
             return True
         conv = run.get("session_id") or ""
         cmid = "openmate-" + run_id
-        text = self._forward_text(run, row, target)
-        maybe = resumed  # sent before the restart, perhaps
-        tries = 0
-        held = False  # in, but held at the Agent's computer till something there is answered
-
-        def unsure(why: str) -> None:
-            if maybe:
-                self._fail(run_id, "没能确认这条追问有没有转给正在做这件事的 Agent：%s。%s" % (why, FORWARD_CHECK))
-            else:
-                self._fail(run_id, "没能把这条追问转给正在做这件事的 Agent：%s。请稍后重新发送。" % why)
-
-        def gone() -> bool:
-            """The run is no more the user's to go on with (stopped, or wiped by another account's sign-in): what may
-            have reached the Agent is stopped with the conversation, as a stop after it would (unless the user asked
-            the conversation again since: that stop is not undone by an older send)."""
-            if maybe and conv and not self._asked_since(run):
-                self._stop_conversation(conv)
+        held = False
+        if resumed and (self._stopped_since(run, run["created"]) or self._reporting(conv) == "stopped"):
+            self._fail(run_id, "没法确认追问有没有送到 Agent 会话，消息可能已经送达。")
             return True
-
-        first = self.store.run_get(run_id) or {}
-        pictures = self._request_images(first, row or {}) if first else []  # fetched before its checks, kept for a resume
-        while True:
-            state = self._state(run_id)
-            if self._stop.is_set() or state in ("stopped", "") or not self.app.owns(epoch):
-                return True if self._stop.is_set() else gone()
-            if not self._hub_up(run_id, deadline):
-                if self._stop.is_set():
+        check_delivery = resumed and not self._send_seen(run, target, cmid, time.monotonic() + t.agent_hub_wait)
+        if not resumed or check_delivery:
+            if resumed:
+                deadline = time.time() + t.agent_hub_wait
+            pictures = self._request_images(run, row or {})
+            text = self._forward_text(run, row, target)
+            retry = resumed
+            while self._may_submit(run, epoch) and not self._stop.is_set():
+                if time.time() >= deadline or not self._hub_up(run_id, deadline) or time.time() >= deadline:
+                    if check_delivery:
+                        break
+                    self._fail(run_id, "没能把这条追问转给 Agent：Persona 网络还没恢复，请稍后重新发送。")
                     return True
-                if self._state(run_id) in ("stopped", ""):
-                    return gone()
-                unsure("这台电脑和 Persona 之间的网络断了，等了 %s 还没恢复" % _span(t.agent_hub_wait))
-                return True
-            # looked at right before every try (the wait may have been long); after a restart, all of it again
-            reporting = "reporting" if tries == 0 else self._reporting(conv)
-            if reporting is None:  # not known now (the network): asked again, under the same deadline
-                if time.time() >= deadline:
-                    unsure("这台电脑和 Persona 之间的网络不稳，等了 %s" % _span(t.agent_hub_wait))
+                if retry:
+                    reporting = self._reporting(conv)
+                    if reporting is None:
+                        self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+                        continue
+                    if reporting == "stopped":
+                        self._mark_forward_stopped(run_id)
+                        return True
+                if (retry and reporting != "reporting") or not self._still_on(target):
+                    if check_delivery:
+                        break  # the task changed while this message may have been in flight
+                    return False
+                if self._stopped_since(run, run["created"]):
+                    self._mark_forward_stopped(run_id)
                     return True
-                self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
-                continue
-            if reporting not in ("reporting", "stopped"):
-                # no more a reporting conversation (its task notices go elsewhere)
-                if not maybe:
-                    return False  # nothing went out: the conversation is asked
-                unsure("这个对话已经不再接收任务的汇报")
-                return True
-            if reporting == "stopped":
-                # stopped in the app since it was asked: stopped with it (asking the conversation would wake it)
-                with self._lock(run_id):
-                    cur = self.store.run_get(run_id)
-                    if cur is not None and cur["state"] == "starting":
-                        cur["state"], cur["stopped_at"] = "stopped", time.time()
-                        cur.pop("forward_pending", None)
-                        self.store.run_put(cur)
-                self._end_reaction(run_id, "stopped")
-                return True
-            if resumed and tries == 0:
-                fresh = self._forward_target(run) == target
-            else:
-                fresh = self._still_on(target)
-            if not fresh:
-                if not maybe:
-                    return False  # moved before anything went out: the conversation is asked
-                unsure("这件事的 Agent 已经换了任务、不在了，或者对话已经停了")
-                return True
-            if not self._may_submit(run, epoch):
-                return gone()
-            if self._stopped_since(run, float(run["created"])):
-                # a /stop in the thread since it was asked: it stopped the conversation and its tasks
-                with self._lock(run_id):
-                    cur = self.store.run_get(run_id)
-                    if cur is not None and cur["state"] == "starting":
-                        cur["state"], cur["stopped_at"] = "stopped", time.time()
-                        cur.pop("forward_pending", None)
-                        self.store.run_put(cur)
-                self._end_reaction(run_id, "stopped")
-                return gone()
-            if tries == 0 and not resumed:
-                with self._lock(run_id):  # on its way from now: a restart sends it again to this very Agent
-                    cur = self.store.run_get(run_id)
+                with self._lock(run_id), self.app.owned(epoch) as ok:
+                    cur = self.store.run_get(run_id) if ok else None
                     if cur is None or cur["state"] != "starting":
-                        return gone()
+                        return True
                     cur["forward_pending"] = dict(target)
                     if not self.store.run_put(cur):
-                        return gone()
-            tries += 1
-            try:
-                res = self.hub.send_message(target["machine_id"], target["session_id"], text, cmid,
-                                            images=pictures) or {}
-                held = bool(isinstance(res, dict) and res.get("waits_on_computer"))
-                break
-            except HubError as e:
-                log.warning("/agent follow-up could not reach the task's Agent: HTTP %s %s", e.status, e.code)
-                if e.code == "peer_held":
-                    held = True
-                    break  # in the Agent's session, held for approval at its computer: handed on
-                refused = (not e.unsent and not e.unreachable and 400 <= e.status < 500  # an answer read whole
-                           and e.status not in (408, 429) and e.delivered in ("", "none"))
-                if refused and not maybe:
-                    return False  # nothing went out: the conversation is asked
-                if refused:
-                    unsure(e.message or "hub 拒绝了")
-                    return True
-                if not e.unsent:
-                    maybe = True  # it may have gone out: only the same client_msg_id again from now on
-                if time.time() >= deadline:
-                    unsure("%s，等了 %s" % (_hub_words(e), _span(t.agent_hub_wait)))
-                    return True
-                self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+                        return True
+                try:
+                    res = self.hub.send_message(target["machine_id"], target["session_id"], text, cmid, images=pictures,
+                                                timeout=min(120.0, max(0.01, deadline - time.time()))) or {}
+                    held = bool(res.get("waits_on_computer"))
+                    check_delivery = not held and res.get("delivered") in ("later", "unknown")
+                    break
+                except HubError as e:
+                    log.info("/agent forward %s: HTTP %s %s", run_id, e.status, e.code)
+                    if e.code == "peer_held":
+                        held = True
+                        check_delivery = False
+                        break
+                    if e.send_uncertain:
+                        check_delivery = True
+                        break
+                    with self._lock(run_id):
+                        cur = self.store.run_get(run_id)
+                        if cur is not None:
+                            cur.pop("forward_pending", None)
+                            self.store.run_put(cur)
+                    if e.status == 401 and not e.token_refused or (
+                            400 <= e.status < 500 and not e.token_refused and not e.transient and e.status != 429):
+                        return False
+                    if not (e.transient or e.token_refused or e.status == 429):
+                        self._fail(run_id, "没能把这条追问转给 Agent：%s。" % _hub_words(e))
+                        return True
+                    retry = True
+                    self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+            else:
+                return True
+        if check_delivery:
+            with self._lock(run_id), self.app.owned(epoch) as ok:
+                cur = self.store.run_get(run_id) if ok else None
+                if cur is None or cur["state"] != "starting":
+                    until = time.time()  # confirm handles cleanup if it was stopped or wiped
+                else:
+                    until = cur.setdefault("forward_wait_until", time.time() + t.agent_send_wait)
+                    self.store.run_put(cur)
+            if not self._confirm_forward(run, target, cmid, epoch, until):
+                return True
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             stopped = cur is None or cur["state"] == "stopped" or self._stopped_since(cur, float(cur["created"]))
             if cur is not None:
                 cur.pop("forward_pending", None)
                 cur.pop("forwarding", None)
+                cur.pop("forward_wait_until", None)
                 cur.update({"forward": dict(target), "ours_seen": True})
                 if held:
                     cur["forward_held"] = True  # it reads it once what holds it is answered at its computer
@@ -2037,6 +2330,40 @@ class AgentRunner:
         self._handing_done(run_id)  # handed on: the thread's next request goes on while the note goes out
         self._forward_noted(run_id)
         return True
+
+    def _mark_forward_stopped(self, run_id: str) -> None:
+        with self._lock(run_id):
+            cur = self.store.run_get(run_id)
+            if cur is not None and cur["state"] == "starting":
+                cur.update(state="stopped", stopped_at=time.time())
+                cur.pop("forward_pending", None)
+                self.store.run_put(cur)
+        self._end_reaction(run_id, "stopped")
+
+    def _confirm_forward(self, run: dict, target: dict, cmid: str, epoch: Optional[int], until: float) -> bool:
+        t = self.app.timing
+        deadline = time.monotonic() + max(0.1, until - time.time())
+        after = 0
+        log.info("/agent send reconciliation %s: checking forwarded message", run["id"])
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if not self._may_submit(run, epoch):
+                if run.get("session_id") and not self._asked_since(run):
+                    self._stop_conversation(run["session_id"])
+                return False
+            try:
+                items, after = self._transcript(target["machine_id"], target["session_id"], after, deadline)
+            except HubError as e:
+                log.info("/agent send reconciliation %s: lookup HTTP %s", run["id"], e.status)
+            else:
+                if any(_matches_send(it, cmid, self._ref(run)) for it in items):
+                    log.info("/agent send reconciliation %s: found", run["id"])
+                    return True
+                log.info("/agent send reconciliation %s: not seen", run["id"])
+            self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.monotonic())))
+        if not self._stop.is_set():
+            log.info("/agent send reconciliation %s: deadline", run["id"])
+            self._fail(run["id"], "在 Agent 会话里还没看到这条追问，消息可能稍后送达。")
+        return False
 
     def _asked_since(self, run: dict) -> bool:
         """The user asked the conversation again after run and after its last stop (a request of the thread not handed
@@ -2420,21 +2747,44 @@ class AgentRunner:
                     log.exception("/agent poll failed")
             self._prune()
 
+    def _transcript(self, mid: str, sid: str, after: int, deadline: Optional[float] = None) -> tuple:
+        items: List[dict] = []
+        for _ in range(20):
+            timeout = self._lookup_timeout(deadline) if deadline is not None else None
+            try:
+                res = self.hub.items(mid, sid, after_seq=after, timeout=timeout) or {}
+            except HubError:
+                if not items:
+                    raise
+                break  # consume the pages already read before retrying the remaining items
+            page = res.get("items") or []
+            items += page
+            if not page:
+                break
+            next_seq = max(int(it.get("seq") or 0) for it in page)
+            if next_seq <= after:
+                break
+            after = next_seq
+            if not res.get("more_after"):
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                break  # preserve the pages already read
+        return items, after
+
     def _poll(self, run: dict) -> None:
-        if time.time() - run["created"] > self.app.timing.agent_timeout:
+        send_until = run.get("send_wait_until") or 0
+        if not send_until and time.time() - (run.get("reconciled_at") or run["created"]) > self.app.timing.agent_timeout:
             self._timeout(run["id"])
             return
         mid, sid = run["machine_id"], run["session_id"]
-        after = int(run.get("last_seq") or 0)
-        items: List[dict] = []
-        for _ in range(20):
-            res = self.hub.items(mid, sid, after_seq=after) or {}
-            page = res.get("items") or []
-            items += page
-            if page:
-                after = max(after, max(int(it.get("seq") or 0) for it in page))
-            if not page or not res.get("more_after"):
-                break
+        try:
+            deadline = time.monotonic() + max(0.1, send_until - time.time()) if send_until else None
+            items, after = self._transcript(mid, sid, int(run.get("last_seq") or 0), deadline)
+        except HubError:
+            if send_until and time.time() >= send_until:
+                self._send_unseen(run)
+                return
+            raise
         ended = interrupted = False
         interrupted_at = 0.0
         if items:
@@ -2447,9 +2797,10 @@ class AgentRunner:
                 answered = bool(cur.get("answered"))
                 for it in items:
                     if not ours:
-                        if (cur.get("client_msg_id") and it.get("client_msg_id") == cur["client_msg_id"]) or (
-                                it.get("role") == "user" and cur["id"] in (it.get("text") or "")):
+                        if _matches_send(it, cur.get("client_msg_id") or "", self._ref(cur)):
                             ours = True
+                            if cur.pop("send_wait_until", None):
+                                log.info("/agent send reconciliation %s: found", cur["id"])
                         continue
                     kind, role = it.get("kind") or "", it.get("role") or ""
                     if role == "assistant":
@@ -2468,6 +2819,9 @@ class AgentRunner:
                 cur["last_seq"] = after
                 self.store.run_put(cur)
                 run = cur
+        if send_until and not run.get("ours_seen") and time.time() >= send_until:
+            self._send_unseen(run)
+            return
         if not ended and not interrupted and self._settled(run):
             ended = True
         if interrupted:
@@ -2482,6 +2836,13 @@ class AgentRunner:
             self._post_once(cur, "agent:%s:app-stop" % run["id"], "已在 Persona 里停止", **self._where(cur))
         elif ended:
             self._turn_ended(run["id"])
+
+    def _send_unseen(self, run: dict) -> None:
+        log.info("/agent send reconciliation %s: deadline", run["id"])
+        if run.get("replies"):
+            self._turn_ended(run["id"])
+            return
+        self._fail(run["id"], "在 Persona 会话里还没看到这条追问，消息可能稍后送达。", silent=run.get("kind") in QUIET_KINDS)
 
     def _settled(self, run: dict) -> bool:
         """The turn ended without its turn_duration item: the session answered our request, has been quiet for
@@ -2694,7 +3055,7 @@ class AgentRunner:
                         cur["notice_id"] = mid  # a /stop quoting it finds the run (in the main stream there is no thread)
                     self.store.run_put(cur)
 
-    def _fail(self, run_id: str, message: str) -> None:
+    def _fail(self, run_id: str, message: str, *, silent: bool = False) -> None:
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] not in ACTIVE:
@@ -2703,8 +3064,9 @@ class AgentRunner:
             cur["error"] = message
             if not self.store.run_put(cur):
                 return  # wiped by another account's sign-in meanwhile: nothing is said for it
-        self._end_reaction(run_id, "failed")
-        self._post_once(cur, "agent:%s:failed" % run_id, message, **self._where(cur))
+        self._end_reaction(run_id, "stopped" if silent else "failed")
+        if not silent:
+            self._post_once(cur, "agent:%s:failed" % run_id, message, **self._where(cur))
 
     # ---------------------------------------------------------------- sending as the user
 
@@ -3067,8 +3429,7 @@ class AgentRunner:
             raise RPCError("没有这个 /agent 请求：request 不对，或者已经过期")
         if request != self._ref(run):
             raise RPCError("这个 /agent 请求已经交给另一个会话处理了，这里不用再回复")
-        if run["state"] in ("stopped", "failed"):
-            raise RPCError("这个 /agent 请求已经停止了，不再回复")
+        self._check_reply_state(run)
         named = run["id"]  # a reply's key is the request it names: asked again, it is the same reply wherever it went
         if run.get("kind") not in QUIET_KINDS and run.get("session_id") and self._stopped_since_asked(run):
             raise RPCError("这个 /agent 请求已经停止了，不再回复")  # its conversation was stopped since it was asked
@@ -3112,7 +3473,7 @@ class AgentRunner:
         if progress and run.get("kind") != "doc":  # a document's comment has no progress message
             if not self._can_edit():  # every update would be one more message in the chat, as the user
                 return "%s不能编辑消息，进度不发；做完后不带 progress 回复一次最终结果" % self.app.platform.name
-            return self._progress(run, text)
+            return self._progress(run, text, request if named == run["id"] else "")
         if run.get("kind") == "doc":
             key = "agent:%s:doc" % run["id"]  # one comment per task, whatever its words (a retry may reword it)
         else:
@@ -3121,8 +3482,9 @@ class AgentRunner:
             cur = self.store.run_get(run["id"])
             if cur is None:  # wiped by another account's sign-in meanwhile
                 raise RPCError("这个 /agent 请求已经不在了（换了%s账号），不再回复" % self.app.platform.name)
-            if cur["state"] in ("stopped", "failed"):
-                raise RPCError("这个 /agent 请求已经停止了，不再回复")
+            if named == cur["id"] and request != self._ref(cur):
+                raise RPCError("这个 /agent 请求已经交给另一个会话处理了，这里不用再回复")
+            self._check_reply_state(cur)
             # what took the one reply: a reply, a fallback being sent, or a fallback / timeout notice in the send
             # journal (sent or uncertain; one that surely failed is released, a quiet run's is never posted)
             posted = lambda what: self.store.send_get("agent:%s:%s" % (cur["id"], what)) is not None  # noqa: E731
@@ -3302,13 +3664,22 @@ class AgentRunner:
     def _can_edit(self) -> bool:
         return bool(getattr(self.app.platform, "can_edit", True))
 
-    def _progress(self, run: dict, text: str) -> str:
+    @staticmethod
+    def _check_reply_state(run: dict) -> None:
+        if run["state"] in ("stopped", "failed") or (
+                run.get("kind") in QUIET_KINDS and (run.get("start_doubt") or {}).get("at")):
+            raise RPCError("这个 /agent 请求已经停止了，不再回复")
+
+    def _progress(self, run: dict, text: str, request: str = "") -> str:
         """A progress update: the run's one progress message, sent the first time and edited in place after (a new one
         when the edit is refused). Never the answer: a turn that ends with only progress still posts its last words."""
         with self._lock("progress:" + run["id"]):  # two updates at once never make two progress messages
             cur = self.store.run_get(run["id"])
             if cur is None:  # wiped by another account's sign-in meanwhile
                 raise RPCError("这个 /agent 请求已经不在了（换了%s账号），不再回复" % self.app.platform.name)
+            if request and request != self._ref(cur):
+                raise RPCError("这个 /agent 请求已经交给另一个会话处理了，这里不用再回复")
+            self._check_reply_state(cur)
             self._reject_recalled(cur["chat_id"], cur["request_id"])
             body = self.with_suffix(PROGRESS_MARK + "\n" + text.strip(), cur)
             pid = str(cur.get("progress_id") or "")
@@ -3554,16 +3925,17 @@ def _hub_words(e: HubError) -> str:
     return (e.message or "hub 没有回答").rstrip("。.")
 
 
+def _has_ref(it: dict, ref: str) -> bool:
+    return it.get("role") == "user" and it.get("kind") == "text" and ('"%s"' % ref) in (it.get("text") or "")
+
+
+def _matches_send(it: dict, cmid: str, ref: str) -> bool:
+    # Persona can attach its delivery ID to the text, an image, or a notice made by the input.
+    return bool(cmid and it.get("kind") != "tool_result" and it.get("client_msg_id") == cmid) or _has_ref(it, ref)
+
+
 def _item_time(it: dict) -> float:
-    """A transcript item's time (its ts, RFC 3339) as a timestamp; 0 when it has none that reads."""
-    from datetime import datetime
-    ts = str(it.get("ts") or "").strip()
-    if not ts:
-        return 0.0
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return 0.0
+    return hub_time(it.get("ts"))
 
 
 def _interrupted(text: str) -> bool:

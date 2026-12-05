@@ -24,11 +24,13 @@ when the request to the hub breaks it answers 502 hub_unreachable, and the hub m
 from __future__ import annotations
 
 import http.client
+import re
 import json
 import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -45,15 +47,28 @@ UNREACHABLE = UNSENT + ("hub_unreachable", NETWORK)  # the hub itself was not re
 MACHINE_UNSURE = ("node_unreachable", "timeout")
 
 
+def hub_time(v: Any) -> float:
+    """A hub time (RFC 3339, Go's zero time for none) as a timestamp; 0 when none."""
+    s = str(v or "").strip()
+    if not s or s.startswith("0001-"):
+        return 0.0
+    # Go writes 0–9 fraction digits (".49", ".123456789"); Python before 3.11 takes only 3 or 6
+    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s.replace("Z", "+00:00"), count=1)
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return 0.0
+
 class HubError(Exception):
     def __init__(self, status: int, message: str, code: str = "", retryable: Optional[bool] = None,
-                 delivered: str = ""):
+                 delivered: str = "", token_refused: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
         self.code = code
         self.retryable = retryable  # the hub's "retryable" and "delivered" ("none": nothing ran), when it said them
         self.delivered = delivered
+        self.token_refused = token_refused
 
     @property
     def unreachable(self) -> bool:
@@ -71,6 +86,14 @@ class HubError(Exception):
         """A network failure on the way (to the hub, or from the hub to the machine): it may work a little later.
         Unless unsent, it may also have run."""
         return self.unsent or self.unreachable or (self.code in MACHINE_UNSURE and self.status >= 500)
+
+    @property
+    def send_uncertain(self) -> bool:
+        """The send may already be in the session or held by its manager."""
+        if self.token_refused or self.unsent or self.delivered == "none":
+            return False
+        return (self.delivered == "unknown" or self.status in (0, 408, 502, 504)
+                or self.code in ("internal", "timeout", "unknown") or self.transient)
 
 
 class HubAPI:
@@ -108,6 +131,7 @@ class HubAPI:
             with self._opener.open(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
+            token_refused = e.code == 401 and e.headers.get("X-Persona-Auth-Refused") == "token"
             raw = b""
             cut = False
             try:
@@ -117,7 +141,8 @@ class HubAPI:
             finally:
                 e.close()
             if cut:
-                raise HubError(e.code, "和 Persona hub 的连接中途断了（HTTP %d）" % e.code, NETWORK)
+                raise HubError(e.code, "和 Persona hub 的连接中途断了（HTTP %d）" % e.code, NETWORK,
+                               token_refused=token_refused)
             message, code, retryable, delivered = "", "", None, ""
             try:
                 doc = json.loads(raw or b"{}")
@@ -131,7 +156,7 @@ class HubAPI:
                         code = str(doc["state"])  # a receipt the hub could not settle (503 state unknown)
             except ValueError:
                 pass
-            raise HubError(e.code, message or ("hub 回答 HTTP %d" % e.code), code, retryable, delivered)
+            raise HubError(e.code, message or ("hub 回答 HTTP %d" % e.code), code, retryable, delivered, token_refused)
         except http.client.HTTPException as e:  # cut off mid-answer (IncompleteRead, a bad status line): it may have run
             raise HubError(0, "和 Persona hub 的连接中途断了（%s）" % type(e).__name__, NETWORK)
         except (urllib.error.URLError, OSError) as e:
@@ -143,7 +168,7 @@ class HubAPI:
         try:
             return json.loads(raw)
         except ValueError:
-            raise HubError(0, "hub 的回答不是 JSON")
+            raise HubError(0, "hub 的回答不是 JSON", NETWORK)
 
     # ---- the routes ----
 
@@ -162,7 +187,7 @@ class HubAPI:
 
     def start_conversation(self, prompt: str, purpose: str, report_tasks: bool, machine_id: str = "", launcher: str = "",
                            guest_tools: Optional[List[str]] = None, op_id: str = "",
-                           images: Optional[List[dict]] = None) -> dict:
+                           images: Optional[List[dict]] = None, timeout: float = 120) -> dict:
         """A conversation; with guest_tools a guest one (docs/assistant/assistant.md "Guest conversations"): it answers
         someone else for the user, with none of the assistant's powers but these connector tools. With op_id the hub
         starts it once however often it is asked (assistant_start_ops): the same op_id and body get the first answer.
@@ -177,14 +202,23 @@ class HubAPI:
             body["machine_id"] = machine_id
         if launcher:
             body["launcher"] = launcher
-        out = self.request("POST", "/api/v1/assistant/conversations", body, timeout=120, op_id=op_id)
+        out = self.request("POST", "/api/v1/assistant/conversations", body, timeout=timeout, op_id=op_id)
         state = str((out or {}).get("state") or "") if isinstance(out, dict) else ""
         if state in ("pending", "unknown") and not (out or {}).get("session"):
             raise HubError(202, "hub 还在处理这次启动" if state == "pending" else "hub 不确定这次有没有启动", state)
         sess = (out or {}).get("session") or {}
         if not sess.get("session_id"):
-            raise HubError(0, "hub 没有给出会话 id")
+            raise HubError(0, "hub 没有给出会话 id", NETWORK)
         return sess
+
+    def assistant_probe(self, timeout: float) -> None:
+        self.request("GET", "/api/v1/assistant", timeout=timeout)
+
+    def start_candidates(self, timeout: float) -> dict:
+        doc = self.request("GET", "/api/v1/sessions", query={"include_hidden": 1, "limit": 200}, timeout=timeout)
+        if not isinstance(doc, dict) or not isinstance(doc.get("sessions"), list):
+            raise HubError(0, "hub 的会话列表不是列表")
+        return doc
 
     def assistant_machine(self, timeout: float = 10.0) -> str:
         """The computer the assistant runs on (assistant.ask): where a conversation started without a machine goes."""
@@ -225,17 +259,22 @@ class HubAPI:
         return out
 
     def send_message(self, machine_id: str, session_id: str, text: str, client_msg_id: str = "",
-                     images: Optional[List[dict]] = None) -> dict:
+                     images: Optional[List[dict]] = None, timeout: float = 120) -> dict:
         body: Dict[str, Any] = {"text": text}
         if images:  # [{mime, data (base64)}]: pictures with it (only when some)
             body["images"] = list(images)
         if client_msg_id:
             body["client_msg_id"] = client_msg_id
-        return self.request("POST", "/api/v1/sessions/%s/%s/messages" % (_seg(machine_id), _seg(session_id)), body, timeout=120)
+        return self.request("POST", "/api/v1/sessions/%s/%s/messages" % (_seg(machine_id), _seg(session_id)),
+                            body, timeout=timeout)
 
-    def items(self, machine_id: str, session_id: str, after_seq: Optional[int] = None) -> dict:
+    def items(self, machine_id: str, session_id: str, after_seq: Optional[int] = None, *,
+              timeout: Optional[float] = None, lazy_images: bool = False) -> dict:
         query = {"after_seq": after_seq} if after_seq is not None else {"turns": 1}
-        return self.request("GET", "/api/v1/sessions/%s/%s/items" % (_seg(machine_id), _seg(session_id)), query=query)
+        if lazy_images:
+            query["lazy_images"] = 1
+        return self.request("GET", "/api/v1/sessions/%s/%s/items" % (_seg(machine_id), _seg(session_id)),
+                            query=query, timeout=timeout)
 
     def item_full(self, machine_id: str, session_id: str, item_id: str) -> dict:
         return self.request("GET", "/api/v1/sessions/%s/%s/items/%s/full" % (_seg(machine_id), _seg(session_id), _seg(item_id)))
@@ -254,17 +293,23 @@ class HubAPI:
         res = self.request("GET", "/api/v1/todos", timeout=10) or {}  # optional: a slow answer asks the conversation
         return [t for t in (res.get("todos") or []) if isinstance(t, dict)] if isinstance(res, dict) else []
 
+    def reporters(self, timeout: float = 15) -> List[dict]:
+        doc = self.request("GET", "/api/v1/assistant/reporters", timeout=timeout)
+        if not isinstance(doc, dict) or not isinstance(doc.get("reporters"), list):
+            raise HubError(0, "hub 的汇报会话列表不是列表")
+        return doc["reporters"]
+
     def reporter_state(self, session_id: str) -> str:
         """Whether the hub tells the conversation about the tasks it opened: "reporting"; "stopped" (its task notices
         are dropped until it is asked again); "absent" (not, or no more, a reporting conversation: they go to the main
         conversation); "unknown" from a hub without the list (404)."""
         try:
-            res = self.request("GET", "/api/v1/assistant/reporters", timeout=15) or {}
+            rows = self.reporters()
         except HubError as e:
             if e.status == 404:
                 return "unknown"
             raise
-        for r in (res.get("reporters") or []) if isinstance(res, dict) else []:
+        for r in rows:
             if isinstance(r, dict) and r.get("session_id") == session_id:
                 return "stopped" if r.get("stopped_at") else "reporting"
         return "absent"

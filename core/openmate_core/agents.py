@@ -8,14 +8,12 @@ page (Fresh): the page never waits on the hub after the first read. A row opens 
 
 from __future__ import annotations
 
-import datetime as _dt
 import logging
-import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent import model_label
-from .hub import HubError
+from .hub import HubError, hub_time as ts
 from .textutil import clip, one_line
 from .ui import Fresh, NotYet, Page, day_start, empty, row, snapshot_notice, snapshot_source, stat, state_of, state_text, tile, when
 
@@ -42,19 +40,6 @@ GROUPS = (
     ("today", "今天做过", "list", "gray", "", "今天还没有别的 Agent 做过事"),
 )
 TITLES = {k: t for k, t, *_ in GROUPS}
-
-
-def ts(v: Any) -> float:
-    """A hub time (RFC 3339, Go's zero time for none) as a timestamp; 0 when none."""
-    s = str(v or "").strip()
-    if not s or s.startswith("0001-"):
-        return 0.0
-    # Go writes 0–9 fraction digits (".49", ".123456789"); Python before 3.11 takes only 3 or 6
-    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s.replace("Z", "+00:00"), count=1)
-    try:
-        return _dt.datetime.fromisoformat(s).timestamp()
-    except ValueError:
-        return 0.0
 
 
 def span(seconds: float) -> str:

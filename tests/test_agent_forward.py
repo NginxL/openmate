@@ -461,12 +461,12 @@ class ForwardTest(unittest.TestCase):
         wait_until(lambda: h.http.posts("/api/v1/assistant/conversations/%s/stop" % sid), what="the stop")
         went_to_the_assistant(self, h, first, sid, "/agent 继续做吧")
 
-    def test_an_answer_lost_on_the_way_is_sent_again_once(self):
+    def test_an_answer_lost_on_the_way_is_confirmed_in_items(self):
         h, first, run1, sid = dispatched(self)
         h.http.lost_sends, h.http.lost_send_status = 1, (500, "internal")  # it went out; the answer did not come
         msg, run = forwarded(self, h, first, sid)
         posts = h.http.messages_to("mac-agent", "agent-1")
-        self.assertEqual(len(posts), 2)
+        self.assertEqual(len(posts), 1)
         self.assertEqual({p["body"]["client_msg_id"] for p in posts}, {"openmate-" + run["id"]})
         self.assertEqual(len([it for it in h.http.sessions["agent-1"]["items"] if it.get("client_msg_id")]), 1)
 

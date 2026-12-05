@@ -1288,28 +1288,6 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.sessions), 1)
         self.assertEqual(run["session_id"], "sess-1")
 
-    def test_a_start_nobody_knows_about_is_not_sent_again(self):
-        h = agent(self)
-        h.http.start_unknown = True
-        m = ask(h, "/agent 不知道有没有开始")
-        wait_until(lambda: replies(h), what="the explanation")
-        self.assertIn("在 Persona 里看看", replies(h)[0]["text"])
-        self.assertEqual(len(h.http.starts()), 1, "never asked again on its own")
-        self.assertEqual(run_of(h, m)["state"], "failed")
-
-    def test_lost_starts_are_tried_three_times(self):
-        h = agent(self)
-        h.http.lost_starts = 10
-        m = ask(h, "/agent 一直丢")
-        wait_until(lambda: replies(h), what="the explanation")
-        self.assertIn("试了 3 次", replies(h)[0]["text"])
-        self.assertIn("在 Persona 里看看", replies(h)[0]["text"])
-        self.assertEqual(len(h.http.starts()), 3)
-        self.assertEqual(len({s["op"] for s in h.http.starts()}), 1, "the same operation each time")
-        self.assertEqual(len(h.http.sessions), 1, "one conversation at most")
-        run = run_of(h, m)
-        self.assertEqual((run["state"], run.get("ref")), ("failed", None), "never a new ref")
-
     def test_a_continuation_whose_answer_was_lost_is_sent_once(self):
         h = agent(self)
         first = ask(h, "/agent 第一个问题")
@@ -1322,7 +1300,7 @@ class NetworkTest(unittest.TestCase):
         second = ask(h, "/agent 接着问", root_id=first.id)
         run2 = running(h, second)
         posts = h.http.posts("/api/v1/sessions/mac-example/%s/messages" % sid)
-        self.assertEqual(len(posts), 2)
+        self.assertEqual(len(posts), 1)
         self.assertEqual({p["body"]["client_msg_id"] for p in posts}, {"openmate-" + run2["id"]})
         typed = [it for it in h.http.sessions[sid]["items"] if it.get("client_msg_id")]
         self.assertEqual(len(typed), 1)
@@ -1412,7 +1390,7 @@ class NetworkTest(unittest.TestCase):
     def test_the_new_id_gets_its_own_tries(self):
         from openmate_core.hub import HubError
 
-        h = agent(self, timing=fast(agent_hub_wait=60.0, agent_start_tries=2))
+        h = agent(self, timing=fast(agent_hub_wait=60.0))
         real = h.app.agent.hub.start_conversation
         ops = []
         script = [HubError(502, "回包丢了", "hub_unreachable"),  # A: may have reached it (a try counted)
@@ -1598,7 +1576,7 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual([x for x in h2.sent() if "重新发送" in x["text"]], [])
 
     def test_a_restart_after_the_hub_started_it_gets_that_conversation(self):
-        h = agent(self, timing=fast(agent_hub_wait=60.0, agent_start_tries=10 ** 6))
+        h = agent(self, timing=fast(agent_hub_wait=60.0))
         h.http.lost_starts = 10 ** 6  # it starts at the hub, every answer is lost on the way back
         m = ask(h, "/agent 回执丢了又重启")
         wait_until(lambda: len(h.http.starts()) >= 2, what="asked again")

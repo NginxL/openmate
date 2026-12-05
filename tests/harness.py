@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional
 
@@ -41,6 +42,12 @@ def fast(**kw) -> Timing:
         base.update(channel_poll=0.05, channel_retry=(0.05, 0.05), channel_unseen=0.3)
     base.update(kw)
     return Timing(**base)
+
+
+def stamp(at=None) -> str:
+    # Go marshals timestamps with up to nine fractional digits.
+    return datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).isoformat(
+        timespec="microseconds").replace("+00:00", "789Z")
 
 
 def wait_until(cond: Callable[[], Any], timeout: float = 5.0, what: str = "condition") -> Any:
@@ -234,6 +241,17 @@ class FakeHubHTTP:
         self.ops: Dict[str, dict] = {}  # X-Persona-Op-Id of conversation starts → their receipt (assistant_start_ops)
         self.start_pending = 0  # the next this many asks about a start find it still under way (202 pending)
         self.start_unknown = False  # the next start ends with nobody knowing whether it started (202 unknown)
+        self.start_doubts: List[tuple] = []  # (code, opened) for successive new operations
+        self.start_auth: List[bool] = []  # a 401 for each entry, with the refusal header when True
+        self.send_auth: List[bool] = []
+        self.send_outcomes: List[tuple] = []  # (status, code, delivered, wrote transcript)
+        self.probe_status = 200  # independent of /health
+        self.list_sessions = True
+        self.list_more = False
+        self.session_pages: List[List[str]] = []  # candidate snapshots already built by the fake hub
+        self.list_reporters = True
+        self.hide_first_item = False
+        self.clip_start = 0
         self.todos: List[dict] = []  # GET /api/v1/todos (todos.read): the to-dos, as the hub lists them
         self.todos_status: Optional[int] = None  # an HTTP status GET /api/v1/todos answers instead (403: no todos.read)
         self.todos_delay = 0.0  # seconds GET /api/v1/todos takes
@@ -259,11 +277,13 @@ class FakeHubHTTP:
             def log_message(self, *a):
                 pass
 
-            def _reply(self, status: int, obj: Any) -> None:
+            def _reply(self, status: int, obj: Any, headers: Optional[dict] = None) -> None:
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -281,8 +301,7 @@ class FakeHubHTTP:
                     hub.requests.append(rec)
                 if rec["auth"] != "Bearer " + hub.token:
                     return self._reply(401, {"error": "bad token"})
-                status, obj = hub.route(method, rec["path"].split("/")[1:], query, body, rec["op"])
-                self._reply(status, obj)
+                self._reply(*hub.route(method, rec["path"].split("/")[1:], query, body, rec["op"]))
 
             def do_GET(self):
                 self._handle("GET")
@@ -321,6 +340,16 @@ class FakeHubHTTP:
         """The turn ends without a turn_duration item (Claude Code does not always write one): only the status says."""
         with self.lock:
             self.sessions[sid]["working"] = False
+
+    def add_conversation(self, body: dict, sid: Optional[str] = None) -> str:
+        with self.lock:
+            sid = sid or ("sess-%d" % next(self._n))
+            mid = body.get("machine_id") or "mac-example"
+            self.sessions[sid] = {"machine": mid, "items": [], "assistant": True, "at": stamp(),
+                                  "reporter": bool(body.get("report_tasks")), "guest": bool(body.get("guest")),
+                                  "working": True, "stopped": False}
+            self.add(sid, "user", "text", (body.get("prompt") or "")[:self.clip_start or None])
+            return sid
 
     def add_agent(self, sid: str, machine: str = "mac-agent", working: bool = True) -> dict:
         """An Agent's session a task runs in (not a conversation /agent started)."""
@@ -381,6 +410,8 @@ class FakeHubHTTP:
             if method == "GET" and p == "/api/v1/assistant/capabilities":
                 return (404, {"error": "no route"}) if self.no_guest else (200, {"guest_conversations": True})
             if method == "POST" and p == "/api/v1/assistant/conversations":
+                if self.start_auth:
+                    return 401, {"error": "令牌无效"}, {"X-Persona-Auth-Refused": "token"} if self.start_auth.pop(0) else {}
                 if op and op in self.ops:  # a start asked again: its receipt, never a second conversation
                     rec = self.ops[op]
                     if rec["body"] != body:
@@ -412,11 +443,17 @@ class FakeHubHTTP:
                     if op:  # as the hub does (clientOpRetry lets only assistant_offline go): the refusal is the receipt
                         self.ops[op] = {"body": body, "state": "done", "status": 503, "answer": refusal}
                     return 503, refusal
-                sid = "sess-%d" % next(self._n)
-                mid = (body or {}).get("machine_id") or "mac-example"
-                self.sessions[sid] = {"machine": mid, "items": [], "reporter": bool((body or {}).get("report_tasks")),
-                                      "working": True, "stopped": False}
-                self.add(sid, "user", "text", (body or {}).get("prompt") or "")
+                if self.start_doubts:
+                    code, opened = self.start_doubts.pop(0)
+                    if opened:
+                        self.add_conversation(body or {})
+                    status = 202 if code == "unknown" else 409 if code == "op_id_reused" else 502
+                    answer = {"state": code} if code == "unknown" else {"error": code, "code": code}
+                    if op:
+                        self.ops[op] = {"body": body, "state": "done", "status": status, "answer": answer}
+                    return status, answer
+                sid = self.add_conversation(body or {})
+                mid = self.sessions[sid]["machine"]
                 answer = {"session": {"machine_id": mid, "session_id": sid, "title": ""}}
                 if op:
                     self.ops[op] = {"body": body, "state": "done", "status": 200, "answer": answer}
@@ -437,14 +474,16 @@ class FakeHubHTTP:
                 if sid in self.stop_status:
                     return self.stop_status[sid], {"error": "not a reporting conversation"}
                 s = self.sessions.get(sid)
-                if s is None:
-                    return 404, {"error": "unknown"}
+                if s is None or s.get("guest"):
+                    return 404, {"error": "not a reporting conversation"}
                 was = s["working"] and not s["stopped"]
                 s["stopped"], s["working"] = True, False
                 tasks = s.get("tasks") or []
                 return 200, {"conversation": was, "tasks": tasks, "already": not was and not tasks}
-            if method == "GET" and p == "/api/v1/assistant" and self.assistant_mid is not None:
-                return 200, {"assistant": {"machine_id": self.assistant_mid}}
+            if method == "GET" and p == "/api/v1/assistant":
+                if self.probe_status != 200:
+                    return self.probe_status, {"error": "manager offline", "code": "assistant_offline"}
+                return 200, {"assistant": {"machine_id": self.assistant_mid or ""}}
             if method == "GET" and p == "/api/v1/machines" and self.machine_list is not None:
                 return 200, {"machines": [dict(m) for m in self.machine_list]}
             if method == "GET" and len(parts) == 5 and parts[:3] == ["api", "v1", "machines"] and parts[4] == "metrics":
@@ -452,10 +491,10 @@ class FakeHubHTTP:
                     return 200, {"metrics": dict(self.metrics[parts[3]]), "range": query.get("range"), "step": 10}
                 return 404, {"error": "unknown machine"}
             if method == "GET" and p == "/api/v1/assistant/reporters":
-                return 200, {"reporters": [dict({"session_id": sid, "machine_id": s["machine"], "at": "2026-11-19T00:00:00Z"},
+                return 200, {"reporters": [dict({"session_id": sid, "machine_id": s["machine"], "at": s.get("at") or stamp()},
                                                 **({"stopped_at": "2026-11-19T00:00:01Z", "stopped_by": "lark"}
                                                    if s.get("stopped") else {}))
-                                           for sid, s in self.sessions.items() if s.get("reporter")]}
+                                           for sid, s in self.sessions.items() if self.list_reporters and s.get("reporter")]}
             if method == "GET" and p == "/api/v1/interactions/history":
                 # newest first, paged by limit with a cursor (the hub's next_before / next_before_id: here a position)
                 recs = [dict(r) for r in reversed(self.history)
@@ -495,6 +534,14 @@ class FakeHubHTTP:
                 return 200, {"sessions": rows, "total": len(rows), "has_more": self.working_more}
             if method == "GET" and p == "/api/v1/sessions":
                 sid, mid = query.get("session_id"), query.get("machine_id")
+                if not sid:
+                    rows = [{"session_id": k, "machine_id": s["machine"], "updated_at": s["at"],
+                             "assistant": s["assistant"]} for k, s in self.sessions.items()
+                            if self.list_sessions and s.get("assistant") and (not s.get("hidden") or query.get("include_hidden") == "1")]
+                    rows.sort(key=lambda r: r["updated_at"], reverse=True)
+                    self.session_pages.append([row["session_id"] for row in rows])
+                    return 200, {"sessions": rows, "total": len(rows), "has_more": self.list_more,
+                                 "next_cursor": "frozen" if self.list_more else ""}
                 s = self.sessions.get(sid or "")
                 if s is None or s["machine"] != mid:
                     return 200, {"sessions": [], "total": 0, "has_more": False}
@@ -522,6 +569,8 @@ class FakeHubHTTP:
                     return 404, {"error": "no such session"}
                 rest = parts[5:]
                 if method == "POST" and rest == ["messages"]:
+                    if self.send_auth:
+                        return 401, {"error": "令牌无效"}, {"X-Persona-Auth-Refused": "token"} if self.send_auth.pop(0) else {}
                     hook = self.send_hook.pop(sid, None)
                     if hook is not None:
                         answer = hook()
@@ -540,6 +589,11 @@ class FakeHubHTTP:
                         kw["client_msg_id"] = cmid
                         if any(it.get("client_msg_id") == cmid for it in s["items"]):
                             return 200, {"ok": True}  # the hub sends each client_msg_id once
+                    if self.send_outcomes:
+                        status, code, delivered, wrote = self.send_outcomes.pop(0)
+                        if wrote:
+                            self.add(sid, "user", "text", (body or {}).get("text") or "", **kw)
+                        return status, {"code": code, "delivered": delivered, "error": "回包丢了"}
                     s["working"] = True
                     s["stopped"] = False  # asked again: its task notices are told again (the hub's reporter book)
                     self.add(sid, "user", "text", (body or {}).get("text") or "", **kw)
@@ -555,6 +609,8 @@ class FakeHubHTTP:
                     return 200, {"ok": True}
                 if method == "GET" and rest == ["items"]:
                     items = s["items"]
+                    if self.hide_first_item and s.get("assistant"):
+                        items = [it for it in items if it["seq"] != 1]
                     if "after_seq" in query:
                         after = int(query["after_seq"])
                         page = [it for it in items if it["seq"] > after]
