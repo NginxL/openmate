@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.80",
+        "version": "0.11.81",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -540,9 +540,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.80/openmate-feishu-0.11.80.tar.gz",
-          "sha256": "85ca0b8e31a6cf6d47d87434b89360070ed2582e165b5c57e89fac8afe7a4878",
-          "size": 415117
+          "url": "packages/openmate-feishu/0.11.81/openmate-feishu-0.11.81.tar.gz",
+          "sha256": "851f0d2b8803408bda48551e38d699c766aa6fc74bc1408fa7d18738dec1d8c6",
+          "size": 419375
         }
       ]
     },
@@ -551,7 +551,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.73",
+        "version": "0.1.74",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -848,9 +848,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.73/openmate-wechat-0.1.73.tar.gz",
-          "sha256": "3c3db8c37498fec862f109c5e86d18c4896fa7884f4f32fa342adf0972e3cd3f",
-          "size": 311944
+          "url": "packages/openmate-wechat/0.1.74/openmate-wechat-0.1.74.tar.gz",
+          "sha256": "dcae7d4e7b59bc6ef6a8f4d7a9d8868578fee234a7c2eb608918f4363fe05f77",
+          "size": 316149
         }
       ]
     }
