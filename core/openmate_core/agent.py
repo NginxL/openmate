@@ -7,8 +7,11 @@ thread or the last 40 messages, the quoted message, the knowledge base's view of
 and answers with <connector>_agent_reply, bound to this request by its id. A request in the thread of an earlier one
 goes on in that conversation. If the turn ends without a reply through the tool, the latest answer is posted once
 instead (never both). A turn ends at its turn_duration item; Claude Code does not always write one, so a session that
-answered and then stayed quiet for `agent_settle` has ended its turn too when its status says done or idle. /stop, /停止 or /停 in the thread (or quoting the request) stops it. Runs are kept in the store,
-so a restart goes on waiting for the running ones.
+answered and then stayed quiet for `agent_settle` has ended its turn too when its status says done or idle. A turn that
+ends while a card the request raised waits for the owner (a command held for approval: Persona tells the tool call to
+end the turn, and the card's outcome later starts the next one) answers nothing: nothing is posted, the one reply stays
+free, and the turn after the outcome answers as usual (_card_waits). /stop, /停止 or /停 in the thread (or quoting the
+request) stops it. Runs are kept in the store, so a restart goes on waiting for the running ones.
 
 A follow-up in a thread whose conversation handed its work to a task (a to-do it opened, still open, with an Agent on
 it) goes straight to that Agent (`agent_forward`, on by default): the thread is told it was handed on, and the task's
@@ -50,6 +53,7 @@ from .textutil import clip, local_stamp, mention_spans, strip_leading_mentions
 from .wire import RPCError
 
 START_REPLAY_MOST = 25 * 86400.0  # a start older than this is not asked again (the hub keeps receipts 30 days)
+CARD_SKEW = 30.0  # a card raised this long before its request (the hub's clock against this one's) is still the request's
 CHECK = "请先在 Persona 里看看有没有新开的会话；没有的话再重新发送。"
 
 log = logging.getLogger("openmate.agent")
@@ -384,6 +388,7 @@ class AgentRunner:
         self._own: Dict[tuple, List[float]] = {}  # a tool's formatted sends (own_send): their echoes are none either
         self._own_gen = 0  # one more at each forget: a send's end from the account before is none of the next one's
         self._asked: Dict[str, float] = {}  # run id → when its session's status was last asked
+        self._held_read: Dict[str, float] = {}  # run id → when the conversation of a run held for a card was last read
         self._handing: Dict[str, tuple] = {}  # run id → (chat, thread, asked at) of a follow-up being handed to an Agent
         self._handed = threading.Condition(self._mu)
 
@@ -2772,9 +2777,23 @@ class AgentRunner:
         return items, after
 
     def _poll(self, run: dict) -> None:
+        t = self.app.timing
+        now = time.time()
         send_until = run.get("send_wait_until") or 0
-        if not send_until and time.time() - (run.get("reconciled_at") or run["created"]) > self.app.timing.agent_timeout:
-            self._timeout(run["id"])
+        held = float(run.get("card_hold") or 0)  # its turn ended on a card that waits for the owner (_turn_ended)
+        if held:
+            if now - held > t.agent_approval_wait:
+                self._timeout(run["id"])
+                return
+            with self._mu:
+                if now - self._held_read.get(run["id"], 0.0) < t.agent_hold_poll:
+                    return  # nothing goes on before the card's outcome starts the next turn: read now and then
+                self._held_read[run["id"]] = now
+                for k in [k for k, at in self._held_read.items() if now - at > 3600]:
+                    del self._held_read[k]
+        elif not send_until and now - max(float(run.get("reconciled_at") or run["created"]),
+                                          float(run.get("card_resumed") or 0)) > t.agent_timeout:
+            self._timeout(run["id"])  # (the turn after a card's outcome has its own agent_timeout)
             return
         mid, sid = run["machine_id"], run["session_id"]
         try:
@@ -2805,6 +2824,9 @@ class AgentRunner:
                     kind, role = it.get("kind") or "", it.get("role") or ""
                     if role == "assistant":
                         answered = True
+                        if cur.get("card_hold"):  # the next turn (the card's outcome came): its end is the answer's
+                            cur["card_hold"], cur["card_resumed"] = 0, time.time()
+                            log.info("/agent %s: the conversation goes on after the card it waited on", cur["id"])
                     if role == "assistant" and kind == "text" and (it.get("text") or "").strip():
                         last_text = {"id": it.get("id") or "", "text": it.get("text") or "", "full": int(it.get("full_size") or 0)}
                     elif kind == "turn_duration" or it.get("turn_duration"):
@@ -2822,6 +2844,8 @@ class AgentRunner:
         if send_until and not run.get("ours_seen") and time.time() >= send_until:
             self._send_unseen(run)
             return
+        if not ended and not interrupted and run.get("card_unsure"):
+            ended = True  # its turn ended when the hub could not say whether a card waits there: asked again
         if not ended and not interrupted and self._settled(run):
             ended = True
         if interrupted:
@@ -2945,14 +2969,72 @@ class AgentRunner:
                 cur["awaiting"] = ""
                 self.store.run_put(cur)
 
+    @staticmethod
+    def _unanswered(run: dict) -> bool:
+        """Nothing answered the request yet: its turn's end would post the turn's last words as the answer."""
+        return run.get("kind") not in QUIET_KINDS and not int(run.get("replies") or 0) \
+            and not int(run.get("reply_inflight") or 0) and not run.get("fallback")
+
+    def _card_waits(self, run: dict) -> Optional[bool]:
+        """Whether a card raised for this request in its conversation still waits for the owner; None when the hub
+        cannot say now. Such a card is a command Persona holds for the owner's approval (or a question): when nobody
+        answered it in time, Persona gives the tool call a non-final result ("The owner has not answered this approval
+        yet … End this turn now … A later message will report its outcome"), keeps the card waiting (24 h) and tells
+        the conversation its outcome in a later message, which starts the next turn. So a turn that ends meanwhile has
+        no answer in its last words. The session's row counts the cards waiting there (pending_interactions); the cards
+        the hub shows say whether one was raised since this request was asked (an earlier request's card still waiting
+        is not this one's). One the hub does not show extensions (a private card) may be this one's: it counts."""
+        mid, sid = run.get("machine_id") or "", run.get("session_id") or ""
+        if not (mid and sid and self.hub.available):
+            return False
+        try:
+            row = self.hub.session_row(mid, sid) or {}
+        except HubError as e:
+            return self._card_unknown(e, False)  # refused for good: as before, the last words are the answer
+        n = int(row.get("pending_interactions") or 0)
+        if n <= 0 and row.get("state") != "needs_you":
+            return False
+        try:
+            cards = [i for i in self.hub.pending_interactions()
+                     if i.get("machine_id") == mid and i.get("session_id") == sid]
+        except HubError as e:
+            return self._card_unknown(e, n > 0)  # refused for good: a card waits there, whose cannot be told
+        since = float(run.get("created") or 0) - CARD_SKEW
+        if any(not hub_time(i.get("created_at")) or hub_time(i.get("created_at")) >= since for i in cards):
+            return True  # (one with no time known: taken as this request's)
+        return len(cards) < n
+
+    @staticmethod
+    def _card_unknown(e: HubError, refused: bool) -> Optional[bool]:
+        """_card_waits when a read failed: asked again at the next read (None), unless the hub refuses it for good
+        (403, 404: no such route or scope), then `refused`."""
+        log.info("/agent: whether a card waits in the conversation could not be read (%s)", e.code or e.status)
+        return refused if e.status in (403, 404) else None
+
     def _turn_ended(self, run_id: str) -> None:
         first = self.store.run_get(run_id)
         # (the hub asked before the run's lock is taken: its answer may take a while)
         tasks = self._open_tasks(first) if first is not None and self._may_await(first) else "none"
+        card = self._card_waits(first) if first is not None and tasks == "none" and self._unanswered(first) else False
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "running":
                 return
+            if card is not False and self._unanswered(cur):
+                if card is None:
+                    # whether its last words are an answer cannot be told now: nothing is posted, asked again
+                    cur["card_unsure"] = True
+                else:
+                    # a card it raised waits for the owner: its last words only say so. Nothing is posted and nothing
+                    # takes the one reply; the turn after the card's outcome (approved, denied, expired) answers it,
+                    # through the tool or its last words, as usual. Its 🤔 stays meanwhile
+                    cur.pop("card_unsure", None)
+                    cur["card_hold"], cur["answered"], cur["last_text"] = time.time(), False, None
+                    log.info("/agent %s: the turn ended while a card it raised waits for the owner: no answer yet",
+                             run_id)
+                self.store.run_put(cur)
+                return
+            cur.pop("card_unsure", None)
             post = None
             awaiting = tasks != "none" and self._may_await(cur)
             if awaiting:
@@ -3044,8 +3126,11 @@ class AgentRunner:
             self.store.run_put(cur)
         self._end_reaction(run_id, "failed")
         if notice:
+            t = self.app.timing
+            waited = ("要你处理的卡片等了 %s" % _span(t.agent_approval_wait)) if cur.get("card_hold") \
+                else ("等了 %s" % _span(t.agent_timeout))
             mid = self._post_once(cur, "agent:%s:timeout" % run_id,
-                                  "等了 %s 还没有结果，不再等待。可以在 Persona 里打开这个会话看进度。" % _span(self.app.timing.agent_timeout),
+                                  "%s还没有结果，不再等待。可以在 Persona 里打开这个会话看进度。" % waited,
                                   **self._where(cur))
             with self._lock(run_id):
                 cur = self.store.run_get(run_id)

@@ -40,6 +40,8 @@ def fast(**kw) -> Timing:
                 sent_retry=(0.05, 0.05, 0.05), warm_pages=False, agent_model_wait=1.0)
     if "channel_poll" in Timing.__dataclass_fields__:  # the channel's (older code has none: its tests fail elsewhere)
         base.update(channel_poll=0.05, channel_retry=(0.05, 0.05), channel_unseen=0.3)
+    if "agent_hold_poll" in Timing.__dataclass_fields__:  # a run held for a card (older code has none)
+        base.update(agent_hold_poll=0.05)
     base.update(kw)
     return Timing(**base)
 

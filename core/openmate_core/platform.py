@@ -161,4 +161,8 @@ class Timing:
     agent_task_wait_most: float = 86400.0  # a request waiting on its to-dos (agent_task_wait) times out this late…
     agent_task_recheck: float = 60.0  # …and asks the hub about them at most this often
     mute_batch: int = 10  # …at most this many groups per round, in the background (an Inbox read never waits for it)
+    # A request whose turn ended while a card it raised waits for the owner (Persona's approval cards stay 24 h after
+    # the tool call gave up waiting, then say they expired) waits this long for the turn after the card's outcome…
+    agent_approval_wait: float = 25 * 3600.0
+    agent_hold_poll: float = 30.0  # …and its conversation is read this often meanwhile
     extra: Dict[str, float] = field(default_factory=dict)
