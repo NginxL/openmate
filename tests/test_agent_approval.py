@@ -28,6 +28,11 @@ WAITING = ("The owner has not answered this approval yet. Nothing changed. End t
            "the Persona app and web, where the owner can still allow or deny it, even without a notification; do not "
            "retry the tool or create another approval. A later message will report its outcome. "
            "The command was not executed.")
+# What Persona gives the tool call when the owner asked a question about its card: approval.ClarifyingText (same file).
+CLARIFYING = ("The owner asked a question about this approval. It is not an approval decision and nothing changed. The "
+              "question arrives as a separate owner message; answer it then. The original approval card remains valid "
+              "and is still pending; do not retry the tool or create another approval. A later message reports its "
+              "outcome.")
 STUCK = "还卡在审批卡上：读本机保存的会长账号文件去公会站登录。这张卡还没批，所以还没做。批了之后我写好名单、截图回复一次。"
 
 
@@ -421,6 +426,41 @@ class AnsweredAsTheTurnEndsTest(unittest.TestCase):
         wait_until(lambda: len(h.sent()) > n, what="the answer")
         self.assertTrue(h.sent()[-1]["text"].startswith("写好了。"))
 
+    def test_a_question_about_the_card_then_answered_as_that_turn_ends(self):
+        """The owner asks about the card (Persona's ClarifyingText to the tool call; the question comes as an owner's
+        message, the conversation answers it) and approves just before that turn ends: the answer to the question is
+        not the request's, and the outcome is still owed."""
+        h = wechat(self)
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with h.http.lock:
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+            CardTest.raise_card(h, run)
+            h.http.add(sid, "user", "tool_result", CLARIFYING, tool_use_id="toolu_1")
+            h.http.add(sid, "assistant", "text", "主人对审批卡有个问题，等问题来了再回答。")
+            h.http.end_turn(sid)
+        first = held(h, run)["card_hold"]
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+            h.http.add(sid, "assistant", "text", "是上周从公会站导出的会长账号文件。")
+            CardTest.end_card(h, run)
+            h.http.end_turn(sid)
+        again = wait_until(lambda: (lambda r: r if r.get("card_resumed") and r.get("card_hold", 0) > first else None)(
+            h.app.store.run_get(run["id"])), what="went on, then held again")
+        self.assertTrue(again.get("card_owed"), "the owner's question is not the card's outcome")
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n)
+        marked_outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了"), texts)
+
     def test_feishu_held_too_then_answered_through_the_tool(self):
         h = agent(self)
         run = running(h, ask(h, "/agent 把名单写进成员页"))
@@ -437,6 +477,51 @@ class AnsweredAsTheTurnEndsTest(unittest.TestCase):
         wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="done")
         time.sleep(0.2)
         self.assertEqual([s["text"] for s in answers(h)], ["名单写好了。\n\n" + SUFFIX])
+
+
+class SignalTest(unittest.TestCase):
+    """What the extension goes by: Persona's own words in the tool call's result, and the marked outcome message."""
+
+    def test_a_tool_call_let_go_while_its_card_waits(self):
+        from openmate_core.agent import _card_left_waiting
+
+        def result(text, **kw):
+            return dict({"role": "user", "kind": "tool_result", "text": text}, **kw)
+
+        for it, want in ((result(WAITING), True),
+                         (result(WAITING[:-len(" The command was not executed.")]), True),
+                         (result("\n" + CLARIFYING + "\n"), True),
+                         (result("PreToolUse:Bash hook error: " + WAITING, is_error=True), True),
+                         (result("PreToolUse:Bash hook error: " + WAITING), False),  # not an error: not the hook's
+                         (result("PreToolUse:Bash hook error: 群公告已更新", is_error=True), False),
+                         (result(WAITING[:-len(" The command was not executed.")] + "!"), False),  # not its words
+                         (result("群公告已更新"), False),
+                         ({"role": "assistant", "kind": "text", "text": WAITING}, False),
+                         ({"role": "user", "kind": "text", "text": WAITING}, False)):
+            with self.subTest(it):
+                self.assertEqual(_card_left_waiting(it), want)
+
+    def test_the_cards_outcome(self):
+        from openmate_core.agent import _card_outcome
+
+        def text(t, **kw):
+            return dict({"role": "user", "kind": "text", "text": t}, **kw)
+
+        marker = '<persona-approval-result>{"id":"ix-1","status":"%s","kind":"%s","summary":"Bash"}</persona-approval-result>\n'
+        for it, want in ((text("…", injected={"kind": "system", "state": "approval_denied", "line": "…"}), True),
+                         (text("…", injected={"kind": "system", "state": "approval_question_invalidated"}), False),
+                         (text("…", injected={"kind": "task_notice", "state": "done"}), False),
+                         (text(marker % ("approved", "approval") + "Approval ix-1 is approved and is no longer pending."),
+                          True),
+                         (text(marker % ("invalidated", "question") + "Question ix-1 was cancelled."), False),
+                         (text("Approval ix-1 is expired and is no longer pending. Ask again if still wanted."), True),
+                         (text("Approval ix-1 is no longer pending. Its one-time continuation was already consumed or "
+                               "is no longer available."), True),
+                         (text("怎么样了"), False),
+                         ({"role": "assistant", "kind": "text", "text": "Approval ix-1 is approved and is no longer "
+                                                                         "pending."}, False)):
+            with self.subTest(it):
+                self.assertEqual(_card_outcome(it), want)
 
 
 class UnchangedTest(unittest.TestCase):

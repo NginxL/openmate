@@ -3041,7 +3041,7 @@ class AgentRunner:
                 # owner answered it after that (before or as the turn ended); the outcome waits for this turn's end,
                 # then starts the next turn, which answers
                 card = True
-        tasks =self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
+        tasks = self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "running":
@@ -4069,8 +4069,10 @@ _CARD_CLARIFYING = ("The owner asked a question about this approval. It is not a
                     "The question arrives as a separate owner message; answer it then. The original approval card "
                     "remains valid and is still pending; do not retry the tool or create another approval. A later "
                     "message reports its outcome.")
-# The message with a card's outcome when the hub has not marked it (Persona's older wording): parseLegacyApprovalResult
-# (server/internal/prompts/approval_result.go, same commit)
+# The message with a card's outcome when the hub has not marked it: Persona's marker on its first line
+# (prompts.ApprovalResultMarker) or its older wording (parseLegacyApprovalResult), server/internal/prompts/
+# approval_result.go, same commit
+_CARD_MARK = ("<persona-approval-result>", "</persona-approval-result>")
 _CARD_OUTCOME = re.compile(r"^Approval [A-Za-z0-9_.:-]+ is (?:[^.\n]+ and is no longer pending\.|no longer pending\. "
                            r"Its one-time continuation was already consumed or is no longer available\.)(?:\s|$)")
 
@@ -4093,11 +4095,20 @@ def _card_left_waiting(it: dict) -> bool:
 def _card_outcome(it: dict) -> bool:
     """The message Persona sends into a conversation with the outcome of a card that outlived its tool call (approved,
     denied, expired…). The hub marks it (prompts.IsApprovalResult: injected, kind system, state approval_*); the text
-    is read only when it does not."""
+    is read only when it does not: Persona's marker on its first line, or its older wording. A question card's (a
+    question that a restart cancelled: approval_question_*) is not an approval's."""
     if it.get("role") != "user" or it.get("kind") != "text":
         return False
     inj = it.get("injected")
     if isinstance(inj, dict) and inj:
-        return inj.get("kind") == "system" and str(inj.get("state") or "").startswith("approval_")
+        state = str(inj.get("state") or "")
+        return inj.get("kind") == "system" and state.startswith("approval_") and not state.startswith("approval_question")
     text = (it.get("text") or "").lstrip()
-    return text.startswith("<persona-approval-result>") or bool(_CARD_OUTCOME.match(text))
+    head = text.split("\n", 1)[0].strip()
+    if head.startswith(_CARD_MARK[0]) and head.endswith(_CARD_MARK[1]):
+        try:
+            meta = json.loads(head[len(_CARD_MARK[0]):-len(_CARD_MARK[1])])
+        except ValueError:
+            return False
+        return isinstance(meta, dict) and meta.get("kind") == "approval"
+    return bool(_CARD_OUTCOME.match(text))
