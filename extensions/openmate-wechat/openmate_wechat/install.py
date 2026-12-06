@@ -21,13 +21,13 @@ from typing import Optional
 
 log = logging.getLogger("openmate.wechat.install")
 
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 URL = "https://github.com/NginxL/openmate/releases/download/matewechat-native-v{version}/{name}"
 ASSETS = {
     ("darwin", "arm64"): {
-        "name": "matewechat-native-0.1.11-darwin-arm64",
-        "sha256": "34fd8e84e69050ab5b79f50dcd4bf2a16403ff30771590c723370aeccab07d43",
-        "size": 8332096,
+        "name": "matewechat-native-0.1.12-darwin-arm64",
+        "sha256": "a5cedb2dfe1987098b1f0e6023103025203e7929a9e1263006188b4a53a0930c",
+        "size": 8365440,
     },
 }
 DOWNLOAD_TIMEOUT = 120.0
