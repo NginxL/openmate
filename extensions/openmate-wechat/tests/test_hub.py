@@ -1236,6 +1236,15 @@ class GroupNoticeTest(Base):
                                   "announcement": "周六 9 点集合"}
         n = b.group_notice(GROUP)
         self.assertEqual((n["text"], n["editor"], n["published_at"], n["saved"]), ("周六 9 点集合", "", 0, True))
+        from openmate_wechat import notice_tools
+
+        class App:
+            backend = b
+            signed_in = True
+
+        out = notice_tools(App())["matewechat_group_notice"][1]({"chat": GROUP})
+        self.assertEqual(out, "群（chat=%s）的群公告：\n（这是 AgentWechat 保存的公告，读不到发布人和发布时间）\n\n"
+                              "周六 9 点集合" % GROUP)
         self.hub.groups[GROUP]["announcement"] = None
         self.assertEqual(b.group_notice(GROUP)["text"], "")
         with self.assertRaises(BackendError):

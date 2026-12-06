@@ -742,6 +742,16 @@ mod tests {
         let items = [note_item("16-9", Some("Daniel 拉面")), note_item("29-10", Some("Alex 饺子 🥟"))];
         let text = note_text(&note_xml(title, &solitaire("0-11", "0-0", "41-17", &items)));
         assert_eq!(text, format!("[接龙] {title}"));
+        // a range that ends inside the noodle emoji's surrogate pair (10-1: its low half) gives up on the parts: the
+        // title as it is (here the same text)
+        let half = note_xml(title, &solitaire("0-11", "0-0", "10-1", &items));
+        assert_eq!(solitaire_of(&half, title), None);
+        assert_eq!(note_text(&half), format!("[接龙] {title}"));
+    }
+
+    fn solitaire_of(xml: &str, title: &str) -> Option<String> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        super::solitaire(element(&doc, "appmsg").unwrap(), title)
     }
 
     #[test]
