@@ -10,7 +10,8 @@ instead (never both). A turn ends at its turn_duration item; Claude Code does no
 answered and then stayed quiet for `agent_settle` has ended its turn too when its status says done or idle. A turn that
 ends while a card the request raised waits for the owner (a command held for approval: Persona tells the tool call to
 end the turn, and the card's outcome later starts the next one) answers nothing: nothing is posted, the one reply stays
-free, and the turn after the outcome answers as usual (_card_waits). /stop, /停止 or /停 in the thread (or quoting the
+free, and the turn after the outcome answers as usual (_card_waits; a card answered just before the turn ended still
+owes that outcome, which the tool call's result says: card_owed). /stop, /停止 or /停 in the thread (or quoting the
 request) stops it. Runs are kept in the store, so a restart goes on waiting for the running ones.
 
 A follow-up in a thread whose conversation handed its work to a task (a to-do it opened, still open, with an Agent on
@@ -2828,6 +2829,16 @@ class AgentRunner:
                         cur.pop("card_unsure_since", None)
                         last_text = None
                         log.info("/agent %s: the conversation went on while its turn's end was put off", cur["id"])
+                    if _card_left_waiting(it):
+                        # Persona let a tool call of this request go while its card waits for the owner: the card's
+                        # outcome is owed, as a later message that starts the turn that answers (_turn_ended)
+                        cur["card_owed"] = time.time()
+                    elif cur.get("card_owed") and _card_outcome(it):
+                        # that message: the words before it only said the card waits, and the turn it starts (still
+                        # under way, though the one before may have ended in this same read) is the one that answers
+                        del cur["card_owed"]
+                        last_text, answered, ended = None, False, False
+                        log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
                     if role == "assistant":
                         answered = True
                         if cur.get("card_hold"):  # the next turn (the card's outcome came): its end is the answer's
@@ -3025,7 +3036,12 @@ class AgentRunner:
         if first is not None and self._unanswered(first):  # a card waiting comes first: the run is not over
             unsure = float(first.get("card_unsure_since") or 0)
             card = self._card_waits(first, bool(unsure) and time.time() - unsure > self.app.timing.agent_hub_wait)
-        tasks = self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
+            if card is False and first.get("card_owed"):
+                # no card waits now, but one this request's tool call was let go for has not told its outcome: the
+                # owner answered it after that (before or as the turn ended); the outcome waits for this turn's end,
+                # then starts the next turn, which answers
+                card = True
+        tasks =self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "running":
@@ -4040,3 +4056,48 @@ def _item_time(it: dict) -> float:
 def _interrupted(text: str) -> bool:
     """The notice Persona's transcript writes for a stopped turn (transcript.InterruptedNotice)."""
     return (text or "").strip() == "已中断"
+
+
+# What Persona gives a tool call its approval card holds when the card outlives the call: the card stays waiting for the
+# owner, and a later message tells the conversation its outcome. Persona's approval.WaitingText and
+# approval.ClarifyingText (github.com/nwverse/persona, server/internal/approval/approval.go, commit 926e3861a5).
+_CARD_WAITING = ("The owner has not answered this approval yet. Nothing changed. End this turn now. The card stays "
+                 "pending in the Persona app and web, where the owner can still allow or deny it, even without a "
+                 "notification; do not retry the tool or create another approval. A later message will report its "
+                 "outcome.")
+_CARD_CLARIFYING = ("The owner asked a question about this approval. It is not an approval decision and nothing changed. "
+                    "The question arrives as a separate owner message; answer it then. The original approval card "
+                    "remains valid and is still pending; do not retry the tool or create another approval. A later "
+                    "message reports its outcome.")
+# The message with a card's outcome when the hub has not marked it (Persona's older wording): parseLegacyApprovalResult
+# (server/internal/prompts/approval_result.go, same commit)
+_CARD_OUTCOME = re.compile(r"^Approval [A-Za-z0-9_.:-]+ is (?:[^.\n]+ and is no longer pending\.|no longer pending\. "
+                           r"Its one-time continuation was already consumed or is no longer available\.)(?:\s|$)")
+
+
+def _card_left_waiting(it: dict) -> bool:
+    """A tool call's result that is not its outcome: Persona let the call go while its card still waits, and the card's
+    outcome comes as a later message. The same test as Persona's nonFinalApprovalResult (server/internal/assistant/
+    fleet_ix_terminal.go, commit 926e3861a5): the very words, or a PreToolUse hook's error around them."""
+    if it.get("role") != "user" or it.get("kind") != "tool_result":
+        return False
+    text = (it.get("text") or "").strip()
+    if text.startswith("PreToolUse:"):
+        i = text.find("hook error:")
+        if not it.get("is_error") or i < 0:
+            return False
+        text = text[i + len("hook error:"):].strip()
+    return any(text == w or text.startswith(w + " ") for w in (_CARD_WAITING, _CARD_CLARIFYING))
+
+
+def _card_outcome(it: dict) -> bool:
+    """The message Persona sends into a conversation with the outcome of a card that outlived its tool call (approved,
+    denied, expired…). The hub marks it (prompts.IsApprovalResult: injected, kind system, state approval_*); the text
+    is read only when it does not."""
+    if it.get("role") != "user" or it.get("kind") != "text":
+        return False
+    inj = it.get("injected")
+    if isinstance(inj, dict) and inj:
+        return inj.get("kind") == "system" and str(inj.get("state") or "").startswith("approval_")
+    text = (it.get("text") or "").lstrip()
+    return text.startswith("<persona-approval-result>") or bool(_CARD_OUTCOME.match(text))

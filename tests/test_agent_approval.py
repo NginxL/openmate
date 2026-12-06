@@ -260,7 +260,225 @@ class CardTest(unittest.TestCase):
         self.assertTrue(h.sent()[-1]["text"].startswith("写好了。"))
 
 
+def marked_outcome(h, run, word, ix="ix-approval-1"):
+    """The card's outcome as the hub hands it out: Persona's marker on its first line (prompts.ApprovalResultMarker)
+    and the hub's mark on the item (hub.withInjected). It starts the next turn."""
+    sid = run["session_id"]
+    head = ('<persona-approval-result>{"id":"%s","status":"%s","kind":"approval","summary":"Bash"}'
+            '</persona-approval-result>' % (ix, word))
+    with h.http.lock:
+        h.http.sessions[sid]["working"] = True
+        h.http.add(sid, "user", "text", head + "\nApproval %s is %s and is no longer pending." % (ix, word),
+                   injected={"kind": "system", "state": "approval_" + word, "line": "审批结果：" + word})
+
+
+def held(h, run):
+    return wait_until(lambda: (lambda r: r if r.get("card_hold") else None)(h.app.store.run_get(run["id"])),
+                      what="the run held for the card's outcome")
+
+
+class AnsweredAsTheTurnEndsTest(unittest.TestCase):
+    """The owner answers the card after Persona let its tool call go and before the extension reads the end of the
+    turn (a review of PR #67, P1): no card waits by then, yet its outcome is still to come, queued behind the turn,
+    and starts the next one. The turn's words only said the card waits: nothing is posted, the one reply stays free,
+    and the next turn answers."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="openmate-card-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def raced(h, run, result=WAITING, outcome=None, **kw):
+        """In one read: the tool call let go while its card waits, the words about it, the owner's answer, the end of
+        the turn (and, with `outcome`, the outcome's message right after it)."""
+        sid = run["session_id"]
+        with h.http.lock:
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+            CardTest.raise_card(h, run)
+            h.http.add(sid, "user", "tool_result", result, tool_use_id="toolu_1", **kw)
+            h.http.add(sid, "assistant", "text", STUCK)
+            CardTest.end_card(h, run)  # answered now: no card waits when the extension reads the end of the turn
+            h.http.end_turn(sid)
+            if outcome:
+                marked_outcome(h, run, outcome)
+
+    def test_approved_then_the_answer_with_its_picture_goes(self):
+        h = wechat(self)
+        h.world.images_ok = True
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面，然后截图"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        self.raced(h, run)
+        cur = held(h, run)
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n, "the words about the card are no answer: nothing posted")
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual(cur["state"], "running")
+        self.assertFalse(cur.get("fallback"), "the one reply is not taken")
+        self.assertTrue(cur.get("card_owed"))
+        marked_outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_2")
+        h.http.add(sid, "user", "tool_result", "ok", tool_use_id="toolu_2")
+        out = h.tool("agent_reply", request=run["id"], text="接龙 25 人已写进成员名录，见截图。",
+                     image=CardTest.picture(self))
+        self.assertIn("图片也发出了", out)
+        self.assertEqual(len(h.world.images), 1)
+        h.http.add(sid, "assistant", "text", "已回复。")
+        h.http.end_turn(sid)
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="done")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("接龙 25 人已写进成员名录，见截图。"), texts)
+        self.assertNotIn("还卡在审批卡上", "".join(texts))
+        self.assertFalse(h.app.store.run_get(run["id"]).get("card_owed"))
+
+    def test_denied_or_expired_the_next_turn_answers_once(self):
+        for word, last in (("denied", "审批被拒了：没有登录公会站，也没写入任何数据。"),
+                           ("expired", "审批卡过期了：没有登录公会站，也没写入任何数据。要做的话请再发一次。")):
+            with self.subTest(word):
+                h = wechat(self)
+                run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+                sid = run["session_id"]
+                n = len(h.sent())
+                self.raced(h, run)
+                held(h, run)
+                time.sleep(0.2)
+                self.assertEqual(len(h.sent()), n)
+                marked_outcome(h, run, word)
+                h.http.add(sid, "assistant", "text", last)
+                h.http.end_turn(sid)
+                wait_until(lambda: len(h.sent()) > n, what="the answer")
+                time.sleep(0.3)
+                texts = [s["text"] for s in h.sent()[n:]]
+                self.assertEqual(len(texts), 1, texts)
+                self.assertTrue(texts[0].startswith(last), texts)
+                cur = h.app.store.run_get(run["id"])
+                self.assertEqual((cur["state"], cur["fallback"]), ("done", "sent"))
+
+    def test_the_outcome_read_together_with_the_end_of_the_turn(self):
+        """The outcome's message already follows the end of the turn when the extension reads it: the turn under way
+        is the outcome's, and its end answers."""
+        h = wechat(self)
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        self.raced(h, run, outcome="approved")
+        wait_until(lambda: h.app.store.run_get(run["id"])["last_seq"] >= h.http.sessions[sid]["items"][-1]["seq"],
+                   what="read")
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n)
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual(cur["state"], "running")
+        self.assertFalse(cur.get("last_text"), "the words before the outcome are not kept to be posted")
+        self.assertFalse(cur.get("card_owed"))
+        h.http.add(sid, "assistant", "text", "开始写名单……")
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n, "nor the next turn's half-written words")
+        h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了：接龙 25 人已在成员名录里。"), texts)
+
+    def test_a_hook_error_around_the_words_too(self):
+        """A PreToolUse hook's error that wraps Persona's words (Persona's nonFinalApprovalResult takes it so)."""
+        h = wechat(self)
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        self.raced(h, run, result="PreToolUse:Bash hook error: " + WAITING, is_error=True)
+        held(h, run)
+        time.sleep(0.2)
+        self.assertEqual(len(h.sent()), n)
+        marked_outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "text", "写好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        self.assertTrue(h.sent()[-1]["text"].startswith("写好了。"))
+
+    def test_the_hub_cannot_say_for_long_the_outcome_still_owed_holds(self):
+        """The session's row cannot be read for agent_hub_wait: no card is known to wait, but the outcome is owed."""
+        from unittest.mock import patch
+
+        from openmate_core.hub import HubError
+
+        h = _wechat_with(self, fast(agent_hub_wait=0.5))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with patch.object(h.app.hub, "session_row", side_effect=HubError(503, "busy")):
+            self.raced(h, run)
+            wait_until(lambda: h.app.store.run_get(run["id"]).get("card_unsure"), what="put off")
+            held(h, run)
+            time.sleep(0.2)
+            self.assertEqual(len(h.sent()), n)
+        marked_outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "text", "写好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        self.assertTrue(h.sent()[-1]["text"].startswith("写好了。"))
+
+    def test_feishu_held_too_then_answered_through_the_tool(self):
+        h = agent(self)
+        run = running(h, ask(h, "/agent 把名单写进成员页"))
+        sid = run["session_id"]
+        self.raced(h, run)
+        held(h, run)
+        time.sleep(0.3)
+        self.assertEqual(answers(h), [], "no answer posted")
+        self.assertFalse(any("还卡在审批卡上" in s["text"] for s in h.sent()))
+        marked_outcome(h, run, "approved")
+        h.tool("agent_reply", request=run["id"], text="名单写好了。")
+        h.http.add(sid, "assistant", "text", "已回复")
+        h.http.end_turn(sid)
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="done")
+        time.sleep(0.2)
+        self.assertEqual([s["text"] for s in answers(h)], ["名单写好了。\n\n" + SUFFIX])
+
+
 class UnchangedTest(unittest.TestCase):
+    def test_a_card_approved_within_its_first_wait_is_no_hold(self):
+        """Approved while its tool call still waited: the call has its real result, no outcome message is owed, and
+        the turn's last words are the answer as before."""
+        h = wechat(self)
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with h.http.lock:
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+            CardTest.raise_card(h, run)
+            CardTest.end_card(h, run)
+            h.http.add(sid, "user", "tool_result", "群公告已更新", tool_use_id="toolu_1")
+            h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+            h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the fallback")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了：接龙 25 人已在成员名录里。"))
+        cur = h.app.store.run_get(run["id"])
+        self.assertFalse(cur.get("card_hold") or cur.get("card_owed"))
+
+    def test_an_earlier_requests_outcome_does_not_drop_this_answer(self):
+        """The outcome of a card an earlier request waited on comes after this request's turn: this one owes none, so
+        its last words are its answer as before."""
+        h = wechat(self)
+        run = running(h, ask(h, "/agent 总结一下"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with h.http.lock:
+            h.http.add(sid, "assistant", "text", "总结：周五前更新接口文档。")
+            h.http.end_turn(sid)
+            marked_outcome(h, run, "approved", "ix-old")
+        wait_until(lambda: len(h.sent()) > n, what="the fallback")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("总结：周五前更新接口文档。"))
+
     def test_no_card_the_last_words_are_the_answer_as_before(self):
         h = wechat(self)
         run = running(h, ask(h, "/agent 总结一下"))
