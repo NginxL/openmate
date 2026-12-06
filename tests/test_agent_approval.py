@@ -66,14 +66,18 @@ class CardTest(unittest.TestCase):
                 s.pop("pending_interactions")
             h.http.interactions[:] = [i for i in h.http.interactions if i["id"] != ix]
 
-    def stuck_turn(self, h, run):
+    @classmethod
+    def stuck_items(cls, h, run):
         """The turn that ends on the card: the command's tool call gave up waiting, the Agent says it waits."""
         sid = run["session_id"]
         h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
-        self.raise_card(h, run)
+        cls.raise_card(h, run)
         h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_1")
         h.http.add(sid, "assistant", "text", STUCK)
         h.http.end_turn(sid)
+
+    def stuck_turn(self, h, run):
+        self.stuck_items(h, run)
         return wait_until(lambda: (lambda r: r if r.get("card_hold") else None)(h.app.store.run_get(run["id"])),
                           what="the run held for the card")
 
@@ -155,13 +159,15 @@ class CardTest(unittest.TestCase):
         h = wechat(self)
         run, sid = self.start(h)
         n = len(h.sent())
-        self.stuck_turn(h, run)
+        first = self.stuck_turn(h, run)["card_hold"]
         # the owner writes into the conversation meanwhile; the card still waits, and the turn says so again
         h.http.sessions[sid]["working"] = True
         h.http.add(sid, "user", "text", "怎么样了")
         h.http.add(sid, "assistant", "text", STUCK)
         h.http.end_turn(sid)
-        wait_until(lambda: h.app.store.run_get(run["id"]).get("card_hold"), what="held again")
+        again = wait_until(lambda: (lambda r: r if r.get("card_resumed") and r.get("card_hold", 0) > first else None)(
+            h.app.store.run_get(run["id"])), what="went on, then held again")
+        self.assertFalse(again.get("last_text"))
         time.sleep(0.3)
         self.assertEqual(len(h.sent()), n)
         self.end_card(h, run)
@@ -189,6 +195,54 @@ class CardTest(unittest.TestCase):
         wait_until(lambda: h.app.store.run_get(run["id"]).get("card_hold"), what="held")
         self.assertFalse(h.app.store.run_get(run["id"]).get("card_unsure"))
         self.assertEqual(len(h.sent()), n)
+
+    def test_the_conversation_goes_on_before_the_hub_can_say(self):
+        h = wechat(self)
+        run, sid = self.start(h)
+        n = len(h.sent())
+        h.http.interactions_status = 503
+        self.stuck_items(h, run)
+        wait_until(lambda: h.app.store.run_get(run["id"]).get("card_unsure"), what="unsure")
+        with h.http.lock:  # the hub answers again just as the card ends and its outcome starts the next turn
+            h.http.interactions_status = None
+            self.end_card(h, run)
+            self.outcome(h, run, "approved")
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n, "the words about the card are not posted once the conversation went on")
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual(cur["state"], "running")
+        self.assertFalse(cur.get("card_unsure"))
+        h.http.add(sid, "assistant", "text", "开始写名单……")
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n, "nor the next turn's half-written words")
+        h.http.add(sid, "assistant", "text", "写好了：名单已更新。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了：名单已更新。"))
+
+    def test_held_across_a_restart(self):
+        h = wechat(self)
+        run, sid = self.start(h)
+        n = len(h.sent())
+        self.stuck_turn(h, run)
+        import openmate_wechat
+
+        h = h.restart(platform=openmate_wechat.platform())  # (restart keeps no platform: WeChat's again)
+        h.wait_ok()
+        time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n)
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual(cur["state"], "running")
+        self.assertTrue(cur.get("card_hold"))
+        self.end_card(h, run)
+        self.outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "text", "写好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        self.assertTrue(h.sent()[-1]["text"].startswith("写好了。"))
 
     def test_a_hub_that_never_lists_the_cards_holds_while_the_row_counts_one(self):
         h = wechat(self)
@@ -251,6 +305,32 @@ class UnchangedTest(unittest.TestCase):
         self.assertEqual(len(h.sent()), n)
 
 
+class RowUnreadableTest(unittest.TestCase):
+    def test_no_card_and_a_row_that_cannot_be_read_still_answers(self):
+        from unittest.mock import patch
+
+        from openmate_core.hub import HubError
+
+        h = _wechat_with(self, fast(agent_hub_wait=0.5))
+        run = running(h, ask(h, "/agent 总结一下"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with patch.object(h.app.hub, "session_row", side_effect=HubError(503, "busy")):
+            h.http.add(sid, "assistant", "text", "总结：周五前更新接口文档。")
+            h.http.end_turn(sid)
+            wait_until(lambda: h.app.store.run_get(run["id"]).get("card_unsure"), what="put off")
+            self.assertEqual(len(h.sent()), n)
+            # the hub cannot say for agent_hub_wait: as before, the last words are the answer
+            wait_until(lambda: len(h.sent()) > n, what="the fallback")
+        time.sleep(0.2)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("总结：周五前更新接口文档。"))
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual((cur["state"], cur["fallback"]), ("done", "sent"))
+        self.assertFalse(cur.get("card_unsure"))
+
+
 class FeishuTest(unittest.TestCase):
     """Feishu edits messages and takes more than one reply: held the same way, and the answer after it goes."""
 
@@ -277,6 +357,28 @@ class FeishuTest(unittest.TestCase):
         wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="done")
         time.sleep(0.2)
         self.assertEqual([s["text"] for s in answers(h, progress)], ["名单写好了。\n\n" + SUFFIX])
+
+    def test_a_card_comes_before_the_work_it_handed_out(self):
+        """Feishu waits for the work a conversation handed out (agent_task_wait): a card waiting is checked first, so
+        the turn after its outcome is still followed and its last words answer."""
+        h = agent(self)
+        run = running(h, ask(h, "/agent 把名单写进成员页"))
+        sid = run["session_id"]
+        todo = h.http.add_todo("todo-1", sid, [("mac-agent", "agent-1")])
+        CardTest.stuck_items(h, run)
+        held = wait_until(lambda: (lambda r: r if r.get("card_hold") else None)(h.app.store.run_get(run["id"])),
+                          what="held")
+        time.sleep(0.3)
+        self.assertFalse(held.get("awaiting"))
+        self.assertFalse(any("还卡在审批卡上" in s["text"] for s in h.sent()), "neither as the answer nor as progress")
+        CardTest.end_card(h, run)
+        todo["done_at"] = stamp()
+        CardTest.outcome(h, run, "denied")
+        h.http.add(sid, "assistant", "text", "审批被拒了，没有写名单。")
+        h.http.end_turn(sid)
+        wait_until(lambda: answers(h), what="the answer")
+        time.sleep(0.2)
+        self.assertEqual([s["text"] for s in answers(h)], ["审批被拒了，没有写名单。\n\n" + SUFFIX])
 
 
 def answers(h, progress=""):
