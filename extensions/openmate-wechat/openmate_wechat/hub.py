@@ -122,11 +122,16 @@ def strip_label(body: str, label: str) -> str:
 ERROR_CODE = re.compile(r"[a-z]{1,12}(?:_[a-z]{1,12})+")
 
 
+NUMBERED = re.compile(r"(?m)^[0-9]{1,4}\.(?: |$)")  # an entry's line in a note's text, as the official clients number it
+
+
 def group_note(body: str, summary: Any) -> str:
-    """A Group Note (群接龙, app message 53) as matewechat-native shows it: "[接龙] " and the whole note. The hub's body is
-    the note's text as WeChat shows it (title, example line, numbered entries, text after them); without one, the
-    note is written out from the hub's summary (kind group_note) the same way."""
+    """A Group Note (群接龙, app message 53) as matewechat-native shows it: "[接龙] 共 N 条" and the whole note below
+    (the count stays when a reader gets the text cut short). The hub's body is the note's text as WeChat shows it
+    (title, example line, numbered entries, text after them), its entries counted by their numbered lines; without a
+    body, the note is written out from the hub's summary (kind group_note) the same way."""
     text = body.strip()
+    count = len(NUMBERED.findall(text.replace("\r\n", "\n")))
     s = summary if isinstance(summary, dict) and summary.get("kind") == "group_note" else {}
     if not text and s:
         entries = [str(e.get("text") or "").strip() for e in s.get("entries") or [] if isinstance(e, dict)]
@@ -136,8 +141,10 @@ def group_note(body: str, summary: Any) -> str:
         text += "\n\n" + "\n".join("%d. %s" % (n, e) for n, e in enumerate(entries, 1))
         if s.get("extra"):
             text += "\n\n" + str(s["extra"]).strip()
-        text = text.strip()
-    return ("[接龙] %s" % text) if text else "[接龙]"
+        text, count = text.strip(), len(entries)
+    if not text:
+        return "[接龙]"
+    return ("[接龙] 共 %d 条\n%s" % (count, text)) if count else "[接龙] %s" % text
 
 
 def frame_code(data: str) -> str:

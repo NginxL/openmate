@@ -134,9 +134,10 @@ fn app_message(content: &str) -> (&'static str, String, String, String, String) 
     }
 }
 
-const NOTE_TITLE_MOST: usize = 128 * 1024; // a note's <title> holds its whole list
+const NOTE_TITLE_MOST: usize = 128 * 1024; // a note's <title> holds its whole list; a note written out is no longer
 const NOTE_XML_MOST: usize = 256 * 1024;
 const NOTE_PART_MOST: usize = 16 * 1024; // one part or entry
+const NOTE_ENTRIES_MOST: usize = 200; // agent-wechat's MAX_ENTRIES: a note with more is shown as its <title>
 
 /// A Group Note (群接龙, app message 53) as text: "[接龙] " and the whole note, its list included, as WeChat shows it.
 ///
@@ -147,25 +148,45 @@ const NOTE_PART_MOST: usize = 16 * 1024; // one part or entry
 /// (title), `ex` (example line), `tl` (text after the entries) and each entry's `<i><r>`, which are `offset-length`
 /// spans of the `<title>` text in UTF-16 code units (`0-0`: the part is absent), and each entry's own text in `<c>`.
 /// Every new entry posts a new message with the whole list again. The note is written out from its parts when all of
-/// them can be read; otherwise the `<title>` as it is.
+/// them can be read and it stays within bounds (at most NOTE_ENTRIES_MOST entries, NOTE_TITLE_MOST bytes in all: a
+/// range of a few bytes may select a whole part of the title, so a crafted note could otherwise grow a hundredfold);
+/// otherwise the `<title>` as it is.
+///
+/// The first line says how many entries there are ("[接龙] 共 N 条"): a reader that gets the text cut short (the
+/// /agent prompt keeps 2000 characters of a message) still knows the list is longer.
 fn group_note(app: roxmltree::Node) -> String {
     let title: String = app
         .children()
         .find(|c| c.is_element() && c.tag_name().name() == "title")
         .map(|t| t.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect())
         .unwrap_or_default();
-    let shown = solitaire(app, &title)
-        .unwrap_or_else(|| title.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{3000}').to_owned());
-    if shown.is_empty() {
-        "[接龙]".into()
-    } else {
-        format!("[接龙] {shown}")
+    let (shown, count) = solitaire(app, &title).unwrap_or_else(|| {
+        let t = title.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{3000}').to_owned();
+        let n = numbered_lines(&t);
+        (t, n)
+    });
+    match (shown.is_empty(), count) {
+        (true, _) => "[接龙]".into(),
+        (false, 0) => format!("[接龙] {shown}"),
+        (false, n) => format!("[接龙] 共 {n} 条\n{shown}"),
     }
 }
 
-/// The note its `solitaire_info` describes, written the way the official clients write the `<title>`; None when it is
-/// missing, malformed, too big, or any part or entry of it cannot be read.
-fn solitaire(app: roxmltree::Node, title: &str) -> Option<String> {
+/// The entries a note's text shows: its lines that start "N. " (or are just "N."), as the official clients number
+/// them.
+fn numbered_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            (1..=4).contains(&digits) && matches!(&line.as_bytes()[digits..], [b'.'] | [b'.', b' ', ..])
+        })
+        .count()
+}
+
+/// The note its `solitaire_info` describes, written the way the official clients write the `<title>`, and how many
+/// entries it has; None when it is missing, malformed, too big (more than NOTE_ENTRIES_MOST entries, or more than
+/// NOTE_TITLE_MOST bytes written out), or any part or entry of it cannot be read.
+fn solitaire(app: roxmltree::Node, title: &str) -> Option<(String, usize)> {
     if title.len() > NOTE_TITLE_MOST {
         return None;
     }
@@ -185,16 +206,9 @@ fn solitaire(app: roxmltree::Node, title: &str) -> Option<String> {
         Some(n) => span(&units, &xml_text(n, &[])?),
     };
     let (head, example, tail) = (part("tt")?, part("ex")?, part("tl")?);
-    let mut entries = vec![];
-    for item in child(root, "content")?.children().filter(|n| n.is_element() && n.tag_name().name() == "i") {
-        // the entry's own text, else the part of the title its range selects
-        let text = match child(item, "c").and_then(|c| xml_text(c, &[])).filter(|t| !t.is_empty()) {
-            Some(t) => shown(&t)?,
-            None => span(&units, &xml_text(child(item, "r")?, &[])?)??,
-        };
-        entries.push(text);
-    }
-    if head.is_none() && entries.is_empty() {
+    let items: Vec<_> =
+        child(root, "content")?.children().filter(|n| n.is_element() && n.tag_name().name() == "i").collect();
+    if items.len() > NOTE_ENTRIES_MOST || (head.is_none() && items.is_empty()) {
         return None;
     }
     let mut text = head.unwrap_or_default();
@@ -203,17 +217,25 @@ fn solitaire(app: roxmltree::Node, title: &str) -> Option<String> {
         text.push_str(&example);
     }
     text.push_str("\n\n");
-    for (n, entry) in entries.iter().enumerate() {
+    for (n, item) in items.iter().enumerate() {
+        // the entry's own text, else the part of the title its range selects
+        let entry = match child(*item, "c").and_then(|c| xml_text(c, &[])).filter(|t| !t.is_empty()) {
+            Some(t) => shown(&t)?,
+            None => span(&units, &xml_text(child(*item, "r")?, &[])?)??,
+        };
         if n > 0 {
             text.push('\n');
         }
         text.push_str(&format!("{}. {entry}", n + 1));
+        if text.len() > NOTE_TITLE_MOST {
+            return None; // written out it would be bigger than any title: the title as it is
+        }
     }
     if let Some(tail) = tail {
         text.push_str("\n\n");
         text.push_str(&tail);
     }
-    Some(text.trim().to_owned())
+    (text.len() <= NOTE_TITLE_MOST).then(|| (text.trim().to_owned(), items.len()))
 }
 
 fn child<'a, 'input>(node: roxmltree::Node<'a, 'input>, name: &str) -> Option<roxmltree::Node<'a, 'input>> {
@@ -741,15 +763,15 @@ mod tests {
         let title = "周末 lunch 🍜\n\n1. Daniel 拉面\n2. Alex 饺子 🥟\n\nReply by Friday ✅";
         let items = [note_item("16-9", Some("Daniel 拉面")), note_item("29-10", Some("Alex 饺子 🥟"))];
         let text = note_text(&note_xml(title, &solitaire("0-11", "0-0", "41-17", &items)));
-        assert_eq!(text, format!("[接龙] {title}"));
+        assert_eq!(text, format!("[接龙] 共 2 条\n{title}"));
         // a range that ends inside the noodle emoji's surrogate pair (10-1: its low half) gives up on the parts: the
         // title as it is (here the same text)
         let half = note_xml(title, &solitaire("0-11", "0-0", "10-1", &items));
         assert_eq!(solitaire_of(&half, title), None);
-        assert_eq!(note_text(&half), format!("[接龙] {title}"));
+        assert_eq!(note_text(&half), format!("[接龙] 共 2 条\n{title}"), "the count of the title's numbered lines");
     }
 
-    fn solitaire_of(xml: &str, title: &str) -> Option<String> {
+    fn solitaire_of(xml: &str, title: &str) -> Option<(String, usize)> {
         let doc = roxmltree::Document::parse(xml).unwrap();
         super::solitaire(element(&doc, "appmsg").unwrap(), title)
     }
@@ -759,7 +781,7 @@ mod tests {
         let title = "#接龙\n周六羽毛球，写名字和几点到\n\n1. 张三 9点\n2. 李四 10点 🏸\n3. 王五";
         let items: Vec<String> = ["张三 9点", "李四 10点 🏸", "王五"].iter().map(|e| note_item(&range(title, e), None)).collect();
         let sol = solitaire(&range(title, "#接龙"), &range(title, "周六羽毛球，写名字和几点到"), "0-0", &items);
-        assert_eq!(note_text(&note_xml(title, &sol)), format!("[接龙] {title}"));
+        assert_eq!(note_text(&note_xml(title, &sol)), format!("[接龙] 共 3 条\n{title}"));
     }
 
     #[test]
@@ -767,7 +789,7 @@ mod tests {
         let title = "#接龙 周六羽毛球";
         let items = [note_item("0-0", Some("张三")), note_item("0-0", Some("李四"))];
         let text = note_text(&note_xml(title, &solitaire(&range(title, title), "0-0", "0-0", &items)));
-        assert_eq!(text, "[接龙] #接龙 周六羽毛球\n\n1. 张三\n2. 李四");
+        assert_eq!(text, "[接龙] 共 2 条\n#接龙 周六羽毛球\n\n1. 张三\n2. 李四");
     }
 
     #[test]
@@ -784,11 +806,53 @@ mod tests {
             note_xml(title, &solitaire("0-6", "0-0", "0-0", &[good.clone(), note_item("x", None)])), // an entry unread
             note_xml(title, &solitaire("0-6", "0-0", "0-0", &[good]).replace("<content>", "<other>").replace("</content>", "</other>")),
         ] {
-            assert_eq!(note_text(&xml), format!("[接龙] {title}"), "{xml}");
+            assert_eq!(note_text(&xml), format!("[接龙] 共 2 条\n{title}"), "{xml}");
         }
         assert_eq!(note_text("<msg><appmsg><title></title><type>53</type></appmsg></msg>"), "[接龙]");
+        // a title with no numbered lines and nothing else to go by: no count
+        assert_eq!(note_text("<msg><appmsg><title>#接龙 周六</title><type>53</type></appmsg></msg>"), "[接龙] #接龙 周六");
         // a link card is still a link
         assert_eq!(note_text("<msg><appmsg><title>t</title><type>5</type></appmsg></msg>"), "[链接] t");
+    }
+
+    #[test]
+    fn group_note_too_many_entries_shows_its_title() {
+        let names: Vec<String> = (1..=201).map(|n| format!("成员{n}")).collect();
+        let list = |k: usize| names[..k].iter().enumerate().map(|(i, e)| format!("{}. {e}", i + 1)).collect::<Vec<_>>().join("\n");
+        let items = |k: usize| names[..k].iter().map(|e| note_item("0-0", Some(e))).collect::<Vec<_>>();
+        // 200 entries (agent-wechat's MAX_ENTRIES) are written out from the note
+        let title = format!("#接龙\n\n{}", list(200));
+        let xml = note_xml(&title, &solitaire("0-3", "0-0", "0-0", &items(200)));
+        assert_eq!(solitaire_of(&xml, &title).map(|(_, n)| n), Some(200));
+        assert_eq!(note_text(&xml), format!("[接龙] 共 200 条\n{title}"));
+        // 201: the title as it is, counted by its numbered lines
+        let title = format!("#接龙\n\n{}", list(201));
+        let xml = note_xml(&title, &solitaire("0-3", "0-0", "0-0", &items(201)));
+        assert_eq!(solitaire_of(&xml, &title), None);
+        assert_eq!(note_text(&xml), format!("[接龙] 共 201 条\n{title}"));
+    }
+
+    #[test]
+    fn group_note_cannot_grow_past_a_title() {
+        // a 16 KB title and entries that each select all of it: 200 of them would make 3.2 MB of one message
+        let title = "x".repeat(16 * 1024);
+        let whole = format!("0-{}", 16 * 1024);
+        let xml = note_xml(&title, &solitaire("0-0", "0-0", "0-0", &vec![note_item(&whole, None); 200]));
+        assert_eq!(solitaire_of(&xml, &title), None);
+        let text = note_text(&xml);
+        assert_eq!(text, format!("[接龙] {title}"), "the title as it is");
+        // the bound is NOTE_TITLE_MOST written out: 7 such entries fit (114,717 bytes), 8 do not (131,105)
+        let seven = solitaire_of(&note_xml(&title, &solitaire("0-0", "0-0", "0-0", &vec![note_item(&whole, None); 7])), &title);
+        assert_eq!(seven.map(|(t, n)| (t.len() <= NOTE_TITLE_MOST, n)), Some((true, 7)));
+        let eight = note_xml(&title, &solitaire("0-0", "0-0", "0-0", &vec![note_item(&whole, None); 8]));
+        assert_eq!(solitaire_of(&eight, &title), None);
+    }
+
+    #[test]
+    fn numbered_lines_of_a_note() {
+        assert_eq!(numbered_lines("#接龙 晚饭\n\n1. 张三\n2.\n10. 李四\n说明 3. 王五\n12345. 太长\n4.x\n5、赵六"), 3);
+        assert_eq!(numbered_lines("1. a\r\n2. b"), 2);
+        assert_eq!(numbered_lines(""), 0);
     }
 
     #[test]

@@ -1298,12 +1298,14 @@ class MessageShapesTest(unittest.TestCase):
         L = self.link()
         body = "#接龙 周六羽毛球\n\n1. 张三\n2. 李四"
         n = L.message_event(self.msg(type=49, appMessageType=53, body=body, link={"title": "#接龙 周六羽毛球"}), "live")
-        self.assertEqual((n["type"], n["text"]), ("CARD", "[接龙] " + body))
+        self.assertEqual((n["type"], n["text"]), ("CARD", "[接龙] 共 2 条\n" + body))
         summary = {"kind": "group_note", "noteId": "1_2", "title": "#接龙 周六羽毛球", "format": "写名字", "extra": "周五截止",
                    "entries": [{"text": "张三"}, {"text": "李四", "senderId": "wxid_b"}]}
         n = L.message_event(self.msg(type=49, appMessageType=53, body=None, summary=summary), "live")
-        self.assertEqual(n["text"], "[接龙] #接龙 周六羽毛球\n写名字\n\n1. 张三\n2. 李四\n\n周五截止")
+        self.assertEqual(n["text"], "[接龙] 共 2 条\n#接龙 周六羽毛球\n写名字\n\n1. 张三\n2. 李四\n\n周五截止")
         self.assertEqual(L.message_event(self.msg(type=49, appMessageType=53, body=None), "live")["text"], "[接龙]")
+        odd = L.message_event(self.msg(type=49, appMessageType=53, body="#接龙 周六\n说明 3. 不算\n12345. 也不算"), "live")
+        self.assertEqual(odd["text"], "[接龙] #接龙 周六\n说明 3. 不算\n12345. 也不算", "no numbered line: no count")
         link = L.message_event(self.msg(type=49, appMessageType=5, body=None, link={"title": "文章"}), "live")
         self.assertEqual(link["text"], "[链接] 文章", "other cards are as before")
 
