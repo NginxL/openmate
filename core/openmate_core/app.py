@@ -1788,7 +1788,7 @@ class ConnectorApp:
             # Effective Inbox settings, including presentation and sign-in state.
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
                         self.platform.name, self.platform.inbox_topics)
-            key = (store, store.snapshot_scope, epoch, store.changes, store.mute_version, settings,
+            key = (store, store.snapshot_scope, epoch, store.changes, settings,
                    t.inbox_most, t.inbox_window, int(now // 60))
             cached = self._inbox_cache
             # Refresh decisions need the current check times, even when no chat or message changed. These small
@@ -1802,6 +1802,7 @@ class ConnectorApp:
             self._ask_mutes([cid for cid, (_, at) in cached.mutes.items() if at < now - t.mute_ttl], epoch=epoch)
         if cached.avatars:
             self._ask_avatars([cid for cid, (_, at) in cached.avatars.items() if at < now - t.avatar_ttl], epoch=epoch)
+        # Cached inbox.collect results share their dictionaries across calls. Treat them as read-only.
         result = cached.result
         if self.platform.inbox_extra is not None:
             try:

@@ -264,7 +264,6 @@ class Store:
         self._chat_generation = 0
         self._chat_versions: Dict[str, int] = {}
         self.changes = 0
-        self.mute_version = 0
         self.snapshot_scope = (0, "")
         # the /agent runs an account switch wiped (ids are never reused): a thread of the account before that still
         # holds one never writes it back into the next account's store (run_put)
@@ -330,7 +329,7 @@ class Store:
 
     # ---- small helpers ----
 
-    def _tx(self, fn, *, count: bool = True, chat_ids: Optional[Iterable[str]] = None, mute: bool = False):
+    def _tx(self, fn, *, count: bool = True, chat_ids: Optional[Iterable[str]] = None):
         """fn(db) in one write transaction. Whatever fails (fn, or the COMMIT itself: SQLITE_BUSY), the transaction is
         rolled back before the error goes up. A commit that changes rows invalidates cached chat reads unless the
         caller opts out for bookkeeping that cannot affect those reads. chat_ids can be filled by fn: None means
@@ -348,8 +347,6 @@ class Store:
                         else:
                             for cid in chat_ids:
                                 self._chat_versions[cid] = self._chat_versions.get(cid, 0) + 1
-                        if mute:
-                            self.mute_version += 1
                         self.changes += 1
                 return out
             except BaseException:
@@ -500,7 +497,7 @@ class Store:
         self._tx(lambda db: db.execute(
             "INSERT INTO mutes (chat_id, state, checked, owner) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, checked = excluded.checked, owner = excluded.owner",
-            (str(chat_id), state, now or time.time(), owner or "")), chat_ids=(), mute=True)
+            (str(chat_id), state, now or time.time(), owner or "")), chat_ids=())
 
     def mutes(self, ids: Iterable[str], owner: str = "") -> Dict[str, Tuple[str, float]]:
         """{chat id: (state, when it was asked)} of those of ids the service was asked about for the account owner."""

@@ -158,6 +158,10 @@ GROUPS_PAGE = 100  # group ids per PullGroupChatsRequest…
 GROUPS_PAGES = 200  # …at most this many pages (20000 groups)
 GROUPS_INFO_MOST = 50  # groups per PullChatsByIdsRequest
 GROUPS_EVERY = 6 * 3600.0  # reconcile membership this often while the link is up
+GROUPS_DETAILS_EVERY = 24 * 3600.0  # revisit known groups together once a day
+GROUPS_MISS_TTL = 3600.0  # a visitor may have joined since the last lookup
+GROUPS_SCAN_MAX_AGE = 10 * 60.0
+GROUPS_PAGE_TRIES = 3  # after this many failures at one cursor, publish what we can
 GROUPS_SPACING = 60.0
 GROUPS_BACKOFF_MAX = 15 * 60.0
 CHAT_GROUP_TYPES = (2, 3, "GROUP", "TOPIC_GROUP")  # entities.Chat.Type of a group
@@ -1050,14 +1054,17 @@ def parse_ref(ref: str) -> Optional[Tuple[str, str, str, str]]:
 
 @dataclasses.dataclass
 class _GroupScan:
-    skip_details: Set[str]  # known groups and recent misses
+    skip_details: Set[str]
+    full_details: bool = False
+    started: float = dataclasses.field(default_factory=lambda: time.monotonic())
     cursor: Optional[int] = 0
+    failed_cursor: Optional[int] = None
+    page_failures: int = 0
     joined: Dict[str, int] = dataclasses.field(default_factory=dict)
     whole: bool = False
     detail_offset: int = 0
     infos: Dict[str, dict] = dataclasses.field(default_factory=dict)
-    asked: Dict[str, float] = dataclasses.field(default_factory=dict)
-    confirmed: Set[str] = dataclasses.field(default_factory=set)  # targeted lookups since this scan began
+    confirmed: Set[str] = dataclasses.field(default_factory=set)  # definite targeted answers since this scan began
     delta: Dict[str, Optional[dict]] = dataclasses.field(default_factory=dict)  # latest push fields, or None for left
 
 
@@ -1129,7 +1136,8 @@ class LarkXBackend(Backend):
         self._groups_join: Dict[str, int] = {}
         self._groups_owner = ""
         self._groups_at = 0.0  # time.monotonic() of the last whole read (0: none yet)
-        self._groups_whole_ids: Set[str] = set()  # every id the last whole read listed (details or not): the baseline
+        self._groups_details_at: Optional[float] = None
+        self._groups_whole_ids: Set[str] = set()  # listed ids kept until a departure is confirmed, even without details
         self._groups_mu = threading.Lock()
         self._groups_epoch = 0
         self._groups_busy = False
@@ -1138,6 +1146,7 @@ class LarkXBackend(Backend):
         self._groups_scan: Optional[_GroupScan] = None
         self._groups_pending: Dict[str, Optional[dict]] = {}  # queued, or push fields received during its lookup
         self._groups_missed: Dict[str, float] = {}
+        self._groups_probe_at, self._groups_probe_backoff = 0.0, GROUPS_SPACING
 
     # ------------------------------------------------------------ the session
 
@@ -1388,12 +1397,14 @@ class LarkXBackend(Backend):
             self._groups_epoch += 1
             self._groups, self._groups_join, self._groups_owner, self._groups_at = [], {}, "", 0.0
             self._groups_view = ("", ())
+            self._groups_details_at = None
             self._groups_whole_ids.clear()
             self._groups_busy = False
             self._groups_retry_at, self._groups_backoff = 0.0, GROUPS_SPACING
             self._groups_scan = None
             self._groups_pending.clear()
             self._groups_missed.clear()
+            self._groups_probe_at, self._groups_probe_backoff = 0.0, GROUPS_SPACING
 
     # ------------------------------------------------------------ the live link
 
@@ -1745,15 +1756,14 @@ class LarkXBackend(Backend):
             due = self._groups_scan is not None or not self._groups_at or now - self._groups_at >= GROUPS_EVERY
             if due and now >= self._groups_retry_at:
                 target, args = self._groups_work, (client, me, epoch)
-            elif self._groups_pending:
-                self._groups_missed = {cid: at for cid, at in self._groups_missed.items() if now - at < GROUPS_EVERY}
+            elif self._groups_pending and now >= self._groups_probe_at:
+                self._prune_group_misses_locked(now)
                 ids = [cid for cid in self._groups_pending if cid not in self._groups_join][:GROUPS_INFO_MOST]
                 if not ids:
                     self._groups_pending.clear()  # the membership scan already answered these
                     return
                 for cid in ids:
                     self._groups_pending[cid] = {}
-                self._groups_missed.update(dict.fromkeys(ids, now))
                 target, args = self._groups_probe, (client, me, epoch, ids)
             else:
                 return
@@ -1766,38 +1776,69 @@ class LarkXBackend(Backend):
                 epoch = self._groups_epoch
             if epoch != self._groups_epoch:
                 return
-            if self._groups_scan is None:
-                now = time.monotonic()
-                self._groups_missed = {cid: at for cid, at in self._groups_missed.items() if now - at < GROUPS_EVERY}
-                self._groups_scan = _GroupScan(self._groups_join.keys() | self._groups_missed.keys())
             scan = self._groups_scan
+            now = time.monotonic()
+            if scan is None or now - scan.started > GROUPS_SCAN_MAX_AGE:
+                self._prune_group_misses_locked(now)
+                last_details = self._groups_details_at
+                full_details = last_details is None or now - last_details >= GROUPS_DETAILS_EVERY
+                skip = set() if full_details else self._groups_join.keys() | self._groups_missed.keys()
+                fresh = _GroupScan(skip, full_details=full_details, started=now)
+                if scan is not None:
+                    # Keep failure counts, even when a long backoff outlives the pages themselves.
+                    fresh.failed_cursor, fresh.page_failures = scan.failed_cursor, scan.page_failures
+                self._groups_scan = scan = fresh
         try:
             groups, joined, whole, listed, ended = self._read_groups(client, scan)
+            verified = True
+            if whole:
+                with self._groups_mu:
+                    if epoch != self._groups_epoch:
+                        return
+                    seen = self._groups_whole_ids | self._groups_join.keys()
+                    missing = sorted(seen - listed - scan.confirmed)
+                    prior_join = {cid: self._groups_join.get(cid, 0) for cid in missing}
+                try:
+                    for i in range(0, len(missing), GROUPS_INFO_MOST):
+                        part = missing[i:i + GROUPS_INFO_MOST]
+                        infos = self._pull_group_infos(client, part)
+                        for cid in part:
+                            info = infos.get(cid)
+                            if info is None or group_over(info):
+                                ended.add(cid)
+                            elif group_alive(info):
+                                joined[cid] = (_int(info.get("joinTimeMs")) // 1000 or prior_join[cid]
+                                               or _int(info.get("createTime")))
+                                groups.append(self._chat_of(cid, info))
+                except BackendError as e:
+                    log.info("missing groups could not be checked: %s", e.kind)
+                    verified = False
             with self._groups_mu:
                 if epoch != self._groups_epoch:
                     return
                 # A targeted lookup during a scan's retry delay is newer than its earlier pages.
-                listed |= scan.confirmed
-                ended -= scan.confirmed
                 groups = [g for g in groups if g.id not in scan.confirmed]
-                ids = {g.id for g in groups}
-                for cid, at in scan.asked.items():
-                    if cid in ids:
-                        self._groups_missed.pop(cid, None)
-                    elif cid not in scan.confirmed:
-                        self._groups_missed[cid] = max(at, self._groups_missed.get(cid, at))
-                for cid in self._groups_pending.keys() & (scan.asked.keys() | ids):
-                    self._groups_pending.pop(cid)  # the scan just answered the queued lookup
-                seen = self._groups_whole_ids | set(self._groups_join)
-                left = ended & seen  # its details say it is over (dissolved, frozen, only looked into)
+                # Keep the previous membership if any departure confirmation failed or the list was partial.
+                ended = ended - scan.confirmed if whole and verified else set()
+                now = time.monotonic()
+                seen = self._groups_whole_ids | self._groups_join.keys()
+                left = ended & seen
                 if whole:
-                    left |= seen - listed
-                    self._groups_whole_ids = listed - ended
-                    self._groups_at = time.monotonic()
+                    self._groups_whole_ids = (seen | listed) - ended
+                    self._groups_at = now
+                    if scan.full_details and verified:
+                        self._groups_details_at = now
                     self._groups_retry_at, self._groups_backoff = 0.0, GROUPS_SPACING
                 else:
-                    self._groups_whole_ids |= listed - ended  # a part read adds what it saw, and drops nothing
+                    groups = [g for g in groups if g.id not in self._groups_join]
+                    self._groups_whole_ids.update(g.id for g in groups)
                     self._retry_groups_locked()
+                ids = {g.id for g in groups}
+                self._groups_missed.update(dict.fromkeys(ended, now))
+                for cid in ids:
+                    self._groups_missed.pop(cid, None)
+                for cid in ids | ended:
+                    self._groups_pending.pop(cid, None)
                 kept = [g for g in self._groups if g.id not in ids and g.id not in left]
                 joined.update({g.id: self._groups_join[g.id] for g in kept})
                 self._groups = groups + kept
@@ -1830,6 +1871,9 @@ class LarkXBackend(Backend):
         self._groups_retry_at = time.monotonic() + self._groups_backoff
         self._groups_backoff = min(2 * self._groups_backoff, GROUPS_BACKOFF_MAX)
 
+    def _prune_group_misses_locked(self, now: float) -> None:
+        self._groups_missed = {cid: at for cid, at in self._groups_missed.items() if now - at < GROUPS_MISS_TTL}
+
     def _publish_groups_locked(self, *, reorder: bool = False) -> None:
         if reorder:
             self._groups.sort(key=lambda g: -self._groups_join[g.id])
@@ -1847,17 +1891,18 @@ class LarkXBackend(Backend):
 
     def _pull_group_infos(self, client, ids: List[str]) -> Dict[str, dict]:
         try:
-            resp = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": ids}) or {}, "读取群信息")
+            resp = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": ids}), "读取群信息")
         except BackendError:
             raise
         except Exception as e:
             raise self._net(e, "读取群信息")
-        if _packet_only(resp, ("chats",)):
+        # The decoded empty business reply is {}, since protobuf omits the empty chats map.
+        if resp and "chats" not in resp:
             raise BackendError("飞书没有给出群信息", "unreachable")
         chats = resp.get("chats", {})
-        if not isinstance(chats, dict):
+        if not isinstance(chats, dict) or any(cid in chats and not isinstance(chats[cid], dict) for cid in ids):
             raise BackendError("飞书的群信息格式不对", "unreachable")
-        return {cid: chats[cid] for cid in ids if isinstance(chats.get(cid), dict)}
+        return {cid: chats[cid] for cid in ids if cid in chats}
 
     def _read_groups(self, client, scan: _GroupScan) -> Tuple[List[Chat], Dict[str, int], bool, Set[str], Set[str]]:
         """Keep each completed page and detail batch so the next attempt can start at the failed request."""
@@ -1865,28 +1910,40 @@ class LarkXBackend(Backend):
             cursor = scan.cursor
             if cursor is None:
                 break
+            page_ids: Dict[str, int] = {}
             try:
                 resp = self._answer(client.api("chats.PullGroupChatsRequest",
-                                               {"type": GROUPS_JOINED, "count": GROUPS_PAGE, "updateTime": cursor}) or {},
+                                               {"type": GROUPS_JOINED, "count": GROUPS_PAGE, "updateTime": cursor}),
                                     "读取群列表")
-            except BackendError:
-                raise
+                if _packet_only(resp, ("chatIds", "hasMore", "nextUpdateTime", "chatJoinTimes")):
+                    raise BackendError("飞书没有给出群列表", "unreachable")
+                times = resp.get("chatJoinTimes")
+                page = resp.get("chatIds", [])
+                if not isinstance(page, list):
+                    raise BackendError("飞书的群列表格式不对", "unreachable")
+                for cid in (str(x) for x in page if str(x)):
+                    page_ids[cid] = _int(times.get(cid)) if isinstance(times, dict) else 0
+                nxt = _int(resp.get("nextUpdateTime"))
+                more = bool(resp.get("hasMore"))
+                if (more and (not nxt or nxt == cursor)) or (cursor and not more and not page and "hasMore" not in resp):
+                    raise BackendError("飞书没有给出群列表的下一页", "unreachable")
+                whole = "hasMore" in resp or bool(page)
             except Exception as e:
-                raise self._net(e, "读取群列表")
-            if _packet_only(resp, ("chatIds", "hasMore", "nextUpdateTime", "chatJoinTimes")):
-                raise BackendError("飞书没有给出群列表", "unreachable")  # never read as "in no group at all"
-            times = resp.get("chatJoinTimes") or {}
-            page = resp.get("chatIds", [])
-            if not isinstance(page, list):
-                raise BackendError("飞书的群列表格式不对", "unreachable")
-            nxt = _int(resp.get("nextUpdateTime"))
-            more = bool(resp.get("hasMore"))
-            if (more and (not nxt or nxt == cursor)) or (cursor and not more and not page and "hasMore" not in resp):
-                raise BackendError("飞书没有给出群列表的下一页", "unreachable")
-            for cid in (str(x) for x in page if str(x)):
-                scan.joined.setdefault(cid, _int(times.get(cid) if isinstance(times, dict) else 0))
+                if scan.failed_cursor != cursor:
+                    scan.failed_cursor, scan.page_failures = cursor, 0
+                scan.page_failures += 1
+                error = self._net(e, "读取群列表")
+                if scan.page_failures < GROUPS_PAGE_TRIES:
+                    raise error
+                log.info("the group list stopped at a page after %d failures: %s", scan.page_failures, error.kind)
+                more = whole = False
+            else:
+                if scan.failed_cursor == cursor:
+                    scan.failed_cursor, scan.page_failures = None, 0
+            for cid, joined_at in page_ids.items():
+                scan.joined.setdefault(cid, joined_at)
             if not more:
-                scan.whole = "hasMore" in resp or bool(page)
+                scan.whole = whole
                 break
             scan.cursor = nxt
 
@@ -1895,9 +1952,13 @@ class LarkXBackend(Backend):
         for i in range(scan.detail_offset, len(ids), GROUPS_INFO_MOST):
             part = [cid for cid in ids[i:i + GROUPS_INFO_MOST] if cid not in scan.confirmed]
             if part:
-                at = time.monotonic()
-                scan.infos.update(self._pull_group_infos(client, part))
-                scan.asked.update(dict.fromkeys(part, at))
+                try:
+                    scan.infos.update(self._pull_group_infos(client, part))
+                except BackendError as e:
+                    if scan.whole:
+                        raise
+                    log.info("partial group details stopped at a batch: %s", e.kind)
+                    break
             scan.detail_offset = i + GROUPS_INFO_MOST
         out = []
         joined = {}
@@ -1913,26 +1974,42 @@ class LarkXBackend(Backend):
         return out, joined, scan.whole, set(scan.joined), ended
 
     def _groups_probe(self, client, me: Account, epoch: int, ids: List[str]) -> None:
+        answered = False
         try:
             infos = self._pull_group_infos(client, ids)
             chats = {cid: self._chat_of(cid, info) for cid, info in infos.items() if group_alive(info)}
+            answered = True
             with self._groups_mu:
                 if epoch != self._groups_epoch:
                     return
+                now = time.monotonic()
+                updates = {}
                 added = False
-                for cid, chat in chats.items():
-                    if cid not in self._groups_pending or cid in self._groups_join:
-                        continue  # left while the request was out, or already known
-                    info = infos[cid]
-                    self._groups_join[cid] = _int(info.get("joinTimeMs")) // 1000 or _int(info.get("createTime"))
-                    self._groups.append(chat)
-                    added = True
-                    self._groups_missed.pop(cid, None)
+                for cid in ids:
+                    update = self._groups_pending.get(cid)
+                    if update is None:
+                        continue  # left while the request was out, possibly queued again since
+                    if cid in self._groups_join:
+                        del self._groups_pending[cid]
+                        continue
+                    info = infos.get(cid)
+                    if cid not in chats and info is not None and not group_over(info):
+                        answered = False  # partial details: retry without recording a miss
+                        continue
+                    del self._groups_pending[cid]
+                    if cid in chats:
+                        self._groups_join[cid] = _int(info.get("joinTimeMs")) // 1000 or _int(info.get("createTime"))
+                        self._groups.append(chats[cid])
+                        self._groups_owner = me.id
+                        self._groups_missed.pop(cid, None)
+                        if update:
+                            updates[cid] = update
+                        added = True
+                    else:
+                        self._groups_missed[cid] = now
                     if self._groups_scan is not None:
                         self._groups_scan.confirmed.add(cid)
                         self._groups_scan.delta.pop(cid, None)  # this answer supersedes pushes from before the lookup
-                    self._groups_owner = me.id
-                updates = {cid: self._groups_pending[cid] for cid in chats if self._groups_pending.get(cid)}
                 if updates:
                     self._apply_chats_locked(updates, [], me)
                 if added:
@@ -1944,8 +2021,16 @@ class LarkXBackend(Backend):
         finally:
             with self._groups_mu:
                 if epoch == self._groups_epoch:
-                    for cid in ids:
-                        self._groups_pending.pop(cid, None)
+                    if answered:
+                        self._groups_probe_at, self._groups_probe_backoff = 0.0, GROUPS_SPACING
+                    else:
+                        for cid in ids:
+                            if self._groups_pending.get(cid) is not None:
+                                self._groups_pending[cid] = None
+                                if self._groups_scan is not None:
+                                    self._groups_scan.infos.pop(cid, None)  # don't publish an older answer for it
+                        self._groups_probe_at = time.monotonic() + self._groups_probe_backoff
+                        self._groups_probe_backoff = min(2 * self._groups_probe_backoff, GROUPS_BACKOFF_MAX)
                     self._groups_busy = False
 
     def _pushed_chats(self, payload: bytes, me: Account) -> None:
@@ -2044,7 +2129,7 @@ class LarkXBackend(Backend):
                 self._queue_group_locked(chat_id, time.monotonic())
 
     def _queue_group_locked(self, cid: str, now: float) -> None:
-        if cid not in self._groups_join and self._groups_missed.get(cid, float("-inf")) <= now - GROUPS_EVERY:
+        if cid not in self._groups_join and self._groups_missed.get(cid, float("-inf")) <= now - GROUPS_MISS_TTL:
             self._groups_pending.setdefault(cid, None)
 
     # ------------------------------------------------------------ the account's reactions (an answer without words)

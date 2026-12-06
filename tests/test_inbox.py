@@ -190,6 +190,20 @@ class CollectCacheTest(unittest.TestCase):
             self.app.creds = "none"
             self.assertNotIn("can_reply", self.collect()["dm"])
 
+    def test_mute_write_uses_the_shared_store_generation(self):
+        self.app.backend = types.SimpleNamespace(has_mute=True)
+        store = self.store
+        store.upsert_chat(Chat("group", "group", "群"))
+        store.add_messages([Message("hello", "group", 1, at=self.now, text="hello")], False)
+        self.assertNotIn("done", self.collect()["group"])
+        before = store.changes
+        generation, versions = store.chat_versions(["group"])
+        store.set_mute("group", "muted")
+        self.assertEqual(store.changes, before + 1)
+        self.assertEqual(store.chat_versions(["group"]), (generation, versions))
+        self.assertEqual(self.collect()["group"]["done"], "read")
+        self.assertFalse(hasattr(store, "mute_version"))
+
     def test_avatar_value_and_refresh_time_are_read_on_a_cache_hit(self):
         self.app.backend = types.SimpleNamespace(has_avatars=True)
         self.store.upsert_chat(Chat("dm", "dm", "私聊", avatar="https://example.com/old"))
