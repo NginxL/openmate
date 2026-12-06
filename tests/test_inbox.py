@@ -4,10 +4,19 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import datetime as dt
+import os
+import tempfile
 import time
+import types
 import unittest
+from unittest.mock import patch
 
 from harness import CID, Harness, HubSideError, fast, wait_until
+import openmate_feishu
+from openmate_core.app import ConnectorApp
+from openmate_core.backend import Chat, Message
+from openmate_core.store import Store
 
 
 def things(h):
@@ -109,6 +118,122 @@ class WindowTest(unittest.TestCase):
         h.c("logout")
         for t in h.c("inbox.collect")["things"]:
             self.assertNotIn("can_reply", t)
+
+
+class CollectCacheTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.app = ConnectorApp(openmate_feishu.platform(), fast(inbox_window=120))
+        self.store = self.app.store = Store(os.path.join(directory.name, "inbox.db"))
+        self.addCleanup(self.store.close)
+        self.app.tz = dt.timezone.utc
+        self.now = 1800000001.0
+        self.store.meta_set("inbox_topics_at", str(self.now - 1000))
+        clock = patch("openmate_core.app.time.time", return_value=self.now)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def collect(self):
+        return {t["thread"]: t for t in self.app.m_inbox_collect({})["things"]}
+
+    def test_batches_changes_and_reuses_unchanged_collection(self):
+        store = self.store
+        for cid, kind in (("d1", "dm"), ("d2", "dm"), ("g1", "group"), ("g2", "group")):
+            store.upsert_chat(Chat(cid, kind, cid))
+            store.add_messages([Message(cid + "-1", cid, 1, at=self.now, text="hello")], False)
+        with patch.object(store, "inbox_rows_many", wraps=store.inbox_rows_many) as batch:
+            before = self.collect()
+            calls = [(set(call.args[0]), call.args[1]) for call in batch.call_args_list]
+            self.assertEqual(sorted((len(ids), limit) for ids, limit in calls), [(2, 60), (2, 300)])
+            batch.reset_mock()
+            self.assertEqual(self.collect(), before)
+            batch.assert_not_called()
+            cid = "d1"
+            msg = Message("d1-2", cid, 2, at=self.now, text="新的私聊")
+            store.add_messages([msg], False)
+            self.assertEqual(self.collect()[cid]["last"], msg.id)
+            self.assertEqual([(list(call.args[0]), call.args[1]) for call in batch.call_args_list], [([cid], 60)])
+
+    def test_topics_and_chats_age_out_within_the_same_minute(self):
+        now, store = self.now, self.store
+        store.upsert_chat(Chat("group", "group", "群", topic=True))
+        store.upsert_chat(Chat("dm", "dm", "私聊"))
+        store.add_messages([Message("old", "group", 1, at=now - 110, text="older"),
+                            Message("recent", "group", 2, at=now, text="latest"),
+                            Message("dm1", "dm", 1, at=now - 110, text="hello")], False)
+        with patch.object(store, "inbox_rows_many", wraps=store.inbox_rows_many) as batch:
+            self.assertEqual(set(self.collect()), {"group:old", "group:recent", "dm"})
+            batch.reset_mock()
+            self.clock.return_value += 20
+            self.assertEqual(set(self.collect()), {"group:recent"})
+            batch.assert_not_called()
+
+    def test_mute_avatar_and_config_changes_invalidate_the_right_items(self):
+        self.app.backend = types.SimpleNamespace(has_mute=True, has_avatars=True)
+        self.app.creds = "present"
+        for cid, kind in (("dm", "dm"), ("group", "group")):
+            self.store.upsert_chat(Chat(cid, kind, cid, peer_id="person" if kind == "dm" else ""))
+            self.store.add_messages([Message(cid + "1", cid, 1, at=self.now, text="hello")], False)
+        with patch.object(self.store, "inbox_rows_many", wraps=self.store.inbox_rows_many) as batch:
+            self.assertEqual(self.collect()["group"]["tier"], "noise")
+            batch.reset_mock()
+            self.store.set_mute("group", "muted")
+            self.assertEqual(self.collect()["group"]["done"], "read")
+            self.assertEqual([(list(call.args[0]), call.args[1]) for call in batch.call_args_list], [(["group"], 300)])
+            batch.reset_mock()
+            self.store.set_avatar("dm", "https://example.com/avatar")
+            self.assertIn("avatar", self.collect()["dm"])
+            batch.assert_not_called()
+            self.app.config["inbox_private_dms"] = ["person"]
+            self.assertNotIn("hello", self.collect()["dm"]["context"])
+            self.app.creds = "none"
+            self.assertNotIn("can_reply", self.collect()["dm"])
+
+    def test_avatar_value_and_refresh_time_are_read_on_a_cache_hit(self):
+        self.app.backend = types.SimpleNamespace(has_avatars=True)
+        self.store.upsert_chat(Chat("dm", "dm", "私聊", avatar="https://example.com/old"))
+        self.store.add_messages([Message("hello", "dm", 1, at=self.now, text="hello")], False)
+        with patch.object(self.app, "_ask_avatars") as ask, \
+             patch.object(self.store, "inbox_rows_many", wraps=self.store.inbox_rows_many) as batch:
+            self.assertEqual(self.collect()["dm"]["avatar"], "https://example.com/old")
+            ask.assert_called_once_with([], epoch=self.app.account_epoch())
+            ask.reset_mock()
+            batch.reset_mock()
+            # Simulate an aged picture without changing the wall clock or rewriting messages.
+            with self.store._lock:
+                self.store._db.execute("UPDATE avatars SET checked = ?, value = ? WHERE chat_id = ?",
+                                       (self.now - self.app.timing.avatar_ttl - 1, "https://example.com/new", "dm"))
+            self.assertEqual(self.collect()["dm"]["avatar"], "https://example.com/new")
+            ask.assert_called_once_with(["dm"], epoch=self.app.account_epoch())
+            batch.assert_not_called()
+
+    def test_mute_refresh_time_is_read_on_a_cache_hit(self):
+        self.app.backend = types.SimpleNamespace(has_mute=True)
+        self.store.upsert_chat(Chat("group", "group", "群"))
+        self.store.add_messages([Message("hello", "group", 1, at=self.now, text="hello")], False)
+        self.store.set_mute("group", "muted")
+        with patch.object(self.app, "_ask_mutes") as ask, \
+             patch.object(self.store, "inbox_rows_many", wraps=self.store.inbox_rows_many) as batch:
+            self.assertEqual(self.collect()["group"]["done"], "read")
+            ask.assert_called_once_with([], epoch=self.app.account_epoch())
+            ask.reset_mock()
+            batch.reset_mock()
+            with self.store._lock:
+                self.store._db.execute("UPDATE mutes SET checked = ? WHERE chat_id = ?",
+                                       (self.now - self.app.timing.mute_ttl - 1, "group"))
+            self.assertEqual(self.collect()["group"]["done"], "read")
+            ask.assert_called_once_with(["group"], epoch=self.app.account_epoch())
+            batch.assert_not_called()
+
+    def test_platform_presentation_and_topic_mode_invalidate_a_warm_cache(self):
+        self.store.upsert_chat(Chat("group", "group", "群", topic=True))
+        self.store.add_messages([Message("hello", "group", 1, at=self.now, text="hello")], False)
+        self.assertIn("飞书群", self.collect()["group:hello"]["context"])
+        self.app.platform.name = "示例"
+        self.assertIn("示例群", self.collect()["group:hello"]["context"])
+        self.app.platform.inbox_topics = False
+        self.assertEqual(set(self.collect()), {"group"})
 
 
 class ReplyTest(unittest.TestCase):

@@ -197,7 +197,7 @@ def _place(r: dict) -> tuple:
 
 
 def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: float = 0.0, until: float = 0.0,
-                 **kw) -> List[dict]:
+                 topic_times: Optional[Dict[str, float]] = None, **kw) -> List[dict]:
     """The chat's things from its recent rows (oldest first): one for the chat (inbox_thing), or, with topics, in a
     group one for each topic its rows are in besides the chat's own.
 
@@ -206,7 +206,8 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
     said in the main stream, so it stays the chat's own thing's, and the user's own replies in a topic whose root is
     there end that thing as well (it asked, the user answered where it was asked). A topic whose last line is older
     than since is left out. until: when topics became items of their own; a topic group's lines said before it were
-    its one item, which is handed over done (with those lines only, so it stays that one item)."""
+    its one item, which is handed over done (with those lines only, so it stays that one item).
+    topic_times, when provided, records the cutoff timestamp for each topic item returned."""
     if not topics or chat_kind(chat) == "dm":
         thing = inbox_thing(chat, rows, **kw)
         return [thing] if thing is not None else []
@@ -238,7 +239,8 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
                 out.append(thing)
     by_id = {str(r.get("id") or ""): r for r in rows}
     for root, part in scopes.items():
-        if not part or max(float(r.get("at") or 0) for r in part) < since:
+        latest_at = max(float(r.get("at") or 0) for r in part)
+        if latest_at < since:
             continue
         lead = None
         if not topic_mode:
@@ -249,6 +251,8 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
         thing = inbox_thing(chat, part, root=root, lead=lead, **kw)
         if thing is not None:
             out.append(thing)
+            if topic_times is not None:
+                topic_times[thing["thread"]] = latest_at
     return out
 
 

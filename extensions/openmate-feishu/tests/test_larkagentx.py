@@ -1644,6 +1644,112 @@ class ReadTest(Base):
             self.b._groups_join = {g[0]: 100 - k for k, g in enumerate(groups)}
             self.b._groups_view = (me.id, tuple(self.b._groups))
 
+    def test_group_scan_resumes_failed_page_and_reads_only_new_details(self):
+        client, me = self.b._signed_in()
+        self.set_groups(me, [("g1", "旧群", 2, False)])
+        pages, details = [], []
+
+        def answer(kind, data=None, raw=None):
+            if kind == "chats.PullGroupChatsRequest":
+                cursor = data["updateTime"]
+                pages.append(cursor)
+                if cursor == 0:
+                    return {"chatIds": ["g1"], "hasMore": True, "nextUpdateTime": 100}
+                if len(pages) == 2:
+                    return {"status": 503}
+                return {"chatIds": ["g2"], "hasMore": False}
+            details.append(data["chatIds"])
+            return {"chats": {"g2": {"type": 2, "name": "新群"}}}
+
+        with patch.object(client, "api", side_effect=answer):
+            self.b._groups_work(client, me)
+            self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g1"])
+            self.b._groups_work(client, me)
+        self.assertEqual(pages, [0, 100, 100])
+        self.assertEqual(details, [["g2"]])
+        self.assertEqual({g.id for g in self.b.group_candidates(10)}, {"g1", "g2"})
+
+    def test_unknown_groups_use_single_chat_lookup_and_negative_ttl(self):
+        client, me = self.b._signed_in()
+        self.set_groups(me, [("g1", "旧群", 2, False)])
+        self.b._groups_at = 10000.0
+        lookups = []
+
+        def answer(kind, data=None, raw=None):
+            lookups.append((kind, data))
+            return {"chats": {"new": {"type": 2, "name": "新群", "joinTimeMs": 200000},
+                              "visitor": {"type": 2, "role": "VISITOR"}}}
+
+        self.b._chats["visitor"] = (20000.0, larkagentx.Chat("visitor", "group", "围观"))
+        with patch.object(client, "api", side_effect=answer), \
+                patch.object(time, "monotonic", return_value=10010.0) as clock, \
+                patch.object(threading.Thread, "start", lambda worker: worker.run()):
+            self.b._apply_chats({"new": {"type": 2, "name": "push only"}}, [], me)
+            self.b._seen_group("visitor", me)
+            self.b._refresh_groups(client, me)
+            self.assertEqual([(g.id, g.name) for g in self.b.group_candidates(10)], [("new", "新群"), ("g1", "旧群")])
+            self.assertEqual(lookups, [("chats.PullChatsByIdsRequest", {"chatIds": ["new", "visitor"]})])
+            self.b._seen_group("visitor", me)
+            self.b._refresh_groups(client, me)
+            self.assertEqual(len(lookups), 1)
+            clock.return_value += larkagentx.GROUPS_EVERY
+            self.b._groups_at = clock.return_value  # the periodic list was just refreshed
+            self.b._seen_group("visitor", me)
+            self.b._refresh_groups(client, me)
+            self.assertEqual(lookups[-1], ("chats.PullChatsByIdsRequest", {"chatIds": ["visitor"]}))
+
+    def test_group_scan_exponential_backoff_and_resume_failed_details(self):
+        client, me = self.b._signed_in()
+        pages, details = [], []
+        available = False
+
+        def answer(kind, data=None, raw=None):
+            if kind == "chats.PullGroupChatsRequest":
+                pages.append(data["updateTime"])
+                return {"chatIds": ["g1", "g2", "g3"], "hasMore": False}
+            details.append(data["chatIds"])
+            if data["chatIds"] == ["g3"] and not available:
+                return {"status": 503}
+            return {"chats": {cid: {"type": 2, "name": cid} for cid in data["chatIds"]}}
+
+        with patch.object(client, "api", side_effect=answer), \
+                patch.object(time, "monotonic", return_value=10000.0) as clock, \
+                patch.object(larkagentx, "GROUPS_INFO_MOST", 2), \
+                patch.object(threading.Thread, "start", lambda worker: worker.run()):
+            for delay in (60, 120, 240, 480, 900, 900):
+                self.b._refresh_groups(client, me)
+                count = len(details)
+                self.assertEqual(self.b._groups_retry_at, clock.return_value + delay)
+                clock.return_value += delay - 1
+                self.b._refresh_groups(client, me)
+                self.assertEqual(len(details), count)
+                clock.return_value += 1
+            available = True
+            self.b._refresh_groups(client, me)
+        self.assertEqual(pages, [0])
+        self.assertEqual(details, [["g1", "g2"]] + [["g3"]] * 7)
+        self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g1", "g2", "g3"])
+        self.assertEqual(self.b._groups_backoff, 60)
+
+    def test_push_leaving_during_targeted_lookup_wins(self):
+        client, me = self.b._signed_in()
+        self.set_groups(me, [("g1", "旧群", 2, False)])
+        self.b._groups_at = time.monotonic()
+        gone = []
+        self.b.on_chat_gone = lambda cid, account="": gone.append(cid)
+
+        def answer(kind, data=None, raw=None):
+            self.b._apply_chats({}, ["g2"], me)
+            return {"chats": {"g2": {"type": 2, "name": "刚退出的群"}}}
+
+        with patch.object(client, "api", side_effect=answer) as api, \
+                patch.object(threading.Thread, "start", lambda worker: worker.run()):
+            self.b._apply_chats({"g2": {"type": 2}}, [], me)
+            self.b._refresh_groups(client, me)
+            api.assert_called_once_with("chats.PullChatsByIdsRequest", {"chatIds": ["g2"]})
+        self.assertEqual(gone, ["g2"])
+        self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g1"])
+
     def test_group_candidates_uses_published_list_without_adapter_locks(self):
         _, me = self.b._signed_in()
         self.set_groups(me, [("fixture", "示例群", 2, False)])
@@ -1668,20 +1774,20 @@ class ReadTest(Base):
         groups = self.b.group_candidates(10)
         self.assertEqual([(g.id, g.name, g.members, g.topic) for g in groups], [("g1", "新名", 5, True)],
                          "renamed with what it had kept; left, and only looked in: gone")
-        self.assertTrue(self.b._groups_soon, "a group the list lacks: read again soon, not taken from the push alone")
+        self.assertEqual(list(self.b._groups_pending), ["g9"], "only the unknown group is queued")
         self.b._apply_chats({"g1": {"id": "g1", "isDissolved": True}}, [], me)
         self.assertEqual(self.b.group_candidates(10), [], "dissolved: gone, even without its type")
         self.assertNotIn("g1", self.b._groups_join, "joined again later: a new time")
         with self.b._lock:
             self.b._chats["g8"] = (time.monotonic() + 600, larkagentx.Chat(id="g8", kind="group", name="刚被拉进的群"))
             self.b._chats["d2"] = (time.monotonic() + 600, larkagentx.Chat(id="d2", kind="dm", name="某人"))
-        self.b._groups_soon = False
+        self.b._groups_pending.clear()
         self.b._seen_group("d2", me)
         self.b._seen_group("unknown", me)
-        self.assertFalse(self.b._groups_soon, "a direct chat, or one not read: nothing")
+        self.assertFalse(self.b._groups_pending, "a direct chat, or one not read: nothing")
         self.b._seen_group("g8", me)
         self.assertEqual(self.b.group_candidates(10), [], "a message alone does not say the account is a member…")
-        self.assertTrue(self.b._groups_soon, "…the next read does")
+        self.assertEqual(list(self.b._groups_pending), ["g8"], "…the targeted read does")
         self.set_groups(me, [("g8", "群八", 2, False)])
         other = larkagentx.Account("someone-else", "别人")
         self.b._apply_chats({"g8": {"id": "g8", "isDissolved": True}}, [], other)
@@ -1696,8 +1802,8 @@ class ReadTest(Base):
         self.b._apply_chats({"g1": {"id": "g1", "isDissolved": True}}, [], other)  # heard on the link of another
         real = self.b._read_groups
         self.addCleanup(setattr, self.b, "_read_groups", real)
-        self.b._read_groups = lambda c: ([larkagentx.Chat(id="g1", kind="group", name="群一")], {"g1": 1}, True, {"g1"},
-                                         set())
+        self.b._read_groups = lambda c, scan: (
+            [larkagentx.Chat(id="g1", kind="group", name="群一")], {"g1": 1}, True, {"g1"}, set())
         self.b._groups_work(client, me)
         self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g1"], "another account's push put on the read")
 
@@ -1713,8 +1819,8 @@ class ReadTest(Base):
         self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g2", "g3"])
 
         def read_whole(ids, whole=True, listed=None, ended=None):
-            return lambda c: ([larkagentx.Chat(id=i, kind="group", name=i) for i in ids], {i: 1 for i in ids}, whole,
-                              set(ids) | set(listed or ()), set(ended or ()))
+            return lambda c, scan: ([larkagentx.Chat(id=i, kind="group", name=i) for i in ids], {i: 1 for i in ids},
+                                    whole, set(ids) | set(listed or ()), set(ended or ()))
 
         real = self.b._read_groups
         self.addCleanup(setattr, self.b, "_read_groups", real)
@@ -1771,7 +1877,7 @@ class ReadTest(Base):
         self.set_groups(me, [("g1", "要退的群", 3, False)])
         real = self.b._read_groups
 
-        def read(c):
+        def read(c, scan):
             self.b._apply_chats({}, ["g1"], me)  # left while the read was out
             self.b._apply_chats({"g2": {"id": "g2", "type": 2, "name": "群二新名"}}, [], me)
             return [larkagentx.Chat(id="g1", kind="group", name="要退的群"), larkagentx.Chat(id="g2", kind="group", name="群二")], \
@@ -1789,17 +1895,17 @@ class ReadTest(Base):
                          "the read's older list does not bring it back, nor the old name")
         self.b._apply_chats({"g2": {"id": "g2", "type": 2, "name": "群二又改名"}}, [], me)
         self.assertEqual([g.name for g in self.b.group_candidates(10)], ["群二又改名"], "a later push stays")
-        self.assertEqual(self.b._groups_delta, [])
+        self.assertIsNone(self.b._groups_scan)
 
     def test_the_end_said_outright_or_not_at_all(self):
         client, _ = self.b._signed_in()
         orig = client.api
         self.addCleanup(setattr, client, "api", orig)
         client.api = lambda kind, data=None, raw=None: {"hasMore": False}
-        groups, _, whole, listed, ended = self.b._read_groups(client)
+        groups, _, whole, listed, ended = self.b._read_groups(client, larkagentx._GroupScan(set()))
         self.assertEqual((groups, whole, listed), ([], True, set()), "in no group: said outright")
         client.api = lambda kind, data=None, raw=None: {"nextUpdateTime": 5}
-        _, _, whole, _, _ = self.b._read_groups(client)
+        _, _, whole, _, _ = self.b._read_groups(client, larkagentx._GroupScan(set()))
         self.assertFalse(whole, "neither ids nor an end: not the whole list")
 
     def test_details_without_a_type_are_not_the_end(self):
@@ -1844,7 +1950,7 @@ class ReadTest(Base):
         self.b._groups_at = 1.0
         real = self.b._read_groups
 
-        def read(c):
+        def read(c, scan):
             self.b._apply_chats({}, ["g1"], me)  # left while the read was out
             return [larkagentx.Chat(id="g2", kind="group", name="群二")], {"g2": 4}, True, {"g2"}, set()
 

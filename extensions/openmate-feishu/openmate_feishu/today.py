@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as _dt
 from itertools import islice
 import logging
+from queue import Empty, Queue
 import threading
 import time
 import urllib.parse
@@ -42,6 +43,7 @@ AHEAD = 30.0  # older than this, read again in the background
 STALE = 600.0  # older than this, a draw marks the data as stale
 KEEP = 300.0  # while running, read this often anyway
 WAIT = 8.0
+PERSONA_TIMEOUT = 1.5  # socket timeout and total budget for the parallel Persona reads
 REFRESH = 120
 NEEDS_MOST = 12
 WORK_MOST = 5
@@ -71,7 +73,7 @@ class PersonaToday:
                             persist=(getattr(app, "store", None), "persona-today"))
 
     def _get(self, path: str, query: Optional[dict] = None) -> Any:
-        return self.app.hub.request("GET", path, query=query, timeout=WAIT)
+        return self.app.hub.request("GET", path, query=query, timeout=PERSONA_TIMEOUT)
 
     def warm(self) -> None:
         self._fresh.warm(every=KEEP, stop=getattr(self.app, "closing", None))
@@ -97,26 +99,33 @@ class PersonaToday:
             "todos": lambda: self._get("/api/v1/todos"),
         }
         parts: Dict[str, Any] = {}
+        replies: Queue = Queue()
 
         def run(key, fn):
+            answer = None
             try:
                 data = fn()
                 if isinstance(data, dict):
                     field = PARTS[key][1]
                     rows = data.get(field)
                     if rows is None or isinstance(rows, list):
-                        parts[key] = self.clock(), data
+                        answer = self.clock(), data
             except Exception:
                 pass  # isolated to this part
+            finally:
+                replies.put((key, answer if time.monotonic() <= deadline else None))
 
         available = getattr(getattr(self.app, "hub", None), "available", False)
         if available:
-            threads = [threading.Thread(target=run, args=(k, f), daemon=True) for k, f in jobs.items()]
-            for thread in threads:
-                thread.start()
-            deadline = time.monotonic() + WAIT + 1
-            for thread in threads:
-                thread.join(max(0.0, deadline - time.monotonic()))
+            deadline = time.monotonic() + PERSONA_TIMEOUT
+            for key, fn in jobs.items():
+                threading.Thread(target=run, args=(key, fn), daemon=True).start()
+            for _ in jobs:
+                try:
+                    key, answer = replies.get(timeout=max(0.0, deadline - time.monotonic()))
+                except Empty:
+                    break
+                parts[key] = answer
         else:
             out["missing"].append("拿不到 Persona hub 的地址或令牌")
         for key, (name, field) in PARTS.items():

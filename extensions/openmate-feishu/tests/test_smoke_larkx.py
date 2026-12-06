@@ -85,6 +85,7 @@ d = gateway.response_to_dict(resp_cls, resp.SerializeToString())
 out["answer"] = larkagentx.done_cards(list(d["cards"].values()), None, {"900", "902"})
 from openmate_core.backend import Account
 me = Account("7001", "我")
+b._me = me
 b._groups_owner = "7001"
 b._groups = [larkagentx.Chat(id="910", kind="group", name="旧名", members=3)]; b._groups_join = {"910": 1}
 pc = LA.chats.PushChatsRequest()
@@ -93,7 +94,7 @@ c = pc.chats["914"]; c.id = "914"; c.type = 2; c.name = "新建的群"
 c = pc.chats["911"]; c.id = "911"; c.type = 1; c.name = "某人"
 pc.inValidChatIds.append("912")
 b._pushed_chats(pc.SerializeToString(), me)
-out["pushed_groups"] = [[g.id, g.name, g.kind, g.members] for g in b._groups] + [b._groups_soon]
+out["pushed_groups"] = [[g.id, g.name, g.kind, g.members] for g in b._groups] + [list(b._groups_pending)]
 cmd, req_cls, resp_cls = gateway.resolve_cmd("chats.PullGroupChatsRequest")
 req = gateway.request_from_dict(req_cls, {"type": larkagentx.GROUPS_JOINED, "count": larkagentx.GROUPS_PAGE, "updateTime": 0})
 resp = resp_cls(); resp.chatIds.extend(["910", "913"]); resp.hasMore = True; resp.nextUpdateTime = 77; resp.chatJoinTimes["910"] = 5
@@ -442,7 +443,7 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertTrue(out["push_cmd"])
         self.assertEqual(out["ask"], [1009, [["900", 1]]])
         self.assertEqual(out["answer"], {"900": 1763000003.0})
-        self.assertEqual(out["pushed_groups"], [["910", "改过的名字", "group", 3], True],
+        self.assertEqual(out["pushed_groups"], [["910", "改过的名字", "group", 3], ["914"]],
                          "a real push: renamed (members kept), a new group read again soon")
         self.assertEqual(out["groups_page"], [82, 2, 100, ["910", "913"], True, 77, {"910": 5}])
         self.assertEqual(out["group_info"], [64, ["910"], True, 5000])

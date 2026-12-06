@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from email.utils import format_datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_agenda import NOW, TZ, items, section
 from test_approvals import failed, response
@@ -199,6 +199,20 @@ class MailTest(unittest.TestCase):
         self.fake.list_error = {"error": "request timed out"}
         self.mail.sync()
         self.assertNotIn("done", self.collect()["mail:TIncoming=="])
+
+    def test_read_mail_ages_out_of_a_warm_inbox_at_the_14_day_cutoff(self):
+        at = self.now - 14 * DAY
+        self.fake.add("Expiring==", at=at)
+        self.fake.add("Unread==", at=at)
+        self.mail.sync()
+        self.fake.unread.remove("Expiring==")
+        self.mail.sync()
+        self.app.store.meta_set("inbox_topics_at", str(self.now))
+        with patch("openmate_core.app.time.time", return_value=self.now) as clock:
+            self.assertEqual(self.collect()["mail:TExpiring=="]["done"], "read")
+            self.now += 1
+            clock.return_value = self.now
+            self.assertEqual(set(self.collect()), {"mail:TUnread=="})
 
     def test_switch_hides_old_account_and_rejects_inflight_details(self):
         self.fake.add("Incoming==")

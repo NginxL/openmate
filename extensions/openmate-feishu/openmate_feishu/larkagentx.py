@@ -157,8 +157,9 @@ GROUPS_JOINED = 2  # chats.PullGroupChatsRequest.Type JOIN: the groups the accou
 GROUPS_PAGE = 100  # group ids per PullGroupChatsRequest…
 GROUPS_PAGES = 200  # …at most this many pages (20000 groups)
 GROUPS_INFO_MOST = 50  # groups per PullChatsByIdsRequest
-GROUPS_EVERY = 3600.0  # every group is read again this often while the link is up (pushes say the changes between)
-GROUPS_SPACING = 60.0  # and never more often than this
+GROUPS_EVERY = 6 * 3600.0  # reconcile membership this often while the link is up
+GROUPS_SPACING = 60.0
+GROUPS_BACKOFF_MAX = 15 * 60.0
 CHAT_GROUP_TYPES = (2, 3, "GROUP", "TOPIC_GROUP")  # entities.Chat.Type of a group
 MENTIONS_MOST = 20  # people one message @-s at most
 TOPIC_MODE_KEEP = 2000  # groups in topic mode remembered (_topic_mode)…
@@ -1047,6 +1048,19 @@ def parse_ref(ref: str) -> Optional[Tuple[str, str, str, str]]:
 # ---------------------------------------------------------------- the backend
 
 
+@dataclasses.dataclass
+class _GroupScan:
+    skip_details: Set[str]  # known groups and recent misses
+    cursor: Optional[int] = 0
+    joined: Dict[str, int] = dataclasses.field(default_factory=dict)
+    whole: bool = False
+    detail_offset: int = 0
+    infos: Dict[str, dict] = dataclasses.field(default_factory=dict)
+    asked: Dict[str, float] = dataclasses.field(default_factory=dict)
+    confirmed: Set[str] = dataclasses.field(default_factory=set)  # targeted lookups since this scan began
+    delta: Dict[str, Optional[dict]] = dataclasses.field(default_factory=dict)  # latest push fields, or None for left
+
+
 class LarkXBackend(Backend):
     """Thread-safe: the session, the sign-in flows and the caches are behind one lock; network calls run outside it."""
 
@@ -1116,11 +1130,14 @@ class LarkXBackend(Backend):
         self._groups_owner = ""
         self._groups_at = 0.0  # time.monotonic() of the last whole read (0: none yet)
         self._groups_whole_ids: Set[str] = set()  # every id the last whole read listed (details or not): the baseline
-        self._groups_tried = 0.0
         self._groups_mu = threading.Lock()
+        self._groups_epoch = 0
         self._groups_busy = False
-        self._groups_soon = False  # a push named a group the list lacks: read again at the next chance
-        self._groups_delta: List[tuple] = []  # changes heard while a whole read is out: put on its result
+        self._groups_retry_at = 0.0
+        self._groups_backoff = GROUPS_SPACING
+        self._groups_scan: Optional[_GroupScan] = None
+        self._groups_pending: Dict[str, Optional[dict]] = {}  # queued, or push fields received during its lookup
+        self._groups_missed: Dict[str, float] = {}
 
     # ------------------------------------------------------------ the session
 
@@ -1211,6 +1228,7 @@ class LarkXBackend(Backend):
                     self._peers.clear()
                     self._doc_writer = None
                     self._forget_cards()
+                    self._reset_groups()
                 self._auth, self._client, self._me, self._creds = auth, client, acct, creds
                 self._session_no += 1
                 self._members.clear()  # a sign-in reads every chat's members anew
@@ -1357,16 +1375,25 @@ class LarkXBackend(Backend):
             self._members.clear()
             self._doc_writer = None
             self._forget_cards()
-        with self._groups_mu:
-            self._groups, self._groups_join, self._groups_owner, self._groups_at = [], {}, "", 0.0
-            self._groups_view = ("", ())
-            self._groups_whole_ids = set()
-            self._groups_tried, self._groups_soon, self._groups_delta = 0.0, False, []
+            self._reset_groups()
         if old is not None:
             self._close_client(old)
 
     def close(self) -> None:
         self.logout()
+
+    def _reset_groups(self) -> None:
+        # Called with the session lock held.
+        with self._groups_mu:
+            self._groups_epoch += 1
+            self._groups, self._groups_join, self._groups_owner, self._groups_at = [], {}, "", 0.0
+            self._groups_view = ("", ())
+            self._groups_whole_ids.clear()
+            self._groups_busy = False
+            self._groups_retry_at, self._groups_backoff = 0.0, GROUPS_SPACING
+            self._groups_scan = None
+            self._groups_pending.clear()
+            self._groups_missed.clear()
 
     # ------------------------------------------------------------ the live link
 
@@ -1709,72 +1736,104 @@ class LarkXBackend(Backend):
         return list(groups[:max(0, limit)]) if me is not None and me.id == owner and me is self._me else []
 
     def _refresh_groups(self, client, me: Account) -> None:
-        """Read every group again when due (GROUPS_EVERY, never read for this account, or a push named one the list
-        lacks), in a thread of its own: one at a time, never more often than GROUPS_SPACING."""
+        """Schedule one membership scan or a batch of targeted push lookups, off the delivery thread."""
         now = time.monotonic()
-        with self._groups_mu:
-            mine = self._groups_owner == me.id
-            due = not mine or not self._groups_at or now - self._groups_at >= GROUPS_EVERY or self._groups_soon
-            if not due or self._groups_busy or (self._groups_tried and now - self._groups_tried < GROUPS_SPACING):
+        with self._lock, self._groups_mu:
+            if self._client is not client or not self._still(me) or self._groups_busy:
+                return
+            epoch = self._groups_epoch
+            due = self._groups_scan is not None or not self._groups_at or now - self._groups_at >= GROUPS_EVERY
+            if due and now >= self._groups_retry_at:
+                target, args = self._groups_work, (client, me, epoch)
+            elif self._groups_pending:
+                self._groups_missed = {cid: at for cid, at in self._groups_missed.items() if now - at < GROUPS_EVERY}
+                ids = [cid for cid in self._groups_pending if cid not in self._groups_join][:GROUPS_INFO_MOST]
+                if not ids:
+                    self._groups_pending.clear()  # the membership scan already answered these
+                    return
+                for cid in ids:
+                    self._groups_pending[cid] = {}
+                self._groups_missed.update(dict.fromkeys(ids, now))
+                target, args = self._groups_probe, (client, me, epoch, ids)
+            else:
                 return
             self._groups_busy = True
-            self._groups_soon = False
-            self._groups_tried = now
-            self._groups_delta = []
-        threading.Thread(target=self._groups_work, args=(client, me), name="openmate-larkx-groups", daemon=True).start()
+        threading.Thread(target=target, args=args, name="openmate-larkx-groups", daemon=True).start()
 
-    def _groups_work(self, client, me: Account) -> None:
+    def _groups_work(self, client, me: Account, epoch: Optional[int] = None) -> None:
+        with self._groups_mu:
+            if epoch is None:
+                epoch = self._groups_epoch
+            if epoch != self._groups_epoch:
+                return
+            if self._groups_scan is None:
+                now = time.monotonic()
+                self._groups_missed = {cid: at for cid, at in self._groups_missed.items() if now - at < GROUPS_EVERY}
+                self._groups_scan = _GroupScan(self._groups_join.keys() | self._groups_missed.keys())
+            scan = self._groups_scan
         try:
-            groups, joined, whole, listed, ended = self._read_groups(client)
-            _, now_me = self._session()
-            if now_me is None or now_me.id != me.id:
-                return  # another account signed in meanwhile: these are not its groups
-            left: Set[str] = set()
-            with self._groups_mu:  # published, then what was heard while it was out (newer), in order, at once
-                if self._groups_owner != me.id:
-                    self._groups_whole_ids = set()
-                    old: List[Chat] = []
-                else:
-                    old = list(self._groups)
-                seen = self._groups_whole_ids | {g.id for g in old}  # every id known as a member before this read
+            groups, joined, whole, listed, ended = self._read_groups(client, scan)
+            with self._groups_mu:
+                if epoch != self._groups_epoch:
+                    return
+                # A targeted lookup during a scan's retry delay is newer than its earlier pages.
+                listed |= scan.confirmed
+                ended -= scan.confirmed
+                groups = [g for g in groups if g.id not in scan.confirmed]
+                ids = {g.id for g in groups}
+                for cid, at in scan.asked.items():
+                    if cid in ids:
+                        self._groups_missed.pop(cid, None)
+                    elif cid not in scan.confirmed:
+                        self._groups_missed[cid] = max(at, self._groups_missed.get(cid, at))
+                for cid in self._groups_pending.keys() & (scan.asked.keys() | ids):
+                    self._groups_pending.pop(cid)  # the scan just answered the queued lookup
+                seen = self._groups_whole_ids | set(self._groups_join)
                 left = ended & seen  # its details say it is over (dissolved, frozen, only looked into)
                 if whole:
-                    if seen:
-                        # an id seen as a member and no longer listed at all was left or dissolved; one listed without
-                        # details is kept as it was
-                        left |= seen - listed
-                    self._groups_whole_ids = set(listed) - ended
+                    left |= seen - listed
+                    self._groups_whole_ids = listed - ended
                     self._groups_at = time.monotonic()
+                    self._groups_retry_at, self._groups_backoff = 0.0, GROUPS_SPACING
                 else:
                     self._groups_whole_ids |= listed - ended  # a part read adds what it saw, and drops nothing
-                    self._groups_soon = True
-                ids = {g.id for g in groups}
-                # what was shown stays: one this read listed without details, or every one a part read did not reach
-                keep = [g for g in old if g.id not in ids and g.id not in left and (not whole or g.id in listed)]
-                groups = groups + keep
-                for g in keep:
-                    joined.setdefault(g.id, self._groups_join.get(g.id, 0))
-                self._groups, self._groups_join, self._groups_owner = groups, joined, me.id
-                for owner, infos, gone in self._groups_delta:
-                    # only onto this read's list: the core heard of these when they were pushed (this account's only)
-                    if owner == me.id:
-                        self._apply_chats_locked(infos, gone, me)
-                self._groups_view = (me.id, tuple(self._groups))
-                self._groups_delta = []
-                self._groups_busy = False
+                    self._retry_groups_locked()
+                kept = [g for g in self._groups if g.id not in ids and g.id not in left]
+                joined.update({g.id: self._groups_join[g.id] for g in kept})
+                self._groups = groups + kept
+                self._groups_join = {g.id: joined[g.id] for g in self._groups}
+                self._groups_owner = me.id
+                # Apply the newer pushes before publishing the reconciled list.
+                self._apply_chats_locked({cid: info for cid, info in scan.delta.items() if info is not None},
+                                         [cid for cid, info in scan.delta.items() if info is None], me)
+                self._groups_scan = None
+                self._publish_groups_locked(reorder=True)
+                count = len(self._groups)
             self._report_gone(left, me)
-            log.info("Feishu groups: %d%s", len(groups), "" if whole else " (not all of them: read again soon)")
+            log.info("Feishu groups: %d%s", count, "" if whole else " (not all of them: read again soon)")
         except BackendError as e:
             log.info("the groups could not be read: %s", e.kind)
             with self._groups_mu:
-                self._groups_soon = True  # again after GROUPS_SPACING
+                if epoch == self._groups_epoch:
+                    self._retry_groups_locked()
         except Exception as e:
             log.warning("the groups could not be read (%s)", type(e).__name__)
             with self._groups_mu:
-                self._groups_soon = True
+                if epoch == self._groups_epoch:
+                    self._retry_groups_locked()
         finally:
             with self._groups_mu:
-                self._groups_busy = False
+                if epoch == self._groups_epoch:
+                    self._groups_busy = False
+
+    def _retry_groups_locked(self) -> None:
+        self._groups_retry_at = time.monotonic() + self._groups_backoff
+        self._groups_backoff = min(2 * self._groups_backoff, GROUPS_BACKOFF_MAX)
+
+    def _publish_groups_locked(self, *, reorder: bool = False) -> None:
+        if reorder:
+            self._groups.sort(key=lambda g: -self._groups_join[g.id])
+        self._groups_view = (self._groups_owner, tuple(self._groups))
 
     @staticmethod
     def _answer(resp, what: str) -> dict:
@@ -1786,15 +1845,26 @@ class LarkXBackend(Backend):
             raise BackendError("飞书暂时没有回答（%s时）" % what, "unreachable")
         return resp
 
-    def _read_groups(self, client) -> Tuple[List[Chat], Dict[str, int], bool, Set[str], Set[str]]:
-        """Every group the account is in: their ids page by page (chats.PullGroupChatsRequest), then their names in
-        batches (chats.PullChatsByIdsRequest); dissolved, frozen, deleted ones and ones it only looks in left out.
-        Newest joined first. Whether it read them all (else a part, read again soon), and every id listed (with
-        details or not). BackendError: nothing kept."""
-        ids: List[str] = []
-        joined: Dict[str, int] = {}
-        cursor, whole = 0, False
+    def _pull_group_infos(self, client, ids: List[str]) -> Dict[str, dict]:
+        try:
+            resp = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": ids}) or {}, "读取群信息")
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, "读取群信息")
+        if _packet_only(resp, ("chats",)):
+            raise BackendError("飞书没有给出群信息", "unreachable")
+        chats = resp.get("chats", {})
+        if not isinstance(chats, dict):
+            raise BackendError("飞书的群信息格式不对", "unreachable")
+        return {cid: chats[cid] for cid in ids if isinstance(chats.get(cid), dict)}
+
+    def _read_groups(self, client, scan: _GroupScan) -> Tuple[List[Chat], Dict[str, int], bool, Set[str], Set[str]]:
+        """Keep each completed page and detail batch so the next attempt can start at the failed request."""
         for _ in range(GROUPS_PAGES):
+            cursor = scan.cursor
+            if cursor is None:
+                break
             try:
                 resp = self._answer(client.api("chats.PullGroupChatsRequest",
                                                {"type": GROUPS_JOINED, "count": GROUPS_PAGE, "updateTime": cursor}) or {},
@@ -1806,52 +1876,81 @@ class LarkXBackend(Backend):
             if _packet_only(resp, ("chatIds", "hasMore", "nextUpdateTime", "chatJoinTimes")):
                 raise BackendError("飞书没有给出群列表", "unreachable")  # never read as "in no group at all"
             times = resp.get("chatJoinTimes") or {}
-            for cid in (str(x) for x in resp.get("chatIds") or [] if str(x)):
-                if cid not in joined:
-                    ids.append(cid)
-                    joined[cid] = _int(times.get(cid) if isinstance(times, dict) else 0)
+            page = resp.get("chatIds", [])
+            if not isinstance(page, list):
+                raise BackendError("飞书的群列表格式不对", "unreachable")
             nxt = _int(resp.get("nextUpdateTime"))
-            if not resp.get("hasMore"):
-                # the end: said outright ("hasMore": false), or a page with ids; an answer with neither is no end
-                whole = "hasMore" in resp or bool(ids)
+            more = bool(resp.get("hasMore"))
+            if (more and (not nxt or nxt == cursor)) or (cursor and not more and not page and "hasMore" not in resp):
+                raise BackendError("飞书没有给出群列表的下一页", "unreachable")
+            for cid in (str(x) for x in page if str(x)):
+                scan.joined.setdefault(cid, _int(times.get(cid) if isinstance(times, dict) else 0))
+            if not more:
+                scan.whole = "hasMore" in resp or bool(page)
                 break
-            if not nxt or nxt == cursor:
-                break  # more said, but no way on: what was read is a part
-            cursor = nxt
-        infos: Dict[str, dict] = {}
-        for i in range(0, len(ids), GROUPS_INFO_MOST):
-            part = ids[i:i + GROUPS_INFO_MOST]
-            try:
-                resp = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": part}) or {}, "读取群信息")
-            except BackendError:
-                raise
-            except Exception as e:
-                raise self._net(e, "读取群信息")
-            chats = resp.get("chats") or {}
-            for cid in part:
-                info = chats.get(cid) if isinstance(chats, dict) else None
-                if isinstance(info, dict):
-                    infos[cid] = info
+            scan.cursor = nxt
+
+        scan.cursor = None
+        ids = [cid for cid in scan.joined if cid not in scan.skip_details]
+        for i in range(scan.detail_offset, len(ids), GROUPS_INFO_MOST):
+            part = [cid for cid in ids[i:i + GROUPS_INFO_MOST] if cid not in scan.confirmed]
+            if part:
+                at = time.monotonic()
+                scan.infos.update(self._pull_group_infos(client, part))
+                scan.asked.update(dict.fromkeys(part, at))
+            scan.detail_offset = i + GROUPS_INFO_MOST
         out = []
+        joined = {}
         ended: Set[str] = set()
-        for cid in ids:
-            info = infos.get(cid)
-            if info is None:
-                continue
+        for cid, info in scan.infos.items():
             if group_over(info):
                 ended.add(cid)  # its details say the account is not (or no longer) a member
                 continue
             if not group_alive(info):
                 continue  # not a group's details (its type left out): kept as it was shown
-            joined[cid] = _int(info.get("joinTimeMs")) // 1000 or joined.get(cid) or _int(info.get("createTime"))
+            joined[cid] = _int(info.get("joinTimeMs")) // 1000 or scan.joined[cid] or _int(info.get("createTime"))
             out.append(self._chat_of(cid, info))
-        out.sort(key=lambda c: -joined.get(c.id, 0))
-        return out, {c.id: joined.get(c.id, 0) for c in out}, whole, set(ids), ended
+        return out, joined, scan.whole, set(scan.joined), ended
+
+    def _groups_probe(self, client, me: Account, epoch: int, ids: List[str]) -> None:
+        try:
+            infos = self._pull_group_infos(client, ids)
+            chats = {cid: self._chat_of(cid, info) for cid, info in infos.items() if group_alive(info)}
+            with self._groups_mu:
+                if epoch != self._groups_epoch:
+                    return
+                added = False
+                for cid, chat in chats.items():
+                    if cid not in self._groups_pending or cid in self._groups_join:
+                        continue  # left while the request was out, or already known
+                    info = infos[cid]
+                    self._groups_join[cid] = _int(info.get("joinTimeMs")) // 1000 or _int(info.get("createTime"))
+                    self._groups.append(chat)
+                    added = True
+                    self._groups_missed.pop(cid, None)
+                    if self._groups_scan is not None:
+                        self._groups_scan.confirmed.add(cid)
+                        self._groups_scan.delta.pop(cid, None)  # this answer supersedes pushes from before the lookup
+                    self._groups_owner = me.id
+                updates = {cid: self._groups_pending[cid] for cid in chats if self._groups_pending.get(cid)}
+                if updates:
+                    self._apply_chats_locked(updates, [], me)
+                if added:
+                    self._publish_groups_locked(reorder=True)
+        except BackendError as e:
+            log.info("pushed groups could not be read: %s", e.kind)
+        except Exception as e:
+            log.warning("pushed groups could not be read (%s)", type(e).__name__)
+        finally:
+            with self._groups_mu:
+                if epoch == self._groups_epoch:
+                    for cid in ids:
+                        self._groups_pending.pop(cid, None)
+                    self._groups_busy = False
 
     def _pushed_chats(self, payload: bytes, me: Account) -> None:
         """Chats that changed (chats.PushChatsRequest): a listed group renamed gets its new name, one left, deleted
-        or dissolved goes; a group the list lacks has it read again soon (a push alone does not say the account is
-        a member)."""
+        or dissolved goes; a group the list lacks is checked individually for membership."""
         try:
             from larkx.proto import lark_all_pb2
             from protobuf_to_dict import protobuf_to_dict
@@ -1869,11 +1968,29 @@ class LarkXBackend(Backend):
         for key, info in (chats.items() if isinstance(chats, dict) else []):
             if isinstance(info, dict):
                 infos[str(info.get("id") or key)] = info
-        with self._groups_mu:
-            if self._groups_busy:
-                self._groups_delta.append((me.id, infos, list(gone)))  # put on the read's result too, when it comes
+        with self._lock, self._groups_mu:
+            if not self._still(me):
+                return
+            dropped = set(gone) | {cid for cid, info in infos.items() if group_over(info)}
+            scan = self._groups_scan
+            if scan is not None:
+                for cid in dropped:
+                    scan.delta[cid] = None
+                for cid, info in infos.items():
+                    previous = scan.delta.get(cid, {})
+                    if previous is not None:
+                        scan.delta[cid] = {**previous, **info}
+            for cid in dropped:
+                self._groups_pending.pop(cid, None)
+            now = time.monotonic()
+            for cid, info in infos.items():
+                if cid not in dropped and info.get("type") in CHAT_GROUP_TYPES:
+                    self._queue_group_locked(cid, now)
+                update = self._groups_pending.get(cid)
+                if update is not None:
+                    update.update(info)
             left = self._apply_chats_locked(infos, gone, me)
-            self._groups_view = (self._groups_owner, tuple(self._groups))
+            self._publish_groups_locked()
         self._report_gone(left, me)
 
     def _report_gone(self, chat_ids, me: Account) -> None:
@@ -1897,15 +2014,12 @@ class LarkXBackend(Backend):
         known = {g.id: g for g in self._groups}
         drop = {str(g) for g in gone}
         update: Dict[str, Chat] = {}
-        soon = False
         for cid, info in infos.items():
             if cid in drop:
                 continue
             old = known.get(cid)
-            ended = (info.get("status") not in (None, 0, "NORMAL") or info.get("isDissolved") or info.get("isFrozen")
-                     or info.get("role") in CHAT_NOT_MEMBER)
             if old is not None:
-                if ended:
+                if group_over(info):
                     drop.add(cid)
                     continue
                 name = str(info.get("name") or "") or old.name  # a push carries only what changed
@@ -1916,27 +2030,22 @@ class LarkXBackend(Backend):
                 members = _int(info.get("memberCount")) or _int(info.get("userCount")) or old.members
                 update[cid] = Chat(id=cid, kind="group", name=name, members=members, topic=old.topic,
                                    open_id=old.open_id)
-            elif not ended and info.get("type") in CHAT_GROUP_TYPES:
-                soon = True  # made or joined: the next read lists it (with what the account is in it)
         self._groups = [update.get(g.id, g) for g in self._groups if g.id not in drop]
         self._groups_whole_ids -= drop  # told now: a whole read without it does not tell it again
         for cid in drop:
             self._groups_join.pop(cid, None)  # joined again later: a new time, on top
-        if soon:
-            self._groups_soon = True
         return drop
 
     def _seen_group(self, chat_id: str, me: Account) -> None:
-        """A message in a group the list lacks (a group just made or joined says so first): read every group again
-        soon (the read says whether the account is a member, not one who only looks in)."""
-        with self._lock:
+        """Check just the group this message came from if it is missing from the membership list."""
+        with self._lock, self._groups_mu:
             hit = self._chats.get(chat_id)
-        chat = hit[1] if hit is not None else None
-        if chat is None or chat.kind != "group":
-            return
-        with self._groups_mu:
-            if self._groups_owner == me.id and chat_id not in self._groups_join:
-                self._groups_soon = True
+            if self._still(me) and hit is not None and hit[1].kind == "group":
+                self._queue_group_locked(chat_id, time.monotonic())
+
+    def _queue_group_locked(self, cid: str, now: float) -> None:
+        if cid not in self._groups_join and self._groups_missed.get(cid, float("-inf")) <= now - GROUPS_EVERY:
+            self._groups_pending.setdefault(cid, None)
 
     # ------------------------------------------------------------ the account's reactions (an answer without words)
 

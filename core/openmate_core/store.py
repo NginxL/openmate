@@ -56,7 +56,6 @@ _SCHEMA = [
         blocked INTEGER NOT NULL DEFAULT 0,
         UNIQUE (chat_id, id))""",
     "CREATE INDEX IF NOT EXISTS messages_chat_position ON messages (chat_id, position)",
-    "CREATE INDEX IF NOT EXISTS messages_chat_root ON messages (chat_id, root_id)",
     "CREATE INDEX IF NOT EXISTS messages_chat_root_pos ON messages (chat_id, root_id, position, seq)",
     "CREATE INDEX IF NOT EXISTS messages_id ON messages (id)",
     # the account's own lines and the @me it got, per chat: 需要我 finds the last of each without a scan
@@ -265,6 +264,7 @@ class Store:
         self._chat_generation = 0
         self._chat_versions: Dict[str, int] = {}
         self.changes = 0
+        self.mute_version = 0
         self.snapshot_scope = (0, "")
         # the /agent runs an account switch wiped (ids are never reused): a thread of the account before that still
         # holds one never writes it back into the next account's store (run_put)
@@ -294,6 +294,9 @@ class Store:
         """An older store's messages table gains the columns of this version, in one transaction. A version before
         this one sets user_version 1 again when it opens the store (a rollback): what it stored meanwhile carries no
         blocked mark, so the old texts mark it at the next upgrade."""
+        # The longer index starts with the same (chat_id, root_id) columns.
+        self._db.execute("DROP INDEX IF EXISTS messages_chat_root")
+
         def columns(db) -> set:
             return {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}
 
@@ -327,7 +330,7 @@ class Store:
 
     # ---- small helpers ----
 
-    def _tx(self, fn, *, count: bool = True, chat_ids: Optional[Iterable[str]] = None):
+    def _tx(self, fn, *, count: bool = True, chat_ids: Optional[Iterable[str]] = None, mute: bool = False):
         """fn(db) in one write transaction. Whatever fails (fn, or the COMMIT itself: SQLITE_BUSY), the transaction is
         rolled back before the error goes up. A commit that changes rows invalidates cached chat reads unless the
         caller opts out for bookkeeping that cannot affect those reads. chat_ids can be filled by fn: None means
@@ -345,6 +348,8 @@ class Store:
                         else:
                             for cid in chat_ids:
                                 self._chat_versions[cid] = self._chat_versions.get(cid, 0) + 1
+                        if mute:
+                            self.mute_version += 1
                         self.changes += 1
                 return out
             except BaseException:
@@ -495,7 +500,7 @@ class Store:
         self._tx(lambda db: db.execute(
             "INSERT INTO mutes (chat_id, state, checked, owner) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, checked = excluded.checked, owner = excluded.owner",
-            (str(chat_id), state, now or time.time(), owner or "")), chat_ids=())
+            (str(chat_id), state, now or time.time(), owner or "")), chat_ids=(), mute=True)
 
     def mutes(self, ids: Iterable[str], owner: str = "") -> Dict[str, Tuple[str, float]]:
         """{chat id: (state, when it was asked)} of those of ids the service was asked about for the account owner."""

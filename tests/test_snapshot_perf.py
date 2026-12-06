@@ -39,6 +39,20 @@ class StoreCase(unittest.TestCase):
         app.people = People(app)
         return ui.ChatsToday(app)
 
+    def test_migration_drops_redundant_chat_root_index(self):
+        self.store._tx(lambda db: db.execute(
+            "CREATE INDEX IF NOT EXISTS messages_chat_root ON messages (chat_id, root_id)"))
+        self.store.add_messages([Message("root", "group", 1, text="begin"),
+                                 Message("reply", "group", 2, text="continue", root_id="root")], False)
+        self.store.close()
+        for _ in range(2):
+            reopened = self.open_store()
+            indexes = {row["name"] for row in reopened._all("PRAGMA index_list(messages)")}
+            self.assertNotIn("messages_chat_root", indexes)
+            self.assertIn("messages_chat_root_pos", indexes)
+            self.assertEqual([row["id"] for row in reopened.thread_messages("group", "root", 10)], ["root", "reply"])
+            reopened.close()
+
     def test_default_transaction_write_invalidates_cached_needs(self):
         self.store.upsert_chat(Chat("dm", "dm", "旧会话名", peer_id="person"))
         self.store.add_messages([Message("dm-1", "dm", 1, sender_id="person", text="在吗？", at=time.time())], False)

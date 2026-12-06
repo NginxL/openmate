@@ -9,8 +9,10 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -156,7 +158,7 @@ class TodayTest(unittest.TestCase):
         todos = body(view)[4]
         self.assertEqual(texts(todos), ["未完成 2 · 今天到期 1"])
         self.assertEqual([r["title"] for r in rows(todos)], ["下周的事"], "the one waiting for a decision is in 需要我")
-        self.assertTrue(all(t == 8.0 for _, _, t in hub.calls), "short waits")
+        self.assertTrue(all(t == 1.5 for _, _, t in hub.calls), "short waits")
 
     def test_ui_version_8_lays_the_cards_out_two_by_two(self):
         page, _, _ = make()
@@ -423,9 +425,45 @@ class TodayTest(unittest.TestCase):
         self.assertIn("新待办", str(view))
         self.assertNotIn("下周的事", str(view))
         self.assertEqual(len(hub.calls), 8)
+        self.assertTrue(all(timeout <= 1.5 for _, _, timeout in hub.calls))
         card.render({"ui_version": 6})
         page.render({"ui_version": 6})
         self.assertEqual(len(hub.calls), 8)
+
+    def test_slow_persona_request_cannot_hold_the_card_or_replace_the_fallback(self):
+        now = [NOW]
+        _, card, hub = make(clock=lambda: now[0])
+        card.render({"ui_version": 6})  # save the last good Persona inbox
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        request = hub.request
+
+        def slow(method, path, body=None, query=None, timeout=None):
+            if path == "/api/v1/inbox":
+                started.set()
+                release.wait(2)
+                return {"items": []}
+            return request(method, path, body, query, timeout)
+
+        def spawn(work):
+            def run():
+                work()
+                finished.set()
+            threading.Thread(target=run, daemon=True).start()
+
+        card.persona._fresh.spawn = spawn
+        now[0] += 60
+        try:
+            with patch.object(hub, "request", side_effect=slow), patch.object(today, "PERSONA_TIMEOUT", 0.1):
+                view = card.render({"ui_version": 6})
+                self.assertIn("示例告警", str(view))
+                self.assertTrue(started.wait(1))
+                self.assertTrue(finished.wait(1), "the snapshot deadline fires even before the request returns")
+                fallback = card.render({"ui_version": 6})
+                self.assertIn("示例告警", str(fallback))
+                self.assertIn("Persona 收件箱（沿用 1 分钟前的数据）", str(fallback))
+                self.assertEqual(fallback["refresh_after"], 5)
+        finally:
+            release.set()
 
     def test_a_slow_draw_says_where_the_time_went(self):
         page, _, _ = make()

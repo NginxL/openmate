@@ -17,7 +17,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import tools as toolmod
 from . import views
@@ -35,6 +35,15 @@ from .textutil import rfc3339, zone
 from .wire import Peer, RPCError
 
 log = logging.getLogger("openmate")
+
+
+class _InboxCollection(NamedTuple):
+    key: tuple
+    at: float
+    oldest: float  # an included chat or topic expires when the window moves past this
+    result: dict
+    mutes: Dict[str, Tuple[str, float]]
+    avatars: Dict[str, Tuple[str, float]]
 
 _RUN = re.compile(r"[A-Za-z0-9+/=_.-]{16,}")
 # words a long run may be and still be logged: an error code (event_cursor_expired) or an exception's name
@@ -185,6 +194,9 @@ class ConnectorApp:
         self._avatars_tried: Dict[str, float] = {}  # chat id → when its picture was last asked for (monotonic)
         self._mutes_by: Optional[threading.Thread] = None  # the round asking the service whether groups are muted
         self._mutes_tried: Dict[str, float] = {}  # chat id → when its mute state was last asked for (monotonic)
+        self._inbox_mu = threading.Lock()
+        self._inbox_cache: Optional[_InboxCollection] = None
+        self._inbox_chats: Dict[str, tuple] = {}
         self._methods = {
             "status": self.m_status,
             "tools.list": lambda p: {"tools": toolmod.read_tools(self)},
@@ -1759,69 +1771,124 @@ class ConnectorApp:
     # ------------------------------------------------------------------ inbox
 
     def m_inbox_collect(self, params: dict) -> dict:
-        if self.store is None:
+        store = self.store
+        if store is None:
             return {"things": []}
         t = self.timing
         epoch = self.account_epoch()  # one account's store: another's sign-in while it reads ends this read
-        rules = str(self.config.get("triage_rules") or "").strip()
-        triage = set(_id_list(self._declared("inbox_triage_chats")))  # groups whose every message the model sorts
-        private = set(_id_list(self._declared("inbox_private_dms")))  # direct chats no Inbox model reads
-        things = []
-        me = self.me_name()
-        since = time.time() - t.inbox_window
-        chats = self.store.chats_since(since, t.inbox_most)
-        topics_from = 0.0
-        if self.platform.inbox_topics:
-            # when a group's topics first became items of their own here: what a topic group said before then was its
-            # one item, which is handed over done (views.inbox_things) so no item of the version before stays open
-            try:
-                topics_from = float(self.store.meta_get("inbox_topics_at") or 0)
-            except ValueError:
-                topics_from = 0.0
-            if not topics_from:
-                topics_from = time.time()
-                self.store.meta_set("inbox_topics_at", repr(topics_from))
-        has_mute = self.backend is not None and getattr(self.backend, "has_mute", False)
-        groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
-        mutes = self.store.mutes(groups, self.store.meta_get("account_id")) if has_mute else {}
-        for chat in chats:
-            cid = chat["id"]
-            topics = self.platform.inbox_topics and views.chat_kind(chat) == "group"
-            # a group's topics each need their own lines: a busy topic must not push another's @ out of the window
-            rows = self.store.inbox_rows(cid, TOPIC_ROWS if topics else 60)
-            dm = views.chat_kind(chat) == "dm"
-            # listed by its id: whatever kind the store took it for (a chat first kept when its kind could not be read
-            # is a group till it is); by the other person: a direct chat's
-            hidden = bool(private) and (cid in private or (dm and (chat.get("peer_id") or self.store.dm_peer(cid)) in private))
-            for thing in views.inbox_things(chat, rows, topics=topics, since=since, until=topics_from,
-                                            platform=self.platform.name,
-                                            tz=self.tz, me=me, rules=rules, can_reply=self.signed_in,
-                                            mute=mutes.get(cid, ("", 0.0))[0], triage=cid in triage,
-                                            private=hidden):
-                thing["_chat"] = cid
-                things.append(thing)
-        if has_mute and groups:
+        with self._inbox_mu:
             now = time.time()
-            self._ask_mutes([c for c in groups if c not in mutes or mutes[c][1] < now - t.mute_ttl])
-        if things and self.backend is not None and getattr(self.backend, "has_avatars", False):
-            known = self.store.avatars(th["_chat"] for th in things)
-            for th in things:
-                value = known.get(th["_chat"], ("", 0.0))[0]
-                if value:
-                    th["avatar"] = value
-            now = time.time()
-            self._ask_avatars(list(dict.fromkeys(th["_chat"] for th in things
-                                                 if th["_chat"] not in known or known[th["_chat"]][1] < now - t.avatar_ttl)))
-        for th in things:
-            del th["_chat"]
+            since = now - t.inbox_window
+            rules = str(self.config.get("triage_rules") or "").strip()[:4000]
+            triage = frozenset(_id_list(self._declared("inbox_triage_chats")))
+            private = frozenset(_id_list(self._declared("inbox_private_dms")))
+            me, can_reply = self.me_name(), self.signed_in
+            has_mute = getattr(self.backend, "has_mute", False)
+            has_avatars = getattr(self.backend, "has_avatars", False)
+            # Effective Inbox settings, including presentation and sign-in state.
+            settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
+                        self.platform.name, self.platform.inbox_topics)
+            key = (store, store.snapshot_scope, epoch, store.changes, store.mute_version, settings,
+                   t.inbox_most, t.inbox_window, int(now // 60))
+            cached = self._inbox_cache
+            # Refresh decisions need the current check times, even when no chat or message changed. These small
+            # batched reads also cover values changed without going through the Store's write methods.
+            if (cached is None or cached.key != key or cached.at > now or cached.oldest < since
+                    or cached.mutes != self._inbox_mutes(store, cached.mutes)
+                    or cached.avatars != self._inbox_avatars(store, cached.avatars)):
+                cached = self._collect_chat_inbox(store, key, now, since, settings)
+                self._inbox_cache = cached
+        if cached.mutes:
+            self._ask_mutes([cid for cid, (_, at) in cached.mutes.items() if at < now - t.mute_ttl], epoch=epoch)
+        if cached.avatars:
+            self._ask_avatars([cid for cid, (_, at) in cached.avatars.items() if at < now - t.avatar_ttl], epoch=epoch)
+        result = cached.result
         if self.platform.inbox_extra is not None:
             try:
-                things.extend(self.platform.inbox_extra(self))
+                extra = self.platform.inbox_extra(self)  # mail has its own owner, settings and time window
+                if extra:
+                    result = {"things": [*result["things"], *extra]}
             except Exception as e:
                 log.warning("the platform Inbox source failed (%s)", type(e).__name__)
         if epoch != self.account_epoch():
-            return {"things": []}  # read partly for another account (its rows, its pictures): none of it is handed over
-        return {"things": things}
+            return {"things": []}  # read partly for another account: none of it is handed over
+        return result
+
+    def _collect_chat_inbox(self, store: Store, key: tuple, now: float, since: float,
+                            settings: tuple) -> _InboxCollection:
+        rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics = settings
+        chats = store.chats_since(since, self.timing.inbox_most)
+        groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
+        mutes = self._inbox_mutes(store, groups) if has_mute else {}
+        topics_from = 0.0
+        if inbox_topics:
+            # when a group's topics first became items of their own here: what a topic group said before then was its
+            # one item, which is handed over done (views.inbox_things) so no item of the version before stays open
+            try:
+                topics_from = float(store.meta_get("inbox_topics_at") or 0)
+            except ValueError:
+                pass
+            if not topics_from:
+                topics_from = now
+                store.meta_set("inbox_topics_at", repr(topics_from))
+
+        generation, versions = store.chat_versions(c["id"] for c in chats)
+        scope = (store, store.snapshot_scope, generation, me, can_reply, tz, rules, platform)
+        entries = {}
+        missing = {60: {}, TOPIC_ROWS: {}}
+        for chat in chats:
+            cid = chat["id"]
+            topics = inbox_topics and views.chat_kind(chat) == "group"
+            mute, _ = mutes.get(cid, ("", 0.0))
+            chat_key = (scope, versions[cid], chat, topics, topics_from, mute, cid in triage, private)
+            hit = self._inbox_chats.get(cid)
+            if hit is not None and hit[0] == chat_key:
+                entries[cid] = hit
+            else:
+                missing[TOPIC_ROWS if topics else 60][cid] = chat_key
+        for limit, pending in missing.items():
+            if not pending:
+                continue
+            for cid, rows in store.inbox_rows_many(pending, limit).items():
+                chat_key = pending[cid]
+                _, _, chat, topics, _, mute, sort_by_model, _ = chat_key
+                # A setting may name a chat by id or, in a DM, by the other person.
+                hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
+                                            and (chat.get("peer_id") or store.dm_peer(cid)) in private)
+                topic_times: Dict[str, float] = {}
+                items = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
+                                           topic_times=topic_times, platform=platform, tz=tz, me=me, rules=rules,
+                                           can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden)
+                entries[cid] = chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items]
+        self._inbox_chats = entries
+
+        oldest = min((chat["last_at"] for chat in chats), default=float("inf"))
+        visible = {}
+        for chat in chats:
+            cid = chat["id"]
+            for at, item in entries[cid][1]:
+                if at >= since:
+                    oldest = min(oldest, at)
+                    visible.setdefault(cid, []).append(item)
+        avatars = self._inbox_avatars(store, visible) if has_avatars else {}
+        things = []
+        for cid, items in visible.items():
+            avatar = avatars.get(cid, ("", 0.0))[0]
+            things.extend(dict(item, avatar=avatar) if avatar else item for item in items)
+        return _InboxCollection(key, now, oldest, {"things": things}, mutes, avatars)
+
+    @staticmethod
+    def _inbox_mutes(store: Store, groups: Iterable[str]) -> Dict[str, Tuple[str, float]]:
+        checks = dict.fromkeys(groups, ("", float("-inf")))
+        if checks:
+            checks.update(store.mutes(checks, store.meta_get("account_id")))
+        return checks
+
+    @staticmethod
+    def _inbox_avatars(store: Store, chats: Iterable[str]) -> Dict[str, Tuple[str, float]]:
+        checks = dict.fromkeys(chats, ("", float("-inf")))
+        checks.update(store.avatars(checks))
+        return checks
 
     def _declared(self, name: str) -> Any:
         """A setting's value, only where this extension's manifest has the setting (None else): a platform without it
@@ -1829,13 +1896,14 @@ class ConnectorApp:
         props = ((self.manifest.get("configuration") or {}).get("properties") or {})
         return self.config.get(name) if name in props else None
 
-    def _ask_mutes(self, chat_ids: List[str]) -> None:
+    def _ask_mutes(self, chat_ids: List[str], *, epoch: int) -> None:
         """Ask the service, in the background, whether these groups are muted (none known, or an hour old), each at
         most once per mute_retry; when one changed, the Inbox is told (connector.changed) to read the rows again."""
         t = self.timing
         now = time.monotonic()
         with self.lock:
-            if not chat_ids or self._mutes_by is not None or not self.signed_in or self.link != "up":
+            if (not chat_ids or epoch != self.account_epoch() or self._mutes_by is not None
+                    or not self.signed_in or self.link != "up"):
                 return
             due = [c for c in chat_ids if self._mutes_tried.get(c, -1e18) <= now - t.mute_retry][:t.mute_batch]
             if not due:
@@ -1845,7 +1913,6 @@ class ConnectorApp:
             if len(self._mutes_tried) > 4 * t.inbox_most:  # the ones asked about longest ago go first
                 for c, _ in sorted(self._mutes_tried.items(), key=lambda kv: kv[1])[:len(self._mutes_tried) // 2]:
                     del self._mutes_tried[c]
-            epoch = self.account_epoch()
             self._mutes_by = threading.Thread(target=self._mutes_round, args=(due, epoch), name="openmate-mutes",
                                               daemon=True)
             self._mutes_by.start()
@@ -1881,13 +1948,14 @@ class ConnectorApp:
             if changed and self.changed is not None:
                 self.changed.mark("inbox")
 
-    def _ask_avatars(self, chat_ids: List[str]) -> None:
+    def _ask_avatars(self, chat_ids: List[str], *, epoch: Optional[int] = None) -> None:
         """Ask the service, in the background, for the pictures of these chats (none, or a day old), each at most once
         per avatar_retry; when one changed, the Inbox is told (connector.changed) to read the rows again."""
         t = self.timing
         now = time.monotonic()
         with self.lock:
-            if not chat_ids or self._avatars_by is not None or not self.signed_in or self.link != "up":
+            if (not chat_ids or (epoch is not None and epoch != self.account_epoch()) or self._avatars_by is not None
+                    or not self.signed_in or self.link != "up"):
                 return
             due = [c for c in chat_ids if self._avatars_tried.get(c, -1e18) <= now - t.avatar_retry][:t.avatar_batch]
             if not due:
