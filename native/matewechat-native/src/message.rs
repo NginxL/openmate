@@ -127,10 +127,115 @@ fn app_message(content: &str) -> (&'static str, String, String, String, String) 
         }
         "6" => ("FILE", format!("[文件] {title}"), String::new(), String::new(), String::new()),
         "19" => ("CARD", format!("[聊天记录] {title}"), String::new(), String::new(), String::new()),
+        "53" => ("CARD", group_note(app), String::new(), String::new(), String::new()),
         "33" | "36" => ("CARD", format!("[小程序] {title}"), String::new(), String::new(), String::new()),
         _ if title.is_empty() => ("CARD", "[卡片消息]".into(), String::new(), String::new(), String::new()),
         _ => ("CARD", format!("[链接] {title}"), String::new(), String::new(), String::new()),
     }
+}
+
+const NOTE_TITLE_MOST: usize = 128 * 1024; // a note's <title> holds its whole list
+const NOTE_XML_MOST: usize = 256 * 1024;
+const NOTE_PART_MOST: usize = 16 * 1024; // one part or entry
+
+/// A Group Note (群接龙, app message 53) as text: "[接龙] " and the whole note, its list included, as WeChat shows it.
+///
+/// The shape is the one thisnick/agent-wechat (MIT) reads from the official client's messages
+/// (packages/native-client-rust/crates/wechat-core/src/group_notes.rs at aba33f7c4534813d78181cad9c2229db22c1bff3):
+/// the note's visible text is the app message's `<title>` (its title, the example line, the numbered entries and any
+/// text after them), and `<extinfo><solitaire_info>` holds the same note as XML: `<solitaire>` with the ranges `tt`
+/// (title), `ex` (example line), `tl` (text after the entries) and each entry's `<i><r>`, which are `offset-length`
+/// spans of the `<title>` text in UTF-16 code units (`0-0`: the part is absent), and each entry's own text in `<c>`.
+/// Every new entry posts a new message with the whole list again. The note is written out from its parts when all of
+/// them can be read; otherwise the `<title>` as it is.
+fn group_note(app: roxmltree::Node) -> String {
+    let title: String = app
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "title")
+        .map(|t| t.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect())
+        .unwrap_or_default();
+    let shown = solitaire(app, &title)
+        .unwrap_or_else(|| title.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{3000}').to_owned());
+    if shown.is_empty() {
+        "[接龙]".into()
+    } else {
+        format!("[接龙] {shown}")
+    }
+}
+
+/// The note its `solitaire_info` describes, written the way the official clients write the `<title>`; None when it is
+/// missing, malformed, too big, or any part or entry of it cannot be read.
+fn solitaire(app: roxmltree::Node, title: &str) -> Option<String> {
+    if title.len() > NOTE_TITLE_MOST {
+        return None;
+    }
+    let xml = xml_text(app, &["extinfo", "solitaire_info"])?;
+    if xml.is_empty() || xml.len() > NOTE_XML_MOST {
+        return None;
+    }
+    let doc = roxmltree::Document::parse(&xml).ok()?; // a DTD is refused (roxmltree's default)
+    let root = doc.root_element();
+    if root.tag_name().name() != "solitaire" {
+        return None;
+    }
+    let units: Vec<u16> = title.encode_utf16().collect();
+    // an absent part is left out; one that is there but cannot be read gives up on the whole note
+    let part = |name: &str| match child(root, name) {
+        None => Some(None),
+        Some(n) => span(&units, &xml_text(n, &[])?),
+    };
+    let (head, example, tail) = (part("tt")?, part("ex")?, part("tl")?);
+    let mut entries = vec![];
+    for item in child(root, "content")?.children().filter(|n| n.is_element() && n.tag_name().name() == "i") {
+        // the entry's own text, else the part of the title its range selects
+        let text = match child(item, "c").and_then(|c| xml_text(c, &[])).filter(|t| !t.is_empty()) {
+            Some(t) => shown(&t)?,
+            None => span(&units, &xml_text(child(item, "r")?, &[])?)??,
+        };
+        entries.push(text);
+    }
+    if head.is_none() && entries.is_empty() {
+        return None;
+    }
+    let mut text = head.unwrap_or_default();
+    if let Some(example) = example {
+        text.push('\n');
+        text.push_str(&example);
+    }
+    text.push_str("\n\n");
+    for (n, entry) in entries.iter().enumerate() {
+        if n > 0 {
+            text.push('\n');
+        }
+        text.push_str(&format!("{}. {entry}", n + 1));
+    }
+    if let Some(tail) = tail {
+        text.push_str("\n\n");
+        text.push_str(&tail);
+    }
+    Some(text.trim().to_owned())
+}
+
+fn child<'a, 'input>(node: roxmltree::Node<'a, 'input>, name: &str) -> Option<roxmltree::Node<'a, 'input>> {
+    node.children().find(|c| c.is_element() && c.tag_name().name() == name)
+}
+
+/// The text an `offset-length` range (UTF-16 code units) selects in the title: Some(None) for an absent part (`0-0`),
+/// None when it is malformed, falls outside the title or inside a surrogate pair, or is not text to show.
+fn span(units: &[u16], range: &str) -> Option<Option<String>> {
+    let (offset, length) = range.trim().split_once('-')?;
+    let (offset, length) = (offset.parse::<usize>().ok()?, length.parse::<usize>().ok()?);
+    if length == 0 {
+        return (offset == 0).then_some(None);
+    }
+    let text = String::from_utf16(units.get(offset..offset.checked_add(length)?)?).ok()?;
+    Some(Some(shown(&text)?))
+}
+
+/// A part of a note as shown: bounded, no control characters but line breaks and tabs, trimmed.
+fn shown(text: &str) -> Option<String> {
+    let ok = text.len() <= NOTE_PART_MOST && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+    ok.then(|| text.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
 /// The identity a DelContact sync command removes: field 1 holds it as a nested string (field 1), as the daemon
@@ -597,6 +702,83 @@ mod tests {
         // CDATA works the same
         let cdata = format!("<msg><appmsg><title>t</title><type>19</type><recorditem><![CDATA[{record}]]></recorditem></appmsg></msg>");
         assert_eq!(media_info(49, &cdata).unwrap()["items"].as_array().unwrap().len(), 3);
+    }
+
+    /// A received Group Note (49/53) after the group sender prefix, in the shape of agent-wechat's
+    /// group_notes_tests.rs at aba33f7c4534813d78181cad9c2229db22c1bff3 (the official Linux client's rows: a tab-indented
+    /// `<msg>`, self-closed empty elements, the note as CDATA in `<solitaire_info>`). Every value is made up.
+    fn note_xml(title: &str, solitaire: &str) -> String {
+        format!("<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg appid=\"\" sdkver=\"0\">\n\t\t<title>{title}</title>\n\t\t<des />\n\t\t<action />\n\t\t<type>53</type>\n\t\t<showtype>0</showtype>\n\t\t<content />\n\t\t<url />\n\t\t<appattach>\n\t\t\t<totallen>0</totallen>\n\t\t\t<attachid />\n\t\t\t<emoticonmd5 />\n\t\t\t<fileext />\n\t\t\t<aeskey />\n\t\t</appattach>\n\t\t<extinfo>\n\t\t\t<solitaire_info><![CDATA[{solitaire}]]></solitaire_info>\n\t\t</extinfo>\n\t\t<sourceusername />\n\t\t<md5 />\n\t</appmsg>\n\t<fromusername>wxid_author</fromusername>\n\t<scene>0</scene>\n\t<appinfo>\n\t\t<version>1</version>\n\t\t<appname></appname>\n\t</appinfo>\n\t<commenturl></commenturl>\n</msg>")
+    }
+
+    fn note_item(range: &str, text: Option<&str>) -> String {
+        let c = text.map(|t| format!("<c>{t}</c>")).unwrap_or_default();
+        format!("<i><u>wxid_member</u><h>0</h><s>.</s><t>1796400000</t><r>{range}</r>{c}</i>")
+    }
+
+    fn solitaire(tt: &str, ex: &str, tl: &str, items: &[String]) -> String {
+        format!("<solitaire><tt>{tt}</tt><ex>{ex}</ex><tl>{tl}</tl><s>.</s><au>wxid_author</au><hrt>1</hrt><loss>0</loss><sid>1796400000000_4321</sid><content><s>{}</s>{}</content></solitaire>",
+                items.len(), items.concat())
+    }
+
+    /// `offset-length` of part's first appearance in title, in UTF-16 code units.
+    fn range(title: &str, part: &str) -> String {
+        let at = title.find(part).unwrap();
+        format!("{}-{}", title[..at].encode_utf16().count(), part.encode_utf16().count())
+    }
+
+    fn note_text(xml: &str) -> String {
+        let (e, _) = normalize(&raw("1@chatroom", "1@chatroom", false, 49, &format!("wxid_bob:\n{xml}"), None), "wxid_me", "live");
+        assert_eq!(e["type"], "CARD");
+        assert_eq!(e["sender"], "wxid_bob");
+        e["text"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn group_note_shows_the_whole_list() {
+        // agent-wechat's own case, ranges counted by hand in UTF-16 code units: title 0..11, "Daniel 拉面" 16..25,
+        // "Alex 饺子 🥟" 29..39, the text after the list 41..58 (code points would put it at 39)
+        let title = "周末 lunch 🍜\n\n1. Daniel 拉面\n2. Alex 饺子 🥟\n\nReply by Friday ✅";
+        let items = [note_item("16-9", Some("Daniel 拉面")), note_item("29-10", Some("Alex 饺子 🥟"))];
+        let text = note_text(&note_xml(title, &solitaire("0-11", "0-0", "41-17", &items)));
+        assert_eq!(text, format!("[接龙] {title}"));
+    }
+
+    #[test]
+    fn group_note_with_an_example_line_and_entries_by_range() {
+        let title = "#接龙\n周六羽毛球，写名字和几点到\n\n1. 张三 9点\n2. 李四 10点 🏸\n3. 王五";
+        let items: Vec<String> = ["张三 9点", "李四 10点 🏸", "王五"].iter().map(|e| note_item(&range(title, e), None)).collect();
+        let sol = solitaire(&range(title, "#接龙"), &range(title, "周六羽毛球，写名字和几点到"), "0-0", &items);
+        assert_eq!(note_text(&note_xml(title, &sol)), format!("[接龙] {title}"));
+    }
+
+    #[test]
+    fn group_note_list_comes_from_the_note_when_the_title_lacks_it() {
+        let title = "#接龙 周六羽毛球";
+        let items = [note_item("0-0", Some("张三")), note_item("0-0", Some("李四"))];
+        let text = note_text(&note_xml(title, &solitaire(&range(title, title), "0-0", "0-0", &items)));
+        assert_eq!(text, "[接龙] #接龙 周六羽毛球\n\n1. 张三\n2. 李四");
+    }
+
+    #[test]
+    fn group_note_that_cannot_be_read_shows_its_title() {
+        let title = "#接龙 晚饭\n\n1. 张三\n2. 李四";
+        let good = note_item(&range(title, "张三"), None);
+        for xml in [
+            format!("<msg><appmsg><title>{title}</title><type>53</type><extinfo /></appmsg></msg>"),
+            note_xml(title, "not a note"),
+            note_xml(title, "<other><tt>0-2</tt></other>"),
+            note_xml(title, "<!DOCTYPE s [<!ENTITY x \"y\">]><solitaire><tt>0-2</tt><content/></solitaire>"),
+            note_xml(title, &solitaire("0-200", "0-0", "0-0", std::slice::from_ref(&good))), // past the end
+            note_xml(title, &solitaire("0-6", "3-0", "0-0", std::slice::from_ref(&good))), // an offset with no length
+            note_xml(title, &solitaire("0-6", "0-0", "0-0", &[good.clone(), note_item("x", None)])), // an entry unread
+            note_xml(title, &solitaire("0-6", "0-0", "0-0", &[good]).replace("<content>", "<other>").replace("</content>", "</other>")),
+        ] {
+            assert_eq!(note_text(&xml), format!("[接龙] {title}"), "{xml}");
+        }
+        assert_eq!(note_text("<msg><appmsg><title></title><type>53</type></appmsg></msg>"), "[接龙]");
+        // a link card is still a link
+        assert_eq!(note_text("<msg><appmsg><title>t</title><type>5</type></appmsg></msg>"), "[链接] t");
     }
 
     #[test]

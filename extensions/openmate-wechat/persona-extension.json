@@ -46,6 +46,7 @@
           "matewechat_messages",
           "matewechat_search",
           "matewechat_media",
+          "matewechat_group_notice",
           "matewechat_agent_reply"
         ],
         "confirm_always": [

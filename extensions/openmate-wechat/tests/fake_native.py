@@ -102,6 +102,14 @@ def answer(req):
         return ok(room_id=req.get("room_id"), member_count=3, me_in=None if unknown else req.get("room_id") not in left,
                   members=[{"id": "wxid_bob", "nickname": "Bob", "display": "群里的鲍勃"},
                                              {"id": "wxid_me", "nickname": "我", "display": None}])
+    if op == "group_notice":  # MATEWECHAT_FAKE_NOTICES: {room: {"text", "editor", "at"}}; a room not there is refused
+        room = req.get("room_id", "")
+        if not room.endswith("@chatroom"):
+            return fail("unsupported", "企业微信的群读不到群公告")
+        n = json.loads(os.environ.get("MATEWECHAT_FAKE_NOTICES", "{}")).get(room)
+        if n is None:
+            return fail("rejected", "微信没有给出这个群的公告（可能已经不在这个群里）")
+        return ok(room_id=room, announcement=n.get("text", ""), editor=n.get("editor", ""), published_at=n.get("at", 0))
     if op == "groups":
         return ok(groups=json.loads(os.environ.get("MATEWECHAT_FAKE_GROUPS", '["g1@chatroom", "g2@chatroom"]')),
                   complete=os.environ.get("MATEWECHAT_FAKE_GROUPS_COMPLETE", "1") == "1",

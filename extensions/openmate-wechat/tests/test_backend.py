@@ -897,6 +897,64 @@ class GroupsTest(Base):
         self.assertEqual(self.requests("contacts"), [])
 
 
+class GroupNoticeTest(Base):
+    """matewechat_group_notice: a group's announcement read from WeChat when asked (the program's group_notice)."""
+
+    def tool(self, b, signed_in=True):
+        from openmate_wechat import notice_tools
+
+        class App:
+            backend = b
+
+        App.signed_in = signed_in
+        return notice_tools(App())["matewechat_group_notice"]
+
+    def test_the_notice_its_editor_and_time(self):
+        import datetime
+
+        from openmate_core.wire import RPCError
+
+        os.environ["MATEWECHAT_FAKE_NOTICES"] = json.dumps({
+            "1@chatroom": {"text": "周六 9 点集合\n地点：东门", "editor": "wxid_bob", "at": 1796400000},
+            "2@chatroom": {"text": ""}})
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        b.store.name_chat("1@chatroom", "项目群", 3)
+        n = b.group_notice("1@chatroom")
+        self.assertEqual((n["text"], n["editor"], n["editor_name"], n["published_at"], n["name"], n["saved"]),
+                         ("周六 9 点集合\n地点：东门", "wxid_bob", "群里的鲍勃", 1796400000, "项目群", False))
+        self.assertEqual(self.requests("group_notice")[-1]["room_id"], "1@chatroom")
+        schema, run = self.tool(b)
+        self.assertEqual(schema["input_schema"]["required"], ["chat"])
+        self.assertIn("只读", schema["description"])
+        out = run({"chat": "1@chatroom"})
+        when = datetime.datetime.fromtimestamp(1796400000).strftime("%Y-%m-%d %H:%M")
+        self.assertEqual(out, "群「项目群」（chat=1@chatroom）的群公告：\n发布人：群里的鲍勃（wxid_bob）\n发布时间：%s\n\n"
+                              "周六 9 点集合\n地点：东门" % when)
+        self.assertEqual(run({"chat": "2@chatroom"}), "群（chat=2@chatroom）现在没有群公告。")
+        asked = len(self.requests("group_notice"))
+        self.assertIn("不是群", run({"chat": "wxid_bob"}))
+        self.assertEqual(len(self.requests("group_notice")), asked, "a direct chat is not asked about")
+        with self.assertRaises(RPCError) as caught:
+            run({"chat": "9@chatroom"})  # WeChat gave nothing (the account left it, say)
+        self.assertIn("微信没有给出这个群的公告", str(caught.exception))
+        with self.assertRaises(RPCError) as caught:
+            run({"chat": "3@im.chatroom"})
+        self.assertIn("企业微信的群读不到群公告", str(caught.exception))
+        with self.assertRaises(RPCError):
+            run({"chat": " "})
+
+    def test_signed_out_is_said(self):
+        from openmate_core.wire import RPCError
+
+        b = self.backend()
+        _, run = self.tool(b, signed_in=False)
+        with self.assertRaises(RPCError) as caught:
+            run({"chat": "1@chatroom"})
+        self.assertEqual(str(caught.exception), "微信还没登录")
+        self.assertEqual(self.requests("group_notice"), [])
+
+
 class NamesTest(Base):
     def test_names_and_kinds(self):
         b = self.backend()

@@ -2,8 +2,9 @@
 //!
 //! It speaks JSON lines on stdin/stdout with the extension's Python backend, which owns everything else (the store,
 //! the inbox, /agent, 自动代答). Only what those two features need is here: QR sign-in, restoring a saved sign-in,
-//! the live message stream (push, sync, heartbeat), text sends (with real @s and quotes), names, and the media of a
-//! message (a CDN object decrypted into a file the backend names; a voice note as WAV).
+//! the live message stream (push, sync, heartbeat), text sends (with real @s and quotes), names, a group's
+//! announcement (read only), and the media of a message (a CDN object decrypted into a file the backend names; a voice
+//! note as WAV).
 //!
 //! The protocol is thisnick/agent-wechat's `wechat-protocol` library (MIT), used through its public API only; the
 //! online loop follows that project's daemon: heartbeat at the server's interval (30–180 s), a catch-up drain (scene
@@ -837,6 +838,32 @@ fn op_room(app: &App, p: &Value) -> Result<Value> {
               "me_in": me_in}))
 }
 
+/// A group's announcement (群公告) as WeChat has it now: its text, who published it (an id) and when (Unix seconds; 0
+/// when WeChat did not say), through wechat-protocol's public group_detail_raw / decode_group_detail
+/// (getchatroominfodetail). Read only: nothing in the group is changed. The text is never logged.
+fn op_group_notice(app: &App, p: &Value) -> Result<Value> {
+    let client = app.client()?;
+    let room = str_arg(p, "room_id")?.to_owned();
+    if !message::is_group(&room) {
+        return Err(err("input", "不是群"));
+    }
+    if !room.ends_with("@chatroom") {
+        return Err(err("unsupported", "企业微信的群读不到群公告"));
+    }
+    let r = app.rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), client.group_detail_raw(&room)).await });
+    let raw = match r {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(anyhow!("读群公告超时")),
+    };
+    let detail = wechat_protocol::decode_group_detail(&raw, &room).map_err(|e| {
+        log(&format!("group notice not read: {e:#}"));
+        err("rejected", "微信没有给出这个群的公告（可能已经不在这个群里）")
+    })?;
+    Ok(json!({"room_id": room, "announcement": detail.announcement, "editor": detail.editor,
+              "published_at": detail.published_at}))
+}
+
 /// Every group in the account's contacts (the 通讯录 list WeChat pages out at sign-in); groups never saved there show
 /// up only once they have a message.
 fn op_groups(app: &App, p: &Value) -> Result<Value> {
@@ -1215,6 +1242,7 @@ fn handle(app: Arc<App>, req: Value) {
         "send" => op_send(&app, &req),
         "contacts" => op_contacts(&app, &req),
         "room" => op_room(&app, &req),
+        "group_notice" => op_group_notice(&app, &req),
         "groups" => op_groups(&app, &req),
         "media" => op_media(&app, &req),
         "voice" => op_voice(&app, &req),

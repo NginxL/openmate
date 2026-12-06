@@ -122,6 +122,24 @@ def strip_label(body: str, label: str) -> str:
 ERROR_CODE = re.compile(r"[a-z]{1,12}(?:_[a-z]{1,12})+")
 
 
+def group_note(body: str, summary: Any) -> str:
+    """A Group Note (群接龙, app message 53) as matewechat-native shows it: "[接龙] " and the whole note. The hub's body is
+    the note's text as WeChat shows it (title, example line, numbered entries, text after them); without one, the
+    note is written out from the hub's summary (kind group_note) the same way."""
+    text = body.strip()
+    s = summary if isinstance(summary, dict) and summary.get("kind") == "group_note" else {}
+    if not text and s:
+        entries = [str(e.get("text") or "").strip() for e in s.get("entries") or [] if isinstance(e, dict)]
+        text = str(s.get("title") or "").strip()
+        if s.get("format"):
+            text += "\n" + str(s["format"]).strip()
+        text += "\n\n" + "\n".join("%d. %s" % (n, e) for n, e in enumerate(entries, 1))
+        if s.get("extra"):
+            text += "\n\n" + str(s["extra"]).strip()
+        text = text.strip()
+    return ("[接龙] %s" % text) if text else "[接龙]"
+
+
 def frame_code(data: str) -> str:
     """The code of the hub's error frame ({"error":{"code":…}}), never its other text (a reason may end up in a log)."""
     try:
@@ -661,6 +679,12 @@ class HubLink:
         if isinstance(g.get("isInGroup"), bool):
             out["me_in"] = g["isInGroup"]  # null on the hub: not known (never taken as gone)
         return out
+
+    def _op_group_notice(self, timeout: float, room_id: str = "", **_: Any) -> dict:
+        """The announcement AgentWechat keeps for the group (its text only: no editor, no time)."""
+        g = self._get("/groups/" + seg(room_id))
+        return {"room_id": room_id, "announcement": str(g.get("announcement") or ""), "editor": "", "published_at": 0,
+                "saved": True}
 
     def _op_groups(self, timeout: float, catalog: bool = False, **_: Any) -> dict:
         if catalog and time.time() - self._group_sync_at > GROUP_SYNC_EVERY:
@@ -1508,6 +1532,8 @@ class HubLink:
             kind, text = "CARD", "[聊天记录] %s" % strip_label(body, "[Chat History]")[:RECORD_MOST]
         elif wire == 49 and app in (33, 36):
             kind, text = "CARD", "[小程序] %s" % (title or body)
+        elif wire == 49 and app == 53:
+            kind, text = "CARD", group_note(body, msg.get("summary"))
         elif wire == 49:
             kind, text = "CARD", ("[链接] %s" % title) if title else (
                 "[链接] %s" % strip_label(body, "[Link]") if body else "[卡片消息]")

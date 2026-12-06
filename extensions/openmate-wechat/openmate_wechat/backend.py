@@ -1069,6 +1069,23 @@ class WeChatBackend(Backend):
                 self.store.set_name(self._name_key(uid, chat_id), shown, shown)
         return members, int(r.get("member_count") or 0)
 
+    def group_notice(self, chat_id: str) -> Dict[str, Any]:
+        """A group's announcement (群公告), read now: {"text", "editor" (id), "editor_name", "published_at" (Unix
+        seconds, 0 unknown), "name" (the group's, as known here), "saved" (through AgentWechat: the copy it keeps, with
+        no editor or time)}. Read only; the text is never logged."""
+        if not is_group(chat_id):
+            raise BackendError("这不是群的会话 id（群的以 @chatroom 结尾）", "rejected")
+        r = self._call(self._link(), "group_notice", 25, room_id=chat_id)
+        editor = str(r.get("editor") or "")
+        try:
+            at = int(r.get("published_at") or 0)
+        except (TypeError, ValueError):
+            at = 0
+        row = self.store.chat(chat_id)
+        return {"text": str(r.get("announcement") or ""), "editor": editor,
+                "editor_name": self.user_name(editor, chat_id) if editor else "", "published_at": max(0, at),
+                "name": (row[0] if row else "") or "", "saved": bool(r.get("saved"))}
+
     @staticmethod
     def _name_key(user_id: str, chat_id: Optional[str]) -> str:
         return "%s|%s" % (chat_id if chat_id and is_group(chat_id) else "", user_id)

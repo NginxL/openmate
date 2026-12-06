@@ -124,6 +124,69 @@ def media_tools(app) -> Dict:
     return {MEDIA_TOOL: (schema, run)}
 
 
+NOTICE_TOOL = CONNECTOR_ID + "_group_notice"
+
+
+def notice_tools(app) -> Dict:
+    """matewechat_group_notice: a group's announcement (群公告), read from WeChat when asked. Read only."""
+    schema = {
+        "name": NOTICE_TOOL,
+        "description": "读一个微信群现在的群公告：公告正文、发布人、发布时间（当场从微信读）。chat 给群的会话 id（…@chatroom，"
+                       "matewechat_chats 或 matewechat_search 查到的）。不是群、群里没有公告时会说明。只读，不会改公告，也不会发任何消息。",
+        "input_schema": {"type": "object", "properties": {
+            "chat": {"type": "string", "description": "群的会话 id（…@chatroom）"}},
+            "required": ["chat"]},
+    }
+
+    def run(a: Dict) -> str:
+        import datetime
+
+        from openmate_core.wire import RPCError
+
+        from .backend import is_group
+
+        chat = str(a.get("chat") or "").strip()
+        if not chat:
+            raise RPCError("缺少群的会话 id（chat）")
+        if not is_group(chat):
+            return "%s 不是群（群的会话 id 以 @chatroom 结尾），没有群公告。" % chat
+        backend = app.backend
+        if backend is None or not app.signed_in:
+            raise RPCError("微信还没登录")
+        if not hasattr(backend, "group_notice"):
+            raise RPCError("这个微信连接读不了群公告")
+        try:
+            n = backend.group_notice(chat)
+        except BackendError as e:
+            raise RPCError(e.message)
+        where = "群「%s」（chat=%s）" % (n["name"], chat) if n.get("name") else "群（chat=%s）" % chat
+        text = str(n.get("text") or "").strip()
+        if not text:
+            return "%s现在没有群公告。" % where
+        lines = ["%s的群公告：" % where]
+        if n.get("editor"):
+            name = n.get("editor_name") or ""
+            lines.append("发布人：%s" % ("%s（%s）" % (name, n["editor"]) if name and name != n["editor"] else n["editor"]))
+        if n.get("published_at"):
+            tz = getattr(app, "tz", None)
+            when = datetime.datetime.fromtimestamp(n["published_at"], tz) if tz is not None else \
+                datetime.datetime.fromtimestamp(n["published_at"])
+            lines.append("发布时间：%s" % when.strftime("%Y-%m-%d %H:%M"))
+        if n.get("saved"):
+            lines.append("（这是 AgentWechat 保存的公告，读不到发布人和发布时间）")
+        lines += ["", text]
+        return "\n".join(lines)
+
+    return {NOTICE_TOOL: (schema, run)}
+
+
+def wechat_tools(app) -> Dict:
+    """The platform's own read tools: matewechat_media and matewechat_group_notice."""
+    out = media_tools(app)
+    out.update(notice_tools(app))
+    return out
+
+
 def platform(manifest_path: str = "") -> Platform:
     return Platform(
         extension_id=EXTENSION_ID,
@@ -145,7 +208,7 @@ def platform(manifest_path: str = "") -> Platform:
         archive_chat=archive_chat,
         handle_kind="",  # no sender handles in archive batches (WeChat ids are not a kind the knowledge base knows)
         today_api_callers=("extension:openmate-feishu",),  # Feishu's 今天 shows these chats (its own HTTP)
-        tools=media_tools,
+        tools=wechat_tools,
     )
 
 

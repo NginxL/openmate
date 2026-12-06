@@ -1229,6 +1229,19 @@ class MediaFailuresTest(Base):
         self.assertIn("没能下载", text)
 
 
+class GroupNoticeTest(Base):
+    def test_the_notice_agentwechat_keeps(self):
+        b = self.signed_in()
+        self.hub.groups[GROUP] = {"id": GROUP, "roomId": GROUP, "name": "项目群", "isInGroup": True,
+                                  "announcement": "周六 9 点集合"}
+        n = b.group_notice(GROUP)
+        self.assertEqual((n["text"], n["editor"], n["published_at"], n["saved"]), ("周六 9 点集合", "", 0, True))
+        self.hub.groups[GROUP]["announcement"] = None
+        self.assertEqual(b.group_notice(GROUP)["text"], "")
+        with self.assertRaises(BackendError):
+            b.group_notice("999@chatroom")  # not a group AgentWechat has
+
+
 class MessageShapesTest(unittest.TestCase):
     """The hub's message shapes (v2.7.1) as the program's message events."""
 
@@ -1271,6 +1284,19 @@ class MessageShapesTest(unittest.TestCase):
         at = L.message_event(self.msg(mentions={"state": "known", "self": True, "all": False, "userIds": ["wxid_me"],
                                                 "source": "msgsource.atuserlist"}), "live")
         self.assertTrue(at["at_me"])
+
+    def test_a_group_note_keeps_its_whole_list(self):
+        L = self.link()
+        body = "#接龙 周六羽毛球\n\n1. 张三\n2. 李四"
+        n = L.message_event(self.msg(type=49, appMessageType=53, body=body, link={"title": "#接龙 周六羽毛球"}), "live")
+        self.assertEqual((n["type"], n["text"]), ("CARD", "[接龙] " + body))
+        summary = {"kind": "group_note", "noteId": "1_2", "title": "#接龙 周六羽毛球", "format": "写名字", "extra": "周五截止",
+                   "entries": [{"text": "张三"}, {"text": "李四", "senderId": "wxid_b"}]}
+        n = L.message_event(self.msg(type=49, appMessageType=53, body=None, summary=summary), "live")
+        self.assertEqual(n["text"], "[接龙] #接龙 周六羽毛球\n写名字\n\n1. 张三\n2. 李四\n\n周五截止")
+        self.assertEqual(L.message_event(self.msg(type=49, appMessageType=53, body=None), "live")["text"], "[接龙]")
+        link = L.message_event(self.msg(type=49, appMessageType=5, body=None, link={"title": "文章"}), "live")
+        self.assertEqual(link["text"], "[链接] 文章", "other cards are as before")
 
     def test_an_error_frame_ends_the_stream(self):
         import http.server
