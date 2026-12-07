@@ -159,6 +159,13 @@ _SCHEMA = [
     # only a backend whose chats say one writes it
     "CREATE TABLE IF NOT EXISTS open_ids (open_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS open_ids_chat ON open_ids (chat_id)",
+    """CREATE TABLE IF NOT EXISTS agent_bindings (
+        chat_id TEXT PRIMARY KEY, owner TEXT NOT NULL, id TEXT NOT NULL,
+        machine_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('agent', 'assistant')), title TEXT NOT NULL,
+        reply_mode TEXT NOT NULL DEFAULT 'explicit', context_mode TEXT NOT NULL DEFAULT 'since_last',
+        last_at REAL NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0,
+        limit_notice INTEGER NOT NULL DEFAULT 0)""",
 ]
 
 _MESSAGE_COLUMNS = (
@@ -1028,6 +1035,55 @@ class Store:
 
     # ---- /agent runs ----
 
+    def agent_bindings(self, owner: str) -> List[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM agent_bindings WHERE owner = ? ORDER BY chat_id", (owner,))]
+
+    def agent_binding(self, chat_id: str, owner: str) -> Optional[dict]:
+        row = self._one("SELECT * FROM agent_bindings WHERE chat_id = ? AND owner = ?", (chat_id, owner))
+        return dict(row) if row else None
+
+    def set_agent_binding(self, chat_id: str, owner: str, binding_id: str, machine_id: str, session_id: str,
+                          kind: str, title: str) -> None:
+        self._tx(lambda db: db.execute(
+            "INSERT OR REPLACE INTO agent_bindings (chat_id, owner, id, machine_id, session_id, kind, title) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)", (chat_id, owner, binding_id, machine_id, session_id, kind, title)), count=False)
+
+    def delete_agent_binding(self, chat_id: str, owner: str, binding_id: str) -> bool:
+        return self._tx(lambda db: db.execute("DELETE FROM agent_bindings WHERE chat_id = ? AND owner = ? AND id = ?",
+                                               (chat_id, owner, binding_id)).rowcount == 1, count=False)
+
+    def advance_agent_binding(self, binding_id: str, at: float, seq: int) -> None:
+        self._tx(lambda db: db.execute("UPDATE agent_bindings SET last_at = ?, last_seq = ? WHERE id = ? "
+                                       "AND (last_at, last_seq) < (?, ?)", (at, seq, binding_id, at, seq)), count=False)
+
+    def reserve_agent_binding_send(self, chat_id: str, binding_id: str, at: float, limit: int) -> str:
+        """Reserve a send in the rolling hour. Only the first overflow before a slot frees up gets a notice."""
+        kind = "agent_binding:" + binding_id  # the same timestamp ledger as the other per-chat quotas
+
+        def reserve(db):
+            binding = db.execute("SELECT limit_notice FROM agent_bindings WHERE chat_id = ? AND id = ?",
+                                 (chat_id, binding_id)).fetchone()
+            if binding is None:
+                return "gone"
+            used = db.execute("SELECT COUNT(*) FROM guest_quota WHERE chat_id = ? AND kind = ? AND at > ?",
+                              (chat_id, kind, at - 3600)).fetchone()[0]
+            if used >= limit:
+                db.execute("UPDATE agent_bindings SET limit_notice = 1 WHERE chat_id = ?", (chat_id,))
+                return "limited" if not binding["limit_notice"] else "silent"
+            db.execute("UPDATE agent_bindings SET limit_notice = 0 WHERE chat_id = ?", (chat_id,))
+            db.execute("INSERT INTO guest_quota (chat_id, kind, at) VALUES (?, ?, ?)", (chat_id, kind, at))
+            db.execute("DELETE FROM guest_quota WHERE at < ?", (at - 3 * 86400,))
+            return "ok"
+
+        return self._tx(reserve, count=False)
+
+    def agent_binding_context(self, chat_id: str, after: tuple, before: tuple, limit: int) -> List[dict]:
+        # Group and thread positions need not share an order. Use message time with the store sequence as a tie-breaker.
+        rows = self._all(f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE chat_id = ? AND {_ARCHIVABLE} "
+                         f"AND ({_WHEN}, seq) > (?, ?) AND ({_WHEN}, seq) < (?, ?) "
+                         f"ORDER BY {_WHEN} DESC, seq DESC LIMIT ?", (chat_id, *after, *before, limit))
+        return [_message_row(r) for r in reversed(rows)]
+
     def run_put(self, run: dict, now: Optional[float] = None) -> bool:
         """Write the run; False (nothing written) for one an account switch wiped."""
         now = now or time.time()
@@ -1356,7 +1412,7 @@ class Store:
         def run(db):
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
-            for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone",
+            for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks

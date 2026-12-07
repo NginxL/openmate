@@ -2956,6 +2956,25 @@ class LarkXBackend(Backend):
 
     # ------------------------------------------------------------ reads
 
+    def quoted_message(self, chat_id: str, message_id: str) -> Optional[Message]:
+        client, me = self._signed_in()
+        try:
+            answer = self._answer(client.api("messages.PullMessagesByIdsRequest", {"messageIds": [message_id]}) or {},
+                                  "读取引用的消息")
+            raw = (answer.get("messages") or {}).get(message_id)
+            if (not isinstance(raw, dict) or (_id(raw.get("chatId")) or _id(raw.get("channelId"))) != chat_id
+                    or str(raw.get("status") or "") in ("2", "DELETED")):
+                return None
+            decoded = self._entity_dict(raw, chat_id=chat_id)
+            message = self._message(decoded, me.id, client) if decoded is not None else None
+            if message is not None:
+                self._fill_cards(client, [message], me.id)
+            return message
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, "读取引用的消息")
+
     def message_gone(self, chat_id: str, message_id: str) -> Optional[bool]:
         """The gateway looks up a message by its id alone, even when the entity has lost its chat fields."""
         client, _ = self._session()

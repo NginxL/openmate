@@ -55,6 +55,8 @@ class Platform:
     #: agent_self_mention is on (on by default): no "/" in front, so the chat's own bots never take it for theirs.
     #: Feishu: yes. WeChat: no (its @ list never names the sender)
     self_mention: bool = False
+    #: Groups on this platform can route explicit /agent requests into a chosen Persona session.
+    agent_session_bindings: bool = False
     #: an 自动代答 (someone else's @ of the user) gets the taken mark too. WeChat: no; its mark is a message of its own
     #: in front of the whole group, while /agent (the user's own request) keeps it
     ack_auto: bool = True

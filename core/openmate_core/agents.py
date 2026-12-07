@@ -95,12 +95,15 @@ def context_share(s: dict) -> Optional[int]:
 class AgentsRead:
     """The hub's Agent conversations: [Session] (summary rows, children folded under their parents)."""
 
-    def __init__(self, app, clock: Callable[[], float] = time.time, spawn: Optional[Callable] = None):
+    def __init__(self, app, clock: Callable[[], float] = time.time, spawn: Optional[Callable] = None,
+                 include_assistant: bool = False):
         self.app = app
         self.clock = clock
+        self.include_assistant = include_assistant
         source = snapshot_source(getattr(getattr(app, "hub", None), "base", ""))
+        snapshot = "binding_sessions" if include_assistant else "agents"
         self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock, key=lambda: source, spawn=spawn, name="Agents",
-                            persist=(getattr(app, "store", None), "agents"))
+                            persist=(getattr(app, "store", None), snapshot))
 
     def warm(self) -> None:
         self._fresh.warm(every=KEEP, stop=getattr(self.app, "closing", None))
@@ -113,10 +116,12 @@ class AgentsRead:
         hub = getattr(self.app, "hub", None)
         if hub is None or not getattr(hub, "available", False):
             raise HubError(0, "拿不到 Persona hub 的地址或令牌")
-        v = hub.request("GET", "/api/v1/sessions", query={"summary": 1, "roots": 1, "agents_only": 1, "limit": 200},
-                        timeout=WAIT)
+        query = {"summary": 1, "roots": 1, "limit": 200}
+        if not self.include_assistant:
+            query["agents_only"] = 1
+        v = hub.request("GET", "/api/v1/sessions", query=query, timeout=WAIT)
         sessions = (v or {}).get("sessions") if isinstance(v, dict) else None
-        return [s for s in (sessions or []) if isinstance(s, dict) and not s.get("assistant")]
+        return [s for s in (sessions or []) if isinstance(s, dict) and (self.include_assistant or not s.get("assistant"))]
 
 
 class Board:

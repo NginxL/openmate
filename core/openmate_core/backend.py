@@ -327,6 +327,10 @@ class Backend(abc.ABC):
         """Whether the service says the message was recalled. None when it cannot tell."""
         return None
 
+    def quoted_message(self, chat_id: str, message_id: str) -> Optional[Message]:
+        """Read a quoted message that is outside the cached group history, if available."""
+        return None
+
     @abc.abstractmethod
     def history(self, chat_id: str, before_position: Optional[int] = None, limit: int = 50) -> List[Message]:
         """Up to limit messages of chat before before_position (the newest when None), oldest first."""

@@ -16,6 +16,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import secrets
 import threading
 import time
 import urllib.parse
@@ -23,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tu
 
 from . import views
 from .agent import BOT_THREAD_MOST
+from .hub import HubError
 from .textutil import one_line
 from .wire import RPCError
 
@@ -741,14 +743,47 @@ class ChatsToday:
         return out
 
 
+def _binding_choice(session: dict) -> str:
+    return json.dumps([session["machine_id"], session["session_id"]], ensure_ascii=False, separators=(",", ":"))
+
+
+def _binding_title(session: dict) -> str:
+    return str(session.get("title") or ("助手对话" if session.get("assistant") else session.get("agent") or "Agent 会话"))
+
+
+def _binding_status(session: dict) -> str:
+    state, status = session.get("state"), session.get("status")
+    if session.get("archived") or state in ("archived", "expired"):
+        return "已失效"
+    if state == "needs_you" or session.get("pending_interactions"):
+        return "等你确认"
+    if state == "offline" or status == "offline":
+        return "离线"
+    if state == "working" or status == "working":
+        return "在运行"
+    return "空闲" if state in ("unread", "idle") or status in ("done", "idle") else "状态未知"
+
+
 class ChatsPage(Page):
     def __init__(self, app, card: bool = False):
         self.app = app
         self.card = card
         self.data = ChatsToday(app)
+        self.binding_sessions = None
+        if not card and getattr(getattr(app, "platform", None), "agent_session_bindings", False):
+            from .agents import AgentsRead  # AgentsRead uses Fresh from this module
+            self.binding_sessions = AgentsRead(app, include_assistant=True)
 
     def render(self, params: dict) -> dict:
         state = state_of(params)
+        version = int(params.get("ui_version") or 1)
+        if self.binding_sessions is not None:
+            if state.get("binding_group"):
+                if state.get("epoch") != account_epoch(self.app):
+                    return self._overview(version)
+                return self._binding_picker(str(state["binding_group"]), str(state.get("q") or ""), version)
+            if state.get("binding_groups") and state.get("epoch") == account_epoch(self.app):
+                return self._binding_groups(str(state.get("q") or ""), version)
         if not self.card and state.get("groups"):
             return self._groups_view(str(state.get("q") or ""), int(params.get("ui_version") or 1))
         if not self.card and state.get("chat"):
@@ -763,6 +798,8 @@ class ChatsPage(Page):
         if aid == "back":
             return {"view": self._overview(version)}
         state = state_of(params)
+        if self.binding_sessions is not None and aid.startswith("binding:"):
+            return self._binding_action(aid, state, params.get("values") or {}, version)
         if aid == "groups:search":  # 找群's search box: {"q": text}
             return {"view": self._groups_view(str((params.get("values") or {}).get("q") or "").strip(), version)}
         if aid == "groups:open":  # an app without push
@@ -819,6 +856,118 @@ class ChatsPage(Page):
             who = "有人或机器人" if getattr(self.app.platform, "auto_reply_bots", False) else "有人"
             return {"toast": "已开启自动代答：%s @ 你时 AI 直接代你回复" % who if on else "已关闭自动代答", "view": here()}
         return {}
+
+    def _binding_action(self, aid: str, state: dict, values: dict, version: int) -> dict:
+        app = self.app
+        epoch = account_epoch(app)
+        owner = getattr(app, "_owner", "")
+        if not app.signed_in or not owner or state.get("epoch", epoch) != epoch:
+            return {"toast": "请刷新飞书页后重试", "view": self._overview(version)}
+        _, action, value = (aid.split(":", 2) + [""])[:3]
+        q = str(values.get("q") or "").strip()
+        if action in ("groups", "search"):
+            return {"view": self._binding_groups(q, version)}
+        chat_id = value if action == "group" else str(state.get("binding_group") or "")
+        if not chat_id:
+            return {}
+        if action == "group":
+            listed = self._listed() if app.store.get_chat(chat_id) is None else []
+            with owned(app, epoch) as ok:
+                if ok:
+                    self._adopt_candidate(chat_id, listed)
+        elif action == "sessions":
+            return {"view": self._binding_picker(chat_id, q, version)}
+        elif action == "remove":
+            with owned(app, epoch) as ok:
+                removed = ok and app.store.delete_agent_binding(chat_id, owner, value)
+            return {"toast": "已解绑" if removed else "绑定已变更，请刷新后重试", "view": self._binding_picker(chat_id, "", version)}
+        elif action == "set":
+            sessions, _ = self._binding_session_list()
+            target = next((s for s in sessions if _binding_choice(s) == value), None)
+            if target is None:
+                return {"toast": "暂时找不到这个会话，请刷新后重试", "view": self._binding_picker(chat_id, q, version)}
+            with owned(app, epoch) as ok:
+                chat = app.store.get_chat(chat_id) if ok else None
+                current = app.store.agent_binding(chat_id, owner) if chat else None
+                if (not chat or views.chat_kind(chat) != "group" or app.store.is_gone(chat_id)
+                        or (current or {}).get("id", "") != state.get("binding_id", "")):
+                    save = False
+                else:
+                    kind = "assistant" if target.get("assistant") else "agent"
+                    app.store.set_agent_binding(chat_id, owner, secrets.token_hex(12), target["machine_id"],
+                                                target["session_id"], kind, _binding_title(target))
+                    save = True
+            return {"toast": "已绑定" if save else "群或绑定已变更，请刷新后重试", "view": self._binding_picker(chat_id, "", version)}
+        return {"view": self._binding_picker(chat_id, "", version)}
+
+    def _binding_groups(self, q: str, version: int) -> dict:
+        app = self.app
+        items = []
+        if app.signed_in:
+            groups, _, _ = self._groups(q)
+            bindings = {r["chat_id"]: r for r in app.store.agent_bindings(app._owner)}
+            items = [row(views.chat_name(c, c["id"]), (bindings.get(c["id"]) or {}).get("title", ""),
+                         "选择会话", "binding:group:" + c["id"]) for c in groups[:SEARCH_MOST]]
+        view = {"title": "会话绑定 · 找群", "state": state_text({"binding_groups": True, "q": q, "epoch": account_epoch(app)}),
+                "sections": [{"items": items or [empty("没有找到群" if app.signed_in else "请先登录飞书", "", version)]}]}
+        if version >= 3:
+            view["search"] = {"placeholder": "搜索群名", "value": q, "action": {"id": "binding:search"}}
+        return view
+
+    def _binding_session_list(self) -> Tuple[list, str]:
+        try:
+            return [s for s in self.binding_sessions.read(0.25) if s.get("machine_id") and s.get("session_id")], ""
+        except NotYet:
+            return [], "正在读取 Persona 会话"
+        except HubError:
+            return [], "暂时读不到 Persona 会话"
+
+    def _binding_picker(self, chat_id: str, q: str, version: int) -> dict:
+        app = self.app
+        epoch = account_epoch(app)
+        chat = app.store.get_chat(chat_id) if app.signed_in else None
+        if not chat or views.chat_kind(chat) != "group" or app.store.is_gone(chat_id):
+            return self._binding_groups("", version)
+        binding = app.store.agent_binding(chat_id, app._owner)
+        sessions, note = self._binding_session_list()
+        current = []
+        if binding:
+            target = _binding_choice(binding)
+            match = next((s for s in sessions if _binding_choice(s) == target), None)
+            if match is None and not note:
+                try:
+                    match = app.hub.session_row(binding["machine_id"], binding["session_id"], timeout=1.0) or {"archived": True}
+                except HubError:
+                    pass
+            status = _binding_status(match) if match else "会话状态未知"
+            current = [row(binding["title"], status, "解绑", "binding:remove:" + binding["id"])]
+        if epoch != account_epoch(app):
+            return self._overview(version)
+        candidates = [row(_binding_title(s), "%s · %s · %s" % (
+            "助手对话" if s.get("assistant") else "Agent 会话", s.get("machine_name") or s["machine_id"], _binding_status(s)),
+            "绑定", "binding:set:" + _binding_choice(s)) for s in sessions
+            if not q or q.casefold() in _binding_title(s).casefold()]
+        view = {"title": "会话绑定 · " + views.chat_name(chat, chat_id), "refresh_after": 10,
+                "state": state_text({"binding_group": chat_id, "binding_id": (binding or {}).get("id", ""),
+                                     "epoch": epoch, "q": q}),
+                "sections": [{"title": "当前绑定", "items": current or [empty("尚未绑定", "", version)]},
+                             {"title": "选择 Persona 会话", "items": candidates[:SEARCH_MOST] or
+                              [empty(note or "没有找到会话", "", version)]}]}
+        if version >= 3:
+            view["search"] = {"placeholder": "搜索最近的 Persona 会话", "value": q, "action": {"id": "binding:sessions"}}
+        return view
+
+    def _bindings_section(self) -> dict:
+        app = self.app
+        bindings = app.store.agent_bindings(getattr(app, "_owner", ""))
+        items = [row("找群", "选择要绑定 Persona 会话的群", "", "binding:groups")]
+        for binding in bindings[:SEARCH_MOST]:
+            chat_id = binding["chat_id"]
+            items.append(row(views.chat_name(app.store.get_chat(chat_id), chat_id), binding["title"], "查看状态",
+                             "binding:group:" + chat_id))
+        return {"title": "会话绑定", "items": items,
+                "footer": "你的 /agent 和 @自己 会转到选定的会话。群里的新消息会随请求转交，回复以你的身份发回群里。"
+                          "/stop 停止跟进这条请求。"}
 
     def _candidates(self) -> list:
         backend = getattr(self.app, "backend", None)
@@ -1008,6 +1157,8 @@ class ChatsPage(Page):
             auto = self._autoreply(version)
             if auto is not None:
                 sections.append(auto)
+            if self.binding_sessions is not None and app.signed_in:
+                sections.append(self._bindings_section())
         view: Dict[str, Any] = {"sections": sections, "refresh_after": REFRESH, "state": ""}
         if not self.card:
             view["title"] = "%s今天" % p

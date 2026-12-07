@@ -61,7 +61,7 @@ def hub_time(v: Any) -> float:
 
 class HubError(Exception):
     def __init__(self, status: int, message: str, code: str = "", retryable: Optional[bool] = None,
-                 delivered: str = "", token_refused: bool = False):
+                 delivered: str = "", token_refused: bool = False, reason: str = ""):
         super().__init__(message)
         self.status = status
         self.message = message
@@ -69,6 +69,7 @@ class HubError(Exception):
         self.retryable = retryable  # the hub's "retryable" and "delivered" ("none": nothing ran), when it said them
         self.delivered = delivered
         self.token_refused = token_refused
+        self.reason = reason
 
     @property
     def unreachable(self) -> bool:
@@ -143,12 +144,13 @@ class HubAPI:
             if cut:
                 raise HubError(e.code, "和 Persona hub 的连接中途断了（HTTP %d）" % e.code, NETWORK,
                                token_refused=token_refused)
-            message, code, retryable, delivered = "", "", None, ""
+            message, code, retryable, delivered, reason = "", "", None, "", ""
             try:
                 doc = json.loads(raw or b"{}")
                 if isinstance(doc, dict):
                     message = str(doc.get("error") or doc.get("message") or "")
                     code = str(doc.get("code") or "")
+                    reason = str(doc.get("reason") or "")
                     if isinstance(doc.get("retryable"), bool):
                         retryable = doc["retryable"]
                     delivered = str(doc.get("delivered") or "")
@@ -156,7 +158,7 @@ class HubAPI:
                         code = str(doc["state"])  # a receipt the hub could not settle (503 state unknown)
             except ValueError:
                 pass
-            raise HubError(e.code, message or ("hub 回答 HTTP %d" % e.code), code, retryable, delivered, token_refused)
+            raise HubError(e.code, message or ("hub 回答 HTTP %d" % e.code), code, retryable, delivered, token_refused, reason)
         except http.client.HTTPException as e:  # cut off mid-answer (IncompleteRead, a bad status line): it may have run
             raise HubError(0, "和 Persona hub 的连接中途断了（%s）" % type(e).__name__, NETWORK)
         except (urllib.error.URLError, OSError) as e:
@@ -279,10 +281,10 @@ class HubAPI:
     def item_full(self, machine_id: str, session_id: str, item_id: str) -> dict:
         return self.request("GET", "/api/v1/sessions/%s/%s/items/%s/full" % (_seg(machine_id), _seg(session_id), _seg(item_id)))
 
-    def session_row(self, machine_id: str, session_id: str) -> Optional[dict]:
+    def session_row(self, machine_id: str, session_id: str, *, timeout: float = 15) -> Optional[dict]:
         """The session's row in the session list (status, state, updated_at), None when the list has no such row."""
         res = self.request("GET", "/api/v1/sessions", query={"machine_id": machine_id, "session_id": session_id,
-                                                             "summary": 1, "limit": 1}, timeout=15) or {}
+                                                             "summary": 1, "limit": 1}, timeout=timeout) or {}
         for row in res.get("sessions") or []:
             if isinstance(row, dict) and row.get("session_id") == session_id:
                 return row

@@ -537,9 +537,12 @@ class FakeHubHTTP:
             if method == "GET" and p == "/api/v1/sessions":
                 sid, mid = query.get("session_id"), query.get("machine_id")
                 if not sid:
-                    rows = [{"session_id": k, "machine_id": s["machine"], "updated_at": s["at"],
-                             "assistant": s["assistant"]} for k, s in self.sessions.items()
-                            if self.list_sessions and s.get("assistant") and (not s.get("hidden") or query.get("include_hidden") == "1")]
+                    roots, agents_only = query.get("roots") == "1", query.get("agents_only") == "1"
+                    rows = [{"session_id": k, "machine_id": s["machine"], "updated_at": s.get("at", ""),
+                             "assistant": bool(s.get("assistant")), "title": s.get("title", ""),
+                             "state": "working" if s["working"] else "idle"} for k, s in self.sessions.items()
+                            if self.list_sessions and (not s.get("assistant") if agents_only else roots or s.get("assistant"))
+                            and (not s.get("hidden") or query.get("include_hidden") == "1")]
                     rows.sort(key=lambda r: r["updated_at"], reverse=True)
                     self.session_pages.append([row["session_id"] for row in rows])
                     return 200, {"sessions": rows, "total": len(rows), "has_more": self.list_more,
@@ -551,6 +554,8 @@ class FakeHubHTTP:
                 state = {"offline": "offline", "working": "working"}.get(status, "unread")
                 row = {"session_id": sid, "machine_id": mid, "status": status, "state": state,
                        "agent": s.get("agent", "claude")}  # the Agent is known from the start
+                if s.get("archived"):
+                    row.update(archived=True, state="archived")
                 if self.model_late > 0:  # a session just started is listed before its model
                     self.model_late -= 1
                 else:

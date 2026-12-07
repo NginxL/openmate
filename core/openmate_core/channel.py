@@ -415,6 +415,10 @@ class ChannelBridge:
 
     # ---------------------------------------------------------------- the user's lines
 
+    def is_echo(self, row: dict) -> bool:
+        chat = row["chat_id"]
+        return self.chat() == chat and (self.app.agent._other_ai(row.get("text") or "") or self._ours(chat, row))
+
     def take(self, row: dict, body: str, epoch: Optional[int] = None) -> bool:
         """A fresh line of the user's own (no AI's mark, no echo of /agent's), body as /agent reads it: True when it is
         the channel's (queued for Persona, or nothing to hand over, or a stop of an /agent request from before);
