@@ -32,6 +32,7 @@ def enabled(app) -> bool:
 LISTS = ("bullets", "numbers")
 LIST_LEVELS = 4  # a nested list is drawn this many levels deep at most (deeper items as the deepest)
 _WRITTEN_NUMBER = re.compile(r"[ \t]*(\d{1,9})([.)])")
+_WRITTEN_BULLET = re.compile(r"[ \t]*([-*+•])")
 
 
 def _lead(text: str, at: int) -> str:
@@ -47,16 +48,20 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
     item of its list, and an indented item of the other kind a list of its own: adjacent list blocks are one list here
     (only line breaks between them; a blank line too when the later one is indented as far as the words of the list's
     latest first-level item, so it is inside that item, or the list so far nests and the later one goes on at its first
-    level with that level's kind and, numbered, the same mark after its numbers), each item as deep as its indentation
+    level with that level's kind and marks: the same bullet, or the same mark after its numbers), each item as deep as its indentation
     among those above it. Each depth counts on its own, also past LIST_LEVELS (drawn as the deepest)."""
     out: Dict[int, Tuple[int, List[Tuple[int, int]]]] = {}
     prev, nested, head = -1, False, -1
     inside = 0  # where the words of the list's latest first-level item start: an item indented as far is inside it
-    mark = ""  # what follows the numbers of the list's first level ("." or ")"; "" for bullets)
+    mark = ""  # how the list's first level is marked: what follows its numbers ("." or ")"), or its bullet
 
     def delimiter(at: int) -> str:
-        written = _WRITTEN_NUMBER.match(text, text.rfind("\n", 0, at) + 1)
-        return written.group(2) if written else ""
+        start = text.rfind("\n", 0, at) + 1
+        written = _WRITTEN_NUMBER.match(text, start)
+        if written:
+            return written.group(2)
+        bullet = _WRITTEN_BULLET.match(text, start)
+        return bullet.group(1) if bullet else ""
     stack: List[int] = []  # the indentation of each level open
     lists: Dict[int, Tuple[bool, int]] = {}  # level → (ordered, the next number) of the list open there
     for i, block in enumerate(blocks):
@@ -66,7 +71,7 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
         gap = text[blocks[prev].end:block.start] if prev == i - 1 and prev >= 0 else "x"
         first = len(_lead(text, block.lines[0][1]).expandtabs(4)) if block.lines else 0
         top = stack[0] if stack else 0
-        same = lists.get(0, (None,))[0] == ordered and (not ordered or delimiter(block.lines[0][1]) == mark)
+        same = lists.get(0, (None,))[0] == ordered and delimiter(block.lines[0][1]) == mark
         if gap.strip() or (gap.count("\n") > 1 and first < inside and not (nested and first <= top and same)):
             stack, lists, nested, head, inside, mark = [], {}, False, i, 0, ""  # a list of its own
         prev = i
@@ -82,7 +87,7 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
             nested = nested or depth > 0
             if not depth:
                 inside = len(text[text.rfind("\n", 0, at) + 1:at].expandtabs(4))
-                mark = delimiter(at) if ordered else ""
+                mark = delimiter(at)
             for deeper in [k for k in lists if k > depth]:
                 del lists[deeper]
             number = 0

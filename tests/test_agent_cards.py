@@ -189,6 +189,8 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(shape("1. 甲\n\n   - 乙\n\n2. 丙"), [[("1", 0), ("•", 1), ("2", 0)]])
         # …nor one at the first level whose numbers are marked otherwise ("." then ")"): two lists, apart
         self.assertEqual(shape("1. 甲\n   - 乙\n2. 丙\n\n7) 丁\n8) 戊"), [[("1", 0), ("•", 1), ("2", 0)], [("7", 0), ("8", 0)]])
+        self.assertEqual(shape("- 甲\n  - 乙\n\n+ 丙"), [[("•", 0), ("•", 1)], [("•", 0)]])
+        self.assertEqual(shape("- 甲\n  - 乙\n\n- 丙"), [[("•", 0), ("•", 1), ("•", 0)]])
 
     def test_plain_text_keeps_the_nesting(self):
         from openmate_core import cards

@@ -2948,14 +2948,7 @@ class AgentRunner:
                 last_text = cur.get("last_text")
                 answered = bool(cur.get("answered"))
                 cmid, ref = cur.get("client_msg_id") or "", self._ref(cur)
-                read_to = done_seq
                 for it in items:
-                    if ended and ours and it.get("role") == "user" and it.get("kind") == "text":
-                        # a turn ended in this read and another starts (the owner's message, a card's outcome): the
-                        # turn that ended is settled first, on its own words, and the rest read after (_turn_ended)
-                        after = read_to
-                        break
-                    read_to = max(read_to, int(it.get("seq") or 0))
                     if "asked_ts" not in cur and _matches_send(it, cmid, ref):
                         # when the request came into its conversation, by the clock of the computer the conversation
                         # is on, which raises its cards too (_card_since); 0 when the item has no time
@@ -2997,23 +2990,22 @@ class AgentRunner:
                         del cur["card_owed"]
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
+                    if role == "user" and kind == "text" and cur.get("spoke"):
+                        # any message into the conversation once its turn began (the owner's own, in Persona: a
+                        # question about the card, say; a card's outcome; a task's notice): what is said from here on
+                        # may answer the owner, in private, so it is never kept for the chat (held_text: _turn_ended)
+                        cur["spoke_after"] = True
                     if _card_outcome(it):
                         # a card's outcome starts the next turn, which has its own agent_timeout from here, however
                         # long it takes to say its first word (held, or not: its end put off, or read with it)
-                        cur.pop("owner_turn", None)
                         cur["card_resumed"] = time.time()
                         if cur.get("card_hold"):
                             cur["card_hold"] = 0
                             cur.pop("card_gone_since", None)
                             log.info("/agent %s: a card's outcome came while it was held", cur["id"])
-                    elif role == "user" and kind == "text" and not it.get("injected") \
-                            and (cur.get("card_hold") or cur.get("card_resumed")):
-                        # the owner wrote into the conversation in Persona once it waited for a card (a question
-                        # about the card, say; not a message the hub put there, as a task's notice): the turn it
-                        # starts answers the owner, in private, so its words never go to the chat (_turn_ended)
-                        cur["owner_turn"] = True
                     if role == "assistant":
                         answered = True
+                        cur["spoke"] = True  # (its turn began: kept, as answered is not)
                         if cur.get("card_hold"):  # the next turn (the card's outcome came): its end is the answer's
                             cur["card_hold"], cur["card_resumed"] = 0, time.time()
                             cur.pop("card_gone_since", None)
@@ -3303,11 +3295,6 @@ class AgentRunner:
                 # owner answered it after that (before or as the turn ended); the outcome waits for this turn's end,
                 # then starts the next turn, which answers
                 card = True
-            if card is False and first.get("owner_turn"):
-                # the turn that ended answered the owner in private (they wrote into the conversation while it waited
-                # for its card): its words are not the chat's answer. Held as for a card, so that a turn after it
-                # answers, or the wait ends saying so (with the words kept before: held_text)
-                card = True
         tasks = self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
@@ -3331,9 +3318,9 @@ class AgentRunner:
                     cur.pop("card_unsure", None)
                     cur.pop("card_unsure_since", None)
                     cur.pop("card_gone_since", None)
-                    if cur.get("last_text") and not cur.get("owner_turn"):
-                        # (the words of a turn that answered the owner in private are not the chat's: the words
-                        # kept before them stay)
+                    if cur.get("last_text") and not cur.get("spoke_after") and "held_text" not in cur:
+                        # only the words of the request's own turn, the first time it is held: none said after
+                        # anything else came into the conversation (they may answer the owner, in private)
                         cur["held_text"] = cur["last_text"]
                     cur["card_hold"], cur["answered"], cur["last_text"] = time.time(), False, None
                     log.info("/agent %s: the turn ended while a card it raised waits for the owner: no answer yet",
@@ -3848,12 +3835,16 @@ class AgentRunner:
         named_key = "agent:%s:%s" % (named, hashlib.sha256(said.encode("utf-8")).hexdigest()[:32])
         if self.store.send_get(named_key) is None:  # asked again: where it went the first time, never a second place
             run = self._answered_follow_up(run)
-            if run["id"] != named:
-                with self._lock(named):  # (kept: asked again, its picture goes where its words went)
-                    orig = self.store.run_get(named)
-                    if orig is not None:
-                        orig["routed"] = dict(orig.get("routed") or {}, **{named_key: run["id"]})
-                        self.store.run_put(orig)
+            with self._lock(named):  # (kept: asked again, its picture goes where its words went)
+                orig = self.store.run_get(named)
+                routed = dict((orig or {}).get("routed") or {})
+                if orig is not None and routed.get(named_key) != (run["id"] if run["id"] != named else None):
+                    if run["id"] != named:
+                        routed[named_key] = run["id"]
+                    else:
+                        routed.pop(named_key, None)  # (an earlier try went elsewhere and surely did not go out)
+                    orig["routed"] = routed
+                    self.store.run_put(orig)
         else:
             went = self.store.run_get((run.get("routed") or {}).get(named_key) or "")
             if went is not None:

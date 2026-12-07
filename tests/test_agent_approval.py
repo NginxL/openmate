@@ -1152,9 +1152,6 @@ def _wechat_with(test, timing):
     return h
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class CodexReviewTest(unittest.TestCase):
     """The codex review of this change (12-07): what a run held for a card must never post, or post twice, or lose."""
@@ -1317,7 +1314,8 @@ class CodexReviewTest(unittest.TestCase):
 
 
 class CodexReview2Test(unittest.TestCase):
-    """The second codex review of this change (12-07)."""
+    """The second and third codex reviews of this change (12-07). What goes to the chat with the notice is only what
+    the request's own turn said (held_text): nothing said once anything else came into its conversation."""
 
     PRIVATE = "是上周从公会站导出的会长账号文件，密码在 1Password 里。"
 
@@ -1343,30 +1341,72 @@ class CodexReview2Test(unittest.TestCase):
         self.assertNotIn("公会站导出", texts[0])
         self.assertIn(STUCK, texts[0])
 
-    def test_a_public_answer_and_a_private_one_read_together(self):
-        """(P1) One read takes the turn after the card's outcome (the answer, its end) and then the owner's question
-        and the private answer to it: the answer goes, the private one never does (and does not take the one reply)."""
-        h = _wechat_with(self, fast(agent_hold_poll=30.0))
+    def test_a_private_question_while_the_end_is_put_off(self):
+        """(P1, third review) Its turn ended while the hub could not say whether a card waits (503); the owner asks in
+        Persona and is answered; then the card is seen waiting, and nobody answers it: the notice does not say the
+        private answer."""
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        row = h.app.hub.session_row
+        fail = [True]
+
+        def session_row(*a, **kw):
+            if fail[0]:
+                raise HubError(503, "unavailable")
+            return row(*a, **kw)
+
+        with patch.object(h.app.hub, "session_row", side_effect=session_row):
+            CardTest.stuck_items(h, run)
+            wait_until(lambda: h.app.store.run_get(run["id"]).get("card_unsure"), what="put off")
+            with h.http.lock:
+                h.http.sessions[sid]["working"] = True
+                h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+                h.http.add(sid, "assistant", "text", self.PRIVATE)
+                h.http.end_turn(sid)
+            time.sleep(0.3)
+            fail[0] = False
+            held(h, run)
+            wait_until(lambda: len(h.sent()) > n, what="the notice")
+            time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("这个请求在等我本人确认一步操作"), texts)
+        self.assertNotIn("公会站导出", texts[0])
+
+    def test_a_card_of_the_private_turn_does_not_make_its_words_public(self):
+        """(P1, third review) Held for card P; the owner's question in Persona raises card Q, which is approved, and
+        the turn after it answers the owner; P still waits, and nobody answers it: the notice does not say what that
+        turn said."""
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
         run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
         sid = run["session_id"]
         n = len(h.sent())
         CardTest.stuck_items(h, run)
-        held(h, run)
-        time.sleep(0.2)  # its first read while held is behind it: the next one is 30 s away
+        first = held(h, run)["card_hold"]
         with h.http.lock:
-            CardTest.end_card(h, run)
-            marked_outcome(h, run, "approved")
-            h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "看看账号文件在哪")
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_2")
+            CardTest.raise_card(h, run, "ix-q")
+            h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_2")
+            h.http.add(sid, "assistant", "text", "要读文件，等你批。")
             h.http.end_turn(sid)
-            h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
-            h.http.add(sid, "assistant", "text", self.PRIVATE)
-            h.http.end_turn(sid)
-        with patch.object(h.app.timing, "agent_hold_poll", 0.05):
-            wait_until(lambda: len(h.sent()) > n, what="the answer")
-            time.sleep(0.5)
+        second = wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(
+            h.app.store.run_get(run["id"])), what="held again")["card_hold"]
+        CardTest.end_card(h, run, "ix-q")
+        marked_outcome(h, run, "approved", "ix-q")
+        h.http.add(sid, "assistant", "text", self.PRIVATE)
+        h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > second else None)(h.app.store.run_get(run["id"])),
+                   what="held a third time")
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
         texts = [s["text"] for s in h.sent()[n:]]
         self.assertEqual(len(texts), 1, texts)
-        self.assertTrue(texts[0].startswith("写好了"), texts)
+        self.assertNotIn("公会站导出", texts[0])
+        self.assertIn(STUCK, texts[0], "the request's own words")
 
     def test_another_cards_outcome_does_not_make_a_private_answer_public(self):
         """(P1) Held for a proposal; the owner's question, the private answer, its end and then an older card's outcome
@@ -1390,27 +1430,6 @@ class CodexReview2Test(unittest.TestCase):
         self.assertTrue(texts)
         for text in texts:
             self.assertNotIn("公会站导出", text)
-
-    def test_a_task_notice_is_no_private_question(self):
-        """(P2) A task's notice (put into the conversation by the hub) while held for a proposal: the words of the turn
-        it starts are the request's, and go with the notice when the wait ends."""
-        h = _wechat_with(self, fast(agent_approval_wait=0.8))
-        run = running(h, ask(h, "/agent 对一下群公告里的成员名录"))
-        sid = run["session_id"]
-        n = len(h.sent())
-        first = HeldWordsTest().proposal_turn(h, run)["card_hold"]
-        with h.http.lock:
-            h.http.sessions[sid]["working"] = True
-            h.http.add(sid, "user", "text", "任务完成：成员名录已核对。", injected={"kind": "task_notice"})
-            h.http.add(sid, "assistant", "text", "核对完了：名录 25 人，和接龙一致。")
-            h.http.end_turn(sid)
-        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(h.app.store.run_get(run["id"])),
-                   what="held again")
-        wait_until(lambda: len(h.sent()) > n, what="the notice")
-        time.sleep(0.3)
-        texts = [s["text"] for s in h.sent()[n:]]
-        self.assertEqual(len(texts), 1, texts)
-        self.assertIn("核对完了：名录 25 人，和接龙一致。", texts[0])
 
     def test_a_reply_before_the_follow_up_is_in_the_conversation_is_the_earlier_ones(self):
         """(P1) The earlier request's turn goes on and answers it through the tool while the follow-up's message is not
@@ -1618,3 +1637,6 @@ class CodexReview2Test(unittest.TestCase):
         texts = [s["text"] for s in h.sent()[n:]]
         self.assertEqual(len(texts), 1, texts)
         self.assertTrue(texts[0].startswith("写好了"), texts)
+
+if __name__ == "__main__":
+    unittest.main()
