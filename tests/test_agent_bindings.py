@@ -244,6 +244,36 @@ class BindingQueueTest(unittest.TestCase):
         self.assertEqual([p["body"]["client_msg_id"] for p in h.http.messages_to(MID, SID)],
                          ["openmate-" + run_of(h, req)["id"] for req in requests])
 
+    def test_one_blip_does_not_end_a_long_busy_session_queue(self):
+        h = bound(self, timing=fast(agent_hub_wait=0.5))
+        h.http.sessions[SID]["working"] = True
+        route = h.http.route
+        first_read = True
+
+        def flaky_session_row(method, parts, query, body, op):
+            nonlocal first_read
+            if parts == ["api", "v1", "sessions"] and query.get("session_id") == SID and first_read:
+                first_read = False
+                return 503, {"code": "manager_offline"}
+            return route(method, parts, query, body, op)
+
+        with patch.object(h.http, "route", side_effect=flaky_session_row):
+            reads = len(h.http.session_rows())
+            request = ask(h, "/agent 等会话空下来")
+            wait_until(lambda: len(h.http.session_rows()) >= reads + 2, what="hub recovered")
+            time.sleep(h.timing.agent_hub_wait + 4 * h.timing.agent_poll)
+            queued = run_of(h, request)
+            self.assertEqual(queued["state"], "starting")
+            self.assertNotIn("bound_retry_since", queued)
+            self.assertNotIn("bound_retry_error", queued)
+            self.assertFalse(any("暂时连不上" in s["text"] for s in h.sent()))
+            self.assertEqual(h.http.messages_to(MID, SID), [])
+            h.http.finish(SID)
+            self.assertEqual(running(h, request)["session_id"], SID)
+        self.assertEqual([p["body"]["client_msg_id"] for p in h.http.messages_to(MID, SID)],
+                         ["openmate-" + queued["id"]])
+        self.assertFalse(any("暂时连不上" in s["text"] for s in h.sent()))
+
     def test_persistent_hub_failure_expires_the_retry_window(self):
         h = bound(self, timing=fast(agent_hub_wait=0.25))
         h.http.offline = 10 ** 6
@@ -253,6 +283,18 @@ class BindingQueueTest(unittest.TestCase):
         self.assertIn("暂时连不上", failed["error"])
         self.assertGreater(len(h.http.session_rows()), 1)
         self.assertEqual(h.http.messages_to(MID, SID), [])
+
+    def test_definitely_unsent_retries_expire_even_when_reads_stay_healthy(self):
+        h = bound(self, timing=fast(agent_hub_wait=0.5))
+        h.http.send_refused[SID] = (503, "manager_offline", "none")
+        request = ask(h, "/agent 反复发送失败")
+        failed = state(h, request, "failed")
+        self.assertGreaterEqual(failed["updated"] - failed["bound_send_retry_since"], h.timing.agent_hub_wait)
+        self.assertNotIn("bound_retry_since", failed)
+        self.assertIn("暂时连不上", failed["error"])
+        sends = h.http.messages_to(MID, SID)
+        self.assertGreater(len(sends), 1)
+        self.assertEqual({p["body"]["client_msg_id"] for p in sends}, {"openmate-" + failed["id"]})
 
     def test_no_reply_uses_a_fixed_notice_and_allows_only_one_late_final_reply(self):
         h = bound(self, agent_ack_reaction="THINKING")
@@ -295,8 +337,8 @@ class BindingQueueTest(unittest.TestCase):
         self.assertIn("图片也发出了", receipt)
         self.assertEqual(len(h.world.images), 1)
 
-    def test_post_delivery_offline_blip_waits_for_recovery_or_completes_at_timeout(self):
-        h = bound(self, timing=fast(agent_timeout=1.4))
+    def test_post_delivery_offline_blip_waits_for_recovery_without_a_reply(self):
+        h = bound(self)
         first = ask(h, "/agent 会话一度离线")
         one = running(h, first)
         wait_until(lambda: h.app.store.run_get(one["id"])["ours_seen"], what="input seen")
@@ -307,14 +349,22 @@ class BindingQueueTest(unittest.TestCase):
         self.assertEqual(run_of(h, first)["state"], "running")
         h.http.sessions[SID]["offline"] = False
         state(h, first, "done")
-        second = ask(h, "/agent 发完回复后离线")
+
+    def test_replied_then_offline_finishes_and_releases_the_queue(self):
+        h = bound(self)
+        first = ask(h, "/agent 修一下")
+        one = running(h, first)
+        wait_until(lambda: run_of(h, first)["ours_seen"], what="input seen")
+        h.tool("agent_reply", request=one["id"], text="修好了")
+        second = ask(h, "/agent 下一个")
+        self.assertEqual(run_of(h, second)["state"], "starting")
+        h.http.sessions[SID].update(working=False, offline=True)  # no turn_duration when the session exits
+        state(h, first, "done")
         two = running(h, second)
-        h.tool("agent_reply", request=two["id"], text="已经回答了")
-        h.http.sessions[SID]["offline"] = True
-        h.http.finish(SID)
-        state(h, second, "done")
-        self.assertNotIn("error", run_of(h, second))
-        self.assertFalse(any("离线" in s["text"] for s in h.sent()))
+        self.assertEqual([p["body"]["client_msg_id"] for p in h.http.messages_to(MID, SID)],
+                         ["openmate-" + one["id"], "openmate-" + two["id"]])
+        self.assertEqual(len(h.sent()), 1)
+        self.assertIn("修好了", h.sent()[0]["text"])
 
     def test_acknowledged_send_waits_for_transcript_through_a_hub_blip(self):
         h = bound(self, timing=fast(agent_send_wait=0.15, agent_timeout=2))
@@ -356,7 +406,9 @@ class BindingQueueTest(unittest.TestCase):
         self.assertEqual(run_of(h, first)["state"], "starting")
         wait_until(lambda: h.sent(), what="stop confirmation")
         self.assertEqual([s["reply_to"] for s in h.sent()], [stop.id])
+        self.assertIn("已取消排队请求，未发到 Persona 会话。", h.sent()[0]["text"])
         self.assertEqual(h.http.messages_to(MID, SID), [])
+        self.assertEqual(h.http.posts("/stop") + h.http.posts("/interrupt"), [])
 
     def test_expired_queue_tail_is_not_held_behind_another_run(self):
         h = bound(self)
@@ -531,7 +583,12 @@ class BindingQueueTest(unittest.TestCase):
             return route(method, parts, query, body, op)
 
         with patch.object(h.http, "route", side_effect=flaky_items), patch("openmate_core.agent.BOUND_REQUESTS_PER_HOUR", 1):
-            h.http.send_hook[SID] = lambda: (503, {"code": "manager_offline", "delivered": "none", "retryable": True})
+            def refuse_first_send():
+                first_try["at"] = time.time()
+                return 503, {"code": "manager_offline", "delivered": "none", "retryable": True}
+
+            first_try = {}
+            h.http.send_hook[SID] = refuse_first_send
             request = ask(h, "/agent 应该重试")
             run = running(h, request)
             sent = h.http.messages_to(MID, SID)
@@ -541,7 +598,9 @@ class BindingQueueTest(unittest.TestCase):
             poll = wait_until(lambda: next((r for r in h.http.requests if r["path"].endswith("/items")
                                             and "after_seq" in r["query"]), None), what="first transcript poll")
             self.assertEqual(poll["query"]["after_seq"], str(old["seq"]))
-            self.assertTrue(run.get("bound_retry_since"))
+            self.assertNotIn("bound_retry_since", run)
+            self.assertNotIn("bound_retry_error", run)
+            self.assertGreaterEqual(run["bound_send_retry_since"], first_try["at"])
 
     def test_409_unknown_delivery_is_reconciled_without_resending(self):
         h = bound(self)

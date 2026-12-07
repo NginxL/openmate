@@ -1470,7 +1470,7 @@ class AgentRunner:
             target = (binding["machine_id"], binding["session_id"])
             if target in occupied:
                 if not run.get("send_pending"):
-                    if self._bound_queue_expired(run):
+                    if time.time() >= self._bound_queue_deadline(run):
                         self._fail(run["id"], BOUND_QUEUE_TIMEOUT)
                     elif not self._current_binding(run):
                         self._fail(run["id"], BOUND_BINDING_GONE)
@@ -1496,8 +1496,8 @@ class AgentRunner:
 
         threading.Thread(target=notify, name="openmate-agent-queue-notice", daemon=True).start()
 
-    def _bound_queue_expired(self, run: dict) -> bool:
-        return time.time() - run["created"] >= min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
+    def _bound_queue_deadline(self, run: dict) -> float:
+        return run["created"] + min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
 
     def _bound_worker(self, run: dict, target: tuple) -> None:
         try:
@@ -1523,21 +1523,29 @@ class AgentRunner:
         if not binding:
             self._fail(run["id"], BOUND_BINDING_GONE)
             return
-        if self._bound_queue_expired(run):
+        queue_until = self._bound_queue_deadline(run)
+        now = time.time()
+        if now >= queue_until:
             self._fail(run["id"], BOUND_QUEUE_TIMEOUT)
             return
         hub_wait = self.app.timing.agent_hub_wait
-        retry_since = run.get("bound_retry_since")
-        retry_until = retry_since + hub_wait if retry_since is not None else None
-        if retry_until is not None and time.time() >= retry_until:
+        read_since = run.get("bound_retry_since")
+        read_until = min(queue_until, read_since + hub_wait) if read_since is not None else queue_until
+        if now >= read_until:
             self._fail(run["id"], run["bound_retry_error"])
+            return
+        send_since = run.get("bound_send_retry_since")
+        send_until = min(queue_until, send_since + hub_wait) if send_since is not None else queue_until
+        if now >= send_until:
+            self._fail(run["id"], run["bound_send_retry_error"])
             return
         if not self.hub.available:
             self._fail(run["id"], "连不上 Persona，暂时无法转交这条请求。")
             return
         mid, sid = binding["machine_id"], binding["session_id"]
+        read_until = min(read_until, send_until)
         try:
-            timeout = 15.0 if retry_until is None else max(0.01, min(15.0, retry_until - time.time()))
+            timeout = max(0.01, min(15.0, read_until - time.time()))
             session = self.hub.session_row(mid, sid, timeout=timeout, include_archived=True)
         except HubError as e:
             self._bound_hub_failure(run, e, epoch)
@@ -1548,16 +1556,29 @@ class AgentRunner:
         if session and (session.get("state") == "needs_you" or session.get("pending_interactions")):
             self._fail(run["id"], BOUND_NEEDS_YOU)
             return
-        if session and session_busy(session):
+        busy = session and session_busy(session)
+        if busy and read_since is None:
             self._bound_queue_notice(run)
             return  # keep the request at the head until the user's current turn ends
         try:
             # The list only includes recent offline sessions. The items endpoint can still know an older session,
-            # and gives us the transcript boundary before sending to it.
-            timeout = None if retry_until is None else max(0.01, min(self.hub.timeout, retry_until - time.time()))
+            # and gives us the transcript boundary before sending to it. Check it after a read failure even if busy.
+            timeout = max(0.01, min(self.hub.timeout, read_until - time.time()))
             last_seq = self._latest_seq(mid, sid, strict=True, timeout=timeout)
         except HubError as e:
             self._bound_hub_failure(run, e, epoch)
+            return
+        if read_since is not None:
+            with self._lock(run["id"]), self.app.owned(epoch) as ok:
+                cur = self.store.run_get(run["id"]) if ok else None
+                if not cur or cur["state"] != "starting":
+                    return
+                cur.pop("bound_retry_since", None)
+                cur.pop("bound_retry_error", None)
+                if not self.store.run_put(cur):
+                    return
+        if busy:
+            self._bound_queue_notice(run)
             return
         if not run.get("bound_quota_reserved"):
             with self._lock(run["id"]), self.app.owned(epoch) as ok:
@@ -1580,10 +1601,13 @@ class AgentRunner:
         fields = {"machine_id": mid, "session_id": sid, "last_seq": last_seq,
                   "client_msg_id": "openmate-" + run["id"], "ours_seen": False, "remote": remote}
         at = time.time()
-        wait = hub_wait if retry_until is None else retry_until - at
-        if retry_until is not None and wait <= 0:
-            self._fail(run["id"], run["bound_retry_error"])
+        if at >= queue_until:
+            self._fail(run["id"], BOUND_QUEUE_TIMEOUT)
             return
+        if at >= send_until:
+            self._fail(run["id"], run["bound_send_retry_error"])
+            return
+        wait = min(hub_wait, send_until - at)
         if not self._record_submit(run, epoch, at=at, send=fields, prompt=prompt):
             return
         if (not self._may_submit(run, epoch) or not self._current_binding(run)
@@ -1617,9 +1641,13 @@ class AgentRunner:
                 pending = cur.pop("send_pending", None)  # this attempt never reached the session
                 if pending:
                     cur["bound_retry_prompt"] = pending.get("prompt", "")
-                cur.setdefault("bound_retry_since", time.time())
-                cur["bound_retry_error"] = message
-                if time.time() - cur["bound_retry_since"] < self.app.timing.agent_hub_wait:
+                retry = "bound_send_retry" if sending else "bound_retry"
+                now = time.time()
+                since = cur.setdefault(retry + "_since", now)
+                cur[retry + "_error"] = message
+                if now >= self._bound_queue_deadline(cur):
+                    message = BOUND_QUEUE_TIMEOUT
+                elif now - since < self.app.timing.agent_hub_wait:
                     self.store.run_put(cur)
                     return
         self._fail(run["id"], message)
@@ -3228,7 +3256,7 @@ class AgentRunner:
                 self._fail(run["id"], BOUND_SESSION_GONE)
                 return False
             if row.get("status") == "offline" or row.get("state") == "offline":
-                return False
+                return bool(run.get("replies"))
             if session_busy(row) or row.get("state") == "needs_you" or row.get("pending_interactions"):
                 return False
             if row.get("background_working"):
@@ -4315,6 +4343,7 @@ class AgentRunner:
                     cur.pop(k, None)
             cur["state"] = "stopped"
             bound = self._is_bound(cur)
+            queued = before == "starting" and not cur.get("send_pending")
             if bound:
                 cur.pop("bound_retry_prompt", None)
                 cur.pop("send_pending", None)
@@ -4331,8 +4360,10 @@ class AgentRunner:
             if recalled:
                 self._recall_ack(cur["id"], epoch)
             elif row is not None:
+                text = ("已取消排队请求，未发到 Persona 会话。" if queued
+                        else "结果不再发回群里；要停下会话请到 Persona 里停")
                 self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]),
-                                "结果不再发回群里；要停下会话请到 Persona 里停",
+                                text,
                                 **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", ""))
             return
         if stop_reason == USER_REPLY_STOP:
