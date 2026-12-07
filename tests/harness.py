@@ -350,7 +350,7 @@ class FakeHubHTTP:
 
     def finish_agy(self, sid: str, thinking: str, answer: str) -> None:
         with self.lock:
-            self.add(sid, "assistant", "text", thinking)
+            self.add(sid, "assistant", "thinking", thinking)
             self.add(sid, "assistant", "text", answer)
             self.finish(sid)
 
@@ -587,6 +587,8 @@ class FakeHubHTTP:
                     row.update(state="needs_you", pending_interactions=s["pending_interactions"])
                 if s.get("listed_state"):
                     row["state"] = s["listed_state"]
+                if s.get("turn_error"):
+                    row["turn_error"] = s["turn_error"]
                 on = self._todo_of(mid, sid)
                 if on is not None:  # the hub's decoration: the open to-do the session is active on
                     row["todo"] = {"id": on["id"], "title": on.get("title") or ""}

@@ -154,6 +154,29 @@ class EngineRoutingTest(unittest.TestCase):
         state(h, bound, "stopped")
         self.assertEqual([r["message"]["id"] for r in h.hub.received], [plain.id])
 
+    def test_edited_engine_requests_do_not_reach_the_channel(self):
+        h = channel(self, agent_cdx=True, agent_agy=True)
+        cdx = say(h, "/cdx 已编辑的命令", edited=True)
+        agy = say(h, "/agy 已编辑的命令", edited=True)
+        plain = say(h, "下一条普通消息")
+        self.assertEqual(received(h)["message"]["id"], plain.id)
+        self.assertIsNone(h.app.store.channel_msg(SOLO, cdx.id))
+        self.assertIsNone(h.app.store.channel_msg(SOLO, agy.id))
+        self.assertEqual(h.app.store.runs_in_chat(SOLO), [])
+
+    def test_stop_quoting_a_channel_message_in_a_cdx_thread_goes_to_the_channel(self):
+        h = channel(self, agent_cdx=True)
+        request = say(h, "/cdx 开启助手对话")
+        run = running(h, request)
+        line = say(h, "这是发给渠道的消息", root_id=request.id, placement="thread")
+        self.assertEqual(received(h)["message"]["id"], line.id)
+        stop = say(h, "/stop", root_id=request.id, parent_id=line.id, placement="thread")
+        self.assertEqual(received(h, 2)["message"], {"id": stop.id, "text": "/stop", "quote": line.text})
+        self.assertEqual(run_of(h, request)["state"], "running")
+        self.assertFalse(h.http.sessions[run["session_id"]]["stopped"])
+        say(h, "/stop", root_id=request.id, parent_id=request.id, placement="thread")
+        state(h, request, "stopped")
+
     def test_channel_echo_check_applies_to_commands_and_alternate_stops(self):
         h = channel(self, agent_cdx=True)
         request = say(h, "/cdx 等待停止")
@@ -222,6 +245,7 @@ class EngineLimitsTest(unittest.TestCase):
             wait_until(lambda: run_of(h, denied).get("ack_end") == "failed", what="❌ reaction recorded")
         wait_until(lambda: h.sent(), what="quota notice")
         self.assertEqual(len(h.sent()), 1)
+        self.assertEqual(h.sent()[0]["text"].splitlines()[-1], "> 🤖 AI 回复")
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_daily_limit_includes_usage_outside_the_hour(self):
@@ -386,6 +410,7 @@ class EngineLabelTest(unittest.TestCase):
         msg = ask(h, "/agy 等回合结束")
         run = running(h, msg)
         h.http.finish_agy(run["session_id"], "I should think about the question.", "这是最后的答案")
+        self.assertEqual(h.http.sessions[run["session_id"]]["items"][-2]["kind"], "thinking")
         state(h, msg, "done")
         wait_until(lambda: h.sent(), what="agy fallback")
         self.assertEqual(h.sent()[0]["text"], "这是最后的答案\n\n> 🤖 AI 回复 · Gemini 4 Neon XHigh")
@@ -396,7 +421,7 @@ class EngineLabelTest(unittest.TestCase):
         run = running(h, msg)
         sid = run["session_id"]
         h.http.sessions[sid]["listed_state"] = "unread"
-        h.http.add(sid, "assistant", "text", "I am still thinking.")
+        h.http.add(sid, "assistant", "thinking", "I am still thinking.")
         wait_until(lambda: h.http.session_rows(), what="status read after thinking")
         time.sleep(2 * h.timing.agent_settle)
         self.assertEqual(run_of(h, msg)["state"], "running")
@@ -406,6 +431,89 @@ class EngineLabelTest(unittest.TestCase):
         state(h, msg, "done")
         wait_until(lambda: h.sent(), what="agy fallback")
         self.assertIn("这是正式答案", h.sent()[0]["text"])
+
+    def test_agy_thinking_alone_is_never_posted_as_an_answer(self):
+        h = engines(self)
+        msg = ask(h, "/agy 只有思考条目")
+        run = running(h, msg)
+        h.http.add(run["session_id"], "assistant", "thinking", "Private thinking summary.")
+        h.http.finish(run["session_id"])
+        self.assertFalse(state(h, msg, "done").get("fallback"))
+        self.assertEqual(h.sent(), [])
+
+    def test_agy_answer_arriving_between_the_transcript_and_status_reads_is_posted(self):
+        h = engines(self)
+        msg = ask(h, "/agy 等最后一段")
+        run = running(h, msg)
+        sid = run["session_id"]
+        h.http.add(sid, "assistant", "text", "这是较早的一段话")
+        wait_until(lambda: run_of(h, msg).get("answered"), what="earlier paragraph read")
+        original = h.app.hub.session_row
+        wrote_answer = False
+
+        def finish_before_status(mid, session_id):
+            nonlocal wrote_answer
+            if session_id == sid and not wrote_answer:
+                h.http.add(sid, "assistant", "text", "这是最后的答案")
+                h.http.finish(sid)
+                wrote_answer = True
+            return original(mid, session_id)
+
+        with patch.object(h.app.hub, "session_row", side_effect=finish_before_status):
+            state(h, msg, "done")
+            wait_until(lambda: h.sent(), what="agy fallback")
+        self.assertEqual([s["text"] for s in h.sent()], ["这是最后的答案\n\n> 🤖 AI 回复 · Gemini 4 Neon XHigh"])
+
+
+class EngineFailureTest(unittest.TestCase):
+    def test_agy_notice_only_turn_fails_after_grace_and_releases_the_slot(self):
+        h = engines(self)
+        msg = ask(h, "/agy 模型报错")
+        run = running(h, msg)
+        sid = run["session_id"]
+        notice = h.http.add(sid, "system", "notice", "  API Error: model unavailable\nPlease retry.  ")
+        h.http.finish(sid)
+        wait_until(lambda: run_of(h, msg)["last_seq"] == notice["seq"], what="system notice read")
+        self.assertEqual(run_of(h, msg)["state"], "running")
+        failed = state(h, msg, "failed")
+        self.assertGreaterEqual(time.time() - failed["submitted"], 8 * h.timing.agent_settle)
+        self.assertEqual(failed["error"], "这一轮结束了，但没有产生回复：API Error: model unavailable Please retry.")
+        wait_until(lambda: h.sent(), what="failure notice")
+        self.assertEqual(h.sent()[0]["text"], failed["error"] + "\n\n> 🤖 AI 回复 · Gemini 4 Neon XHigh")
+        next_run = running(h, ask(h, "/agy 名额已释放", chat="chat_example_dm_b"))
+        self.assertNotEqual(next_run["session_id"], sid)
+
+    def test_cdx_turn_error_fails_before_the_grace_period(self):
+        h = engines(self, timing=fast(agent_settle=10))
+        original = h.app.hub.start_conversation
+
+        def start_with_error(*args, **kwargs):
+            session = original(*args, **kwargs)
+            sid = session["session_id"]
+            with h.http.lock:
+                h.http.sessions[sid]["turn_error"] = "  Codex process exited  "
+                h.http.finish(sid)
+            return session
+
+        with patch.object(h.app.hub, "start_conversation", side_effect=start_with_error):
+            msg = ask(h, "/cdx 启动后报错")
+            failed = state(h, msg, "failed")
+        self.assertEqual(failed["error"], "这一轮结束了，但没有产生回复：Codex process exited")
+
+    def test_working_turn_stays_running_even_after_grace_and_with_a_row_error(self):
+        h = engines(self)
+        msg = ask(h, "/agy 仍在运行")
+        run = running(h, msg)
+        sid = run["session_id"]
+        with h.http.lock:
+            h.http.sessions[sid]["turn_error"] = "Previous turn error"
+        time.sleep(9 * h.timing.agent_settle)
+        self.assertEqual(run_of(h, msg)["state"], "running")
+        self.assertEqual(h.sent(), [])
+        h.http.finish_agy(sid, "I can answer now.", "这是本轮答案")
+        state(h, msg, "done")
+        wait_until(lambda: h.sent(), what="agy fallback")
+        self.assertEqual(h.sent()[0]["text"], "这是本轮答案\n\n> 🤖 AI 回复 · Gemini 4 Neon XHigh")
 
 
 class EngineSettingsTest(unittest.TestCase):

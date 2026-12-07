@@ -419,6 +419,10 @@ class ChannelBridge:
         chat = row["chat_id"]
         return self.chat() == chat and (self.app.agent._other_ai(row.get("text") or "") or self._ours(chat, row))
 
+    def owns_message(self, chat: str, message_id: str) -> bool:
+        message = self.app.store.channel_msg(chat, message_id) if message_id else None
+        return bool(message and message["dir"] in ("in", "out"))
+
     def take(self, row: dict, body: str, epoch: Optional[int] = None) -> bool:
         """A fresh line of the user's own (no AI's mark, no echo of /agent's), body as /agent reads it: True when it is
         the channel's (queued for Persona, or nothing to hand over, or a stop of an /agent request from before);
@@ -470,8 +474,7 @@ class ChannelBridge:
         parent, root = row.get("parent_id") or "", row.get("root_id") or ""
         if not (parent or root):
             return False
-        mine = store.channel_msg(chat, parent) if parent else None
-        if mine is not None and mine["dir"] in ("in", "out"):
+        if self.owns_message(chat, parent):
             return False  # it quotes the channel's: the channel's stop
         with app.owned(epoch) as ok:
             if not ok or app.agent._target(row) is None:

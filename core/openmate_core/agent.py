@@ -54,7 +54,7 @@ from urllib.parse import urlsplit
 from . import cards, images, modelimages, placement, views
 from .backend import BackendError
 from .hub import HubError, hub_time, session_busy
-from .textutil import clip, local_stamp, mention_spans, strip_leading_mentions
+from .textutil import clip, local_stamp, mention_spans, one_line, strip_leading_mentions
 from .wire import RPCError
 
 START_REPLAY_MOST = 25 * 86400.0  # a start older than this is not asked again (the hub keeps receipts 30 days)
@@ -769,7 +769,8 @@ class AgentRunner:
             with self.app.owned(epoch) as ok:
                 if not ok:
                     return
-                target = self._target(row)
+                parent = row.get("parent_id") or ""
+                target = None if channel.owns_message(row["chat_id"], parent) else self._target(row)
             if target and self._engine(target) != "agent" and target["state"] in ACTIVE:
                 stop_target = target
                 engine_stop = True
@@ -855,8 +856,11 @@ class AgentRunner:
                 return "agent", None, True
             engine, prefixed = self._prefixed(words, preserve_indent=cut is not None)
             req = prefixed if prefixed is not None else words
-        if engine != "agent" and (row.get("edited") is True or row.get("blocked")):
-            return "agent", None, False
+        if engine != "agent":
+            if row.get("edited") is True:
+                return engine, None, False  # still an engine command, so it cannot fall through to the channel
+            if row.get("blocked"):
+                return "agent", None, False
         return engine, req, False
 
     def _prefixed(self, words: str, *, preserve_indent: bool = False) -> Tuple[str, Optional[str]]:
@@ -3311,6 +3315,7 @@ class AgentRunner:
                 ours = bool(cur.get("ours_seen"))
                 last_text = cur.get("last_text")
                 answered = bool(cur.get("answered"))
+                alternate = self._engine(cur) in ("cdx", "agy")
                 for it in items:
                     kind, role = it.get("kind") or "", it.get("role") or ""
                     if not ours:
@@ -3343,6 +3348,7 @@ class AgentRunner:
                         # that message: the words before it only said the card waits, and the turn it starts (still
                         # under way, though the one before may have ended in this same read) is the one that answers
                         del cur["card_owed"]
+                        cur.pop("last_notice", None)
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
                     if role == "assistant":
@@ -3360,6 +3366,10 @@ class AgentRunner:
                     elif kind == "notice" and _interrupted(it.get("text") or ""):
                         interrupted = True
                         interrupted_at = _item_time(it)
+                    elif alternate and role == "system" and kind == "notice":
+                        notice = one_line(it.get("text") or "", 200)
+                        if notice:
+                            cur["last_notice"] = notice
                 cur["ours_seen"] = ours
                 cur["last_text"] = last_text
                 cur["answered"] = answered
@@ -3372,8 +3382,17 @@ class AgentRunner:
             return
         if not ended and not interrupted and run.get("card_unsure"):
             ended = True  # its turn ended when the hub could not say whether a card waits there: asked again
-        if not ended and not interrupted and self._settled(run):
-            ended = True
+        if not ended and not interrupted:
+            ended = self._settled(run)
+            reason = None if ended else self._ended_unanswered(run)
+            if ended or reason is not None:
+                # An answer can land between the transcript read and the terminal status. Leave it for the next poll.
+                if (self.hub.items(mid, sid, after_seq=after) or {}).get("items"):
+                    return
+            if reason is not None:
+                message = "这一轮结束了，但没有产生回复"
+                self._fail(run["id"], message + ("：" + reason if reason else "。"), require_unanswered=True)
+                return
         if interrupted:
             # stopped in Persona (the app's stop button): say so, and never post the half-finished answer
             with self._lock(run["id"]):
@@ -3406,19 +3425,8 @@ class AgentRunner:
         now = time.time()
         if now - float(run.get("quiet_since") or run["created"]) < settle:
             return False
-        with self._mu:
-            if now - self._asked.get(run["id"], 0.0) < settle:
-                return False
-            self._asked[run["id"]] = now
-            for k in [k for k, at in self._asked.items() if now - at > 3600]:
-                del self._asked[k]
-        try:
-            row = (self.hub.session_row(run["machine_id"], run["session_id"], include_archived=True) if bound
-                   else self.hub.session_row(run["machine_id"], run["session_id"]))
-        except HubError as e:
-            if bound:
-                self._bound_offline(run, False, now)
-            log.info("/agent session status: HTTP %s", e.status)
+        row = self._settle_row(run, now)
+        if row is None:
             return False
         if bound:
             if not row:
@@ -3445,6 +3453,40 @@ class AgentRunner:
         # nothing is posted at the end, so it ends (a later reply through the tool still goes out); without one it
         # waits, so that a dropped machine's half-written answer is never posted as the answer.
         return bool(run.get("replies")) and row.get("status") == "offline"
+
+    def _ended_unanswered(self, run: dict) -> Optional[str]:
+        """The terminal status of a turn with no assistant items or reply. An empty reason means no error was given."""
+        if (self._engine(run) not in ("cdx", "agy") or not run.get("ours_seen") or run.get("answered")
+                or not self._unanswered(run) or run.get("card_hold") or run.get("card_owed")):
+            return None
+        now = time.time()
+        row = self._settle_row(run, now)
+        if (not row or row.get("status") not in ("done", "idle") or row.get("state") == "needs_you"
+                or row.get("pending_interactions")):
+            return None
+        error = one_line(str(row.get("turn_error") or ""), 200)
+        if not error and now - float(run.get("submitted") or run["created"]) < 8 * self.app.timing.agent_settle:
+            return None  # the idle status from before submission can linger
+        return error or run.get("last_notice") or ""
+
+    def _settle_row(self, run: dict, now: float) -> Optional[dict]:
+        """Read the status at most once per settle interval. None means no read, or a failed read."""
+        with self._mu:
+            if now - self._asked.get(run["id"], 0.0) < self.app.timing.agent_settle:
+                return None
+            self._asked[run["id"]] = now
+            for k in [k for k, at in self._asked.items() if now - at > 3600]:
+                del self._asked[k]
+        bound = self._is_bound(run)
+        try:
+            row = (self.hub.session_row(run["machine_id"], run["session_id"], include_archived=True) if bound
+                   else self.hub.session_row(run["machine_id"], run["session_id"]))
+        except HubError as e:
+            if bound:
+                self._bound_offline(run, False, now)
+            log.info("/agent session status: HTTP %s", e.status)
+            return None
+        return row or {}  # distinguish a missing row from a skipped read
 
     def _bound_offline(self, run: dict, offline: bool, now: float) -> bool:
         """Allow a replied bound request to accept another reply while its session recovers."""
@@ -3734,11 +3776,13 @@ class AgentRunner:
                         cur["notice_id"] = mid  # a /stop quoting it finds the run (in the main stream there is no thread)
                     self.store.run_put(cur)
 
-    def _fail(self, run_id: str, message: str, *, silent: bool = False) -> None:
+    def _fail(self, run_id: str, message: str, *, silent: bool = False, require_unanswered: bool = False) -> None:
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] not in ACTIVE:
                 return
+            if require_unanswered and not self._unanswered(cur):
+                return  # a reply arrived while the terminal status was being checked
             cur["state"] = "failed"
             cur["error"] = message
             bound = self._is_bound(cur)
@@ -3775,7 +3819,7 @@ class AgentRunner:
                     pass
             return run["model"], run.get("effort") or ""
         if not mid or not sid:
-            return fallback
+            return fallback if sid else ("", "")
         deadline = time.monotonic() + self.app.timing.agent_model_wait
         model = effort = agent = ""
         while True:
