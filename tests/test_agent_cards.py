@@ -170,6 +170,20 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(shape("- 一\n- 二\n\n3) 三\n9. 四"), [[("•", 0, None), ("•", 0, None)],
                                                                 [("3", 0, None), ("4", 0, None)]])
 
+    def test_numbers_as_written_and_by_true_depth(self):
+        """Codex review of this change: two lists each indented two spaces, a blank line between, are two lists, the
+        second numbered as written (as the plain text and the old picture were); a fifth level counts on its own, so the
+        fourth goes on with its own number after it (drawn as deep as the fourth)."""
+        from openmate_core import cards
+
+        def shape(text):
+            return [[(it["marker"], it.get("level", 0)) for it in b["items"]]
+                    for b in cards.to_document(text, markup.blocks(text))["blocks"] if b["kind"] in ("bullets", "numbers")]
+
+        self.assertEqual(shape("  1. 甲\n  2. 乙\n\n  7) 丙\n  8) 丁"), [[("1", 0), ("2", 0)], [("7", 0), ("8", 0)]])
+        self.assertEqual(shape("1. 一\n   1. 二\n      1. 三\n         5. 四\n            1. 五\n         6. 六"),
+                         [[("1", 0), ("1", 1), ("1", 2), ("5", 3), ("1", 3), ("6", 3)]])
+
     def test_plain_text_keeps_the_nesting(self):
         from openmate_core import cards
 

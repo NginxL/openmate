@@ -1154,3 +1154,163 @@ def _wechat_with(test, timing):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexReviewTest(unittest.TestCase):
+    """The codex review of this change (12-07): what a run held for a card must never post, or post twice, or lose."""
+
+    def test_a_private_answer_to_the_owner_never_goes_out_with_the_notice(self):
+        """(P1) The owner asks about the card in Persona and the conversation answers them, then its turn ends on the
+        same card; nobody answers the card for the rest of the day. The notice goes to the chat, as the user's words:
+        the private answer is not in it, the words of the request's own turn are."""
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with h.http.lock:
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+            CardTest.raise_card(h, run)
+            h.http.add(sid, "user", "tool_result", CLARIFYING, tool_use_id="toolu_1")
+            h.http.add(sid, "assistant", "text", STUCK)
+            h.http.end_turn(sid)
+        first = held(h, run)["card_hold"]
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+            h.http.add(sid, "assistant", "text", "是上周从公会站导出的会长账号文件，密码在 1Password 里。")
+            h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(h.app.store.run_get(run["id"])),
+                   what="held again")
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("这个请求在等我本人确认一步操作"), texts)
+        self.assertNotIn("公会站导出", texts[0])
+        self.assertNotIn("1Password", texts[0])
+        self.assertIn(STUCK, texts[0])
+
+    def test_a_reply_naming_the_request_taken_over_is_the_follow_ups_one_answer(self):
+        """(P1) A follow-up took over the wait for the card; after its outcome the conversation answers through the
+        tool naming the earlier request, then says it answered. One message, under the follow-up: not one under each."""
+        h = agent(self, timing=fast(agent_timeout=3600.0))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        follow = ask(h, "/agent 批了吗？", root_id=first.id)
+        run2 = running(h, follow)
+        wait_until(lambda: h.app.store.run_get(run1["id"])["state"] == "done", what="the first one superseded")
+        h.http.add(sid, "assistant", "text", "还在等审批卡，批了之后我写好名单再回复。")
+        h.http.end_turn(sid)
+        held(h, run2)
+        CardTest.end_card(h, run1)
+        marked_outcome(h, run1, "approved")
+        h.tool("agent_reply", request=run1["id"], text="名单写好了，成员页已更新。")
+        h.http.add(sid, "assistant", "text", "已回复。")
+        h.http.end_turn(sid)
+        wait_until(lambda: h.app.store.run_get(run2["id"])["state"] != "running", what="the follow-up ended")
+        time.sleep(0.3)
+        got = [(s["text"], s["reply_to"]) for s in answers(h)]
+        self.assertEqual(got, [("名单写好了，成员页已更新。\n\n" + SUFFIX, follow.id)])
+
+    def test_an_answer_read_but_not_seen_to_end_is_not_lost_to_a_follow_up(self):
+        """(P1) The turn after the card's outcome answered and was read, but ended without its turn_duration item (only
+        the session's status tells, once quiet for agent_settle), and a follow-up comes before that: the earlier
+        request's answer still goes, under it; the follow-up's turn answers the follow-up."""
+        h = agent(self, timing=fast(agent_timeout=3600.0, agent_settle=1.0))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        CardTest.end_card(h, run1)
+        marked_outcome(h, run1, "approved")
+        h.http.add(sid, "assistant", "text", "名单写好了。")
+        h.http.finish(sid)
+        wait_until(lambda: (h.app.store.run_get(run1["id"]).get("last_text") or {}).get("text") == "名单写好了。",
+                   what="the answer read")
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        running(h, follow)
+        h.http.add(sid, "assistant", "text", "群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(answers(h)) >= 2, what="the answers")
+        time.sleep(0.3)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in answers(h)],
+                         [("名单写好了。\n\n" + SUFFIX, first.id), ("群公告也改好了。\n\n" + SUFFIX, follow.id)])
+
+    def test_the_outcome_in_and_the_next_turn_slow_to_speak_is_no_early_end(self):
+        """(P2) The card's outcome is in the conversation and its turn is under way, but says nothing for a while (more
+        than agent_hold_gone): the wait for the card is over, no notice that nothing went on after it."""
+        h = _wechat_with(self, fast(agent_hold_check=0.05, agent_hold_gone=0.3, agent_timeout=3600.0))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        held(h, run)
+        CardTest.end_card(h, run)
+        marked_outcome(h, run, "approved")
+        time.sleep(1.2)  # agent_hold_gone four times over
+        self.assertEqual(len(h.sent()), n, "no notice")
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
+        h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+        h.http.end_turn(sid)
+        wait_until(lambda: len(h.sent()) > n, what="the answer")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了"), texts)
+
+    def test_a_run_that_went_on_as_it_was_given_up_on_is_not(self):
+        """(P2) The card is seen gone and the conversation quiet; just before the run is given up on, another thread (a
+        follow-up's read of it) reads the card's outcome and the turn it starts. It is not given up on."""
+        h = _wechat_with(self, fast(agent_hold_check=0.05, agent_hold_gone=0.3, agent_timeout=3600.0))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        held(h, run)
+        runner = h.app.agent
+        original = runner._timeout
+        went_on = []
+
+        def meanwhile(run_id, *args, **kw):
+            if not went_on:  # what the other read wrote, between the judgement and the timeout
+                with runner._lock(run_id):
+                    cur = h.app.store.run_get(run_id)
+                    cur["card_hold"], cur["card_resumed"] = 0, time.time()
+                    cur["last_seq"] = int(cur.get("last_seq") or 0) + 2
+                    cur["quiet_since"] = time.time()
+                    h.app.store.run_put(cur)
+                went_on.append(run_id)
+            return original(run_id, *args, **kw)
+
+        with patch.object(runner, "_timeout", side_effect=meanwhile):
+            CardTest.end_card(h, run)
+            wait_until(lambda: went_on, what="given up on")
+            time.sleep(0.3)
+        self.assertEqual(len(h.sent()), n, "no notice")
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
+
+    def test_a_follow_up_reads_from_the_start_of_a_conversation_not_read_yet(self):
+        """(P2) An earlier request not read yet (last_seq 0) is taken over: the follow-up reads its conversation from
+        the start, so the tool call let go while its card waits, already there, is not skipped."""
+        from openmate_core import agent as agent_mod
+
+        h = agent(self, timing=fast(agent_timeout=3600.0))
+        run = running(h, ask(h, "/agent 把名单写进成员页"))
+        runner = h.app.agent
+        prev = dict(run, id="earlier", last_seq=0, created=time.time())
+        runner._take_card_wait(run["id"], prev)
+        self.assertEqual(h.app.store.run_get(run["id"]).get("card_seq"), 0)
+        self.assertEqual(agent_mod._inherited_seq(42, 0), 0)
+        self.assertEqual(agent_mod._inherited_seq(42, None), 42)
+        self.assertEqual(agent_mod._inherited_seq(42, 7), 7)
+        self.assertEqual(agent_mod._inherited_seq(0, 7), 7)
+
+    def test_a_turns_end_put_off_past_the_deadline_is_settled_before_giving_up(self):
+        """(P2) The turn ended with its answer, but the hub keeps failing to say whether a card waits (503), and the
+        deadline goes by before it is asked again: settled as at last (the answer goes), not the notice."""
+        h = agent(self, timing=fast(agent_timeout=0.6, agent_hub_wait=0.4, agent_card_reask=30.0))
+        msg = ask(h, "/agent 总结一下")
+        run = running(h, msg)
+        sid = run["session_id"]
+        with patch.object(h.app.hub, "session_row", side_effect=HubError(503, "unavailable")):
+            h.http.add(sid, "assistant", "text", "总结：周五前更新接口文档。")
+            h.http.end_turn(sid)
+            wait_until(lambda: answers(h), timeout=5, what="something posted")
+            time.sleep(0.3)
+        self.assertEqual([s["text"] for s in answers(h)], ["总结：周五前更新接口文档。\n\n" + SUFFIX])
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "done")

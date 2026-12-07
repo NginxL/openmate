@@ -1480,9 +1480,8 @@ class AgentRunner:
                             mid, sid = prev["machine_id"], prev["session_id"]
                             latest = self._latest_seq(mid, sid)
                             # (an earlier request's wait for its card taken over: read from where that one left off)
-                            seq = int((self.store.run_get(run["id"]) or {}).get("card_seq") or 0)
-                            fields = {"machine_id": mid, "session_id": sid,
-                                      "last_seq": min(latest, seq) if seq and latest else seq or latest,
+                            seq = (self.store.run_get(run["id"]) or {}).get("card_seq")
+                            fields = {"machine_id": mid, "session_id": sid, "last_seq": _inherited_seq(latest, seq),
                                       "client_msg_id": "openmate-" + run["id"], "ours_seen": False,
                                       "continued": prev["id"], "remote": run["remote"]}
                         attempt = time.time()
@@ -2451,6 +2450,13 @@ class AgentRunner:
         yet, under it, whatever was asked in between. Otherwise run itself."""
         if run.get("kind") in QUIET_KINDS or run["state"] in ACTIVE or not run.get("session_id"):
             return run
+        taker = self.store.run_get(run.get("card_taker") or "") if run.get("card_taker") else None
+        if taker is not None and taker["state"] in ACTIVE and taker.get("ours_seen") and self._unanswered(taker):
+            # a follow-up took over its conversation, and any wait for a card there (_take_card_wait), and is in it
+            # now: a turn since answers the follow-up, under it, whichever request it names; one answer, so the
+            # follow-up's own end posts no second one
+            log.info("an /agent reply naming a request taken over answers the follow-up that took it")
+            return taker
         keep = self.app.timing.agent_keep
         for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):  # the newest first
             on_way = r["state"] == "forwarded" or (r["state"] == "starting" and r.get("forward_pending"))
@@ -2466,7 +2472,10 @@ class AgentRunner:
         that waits for a card's outcome hands that wait to the newer one (_take_card_wait). False (and nothing changed)
         once another account's sign-in took the store since epoch, or the newer run is gone."""
         before = self.store.run_get(prev_id)
-        if before is not None and before["state"] == "running" and before.get("card_hold") and self.app.owns(epoch):
+        if before is not None and before["state"] == "running" and self.app.owns(epoch) and (
+                before.get("card_hold") or before.get("card_resumed") or before.get("card_unsure")):
+            # held for its card, or the turn after its card's outcome under way (answered, perhaps, and only not seen
+            # to end yet), or its turn's end put off: settled first
             self._catch_up(before)
         waited = None
         with self._lock(prev_id):
@@ -2478,9 +2487,10 @@ class AgentRunner:
                     was = cur["state"]
                     cur["state"] = "done"
                     cur["superseded_by"] = run_id
-                    self.store.run_put(cur)
                     if was == "running" and cur.get("session_id") and self._unanswered(cur):
                         waited = cur
+                        cur["card_taker"] = run_id  # (a reply naming it later answers the taker: _answered_follow_up)
+                    self.store.run_put(cur)
         if waited is not None:
             self._take_card_wait(run_id, waited)
         return True
@@ -2498,12 +2508,19 @@ class AgentRunner:
             try:
                 self._poll(run)
             except Exception as e:
+                # read again till then: a turn that ended meanwhile is not lost to one failed read
                 log.info("/agent %s: its conversation could not be read before a follow-up (%s)", run["id"],
                          type(e).__name__)
-                return
+                if time.time() >= until or self._stop.is_set():
+                    return
+                self._stop.wait(t.agent_poll)
+                run = self.store.run_get(run["id"]) or run
+                if run["state"] != "running":
+                    return
+                continue
             cur = self.store.run_get(run["id"])
-            if cur is None or cur["state"] != "running" or cur.get("card_hold") or not cur.get("answered") \
-                    or time.time() >= until or self._stop.is_set():
+            if cur is None or cur["state"] != "running" or cur.get("card_hold") \
+                    or not (cur.get("answered") or cur.get("card_unsure")) or time.time() >= until or self._stop.is_set():
                 return
             self._stop.wait(t.agent_poll)
             run = cur
@@ -2524,9 +2541,9 @@ class AgentRunner:
             cur["card_from"] = min(float(cur.get("card_from") or since), since)
             if prev.get("card_owed"):
                 cur["card_owed"] = prev["card_owed"]
-            seq = int(prev.get("last_seq") or 0)
-            if seq:
-                cur["card_seq"] = min(int(cur.get("card_seq") or seq), seq)
+            if prev.get("last_seq") is not None:  # (0: nothing read yet, all of it to read)
+                seq = int(prev["last_seq"])
+                cur["card_seq"] = seq if cur.get("card_seq") is None else min(int(cur["card_seq"]), seq)
             self.store.run_put(cur)
         log.info("/agent %s: takes over the conversation of %s, and any wait for a card there", run_id, prev["id"])
 
@@ -2882,7 +2899,12 @@ class AgentRunner:
                 # agent_hub_wait since this process first saw it past its deadline (read since, after a restart too):
                 # given up on without reading again (its conversation could not be read, or what was read did not end
                 # the turn)
-                self._overdue(run["id"], held)
+                if run.get("card_unsure"):
+                    # its turn's end was put off while the hub could not say whether a card waits: that is settled
+                    # first, as it would be at last (the words go, or it is held, or the notice)
+                    self._turn_ended(run["id"], last=True)
+                    return
+                self._overdue(run["id"], held, int(run.get("last_seq") or 0))
                 return
         if held and not overdue:
             with self._mu:
@@ -2956,6 +2978,18 @@ class AgentRunner:
                         del cur["card_owed"]
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
+                    if _card_outcome(it):
+                        cur.pop("owner_turn", None)
+                        if cur.get("card_hold"):
+                            # a card's outcome starts the next turn: the wait for the card is over from here, and that
+                            # turn has its own agent_timeout, however long it takes to say its first word
+                            cur["card_hold"], cur["card_resumed"] = 0, time.time()
+                            cur.pop("card_gone_since", None)
+                            log.info("/agent %s: a card's outcome came while it was held", cur["id"])
+                    elif role == "user" and kind == "text" and not _matches_send(it, cmid, ref):
+                        # the owner wrote into the conversation in Persona (a question about the card, say): the turn it
+                        # starts answers the owner, in private, so its words are never kept for the chat (held_text)
+                        cur["owner_turn"] = True
                     if role == "assistant":
                         answered = True
                         if cur.get("card_hold"):  # the next turn (the card's outcome came): its end is the answer's
@@ -3002,17 +3036,15 @@ class AgentRunner:
                 time.time() - float(run.get("quiet_since") or run["created"]) >= t.agent_settle:
             # given up on once its conversation is quiet past the deadline: a turn still going on, a turn's end put off,
             # or one that ends without its turn_duration item (_settled) may still end it, for agent_hub_wait at most
-            self._overdue(run["id"], held)
+            self._overdue(run["id"], held, int(run.get("last_seq") or 0))
         elif not overdue and run.get("card_hold"):
             self._hold_check(run)
 
-    def _overdue(self, run_id: str, held: float) -> None:
+    def _overdue(self, run_id: str, held: float, seq: int) -> None:
         """Past its deadline, its conversation read once more (_poll), or agent_hub_wait past it: given up on, unless
         the conversation went on with it (a held run's went on after its card: the turn under way has its own
-        agent_timeout)."""
-        cur = self.store.run_get(run_id)
-        if cur is not None and cur["state"] == "running" and float(cur.get("card_hold") or 0) == held:
-            self._timeout(run_id)
+        agent_timeout; or another read, a follow-up's, read more of it meanwhile: told at the next read)."""
+        self._timeout(run_id, expect=(held, seq))
 
     def _card_reask_due(self, run_id: str) -> bool:
         """A turn's end put off (card_unsure): whether the hub may be asked again now, at most every agent_card_reask."""
@@ -3055,8 +3087,9 @@ class AgentRunner:
             quiet = float(cur.get("quiet_since") or cur["card_hold"])
             if now - gone < t.agent_hold_gone or now - quiet < t.agent_hold_gone:
                 return
+            expect = (float(cur["card_hold"]), int(cur.get("last_seq") or 0))
         log.info("/agent %s: its card no longer waits and its conversation stayed quiet: no longer waited for", run["id"])
-        self._timeout(run["id"], gone=True)
+        self._timeout(run["id"], gone=True, expect=expect)
 
     def _send_unseen(self, run: dict) -> None:
         log.info("/agent send reconciliation %s: deadline", run["id"])
@@ -3182,8 +3215,8 @@ class AgentRunner:
         the hub shows say whether one was raised since this request was asked (_card_since: an earlier request's card
         still waiting is not this one's). One the hub does not show extensions (a private card) may be this one's: it
         counts. last: the hub could not say for agent_hub_wait already; a read that fails now is taken as its answer was.
-        sure: False only when the hub says so of a conversation it lists and whose computer is there (a held run's check:
-        _hold_check); None for anything less."""
+        sure: False only when the hub says so of a conversation it lists, whose computer is there and with no turn under
+        way (a held run's check: _hold_check); None for anything less."""
         mid, sid = run.get("machine_id") or "", run.get("session_id") or ""
         if not (mid and sid and self.hub.available):
             return None if sure else False
@@ -3192,8 +3225,8 @@ class AgentRunner:
         except HubError as e:
             # no row: as before, the last words are the answer
             return None if sure else self._card_unknown(e, False, last)
-        if sure and (not row or row.get("status") == "offline" or row.get("state") == "offline"):
-            return None
+        if sure and (not row or row.get("status") in ("offline", "working") or row.get("state") in ("offline", "working")):
+            return None  # (working: a turn under way there, its outcome's, say: not quiet)
         n = int(row.get("pending_interactions") or 0)
         if n <= 0 and row.get("state") != "needs_you":
             return False
@@ -3228,7 +3261,9 @@ class AgentRunner:
         log.info("/agent: whether a card waits in the conversation could not be read (%s)", e.code or e.status)
         return refused if last or e.status in (403, 404) else None
 
-    def _turn_ended(self, run_id: str) -> None:
+    def _turn_ended(self, run_id: str, last: bool = False) -> None:
+        """last: the hub could not say whether a card waits for long enough already (or the run is past its
+        deadline): a read that fails now is taken as its answer was (_card_waits)."""
         first = self.store.run_get(run_id)
         # (the hub asked before the run's lock is taken: its answer may take a while)
         card: Optional[bool] = False
@@ -3239,7 +3274,7 @@ class AgentRunner:
                 self._card_asked[run_id] = now
                 for k in [k for k, at in self._card_asked.items() if now - at > 3600]:
                     del self._card_asked[k]
-            card = self._card_waits(first, bool(unsure) and time.time() - unsure > self.app.timing.agent_hub_wait)
+            card = self._card_waits(first, last or (bool(unsure) and time.time() - unsure > self.app.timing.agent_hub_wait))
             if card is False and first.get("card_owed"):
                 # no card waits now, but one this request's tool call was let go for has not told its outcome: the
                 # owner answered it after that (before or as the turn ended); the outcome waits for this turn's end,
@@ -3265,7 +3300,9 @@ class AgentRunner:
                     cur.pop("card_unsure", None)
                     cur.pop("card_unsure_since", None)
                     cur.pop("card_gone_since", None)
-                    if cur.get("last_text"):
+                    if cur.get("last_text") and not cur.get("owner_turn"):
+                        # (the words of a turn that answered the owner in private are not the chat's: the words
+                        # kept before them stay)
                         cur["held_text"] = cur["last_text"]
                     cur["card_hold"], cur["answered"], cur["last_text"] = time.time(), False, None
                     log.info("/agent %s: the turn ended while a card it raised waits for the owner: no answer yet",
@@ -3358,12 +3395,16 @@ class AgentRunner:
                 pass
         return self._clean_answer(text, run).strip() if text.strip() else ""
 
-    def _timeout(self, run_id: str, gone: bool = False) -> None:
+    def _timeout(self, run_id: str, gone: bool = False, expect: Optional[tuple] = None) -> None:
         """The run is given up on; the chat is told once when nothing answered it. gone: a run held for a card whose
-        card no longer waits, its conversation quiet since (_hold_check)."""
+        card no longer waits, its conversation quiet since (_hold_check). expect: (card_hold, last_seq) as they were
+        when it was judged so; changed since (the conversation went on, read by another thread meanwhile), it is not."""
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "running":
+                return
+            if expect is not None and (float(cur.get("card_hold") or 0), int(cur.get("last_seq") or 0)) != expect:
+                log.info("/agent %s: its conversation went on as it was given up on: not given up on", run_id)
                 return
             cur["state"] = "timeout"
             notice = not cur["replies"] and not cur["reply_inflight"] and cur.get("kind") not in QUIET_KINDS
@@ -4298,6 +4339,15 @@ _CARD_CLARIFYING = ("The owner asked a question about this approval. It is not a
 _CARD_MARK = ("<persona-approval-result>", "</persona-approval-result>")
 _CARD_OUTCOME = re.compile(r"^Approval [A-Za-z0-9_.:-]+ is (?:[^.\n]+ and is no longer pending\.|no longer pending\. "
                            r"Its one-time continuation was already consumed or is no longer available\.)(?:\s|$)")
+
+
+def _inherited_seq(latest: int, seq) -> int:
+    """Where a follow-up's read of its conversation starts: the conversation's latest item (latest; 0 when it could not
+    be read), or where the earlier request whose wait it took over left off (seq: None when none was taken over; 0 is
+    nothing read yet, the whole conversation to read)."""
+    if seq is None:
+        return latest
+    return min(latest, int(seq)) if latest else int(seq)
 
 
 def _card_left_waiting(it: dict) -> bool:
