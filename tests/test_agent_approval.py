@@ -8,15 +8,19 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import contextlib
 import os
 import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from harness import fast, stamp, wait_until
 from test_agent import SUFFIX, agent, ask, replies, running
 from test_wechat_platform import wechat
+
+from openmate_core.hub import HubError
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
@@ -806,8 +810,8 @@ class HeldWordsTest(unittest.TestCase):
         time.sleep(0.8)
         self.assertEqual(len(h.sent()), n, "the card still waits: still held")
         self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
-        CardTest.end_card(h, run)
         gone = time.monotonic()
+        CardTest.end_card(h, run)
         wait_until(lambda: len(h.sent()) > n, what="the notice")
         self.assertGreaterEqual(time.monotonic() - gone, 0.4)
         time.sleep(0.3)
@@ -836,6 +840,35 @@ class HeldWordsTest(unittest.TestCase):
         self.assertEqual(len(texts), 1, texts)
         self.assertTrue(texts[0].startswith("写好了"), texts)
         self.assertEqual(h.app.store.run_get(run["id"])["state"], "done")
+
+    def test_a_card_the_hub_cannot_tell_of_is_not_gone(self):
+        """Review of this change: the hub refuses the conversation's row (403, 404), lists no such conversation, or
+        the conversation's computer is away (its cards not shown meanwhile): whether the card waits is not known, so
+        the wait goes on, no early end."""
+        for how in ("403", "404", "missing", "offline"):
+            with self.subTest(how):
+                h = _wechat_with(self, fast(agent_hold_check=0.05, agent_hold_gone=0.3))
+                run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+                sid = run["session_id"]
+                n = len(h.sent())
+                CardTest.stuck_items(h, run)
+                held(h, run)
+                if how == "offline":
+                    with h.http.lock:
+                        h.http.sessions[sid]["offline"] = True
+                    CardTest.end_card(h, run)
+                    away = contextlib.nullcontext()
+                elif how == "missing":
+                    away = patch.object(h.app.hub, "session_row", return_value=None)
+                else:
+                    away = patch.object(h.app.hub, "session_row", side_effect=HubError(int(how), "refused"))
+                with away:
+                    time.sleep(1.2)  # agent_hold_gone four times over, the card asked after every 0.05 s
+                    cur = h.app.store.run_get(run["id"])
+                    self.assertEqual(len(h.sent()), n, "no notice")
+                    self.assertEqual(cur["state"], "running")
+                    self.assertFalse(cur.get("card_gone_since"))
+                h.close()
 
     def test_the_conversation_is_read_before_the_wait_is_given_up(self):
         """The answer came while nothing read the conversation (the extension stopped, the hub out of reach; here: a
@@ -943,26 +976,162 @@ class FollowUpTest(unittest.TestCase):
         self.assertEqual(got[0]["reply_to"], follow.id, "under the follow-up")
         self.assertEqual(h.app.store.run_get(run2["id"])["state"], "done")
 
-    def test_an_outcome_before_the_follow_up_is_owed_no_more(self):
-        """The card's outcome came after the earlier request was last read and before the follow-up: the follow-up's
-        turn answers as usual."""
-        h = agent(self, timing=fast(agent_hold_poll=30.0, agent_timeout=3600.0))
+    def test_a_turn_that_ended_before_the_follow_up_answers_its_own_request(self):
+        """The card's outcome came, and the turn after it ended, after the earlier request was last read and before
+        the follow-up: that turn answers the earlier request (read before the follow-up takes over), under it; the
+        follow-up's turn answers the follow-up. Review of this change: the earlier answer was lost (with the turn's
+        turn_duration item, and without one: only the session's status tells, once quiet for agent_settle)."""
+        for ends in ("end_turn", "finish"):
+            with self.subTest(ends):
+                self.ended_before_the_follow_up(ends)
+
+    def ended_before_the_follow_up(self, ends):
+        h = agent(self, timing=fast(agent_hold_poll=30.0, agent_timeout=3600.0, agent_settle=0.3))
         first, run1, sid = self.asked_long_ago(h, "/agent 把名单写进成员页")
         time.sleep(0.2)  # read once while held: the next read is 30 s away
         CardTest.end_card(h, run1)
         marked_outcome(h, run1, "approved")
         h.http.add(sid, "assistant", "text", "名单写好了。")
-        h.http.end_turn(sid)
+        getattr(h.http, ends)(sid)
         follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
         run2 = running(h, follow)
         h.http.add(sid, "assistant", "text", "群公告也改好了。")
         h.http.end_turn(sid)
-        wait_until(lambda: answers(h), what="the answer")
+        wait_until(lambda: len(answers(h)) >= 2, what="the answers")
         time.sleep(0.3)
-        self.assertEqual([s["text"] for s in answers(h)], ["群公告也改好了。\n\n" + SUFFIX])
+        got = answers(h)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in got],
+                         [("名单写好了。\n\n" + SUFFIX, first.id), ("群公告也改好了。\n\n" + SUFFIX, follow.id)])
+        self.assertEqual(h.app.store.run_get(run1["id"])["fallback"], "sent")
         cur = h.app.store.run_get(run2["id"])
         self.assertEqual(cur["state"], "done")
         self.assertFalse(cur.get("card_owed"))
+        h.close()
+
+    def test_a_follow_up_sent_while_the_turn_goes_on_takes_its_card(self):
+        """Review of this change (P1): the follow-up was sent while the earlier request's turn went on, and that turn
+        raised its card after it; the follow-up's own message came into the conversation only once the turn was over,
+        after the card by the conversation's clock. The card holds the follow-up all the same: the words about it are
+        no answer, the turn after its outcome is."""
+        h = agent(self, timing=fast(agent_timeout=3600.0))
+        first = ask(h, "/agent 把名单写进成员页")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+        wait_until(lambda: h.app.store.run_get(run1["id"]).get("ours_seen"), what="the request seen in its conversation")
+        h.http.send_hook[sid] = lambda: (200, {"ok": True})  # taken, queued behind the turn under way
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        run2 = running(h, follow)
+        wait_until(lambda: h.app.store.run_get(run1["id"])["state"] == "done", what="the first one superseded")
+        CardTest.raise_card(h, run1)
+        h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_1")
+        h.http.add(sid, "assistant", "text", STUCK)
+        h.http.end_turn(sid)
+        time.sleep(0.2)
+        h.http.item_skew = 10.0  # the follow-up's message, in only now: ten seconds after the card
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "顺便把群公告也改一下", client_msg_id="openmate-" + run2["id"])
+        h.http.add(sid, "assistant", "text", "还在等审批卡，批了之后我写好名单、改好群公告再回复。")
+        h.http.end_turn(sid)
+        held(h, run2)
+        time.sleep(0.3)
+        self.assertEqual(answers(h), [], "the words about the card are no answer")
+        CardTest.end_card(h, run1)
+        marked_outcome(h, run1, "approved")
+        h.http.add(sid, "assistant", "text", "名单写好了，群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: answers(h), what="the answer")
+        time.sleep(0.3)
+        got = answers(h)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in got], [("名单写好了，群公告也改好了。\n\n" + SUFFIX, follow.id)])
+
+
+    def test_a_follow_up_after_an_answer_owes_no_card_of_that_turn(self):
+        """Review of this change: the earlier request was answered through the tool, then its turn went on and raised
+        a card, before the follow-up's message came into the conversation. Nothing to take over: the follow-up's own
+        turn answers it, as before, and no word says a card it never had is gone."""
+        h = agent(self, timing=fast(agent_timeout=3600.0, agent_hold_check=0.05, agent_hold_gone=0.3))
+        first = ask(h, "/agent 把名单写进成员页")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        wait_until(lambda: h.app.store.run_get(run1["id"]).get("ours_seen"), what="the request seen in its conversation")
+        h.tool("agent_reply", request=run1["id"], text="名单写好了。")
+        h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+        h.http.send_hook[sid] = lambda: (200, {"ok": True})  # taken, queued behind the turn under way
+        follow = ask(h, "/agent 群公告的格式对吗？", root_id=first.id)
+        run2 = running(h, follow)
+        CardTest.raise_card(h, run1)
+        h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_1")
+        h.http.add(sid, "assistant", "text", STUCK)
+        h.http.end_turn(sid)
+        time.sleep(0.2)
+        h.http.item_skew = 10.0  # the follow-up's message, in only now: ten seconds after the card
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "群公告的格式对吗？", client_msg_id="openmate-" + run2["id"])
+        h.http.add(sid, "assistant", "text", "格式对：标题一行，成员一人一行。")
+        h.http.end_turn(sid)
+        wait_until(lambda: [s for s in answers(h) if s["reply_to"] == follow.id], what="the follow-up's answer")
+        time.sleep(1.0)  # agent_hold_gone three times over
+        got = [(s["text"], s["reply_to"]) for s in answers(h)]
+        self.assertEqual(got, [("名单写好了。\n\n" + SUFFIX, first.id), ("格式对：标题一行，成员一人一行。\n\n" + SUFFIX, follow.id)])
+        self.assertEqual(h.app.store.run_get(run2["id"])["state"], "done")
+
+
+class OverdueTest(unittest.TestCase):
+    """Review of this change: past its deadline a request is given up on only once its conversation is quiet, for
+    agent_hub_wait at most, whatever keeps its conversation from being read."""
+
+    def test_an_answer_that_settles_past_the_deadline_goes(self):
+        """The turn answered shortly before the deadline and ended without its turn_duration item: the session list
+        says so only once the conversation was quiet for agent_settle, past the deadline. The answer goes, not the
+        notice."""
+        h = agent(self, timing=fast(agent_timeout=1.0, agent_settle=0.6))
+        msg = ask(h, "/agent 总结一下")
+        run = running(h, msg)
+        sid = run["session_id"]
+        time.sleep(max(0.0, run["created"] + 0.7 - time.time()))
+        h.http.add(sid, "assistant", "text", "总结：周五前更新接口文档。")
+        h.http.finish(sid)
+        wait_until(lambda: answers(h), what="something posted")
+        time.sleep(0.3)
+        self.assertEqual([s["text"] for s in answers(h)], ["总结：周五前更新接口文档。\n\n" + SUFFIX])
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "done")
+
+    def test_a_restart_long_past_the_deadline_reads_the_conversation_first(self):
+        """Review of this change (P1): the extension was stopped while the answer came, and started again more than
+        agent_hub_wait past the deadline: the conversation is read first, and the answer goes, not the notice."""
+        h = agent(self, timing=fast(agent_approval_wait=1.0, agent_hub_wait=0.3))
+        msg = ask(h, "/agent 把名单写进成员页")
+        run = running(h, msg)
+        sid = run["session_id"]
+        CardTest.stuck_items(h, run)
+        cur = held(h, run)
+        h.close()
+        CardTest.end_card(h, run)
+        marked_outcome(h, run, "approved")
+        h.http.add(sid, "assistant", "text", "名单写好了。")
+        h.http.end_turn(sid)
+        time.sleep(max(0.0, cur["card_hold"] + 1.0 + 0.3 + 0.3 - time.time()))
+        h2 = h.restart()
+        h2.wait_ok()
+        wait_until(lambda: answers(h2), what="something posted after the restart")
+        time.sleep(0.3)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in answers(h2)], [("名单写好了。\n\n" + SUFFIX, msg.id)])
+        self.assertEqual(h2.app.store.run_get(run["id"])["state"], "done")
+
+    def test_a_conversation_that_cannot_be_read_at_all_is_still_given_up(self):
+        """Its reads fail with something other than the hub's refusal (a page the extension cannot take): given up
+        on agent_hub_wait after the deadline, saying so, not left waiting for ever."""
+        h = agent(self, timing=fast(agent_timeout=0.5, agent_hub_wait=0.5))
+        msg = ask(h, "/agent 总结一下")
+        run = running(h, msg)
+        with patch.object(h.app.hub, "items", side_effect=ValueError("a page it cannot take")):
+            notice = wait_until(lambda: next((s for s in answers(h) if "不再等待" in s["text"]), None), timeout=5,
+                                what="the notice")
+        self.assertEqual(notice["reply_to"], msg.id)
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "timeout")
 
 
 def answers(h, progress=""):
