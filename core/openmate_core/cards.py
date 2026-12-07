@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import stat
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import threading
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Tuple
 
 from . import images, markup
 from .wire import RPCError
@@ -29,6 +30,58 @@ def enabled(app) -> bool:
 
 
 LISTS = ("bullets", "numbers")
+LIST_LEVELS = 4  # a nested list is drawn this many levels deep at most (deeper items as the deepest)
+_WRITTEN_NUMBER = re.compile(r"[ \t]*(\d{1,9})[.)]")
+
+
+def _lead(text: str, at: int) -> str:
+    """The whitespace a list item's line starts with (at: where the item's words start in the text)."""
+    line = text[text.rfind("\n", 0, at) + 1:at]
+    return line[:len(line) - len(line.lstrip(" \t"))]
+
+
+def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, List[Tuple[int, int]]]]:
+    """The list blocks' items nested by indentation: {block's index: (its list, [(level, number), …] per item)}; its
+    list: the index of the list's first block; number: an ordered item's, from its list's first written number (0 for
+    a bullet). The parser makes an indented item one more item of its list, and an indented item of the other kind a
+    list of its own: adjacent list blocks are one list here (only line breaks between them; a blank line too when the
+    later one is indented, or the list so far nests and the later one goes on with its first level's kind), each item
+    as deep as its indentation among those above it."""
+    out: Dict[int, Tuple[int, List[Tuple[int, int]]]] = {}
+    prev, nested, head = -1, False, -1
+    stack: List[int] = []  # the indentation of each level open
+    lists: Dict[int, Tuple[bool, int]] = {}  # level → (ordered, the next number) of the list open there
+    for i, block in enumerate(blocks):
+        if block.kind not in LISTS:
+            continue
+        ordered = block.kind == "numbers"
+        gap = text[blocks[prev].end:block.start] if prev == i - 1 and prev >= 0 else "x"
+        first = len(_lead(text, block.lines[0][1]).expandtabs(4)) if block.lines else 0
+        if gap.strip() or (gap.count("\n") > 1 and not first and not (nested and lists.get(0, (None,))[0] == ordered)):
+            stack, lists, nested, head = [], {}, False, i  # a list of its own
+        prev = i
+        levels: List[Tuple[int, int]] = []
+        out[i] = (head, levels)
+        for words, at in block.lines:
+            indent = len(_lead(text, at).expandtabs(4))
+            while stack and indent < stack[-1]:
+                stack.pop()
+            if not stack or indent > stack[-1]:
+                stack.append(indent)
+            level = min(len(stack), LIST_LEVELS) - 1
+            nested = nested or level > 0
+            for deeper in [k for k in lists if k > level]:
+                del lists[deeper]
+            number = 0
+            if ordered:
+                if level in lists and lists[level][0]:
+                    number = lists[level][1]
+                else:
+                    written = _WRITTEN_NUMBER.match(text, text.rfind("\n", 0, at) + 1)
+                    number = int(written.group(1)) if written else block.number
+            lists[level] = (ordered, number + 1)
+            levels.append((level, number))
+    return out
 
 
 def _should_render(text: str, blocks: List[markup.Block]) -> bool:
@@ -42,7 +95,7 @@ def _words(run: markup.Run) -> str:
     return run.words + " " + run.url if run.kind == "link" else run.words
 
 
-def _plain_block(text: str, block: markup.Block) -> str:
+def _plain_block(text: str, block: markup.Block, levels: List[Tuple[int, int]] = ()) -> str:
     if block.kind == "code":
         return block["body"]
     lines = ["".join(_words(r) for r in line) for line in block.runs()]
@@ -51,6 +104,8 @@ def _plain_block(text: str, block: markup.Block) -> str:
     elif block.kind == "numbers":
         source = text[block.start:block.end].split("\n")
         lines = [original.split(maxsplit=1)[0] + " " + line for original, line in zip(source, lines)]
+    if levels:  # a nested item indented, two spaces a level
+        lines = ["  " * level + line for line, (level, _) in zip(lines, levels)]
     return "\n".join(lines)
 
 
@@ -61,8 +116,10 @@ def _plain_gap(gap: str) -> str:
 
 def plain_text(text: str, blocks: List[markup.Block]) -> str:
     parts, end = [], 0
-    for block in blocks:
-        parts.extend((_plain_gap(text[end:block.start]), _plain_block(text, block)))
+    nesting = _list_levels(text, blocks)
+    for i, block in enumerate(blocks):
+        levels = nesting[i][1] if i in nesting else []
+        parts.extend((_plain_gap(text[end:block.start]), _plain_block(text, block, levels)))
         end = block.end
     parts.append(_plain_gap(text[end:]))
     return "".join(parts)
@@ -80,9 +137,13 @@ WIDTH = 600
 
 
 def to_document(text: str, blocks: List[markup.Block], mark: str = "") -> dict:
-    """The renderer receives plain text and explicit styles for each block and run."""
+    """The renderer receives plain text and explicit styles for each block and run. Adjacent list blocks are one list
+    (_list_levels): its items say how deep they are (level, when nested) and whether they are numbered (ordered, when
+    not as the list's first item)."""
     out = []
-    for block in blocks:
+    nesting = _list_levels(text, blocks)
+    lists: Dict[int, dict] = {}  # a list (its first block's index) → its block in the document
+    for i, block in enumerate(blocks):
         kind = block.kind
         if kind == "code":
             out.append({"kind": kind, "text": block["body"]})
@@ -103,9 +164,19 @@ def to_document(text: str, blocks: List[markup.Block], mark: str = "") -> dict:
             else:
                 out.append({"kind": kind, "lines": lines})
         elif kind in LISTS:
-            items = [{"marker": "•" if kind == "bullets" else str(block.number + i), "runs": runs}
-                     for i, runs in enumerate(lines)]
-            out.append({"kind": kind, "items": items})
+            head, levels = nesting[i]
+            if head not in lists:
+                lists[head] = {"kind": kind, "items": []}
+                out.append(lists[head])
+            target = lists[head]
+            ordered = kind == "numbers"
+            for runs, (level, number) in zip(lines, levels):
+                item = {"marker": str(number) if ordered else "•", "runs": runs}
+                if level:
+                    item["level"] = level
+                if ordered != (target["kind"] == "numbers"):
+                    item["ordered"] = ordered
+                target["items"].append(item)
         else:
             out.append({"kind": kind, "lines": lines})
     return {"width": WIDTH, "mark": mark, "blocks": out}
@@ -143,6 +214,8 @@ struct Run: Decodable {
 struct ListItem: Decodable {
     let marker: String
     let runs: [Run]
+    let level: Int?  // nested this deep (0: the list's own level)
+    let ordered: Bool?  // numbered or not, when not as the list's kind says
 }
 
 func color(_ rgb: UInt32) -> NSColor {
@@ -207,8 +280,8 @@ enum Decoration {
     case panel(NSTextBlock, Block.Kind)
     case titleRule
     case section
-    case bullet
-    case number(String, CGFloat)
+    case bullet(Int, CGFloat)  // its level, where its marker starts
+    case number(String, CGFloat, CGFloat)  // its marker, the badge's width, where it starts
     case inlineCode
     case footer
 }
@@ -260,14 +333,22 @@ struct PosterText {
 
     mutating func appendList(_ items: [ListItem], ordered: Bool, after: CGFloat) {
         let markerAttributes: [NSAttributedString.Key: Any] = [.font: badgeFont]
-        let badgeWidth = max(24, ceil(items.map { ($0.marker as NSString).size(withAttributes: markerAttributes).width }
-            .max() ?? 0) + 10)
+        let badgeWidth = max(24, ceil(items.filter { $0.ordered ?? ordered }
+            .map { ($0.marker as NSString).size(withAttributes: markerAttributes).width }.max() ?? 0) + 10)
+        // A nested item's marker starts where the words of the item above it at the level above start.
+        var wordsAt: [CGFloat] = []  // per level open: where the latest item's words start
         for (index, item) in items.enumerated() {
+            let level = min(max(item.level ?? 0, 0), wordsAt.count)
+            let isOrdered = item.ordered ?? ordered
+            let markerAt: CGFloat = level == 0 ? 0 : wordsAt[level - 1]
+            let indent = markerAt + (isOrdered ? badgeWidth + 10 : 20)
+            wordsAt.removeSubrange(level...)
+            wordsAt.append(indent)
             let start = text.length
             appendLines([item.runs])
             let gap = index == items.count - 1 ? after : 4
-            let range = finishParagraph(from: start, after: gap, indent: ordered ? badgeWidth + 10 : 20)
-            decorations.append((range, ordered ? .number(item.marker, badgeWidth) : .bullet))
+            let range = finishParagraph(from: start, after: gap, indent: indent)
+            decorations.append((range, isOrdered ? .number(item.marker, badgeWidth, markerAt) : .bullet(level, markerAt)))
         }
     }
 
@@ -369,14 +450,28 @@ func drawDecorations(_ decorations: [(NSRange, Decoration)], layout: NSLayoutMan
         case .bullet, .number:
             let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
             let middle = origin.y + firstLine.midY
-            if case let .number(marker, width) = decoration {
-                let badge = CGRect(x: origin.x, y: middle - 12, width: width, height: 24)
+            if case let .number(marker, width, at) = decoration {
+                let x = origin.x + at
+                let badge = CGRect(x: x, y: middle - 12, width: width, height: 24)
                 fill(cg, badge, radius: 12, ink: badgeBackground, border: badgeBorder)
                 let label = styled(marker, font: badgeFont, ink: accentText)
                 let size = label.size()
-                label.draw(at: CGPoint(x: origin.x + (width - size.width) / 2, y: middle - size.height / 2))
-            } else {
-                fill(cg, CGRect(x: origin.x + 3, y: middle - 3, width: 6, height: 6), radius: 3, ink: accent)
+                label.draw(at: CGPoint(x: x + (width - size.width) / 2, y: middle - size.height / 2))
+            } else if case let .bullet(level, at) = decoration {
+                // a dot, then a ring, then a small square, as a level goes deeper
+                let x = origin.x + at
+                switch level {
+                case 0:
+                    fill(cg, CGRect(x: x + 3, y: middle - 3, width: 6, height: 6), radius: 3, ink: accent)
+                case 1:
+                    cg.saveGState()
+                    cg.setStrokeColor(accent.cgColor)
+                    cg.setLineWidth(1.5)
+                    cg.strokeEllipse(in: CGRect(x: x + 3.75, y: middle - 2.25, width: 4.5, height: 4.5))
+                    cg.restoreGState()
+                default:
+                    fill(cg, CGRect(x: x + 3.5, y: middle - 2.5, width: 5, height: 5), radius: 1, ink: accent)
+                }
             }
         case .inlineCode:
             layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),

@@ -113,6 +113,71 @@ class MarkupTest(unittest.TestCase):
                          "标题\n粗体、行内代码和链接 http://example.org\n\n• 一\n• 二\n• 三\n\n"
                          "7) 七\n10. 十\n\n第一行\n第二行\n\n  **原样**\n\n   > x  \n\n_其他_")
 
+    NESTED = ("## 团本攻略\n"
+              "1. 开荒前准备\n"
+              "   - 装等 620 以上\n"
+              "   - 带好药水：\n"
+              "     - 力量药水 ×5\n"
+              "     - 治疗药水 ×10\n"
+              "2. 一阶段\n"
+              "   - 坦克把首领拉到墙角\n"
+              "   - 输出先打小怪\n"
+              "3. 二阶段\n"
+              "   1. 先打断读条\n"
+              "   2. 再集火\n"
+              "\n"
+              "- 注意事项\n"
+              "\t- 不要站在火圈里")
+
+    def test_nested_lists_keep_their_levels(self):
+        """A reply's nested list (the user's 12-06 raid guide came out one level deep): each item as deep as its
+        indentation, numbered within its own list, the bullets inside a numbered list part of it."""
+        from openmate_core import cards
+
+        blocks = cards.to_document(self.NESTED, markup.blocks(self.NESTED))["blocks"]
+        self.assertEqual([b["kind"] for b in blocks], ["title", "numbers", "bullets"])
+        items = [(it["marker"], it.get("level", 0), it.get("ordered"), it["runs"][0]["text"]) for it in blocks[1]["items"]]
+        self.assertEqual(items, [
+            ("1", 0, None, "开荒前准备"),
+            ("•", 1, False, "装等 620 以上"),
+            ("•", 1, False, "带好药水："),
+            ("•", 2, False, "力量药水 ×5"),
+            ("•", 2, False, "治疗药水 ×10"),
+            ("2", 0, None, "一阶段"),
+            ("•", 1, False, "坦克把首领拉到墙角"),
+            ("•", 1, False, "输出先打小怪"),
+            ("3", 0, None, "二阶段"),
+            ("1", 1, None, "先打断读条"),
+            ("2", 1, None, "再集火"),
+        ])
+        self.assertEqual([(it["marker"], it.get("level", 0)) for it in blocks[2]["items"]], [("•", 0), ("•", 1)])
+
+    def test_nested_numbers_and_flat_lists(self):
+        from openmate_core import cards
+
+        def shape(text):
+            return [[(it["marker"], it.get("level", 0), it.get("ordered")) for it in b["items"]]
+                    for b in cards.to_document(text, markup.blocks(text))["blocks"] if b["kind"] in ("bullets", "numbers")]
+
+        # one numbered list with a numbered one inside it: each counts on its own
+        self.assertEqual(shape("1. 甲\n   1. 乙\n   2. 丙\n2. 丁"), [[("1", 0, None), ("1", 1, None), ("2", 1, None),
+                                                                     ("2", 0, None)]])
+        self.assertEqual(shape("- 甲\n  1. 乙\n  2. 丙\n- 丁"), [[("•", 0, None), ("1", 1, True), ("2", 1, True),
+                                                                 ("•", 0, None)]])
+        # deeper than four levels: as the fourth
+        self.assertEqual([lv for _, lv, _ in shape("- 1\n  - 2\n    - 3\n      - 4\n        - 5")[0]], [0, 1, 2, 3, 3])
+        # flat lists as before: a blank line between two lists keeps them apart
+        self.assertEqual(shape("- 一\n- 二\n\n3) 三\n9. 四"), [[("•", 0, None), ("•", 0, None)],
+                                                                [("3", 0, None), ("4", 0, None)]])
+
+    def test_plain_text_keeps_the_nesting(self):
+        from openmate_core import cards
+
+        self.assertEqual(cards.plain_text(self.NESTED, markup.blocks(self.NESTED)),
+                         "团本攻略\n1. 开荒前准备\n  • 装等 620 以上\n  • 带好药水：\n    • 力量药水 ×5\n"
+                         "    • 治疗药水 ×10\n2. 一阶段\n  • 坦克把首领拉到墙角\n  • 输出先打小怪\n3. 二阶段\n"
+                         "  1. 先打断读条\n  2. 再集火\n\n• 注意事项\n  • 不要站在火圈里")
+
     def test_render_thresholds_and_the_markdown_requirement(self):
         from openmate_core import cards
 
@@ -509,6 +574,35 @@ class MacRenderTest(unittest.TestCase):
                 self.assertEqual(len(lines), 4)
                 for index, (marker, line) in enumerate(zip(markers, (lines[0], lines[1], lines[3])), 1):
                     self.assertLessEqual(abs(marker - line), 2 * scale, f"list item {index}")
+
+    def test_nested_items_start_further_in(self):
+        """Each level's words start where the words of the item above it start, one marker further in."""
+        from openmate_core import cards
+
+        text = "- 田\n  - 田\n    - 田\n- 田\n  1. 田\n  2. 田"
+        png = self.cache.parent / "nested.png"
+        bmp = png.with_suffix(".bmp")
+        cards.render(cards.to_document(text, markup.blocks(text), "AI"), png, self.cache)
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", str(png), "--out", str(bmp)],
+                       check=True, capture_output=True)
+        bitmap = bmp.read_bytes()
+        offset, = struct.unpack_from("<I", bitmap, 10)
+        width, height, _, bits, compression = struct.unpack_from("<iiHHI", bitmap, 18)
+        self.assertEqual((bits, compression), (24, 0))
+        stride = (width * 3 + 3) & ~3
+
+        def dark(x, y):
+            row = y if height < 0 else height - 1 - y
+            start = offset + row * stride + x * 3
+            return max(bitmap[start:start + 3]) < 100
+
+        scale, origin = 3, 48 * 3
+        rows = [y for y in range(origin, abs(height) - origin) if any(dark(x, y) for x in range(origin, width - origin))]
+        lines = [list(span) for _, span in groupby(enumerate(rows), key=lambda pair: pair[1] - pair[0])]
+        lefts = [min(x for _, y in line for x in range(origin, width - origin) if dark(x, y)) for line in lines]
+        lefts = [(left - lefts[0]) / scale for left in lefts[:6]]  # (the footer's line last)
+        for got, want in zip(lefts, (0, 20, 40, 0, 34, 34)):  # a bullet's words 20 in, a numbered one's 34
+            self.assertLessEqual(abs(got - want), 2, lefts)
 
     def test_long_cards_render_at_two_times_or_fall_back_to_text(self):
         from openmate_core import cards
