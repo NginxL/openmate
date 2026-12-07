@@ -168,6 +168,24 @@ class ForwardTest(unittest.TestCase):
         h.tool("agent_reply", request=run1["id"], text="发版说明也定稿了")
         self.assertEqual(h.sent()[-1]["reply_to"], first.id)
 
+    def test_a_lookup_under_way_does_not_turn_a_reply_from_the_follow_up_that_took_over(self):
+        """Review of the fifth round's fixes: a follow-up asked of the assistant took over the first request; another
+        follow-up's Agent is being looked up (nothing handed yet). A reply naming the first request answers the one that
+        took over."""
+        h = agent(self)
+        first = ask(h, "/agent 帮我把发版说明整理一下")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        h.http.add_agent("agent-1")
+        h.http.add_todo("todo_1", sid, [("mac-agent", "agent-1")], title="整理发版说明")
+        ask_msg, ask_run = went_to_the_assistant(self, h, first, sid, "/agent 问助手 顺便看看进度")
+        wait_until(lambda: "asked_ts" in h.app.store.run_get(ask_run["id"]), what="read in its conversation")
+        h.http.todos_delay = 1.0
+        follow_up(h, first, "/agent 再改一处")
+        wait_until(lambda: [r for r in h.app.store.runs_in_chat(TEAM) if r.get("forwarding")], what="the lookup")
+        h.tool("agent_reply", request=run1["id"], text="进度过半")
+        self.assertEqual(h.sent()[-1]["reply_to"], ask_msg.id)
+
     def test_a_stop_while_the_agent_is_looked_up_stops_the_conversation(self):
         h, first, run1, sid = dispatched(self)
         forwarded(self, h, first, sid)
