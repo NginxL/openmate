@@ -2827,7 +2827,6 @@ class AgentRunner:
                                 log.info("/agent send reconciliation %s: found", cur["id"])
                         continue
                     kind, role = it.get("kind") or "", it.get("role") or ""
-                    waiting = bool(cur.get("card_owed") or cur.get("card_unsure"))  # (as they were before this item)
                     if cur.pop("card_unsure", None):
                         # the conversation went on before the hub said whether a card waited when that turn ended
                         # (a card's outcome, say): its words are not posted; the turn now under way ends as usual
@@ -2844,10 +2843,6 @@ class AgentRunner:
                         del cur["card_owed"]
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
-                    if _card_outcome(it) and not cur.get("card_hold") and waiting:
-                        # the outcome of the card it waits on (owed, or its turn's end put off) starts the next turn,
-                        # which has its own agent_timeout from here, however long it takes to say its first word
-                        cur["card_resumed"] = time.time()
                     if role == "assistant":
                         answered = True
                         if cur.get("card_hold"):  # the next turn (the card's outcome came): its end is the answer's

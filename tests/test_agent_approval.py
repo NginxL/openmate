@@ -13,13 +13,10 @@ import shutil
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 from harness import fast, stamp, wait_until
 from test_agent import SUFFIX, agent, ask, replies, running
 from test_wechat_platform import wechat
-
-from openmate_core.hub import HubError
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
@@ -740,46 +737,6 @@ class NoticeTest(unittest.TestCase):
         self.assertNotIn("公会站导出", texts[0])
         self.assertNotIn("1Password", texts[0])
         self.assertNotIn(STUCK, texts[0])
-
-
-class OutcomeTimeTest(unittest.TestCase):
-    """The outcome of a card a request waits on (owed, or its turn's end put off) starts the next turn's own time."""
-
-    def test_an_outcome_after_a_turns_end_put_off_starts_its_own_time(self):
-        """Its turn's end was put off (the hub could not say whether a card waits), then the card's outcome came
-        late in the request's agent_timeout: the turn it starts has its own time, no notice at the request's deadline."""
-        h = _wechat_with(self, fast(agent_timeout=4.0))
-        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
-        sid = run["session_id"]
-        n = len(h.sent())
-        row = h.app.hub.session_row
-        fail = [True]
-
-        def session_row(*a, **kw):
-            if fail[0]:
-                raise HubError(503, "unavailable")
-            return row(*a, **kw)
-
-        with patch.object(h.app.hub, "session_row", side_effect=session_row):
-            h.http.add(sid, "assistant", "text", STUCK)
-            h.http.end_turn(sid)
-            wait_until(lambda: h.app.store.run_get(run["id"]).get("card_unsure"), what="put off")
-            start = float(h.app.store.run_get(run["id"]).get("reconciled_at") or run["created"])
-            time.sleep(max(0.0, start + 2.0 - time.time()))
-            marked_outcome(h, run, "approved")
-            time.sleep(max(0.0, start + 5.0 - time.time()))  # the request's deadline a second behind
-            self.assertEqual(len(h.sent()), n, "no notice")
-            fail[0] = False
-            h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
-            h.http.end_turn(sid)
-            wait_until(lambda: len(h.sent()) > n, timeout=10, what="the answer")
-            time.sleep(0.3)
-        texts = [s["text"] for s in h.sent()[n:]]
-        self.assertEqual(len(texts), 1, texts)
-        self.assertTrue(texts[0].startswith("写好了"), texts)
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def answers(h, progress=""):
