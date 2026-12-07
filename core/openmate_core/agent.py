@@ -435,6 +435,7 @@ class AgentRunner:
         self._own: Dict[tuple, List[float]] = {}  # a tool's formatted sends (own_send): their echoes are none either
         self._own_gen = 0  # one more at each forget: a send's end from the account before is none of the next one's
         self._asked: Dict[str, float] = {}  # run id → when its session's status was last asked
+        self._ended_seen: Dict[str, int] = {}  # run id → transcript cursor at its first ended-unanswered status read
         self._held_read: Dict[str, float] = {}  # run id → when the conversation of a run held for a card was last read
         self._handing: Dict[str, tuple] = {}  # run id → (chat, thread, asked at) of a follow-up being handed to an Agent
         self._handed = threading.Condition(self._mu)
@@ -671,6 +672,7 @@ class AgentRunner:
             self._posted.clear()
             self._own.clear()  # (the formatted sends of the account before: their echoes are none of this one's)
             self._own_gen += 1
+            self._ended_seen.clear()
             self._handing.clear()  # that account's follow-ups being handed on hold up none of the next one's
             self._handed.notify_all()
 
@@ -1908,6 +1910,15 @@ class AgentRunner:
                             fields = {"machine_id": mid, "session_id": sid, "last_seq": self._latest_seq(mid, sid),
                                       "client_msg_id": "openmate-" + run["id"], "ours_seen": False,
                                       "continued": prev["id"], "remote": run["remote"]}
+                        if not pending and self._engine(run) in ("cdx", "agy"):
+                            # Keep the previous turn's error with the send so a resumed send uses the same baseline.
+                            try:
+                                before = self.hub.session_row(fields["machine_id"], fields["session_id"],
+                                                              timeout=min(1.0, max(0.01, deadline - time.time())))
+                            except HubError:
+                                before = None
+                            fields["prior_turn_error"] = (self._digest(str(before.get("turn_error") or ""))
+                                                          if before is not None else None)
                         attempt = time.time()
                         if attempt >= deadline:
                             continue
@@ -3455,18 +3466,37 @@ class AgentRunner:
         return bool(run.get("replies")) and row.get("status") == "offline"
 
     def _ended_unanswered(self, run: dict) -> Optional[str]:
-        """The terminal status of a turn with no assistant items or reply. An empty reason means no error was given."""
-        if (self._engine(run) not in ("cdx", "agy") or not run.get("ours_seen") or run.get("answered")
-                or not self._unanswered(run) or run.get("card_hold") or run.get("card_owed")):
+        """Two status reads confirm an unanswered turn ended without transcript progress between them."""
+        if self._engine(run) not in ("cdx", "agy"):
             return None
+        rid = run["id"]
+        if (not run.get("ours_seen") or run.get("answered") or not self._unanswered(run)
+                or run.get("card_hold") or run.get("card_owed")):
+            with self._mu:
+                self._ended_seen.pop(rid, None)
+            return None
+
         now = time.time()
         row = self._settle_row(run, now)
-        if (not row or row.get("status") not in ("done", "idle") or row.get("state") == "needs_you"
-                or row.get("pending_interactions")):
+        if row is None:
             return None
-        error = one_line(str(row.get("turn_error") or ""), 200)
-        if not error and now - float(run.get("submitted") or run["created"]) < 8 * self.app.timing.agent_settle:
-            return None  # the idle status from before submission can linger
+        row_error = str(row.get("turn_error") or "")
+        prior_error = run.get("prior_turn_error")
+        if run.get("continued") and (prior_error is None or prior_error == self._digest(row_error)):
+            row_error = ""  # only a known new error can shorten a follow-up's grace period
+        error = one_line(row_error, 200)
+        past_grace = now - float(run.get("submitted") or run["created"]) >= 8 * self.app.timing.agent_settle
+        ended = (row.get("status") in ("done", "idle") and row.get("state") != "needs_you"
+                 and not row.get("pending_interactions") and (error or past_grace))
+        seq = int(run.get("last_seq") or 0)
+        with self._mu:
+            first_seq = self._ended_seen.pop(rid, None)
+            if not ended:
+                return None
+            if first_seq != seq:
+                self._ended_seen[rid] = seq
+                return None
+        # An empty reason means neither the row nor the transcript gave an error.
         return error or run.get("last_notice") or ""
 
     def _settle_row(self, run: dict, now: float) -> Optional[dict]:
@@ -3477,11 +3507,14 @@ class AgentRunner:
             self._asked[run["id"]] = now
             for k in [k for k, at in self._asked.items() if now - at > 3600]:
                 del self._asked[k]
+                self._ended_seen.pop(k, None)
         bound = self._is_bound(run)
         try:
             row = (self.hub.session_row(run["machine_id"], run["session_id"], include_archived=True) if bound
                    else self.hub.session_row(run["machine_id"], run["session_id"]))
         except HubError as e:
+            with self._mu:
+                self._ended_seen.pop(run["id"], None)
             if bound:
                 self._bound_offline(run, False, now)
             log.info("/agent session status: HTTP %s", e.status)

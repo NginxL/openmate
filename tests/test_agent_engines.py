@@ -14,6 +14,7 @@ from unittest.mock import patch
 from harness import HubSideError, fast, wait_until
 from openmate_core.agent import DEFAULT_HEADER, model_label
 from test_agent import agent, ask, run_of, running, started
+import test_agent_approval
 from test_agent_bindings import MID, SID, bind, state
 from test_channel import SOLO, TEAM, channel, manifest, received, say
 
@@ -484,7 +485,7 @@ class EngineFailureTest(unittest.TestCase):
         self.assertNotEqual(next_run["session_id"], sid)
 
     def test_cdx_turn_error_fails_before_the_grace_period(self):
-        h = engines(self, timing=fast(agent_settle=10))
+        h = engines(self, timing=fast(agent_settle=0.3))
         original = h.app.hub.start_conversation
 
         def start_with_error(*args, **kwargs):
@@ -498,7 +499,85 @@ class EngineFailureTest(unittest.TestCase):
         with patch.object(h.app.hub, "start_conversation", side_effect=start_with_error):
             msg = ask(h, "/cdx 启动后报错")
             failed = state(h, msg, "failed")
+        elapsed = time.time() - failed["submitted"]
+        self.assertGreaterEqual(elapsed, h.timing.agent_settle)
+        self.assertLess(elapsed, 8 * h.timing.agent_settle)
         self.assertEqual(failed["error"], "这一轮结束了，但没有产生回复：Codex process exited")
+
+    def test_cdx_followup_ignores_the_previous_turn_error_on_a_lagging_row(self):
+        h = engines(self, timing=fast(agent_settle=0.2))
+        first = ask(h, "/cdx 第一条")
+        run = running(h, first)
+        sid = run["session_id"]
+        error = "Codex process exited"
+        h.http.add(sid, "assistant", "text", error, is_error=True)
+        with h.http.lock:
+            h.http.sessions[sid]["turn_error"] = error
+        h.http.end_turn(sid)
+        state(h, first, "done")
+        wait_until(lambda: h.sent(), what="previous turn's answer")
+        self.assertIn(error, h.sent()[0]["text"])
+
+        original = h.app.hub.session_row
+        submitted = threading.Event()
+        reads = []
+
+        def on_send():
+            h.http.sessions[sid].pop("turn_error")
+            submitted.set()
+
+        def lagging_row(mid, session_id, **kw):
+            row = original(mid, session_id, **kw)
+            if session_id == sid and submitted.is_set():
+                # Keep the previous row visible for two polls, still within the submission grace.
+                if len(reads) < 2:
+                    row = dict(row, status="done", state="unread", turn_error=error)
+                reads.append(row["status"])
+            return row
+
+        h.http.send_hook[sid] = on_send
+        with patch.object(h.app.hub, "session_row", side_effect=lagging_row):
+            follow = ask(h, "/cdx 再试一次", root_id=first.id, placement="thread")
+            wait_until(lambda: len(reads) >= 3 or run_of(h, follow)["state"] == "failed", what="row to catch up")
+            current = run_of(h, follow)
+            self.assertEqual(current["session_id"], sid)
+            self.assertEqual(current["state"], "running", current.get("error"))
+            self.assertEqual(reads[:3], ["done", "done", "working"])
+            h.tool("agent_reply", request=current["id"], text="这是追问的答案")
+            finish(h, follow, current)
+        self.assertEqual([s["text"].splitlines()[0] for s in h.sent()], [error, "这是追问的答案"])
+
+    def test_cdx_early_card_approval_restarts_confirmation_when_a_new_item_arrives(self):
+        h = engines(self)
+        msg = ask(h, "/cdx 需要批准的操作")
+        run = running(h, msg)
+        sid = run["session_id"]
+        time.sleep(9 * h.timing.agent_settle)  # the card outlasts the submission grace
+        original = h.app.hub.session_row
+        reads = []
+        outcome_seq = 0
+
+        def lagging_row(mid, session_id, **kw):
+            row = original(mid, session_id, **kw)
+            if session_id == sid and outcome_seq and run_of(h, msg)["last_seq"] >= outcome_seq:
+                if len(reads) < 2:
+                    row = dict(row, status="done", state="unread")
+                if not reads:
+                    h.http.add(sid, "system", "notice", "Continuing after approval")
+                reads.append(row["status"])
+            return row
+
+        with patch.object(h.app.hub, "session_row", side_effect=lagging_row):
+            with h.http.lock:
+                test_agent_approval.AnsweredAsTheTurnEndsTest.raced(h, run, outcome="approved")
+                outcome_seq = h.http.sessions[sid]["items"][-1]["seq"]
+            wait_until(lambda: len(reads) >= 3 or run_of(h, msg)["state"] == "failed", what="row to catch up")
+            current = run_of(h, msg)
+            self.assertEqual(current["state"], "running", current.get("error"))
+            self.assertEqual(reads[:3], ["done", "done", "working"])
+            finish(h, msg, run, answer="批准后做完了。")
+        wait_until(lambda: h.sent(), what="answer after approval")
+        self.assertEqual([s["text"] for s in h.sent()], ["批准后做完了。\n\n> 🤖 AI 回复 · GPT-6.2 Sol"])
 
     def test_working_turn_stays_running_even_after_grace_and_with_a_row_error(self):
         h = engines(self)
