@@ -45,11 +45,12 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
     list: the index of the list's first block; number: an ordered item's, as written for the first item of a block
     (the parser's own numbering), counted on within it (0 for a bullet). The parser makes an indented item one more
     item of its list, and an indented item of the other kind a list of its own: adjacent list blocks are one list here
-    (only line breaks between them; a blank line too when the later one is indented further than the list's first
-    level, or the list so far nests and the later one goes on with its first level's kind), each item as deep as its
-    indentation among those above it. Each depth counts on its own, also past LIST_LEVELS (drawn as the deepest)."""
+    (only line breaks between them; a blank line too when the later one is indented as far as the words of the list's
+    latest first-level item, so it is inside that item, or the list so far nests and the later one goes on at its first
+    level with that level's kind), each item as deep as its indentation among those above it. Each depth counts on its own, also past LIST_LEVELS (drawn as the deepest)."""
     out: Dict[int, Tuple[int, List[Tuple[int, int]]]] = {}
     prev, nested, head = -1, False, -1
+    inside = 0  # where the words of the list's latest first-level item start: an item indented as far is inside it
     stack: List[int] = []  # the indentation of each level open
     lists: Dict[int, Tuple[bool, int]] = {}  # level → (ordered, the next number) of the list open there
     for i, block in enumerate(blocks):
@@ -59,9 +60,9 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
         gap = text[blocks[prev].end:block.start] if prev == i - 1 and prev >= 0 else "x"
         first = len(_lead(text, block.lines[0][1]).expandtabs(4)) if block.lines else 0
         top = stack[0] if stack else 0
-        if gap.strip() or (gap.count("\n") > 1 and first <= top
-                           and not (nested and lists.get(0, (None,))[0] == ordered)):
-            stack, lists, nested, head = [], {}, False, i  # a list of its own
+        if gap.strip() or (gap.count("\n") > 1 and first < inside
+                           and not (nested and first <= top and lists.get(0, (None,))[0] == ordered)):
+            stack, lists, nested, head, inside = [], {}, False, i, 0  # a list of its own
         prev = i
         levels: List[Tuple[int, int]] = []
         out[i] = (head, levels)
@@ -73,6 +74,8 @@ def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, 
                 stack.append(indent)
             depth = len(stack) - 1
             nested = nested or depth > 0
+            if not depth:
+                inside = len(text[text.rfind("\n", 0, at) + 1:at].expandtabs(4))
             for deeper in [k for k in lists if k > depth]:
                 del lists[deeper]
             number = 0

@@ -183,6 +183,10 @@ class MarkupTest(unittest.TestCase):
         self.assertEqual(shape("  1. 甲\n  2. 乙\n\n  7) 丙\n  8) 丁"), [[("1", 0), ("2", 0)], [("7", 0), ("8", 0)]])
         self.assertEqual(shape("1. 一\n   1. 二\n      1. 三\n         5. 四\n            1. 五\n         6. 六"),
                          [[("1", 0), ("1", 1), ("1", 2), ("5", 3), ("1", 3), ("6", 3)]])
+        # after a blank line, a list not indented as far as the words of the item above is not inside it
+        self.assertEqual(shape("1. 甲\n   - 乙\n2. 丙\n   1. 丁\n\n  7) 戊\n  8) 己"),
+                         [[("1", 0), ("•", 1), ("2", 0), ("1", 1)], [("7", 0), ("8", 0)]])
+        self.assertEqual(shape("1. 甲\n\n   - 乙\n\n2. 丙"), [[("1", 0), ("•", 1), ("2", 0)]])
 
     def test_plain_text_keeps_the_nesting(self):
         from openmate_core import cards
