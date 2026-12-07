@@ -1408,6 +1408,131 @@ class CodexReview2Test(unittest.TestCase):
         self.assertNotIn("公会站导出", texts[0])
         self.assertIn(STUCK, texts[0], "the request's own words")
 
+    def test_held_before_the_upgrade_a_private_question_stays_private(self):
+        """(P1, fourth review) A run held before this version (no record of its turn having begun): the owner's question
+        in Persona, the private answer, held again; the notice does not say the private answer."""
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        first = held(h, run)["card_hold"]
+        with h.app.agent._lock(run["id"]):  # as an older version kept it
+            cur = h.app.store.run_get(run["id"])
+            for k in ("spoke", "spoke_after", "held_text"):
+                cur.pop(k, None)
+            h.app.store.run_put(cur)
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+            h.http.add(sid, "assistant", "text", self.PRIVATE)
+            h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(h.app.store.run_get(run["id"])),
+                   what="held again")
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertNotIn("公会站导出", texts[0])
+
+    def test_a_turn_that_said_nothing_then_a_private_picture(self):
+        """(P1, fourth review) The request's turn ended on its card having said nothing; the owner sends a picture in
+        Persona and the conversation says what is on it; held again. The notice does not say it."""
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+        CardTest.raise_card(h, run)
+        h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_1")
+        h.http.end_turn(sid)
+        first = held(h, run)["card_hold"]
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "image", "")
+            h.http.add(sid, "assistant", "text", "图上是你的银行卡，卡号尾号 0420。")
+            h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(h.app.store.run_get(run["id"])),
+                   what="held again")
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertNotIn("银行卡", texts[0])
+
+    def test_a_follow_up_takes_over_without_posting_a_private_answer(self):
+        """(P1, fourth review) The turn after the card's outcome answered, then the owner asked in Persona and was
+        answered, all before the earlier request was read again; a follow-up comes. Nothing goes out for the earlier
+        request (as before this change), the private answer least of all; the follow-up is answered."""
+        h = agent(self, timing=fast(agent_hold_poll=30.0, agent_timeout=3600.0, agent_settle=0.3))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        time.sleep(0.2)  # read once while held: the next read is 30 s away
+        with h.http.lock:
+            CardTest.end_card(h, run1)
+            marked_outcome(h, run1, "approved")
+            h.http.add(sid, "assistant", "text", "名单写好了。")
+            h.http.end_turn(sid)
+            h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+            h.http.add(sid, "assistant", "text", self.PRIVATE)
+            h.http.end_turn(sid)
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        running(h, follow)
+        h.http.add(sid, "assistant", "text", "群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: [s for s in answers(h) if s["reply_to"] == follow.id], what="the follow-up's answer")
+        time.sleep(0.5)
+        for s in answers(h):
+            self.assertNotIn("公会站导出", s["text"])
+        self.assertEqual([(s["text"], s["reply_to"]) for s in answers(h)], [("群公告也改好了。\n\n" + SUFFIX, follow.id)])
+
+    def test_another_cards_outcome_does_not_end_the_hold(self):
+        """(P1, fourth review) Held for card P; another card's outcome comes into the conversation and no turn follows:
+        still held for P (its own day), not given up on at the plain agent_timeout."""
+        h = _wechat_with(self, fast(agent_timeout=0.4))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        held(h, run)
+        h.http.add(sid, "user", "text", "Approval ix-other is approved and is no longer pending.")
+        h.http.sessions[sid]["working"] = False
+        time.sleep(1.2)  # agent_timeout three times over
+        self.assertEqual(len(h.sent()), n, "no notice")
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual(cur["state"], "running")
+        self.assertTrue(cur.get("card_hold"))
+
+    def test_an_answer_that_came_as_the_card_was_asked_after_is_no_early_end(self):
+        """(P1, fourth review) The card gone and the conversation quiet long enough; just as the hub is asked about the
+        card, the outcome, the answer and the turn's end come in: the answer goes, not the early notice."""
+        h = _wechat_with(self, fast(agent_hold_check=0.05, agent_hold_gone=0.3, agent_hold_poll=0.05))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        held(h, run)
+        runner = h.app.agent
+        original = runner._card_waits
+        came = []
+
+        def card_waits(r, *a, **kw):
+            gone = float((h.app.store.run_get(r["id"]) or {}).get("card_gone_since") or 0)
+            if kw.get("sure") and gone and time.time() - gone >= 0.31 and not came:  # (the check that ends it early)
+                came.append(1)
+                with h.http.lock:
+                    marked_outcome(h, run, "approved")
+                    h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+                    h.http.end_turn(sid)
+            return original(r, *a, **kw)
+
+        with patch.object(runner, "_card_waits", side_effect=card_waits):
+            CardTest.end_card(h, run)
+            wait_until(lambda: len(h.sent()) > n, what="something posted")
+            time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了"), texts)
+
     def test_another_cards_outcome_does_not_make_a_private_answer_public(self):
         """(P1) Held for a proposal; the owner's question, the private answer, its end and then an older card's outcome
         come in one read. Nothing that goes to the chat says the private answer."""
@@ -1532,13 +1657,13 @@ class CodexReview2Test(unittest.TestCase):
         original = runner._poll
         paused = [True]
 
-        def poll(run):  # the loop does not read it meanwhile; the follow-up's catch-up does
+        def poll(run, *a, **kw):  # the loop does not read it meanwhile; the follow-up's catch-up does
             f = sys._getframe(1)
             while f is not None and f.f_code.co_name != "_catch_up":
                 f = f.f_back
             if paused[0] and run["id"] == run1["id"] and f is None:
                 return None
-            return original(run)
+            return original(run, *a, **kw)
 
         with patch.object(runner, "_poll", side_effect=poll):
             time.sleep(0.2)

@@ -134,6 +134,23 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual([s["reply_to"] for s in replies(h) if "都安排好了" in s["text"]], [ask_msg.id],
                          "said once, under the request asked last")
 
+    def test_a_task_result_naming_a_request_taken_over_answers_the_forwarded_follow_up(self):
+        """Codex review of the /agent card-hold change: the first request's turn goes on, a follow-up goes to the task's
+        Agent, a later one to the assistant (which takes the conversation over). The task's result, naming the first
+        request, answers the follow-up handed to the Agent, as before: not the one asked of the assistant."""
+        h = agent(self)
+        first = ask(h, "/agent 帮我把发版说明整理一下")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        h.http.add_agent("agent-1")
+        h.http.add_todo("todo_1", sid, [("mac-agent", "agent-1")], title="整理发版说明")
+        msg, _ = forwarded(self, h, first, sid)
+        ask_msg, ask_run = went_to_the_assistant(self, h, first, sid, "/agent 问助手 顺便看看进度")
+        self.assertEqual(h.app.store.run_get(run1["id"])["superseded_by"], ask_run["id"])
+        wait_until(lambda: "asked_ts" in h.app.store.run_get(ask_run["id"]), what="the later one read in its conversation")
+        h.tool("agent_reply", request=run1["id"], text="README 也改好了")
+        self.assertEqual(h.sent()[-1]["reply_to"], msg.id)
+
     def test_a_stop_while_the_agent_is_looked_up_stops_the_conversation(self):
         h, first, run1, sid = dispatched(self)
         forwarded(self, h, first, sid)
