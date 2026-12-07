@@ -1992,12 +1992,9 @@ class LarkXBackend(Backend):
                     if cid in self._groups_join:
                         del self._groups_pending[cid]
                         continue
-                    info = infos.get(cid)
-                    if cid not in chats and info is not None and not group_over(info):
-                        answered = False  # partial details: retry without recording a miss
-                        continue
                     del self._groups_pending[cid]
                     if cid in chats:
+                        info = infos[cid]
                         self._groups_join[cid] = _int(info.get("joinTimeMs")) // 1000 or _int(info.get("createTime"))
                         self._groups.append(chats[cid])
                         self._groups_owner = me.id
@@ -2006,7 +2003,7 @@ class LarkXBackend(Backend):
                             updates[cid] = update
                         added = True
                     else:
-                        self._groups_missed[cid] = now
+                        self._groups_missed[cid] = now  # includes details without a group type
                     if self._groups_scan is not None:
                         self._groups_scan.confirmed.add(cid)
                         self._groups_scan.delta.pop(cid, None)  # this answer supersedes pushes from before the lookup

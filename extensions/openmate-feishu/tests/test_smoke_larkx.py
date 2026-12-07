@@ -95,6 +95,7 @@ c = pc.chats["911"]; c.id = "911"; c.type = 1; c.name = "某人"
 pc.inValidChatIds.append("912")
 b._pushed_chats(pc.SerializeToString(), me)
 out["pushed_groups"] = [[g.id, g.name, g.kind, g.members] for g in b._groups] + [list(b._groups_pending)]
+b._me = None
 cmd, req_cls, resp_cls = gateway.resolve_cmd("chats.PullGroupChatsRequest")
 req = gateway.request_from_dict(req_cls, {"type": larkagentx.GROUPS_JOINED, "count": larkagentx.GROUPS_PAGE, "updateTime": 0})
 resp = resp_cls(); resp.chatIds.extend(["910", "913"]); resp.hasMore = True; resp.nextUpdateTime = 77; resp.chatJoinTimes["910"] = 5

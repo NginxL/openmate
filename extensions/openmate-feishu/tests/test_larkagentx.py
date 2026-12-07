@@ -1805,17 +1805,39 @@ class ReadTest(Base):
         self.assertEqual([g.id for g in self.b.group_candidates(10)], ["g"])
         self.assertNotIn("g", self.b._groups_pending)
 
-    def test_targeted_details_cache_only_definite_misses(self):
+    def test_targeted_details_without_type_are_cached_without_delaying_other_groups(self):
         client, me = self.b._signed_in()
-        with patch.object(client, "api", return_value={"chats": {
-                "unclear": {"name": "详情未给群类型"}, "visitor": {"role": "VISITOR"}}}), \
-                patch.object(time, "monotonic", return_value=10000.0), \
+        lookups = []
+        details = {"unclear": {"name": "详情未给群类型"}, "visitor": {"role": "VISITOR"}}
+        pushed = {cid: {"type": 2} for cid in ("unclear", "visitor", "missing")}
+
+        def answer(kind, data=None):
+            self.assertEqual(kind, "chats.PullChatsByIdsRequest")
+            ids = data["chatIds"]
+            lookups.append(ids)
+            return {"chats": {cid: details[cid] for cid in ids if cid in details}}
+
+        with patch.object(client, "api", side_effect=answer), \
+                patch.object(time, "monotonic", return_value=10000.0) as clock, \
                 patch.object(threading.Thread, "start", lambda worker: worker.run()):
-            self.b._groups_at = 10000.0
-            self.b._apply_chats({cid: {"type": 2} for cid in ("unclear", "visitor", "missing")}, [], me)
+            self.b._groups_at = clock.return_value
+            self.b._apply_chats(pushed, [], me)
             self.b._refresh_groups(client, me)
-        self.assertEqual(set(self.b._groups_missed), {"visitor", "missing"})
-        self.assertEqual(self.b._groups_pending, {"unclear": None})
+            self.assertEqual(self.b.group_candidates(10), [])
+            details["new"] = {"type": 2, "name": "新群"}
+            self.b._apply_chats({"new": {"type": 2}}, [], me)
+            self.b._refresh_groups(client, me)
+            self.assertEqual([g.id for g in self.b.group_candidates(10)], ["new"])
+
+            clock.return_value += larkagentx.GROUPS_MISS_TTL - 1
+            self.b._apply_chats(pushed, [], me)
+            self.b._refresh_groups(client, me)
+            self.assertEqual(lookups, [["unclear", "visitor", "missing"], ["new"]])
+
+            clock.return_value += 1
+            self.b._apply_chats({"unclear": {"type": 2}}, [], me)
+            self.b._refresh_groups(client, me)
+        self.assertEqual(lookups, [["unclear", "visitor", "missing"], ["new"], ["unclear"]])
 
     def test_group_details_are_reread_daily(self):
         client, me = self.b._signed_in()
