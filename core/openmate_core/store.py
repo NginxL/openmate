@@ -285,6 +285,7 @@ class Store:
             self._migrate([str(t) for t in legacy_blocked_texts if t])
             for stmt in _SCHEMA:
                 self._db.execute(stmt)
+            self._db.execute("DELETE FROM agent_bindings WHERE chat_id IN (SELECT chat_id FROM gone)")
             if "owner" not in {r[1] for r in self._db.execute("PRAGMA table_info(mutes)").fetchall()}:
                 self._db.execute("ALTER TABLE mutes ADD COLUMN owner TEXT NOT NULL DEFAULT ''")  # (made without it)
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -1079,9 +1080,10 @@ class Store:
 
     def agent_binding_context(self, chat_id: str, after: tuple, before: tuple, limit: int) -> List[dict]:
         # Group and thread positions need not share an order. Use message time with the store sequence as a tie-breaker.
-        rows = self._all(f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE chat_id = ? AND {_ARCHIVABLE} "
+        rows = self._all(f"SELECT {_MESSAGE_COLUMNS} FROM messages INDEXED BY messages_chat_when "
+                         f"WHERE chat_id = ? AND {_ARCHIVABLE} AND {_WHEN} BETWEEN ? AND ? "
                          f"AND ({_WHEN}, seq) > (?, ?) AND ({_WHEN}, seq) < (?, ?) "
-                         f"ORDER BY {_WHEN} DESC, seq DESC LIMIT ?", (chat_id, *after, *before, limit))
+                         f"ORDER BY {_WHEN} DESC, seq DESC LIMIT ?", (chat_id, after[0], before[0], *after, *before, limit))
         return [_message_row(r) for r in reversed(rows)]
 
     def run_put(self, run: dict, now: Optional[float] = None) -> bool:
@@ -1170,13 +1172,14 @@ class Store:
         return [self._run_row(r) for r in rows]
 
     def chat_gone(self, chat_id: str, now: Optional[float] = None) -> None:
-        """The account left or deleted this chat: out of the lists, and no longer marked for 自动代答."""
+        """The account left or deleted this chat: out of the lists, with its auto-reply and session binding removed."""
         at = now or time.time()
 
         def run(db):
             # told again (at a start): the first time stays, so a message after it still brings the chat back
             db.execute("INSERT OR IGNORE INTO gone (chat_id, at) VALUES (?, ?)", (chat_id, at))
             db.execute("DELETE FROM autoreply WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM agent_bindings WHERE chat_id = ?", (chat_id,))
 
         self._tx(run, chat_ids=(chat_id,))
 

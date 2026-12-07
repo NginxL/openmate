@@ -542,13 +542,14 @@ class FakeHubHTTP:
                              "assistant": bool(s.get("assistant")), "title": s.get("title", ""),
                              "state": "working" if s["working"] else "idle"} for k, s in self.sessions.items()
                             if self.list_sessions and (not s.get("assistant") if agents_only else roots or s.get("assistant"))
+                            and not s.get("unlisted")
                             and (not s.get("hidden") or query.get("include_hidden") == "1")]
                     rows.sort(key=lambda r: r["updated_at"], reverse=True)
                     self.session_pages.append([row["session_id"] for row in rows])
                     return 200, {"sessions": rows, "total": len(rows), "has_more": self.list_more,
                                  "next_cursor": "frozen" if self.list_more else ""}
                 s = self.sessions.get(sid or "")
-                if s is None or s["machine"] != mid:
+                if s is None or s["machine"] != mid or s.get("unlisted"):
                     return 200, {"sessions": [], "total": 0, "has_more": False}
                 status = "offline" if s.get("offline") else "working" if s["working"] else "done"
                 state = {"offline": "offline", "working": "working"}.get(status, "unread")
@@ -564,6 +565,8 @@ class FakeHubHTTP:
                     row.update(background_working=True, state="working")
                 if s.get("pending_interactions"):
                     row.update(state="needs_you", pending_interactions=s["pending_interactions"])
+                if s.get("listed_state"):
+                    row["state"] = s["listed_state"]
                 on = self._todo_of(mid, sid)
                 if on is not None:  # the hub's decoration: the open to-do the session is active on
                     row["todo"] = {"id": on["id"], "title": on.get("title") or ""}

@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tu
 
 from . import views
 from .agent import BOT_THREAD_MOST
-from .hub import HubError
+from .hub import HubError, session_busy
 from .textutil import one_line
 from .wire import RPCError
 
@@ -759,7 +759,7 @@ def _binding_status(session: dict) -> str:
         return "等你确认"
     if state == "offline" or status == "offline":
         return "离线"
-    if state == "working" or status == "working":
+    if session_busy(session):
         return "在运行"
     return "空闲" if state in ("unread", "idle") or status in ("done", "idle") else "状态未知"
 
@@ -861,9 +861,10 @@ class ChatsPage(Page):
         app = self.app
         epoch = account_epoch(app)
         owner = getattr(app, "_owner", "")
-        if not app.signed_in or not owner or state.get("epoch", epoch) != epoch:
-            return {"toast": "请刷新飞书页后重试", "view": self._overview(version)}
         _, action, value = (aid.split(":", 2) + [""])[:3]
+        expected_epoch = state.get("epoch") if action in ("set", "remove") else state.get("epoch", epoch)
+        if not app.signed_in or not owner or expected_epoch != epoch:
+            return {"toast": "请刷新飞书页后重试", "view": self._overview(version)}
         q = str(values.get("q") or "").strip()
         if action in ("groups", "search"):
             return {"view": self._binding_groups(q, version)}
@@ -936,9 +937,14 @@ class ChatsPage(Page):
             match = next((s for s in sessions if _binding_choice(s) == target), None)
             if match is None and not note:
                 try:
-                    match = app.hub.session_row(binding["machine_id"], binding["session_id"], timeout=1.0) or {"archived": True}
-                except HubError:
-                    pass
+                    mid, sid = binding["machine_id"], binding["session_id"]
+                    match = app.hub.session_row(mid, sid, timeout=1.0, include_archived=True)
+                    if match is None:
+                        app.hub.items(mid, sid, timeout=1.0)
+                        match = {"state": "offline"}  # the transcript can outlast its listing
+                except HubError as e:
+                    if e.status in (404, 410):
+                        match = {"archived": True}
             status = _binding_status(match) if match else "会话状态未知"
             current = [row(binding["title"], status, "解绑", "binding:remove:" + binding["id"])]
         if epoch != account_epoch(app):

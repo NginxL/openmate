@@ -59,6 +59,11 @@ def hub_time(v: Any) -> float:
     except ValueError:
         return 0.0
 
+
+def session_busy(row: dict) -> bool:
+    return row.get("status") == "working" or (row.get("state") == "working" and not row.get("background_working"))
+
+
 class HubError(Exception):
     def __init__(self, status: int, message: str, code: str = "", retryable: Optional[bool] = None,
                  delivered: str = "", token_refused: bool = False, reason: str = ""):
@@ -281,10 +286,13 @@ class HubAPI:
     def item_full(self, machine_id: str, session_id: str, item_id: str) -> dict:
         return self.request("GET", "/api/v1/sessions/%s/%s/items/%s/full" % (_seg(machine_id), _seg(session_id), _seg(item_id)))
 
-    def session_row(self, machine_id: str, session_id: str, *, timeout: float = 15) -> Optional[dict]:
+    def session_row(self, machine_id: str, session_id: str, *, timeout: float = 15,
+                    include_archived: bool = False) -> Optional[dict]:
         """The session's row in the session list (status, state, updated_at), None when the list has no such row."""
-        res = self.request("GET", "/api/v1/sessions", query={"machine_id": machine_id, "session_id": session_id,
-                                                             "summary": 1, "limit": 1}, timeout=timeout) or {}
+        query = {"machine_id": machine_id, "session_id": session_id, "summary": 1, "limit": 1}
+        if include_archived:
+            query["include_archived"] = 1
+        res = self.request("GET", "/api/v1/sessions", query=query, timeout=timeout) or {}
         for row in res.get("sessions") or []:
             if isinstance(row, dict) and row.get("session_id") == session_id:
                 return row
