@@ -1763,5 +1763,202 @@ class CodexReview2Test(unittest.TestCase):
         self.assertEqual(len(texts), 1, texts)
         self.assertTrue(texts[0].startswith("写好了"), texts)
 
+
+class CodexReview5Test(unittest.TestCase):
+    """The fifth codex review of this change (12-07): the P1s it found, each fixed as narrowly as it could be."""
+
+    PRIVATE = CodexReview2Test.PRIVATE
+
+    @staticmethod
+    def legacy(h, run, read=None):
+        """As a version before this one kept the run: no record of its turn having begun; read: an item that version
+        read already (its cursor past it)."""
+        sid = run["session_id"]
+        with h.app.agent._lock(run["id"]):
+            if read is not None:
+                it = h.http.add(sid, "user", "text", read)
+            cur = h.app.store.run_get(run["id"])
+            for k in ("spoke", "spoke_after", "owner_spoke", "held_text"):
+                cur.pop(k, None)
+            if read is not None:
+                cur["last_seq"] = int(it["seq"])
+            h.app.store.run_put(cur)
+
+    def test_a_private_question_read_before_the_upgrade(self):
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        first = held(h, run)["card_hold"]
+        self.legacy(h, run, read="这个账号文件是哪来的？")
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "assistant", "text", self.PRIVATE)
+            h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first else None)(h.app.store.run_get(run["id"])),
+                   what="held again")
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertNotIn("公会站导出", texts[0])
+
+    def test_a_private_picture_before_the_first_word(self):
+        h = _wechat_with(self, fast(agent_approval_wait=0.8))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        with h.http.lock:
+            h.http.add(sid, "user", "image", "")
+            h.http.add(sid, "assistant", "text", "图上是你的银行卡，卡号尾号 0420。")
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_1")
+            CardTest.raise_card(h, run)
+            h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_1")
+            h.http.end_turn(sid)
+        held(h, run)
+        wait_until(lambda: len(h.sent()) > n, what="the notice")
+        time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertNotIn("银行卡", texts[0])
+
+    def test_a_follow_up_takes_over_a_run_from_before_the_upgrade_posting_nothing_for_it(self):
+        h = agent(self, timing=fast(agent_hold_poll=30.0, agent_timeout=3600.0, agent_settle=0.3))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        time.sleep(0.2)  # read once while held: the next read is 30 s away
+        self.legacy(h, run1, read="这个账号文件是哪来的？")
+        with h.http.lock:
+            CardTest.end_card(h, run1)
+            marked_outcome(h, run1, "approved")
+            h.http.add(sid, "assistant", "text", self.PRIVATE)
+            h.http.end_turn(sid)
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        running(h, follow)
+        h.http.add(sid, "assistant", "text", "群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: [s for s in answers(h) if s["reply_to"] == follow.id], what="the follow-up's answer")
+        time.sleep(0.5)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in answers(h)], [("群公告也改好了。\n\n" + SUFFIX, follow.id)])
+
+    def test_a_follow_up_does_not_post_the_words_of_a_turn_after_the_one_read_to_its_end(self):
+        h = agent(self, timing=fast(agent_hold_poll=30.0, agent_timeout=3600.0, agent_settle=0.3))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        time.sleep(0.2)
+        with h.http.lock:
+            CardTest.end_card(h, run1)
+            marked_outcome(h, run1, "approved")
+            h.http.add(sid, "assistant", "text", "名单写好了。")
+            h.http.end_turn(sid)
+            marked_outcome(h, run1, "approved", "ix-q")
+            h.http.add(sid, "assistant", "text", "正在按另一张卡继续……")
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        running(h, follow)
+        h.http.add(sid, "assistant", "text", "群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: [s for s in answers(h) if s["reply_to"] == follow.id], what="the follow-up's answer")
+        time.sleep(0.5)
+        for s in answers(h):
+            self.assertNotIn("正在按另一张卡继续", s["text"])
+
+    def test_an_answer_the_last_read_missed_is_no_early_end(self):
+        """The hub's read just before the early end gives what it had a moment before the answer came: the end waits
+        for a later check, the conversation read in between, and the answer goes."""
+        h = _wechat_with(self, fast(agent_hold_check=0.05, agent_hold_gone=0.3, agent_hold_poll=0.05))
+        run = running(h, ask(h, "/agent 把接龙成员写到群公告的成员里面"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        CardTest.stuck_items(h, run)
+        held(h, run)
+        runner = h.app.agent
+        waits, transcript = runner._card_waits, runner._transcript
+        came = []
+
+        def card_waits(r, *a, **kw):
+            gone = float((h.app.store.run_get(r["id"]) or {}).get("card_gone_since") or 0)
+            if kw.get("sure") and gone and time.time() - gone >= 0.31 and not came:
+                came.append(1)
+                with h.http.lock:
+                    marked_outcome(h, run, "approved")
+                    h.http.add(sid, "assistant", "text", "写好了：接龙 25 人已在成员名录里。")
+                    h.http.end_turn(sid)
+            return waits(r, *a, **kw)
+
+        def stale(mid, sid_, after, deadline=None):
+            if came and len(came) == 1 and deadline is None:  # the read before the early end: a moment too early
+                came.append(2)
+                return [], after
+            return transcript(mid, sid_, after, deadline)
+
+        with patch.object(runner, "_card_waits", side_effect=card_waits), \
+                patch.object(runner, "_transcript", side_effect=stale):
+            CardTest.end_card(h, run)
+            wait_until(lambda: len(h.sent()) > n, what="something posted")
+            time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertTrue(texts[0].startswith("写好了"), texts)
+
+    def test_read_past_its_deadline_with_the_owner_in_it_is_given_up_on(self):
+        """Nothing read the conversation till past the deadline (the extension away); meanwhile the request was
+        answered, then the owner asked in Persona and was answered. As before this change: the notice, not the last
+        words (they may be the owner's answer)."""
+        import sys
+
+        h = _wechat_with(self, fast(agent_timeout=1.0))
+        run = running(h, ask(h, "/agent 总结一下"))
+        sid = run["session_id"]
+        n = len(h.sent())
+        runner = h.app.agent
+        original = runner._poll
+        paused = [True]
+
+        def poll(r, *a, **kw):
+            if paused[0] and r["id"] == run["id"]:
+                return None
+            return original(r, *a, **kw)
+
+        with patch.object(runner, "_poll", side_effect=poll):
+            with h.http.lock:
+                h.http.add(sid, "assistant", "text", "总结：周五前更新接口文档。")
+                h.http.end_turn(sid)
+                h.http.add(sid, "user", "text", "这个账号文件是哪来的？")
+                h.http.add(sid, "assistant", "text", self.PRIVATE)
+                h.http.end_turn(sid)
+            time.sleep(max(0.0, float(run.get("reconciled_at") or run["created"]) + 1.3 - time.time()))
+            paused[0] = False
+            wait_until(lambda: len(h.sent()) > n, what="something posted")
+            time.sleep(0.3)
+        texts = [s["text"] for s in h.sent()[n:]]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertNotIn("公会站导出", texts[0])
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "timeout")
+
+    def test_a_follow_up_does_not_take_a_card_the_owner_opened(self):
+        """The owner asked in Persona while the earlier request waited, and the turn that answered them raised a card
+        of its own; the earlier request's card ended. A follow-up goes on as its own: its answer goes."""
+        h = agent(self, timing=fast(agent_timeout=3600.0))
+        first, run1, sid = FollowUpTest.asked_long_ago(h, "/agent 把名单写进成员页")
+        first_hold = held(h, run1)["card_hold"]
+        with h.http.lock:
+            h.http.sessions[sid]["working"] = True
+            h.http.add(sid, "user", "text", "看看账号文件在哪")
+            h.http.add(sid, "assistant", "tool_use", tool_name="Bash", tool_use_id="toolu_2")
+            CardTest.raise_card(h, run1, "ix-q", at=time.time() - 120.0)  # (minutes before the follow-up)
+            h.http.add(sid, "user", "tool_result", WAITING, tool_use_id="toolu_2")
+            h.http.add(sid, "assistant", "text", "要读文件，等你批。")
+            h.http.end_turn(sid)
+        wait_until(lambda: (lambda r: r if r.get("card_hold", 0) > first_hold else None)(
+            h.app.store.run_get(run1["id"])), what="held again")
+        CardTest.end_card(h, run1)
+        follow = ask(h, "/agent 顺便把群公告也改一下", root_id=first.id)
+        run2 = running(h, follow)
+        h.http.add(sid, "assistant", "text", "群公告也改好了。")
+        h.http.end_turn(sid)
+        wait_until(lambda: answers(h), what="the follow-up's answer")
+        time.sleep(0.3)
+        self.assertEqual([(s["text"], s["reply_to"]) for s in answers(h)], [("群公告也改好了。\n\n" + SUFFIX, follow.id)])
+        self.assertFalse(h.app.store.run_get(run2["id"]).get("card_from"))
+
 if __name__ == "__main__":
     unittest.main()

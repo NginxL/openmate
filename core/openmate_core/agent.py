@@ -1118,7 +1118,7 @@ class AgentRunner:
             "created": now,
             "request_text": (m.text or "").strip(),
             "replies": 0, "reply_inflight": 0, "reply_ids": [], "fallback": "",
-            "machine_id": "", "session_id": "", "last_seq": 0, "ours_seen": True, "client_msg_id": "", "last_text": None,
+            "machine_id": "", "session_id": "", "last_seq": 0, "ours_seen": True, "client_msg_id": "", "last_text": None, "spoke": False,
             "kind": "doc", "asker": asker or "", "doc_url": m.doc_url, "doc_title": m.doc_title or "",
             "comment_id": m.comment_id or "",
         }
@@ -1162,6 +1162,7 @@ class AgentRunner:
             "ours_seen": True,
             "client_msg_id": "",
             "last_text": None,
+            "spoke": False,  # (whether its conversation said anything for it yet: a run without it is older: _legacy)
         }
 
     # ---------------------------------------------------------------- starting
@@ -2451,12 +2452,17 @@ class AgentRunner:
         if run.get("kind") in QUIET_KINDS or run["state"] in ACTIVE or not run.get("session_id"):
             return run
         keep = self.app.timing.agent_keep
+        handed = False
         for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):  # the newest first
             on_way = r["state"] == "forwarded" or (r["state"] == "starting" and r.get("forward_pending"))
+            handed = handed or (r["id"] != run["id"] and r.get("session_id") == run["session_id"] and (
+                on_way or r.get("forward") or r.get("forward_pending") or r.get("forwarding")))
             if (r["id"] != run["id"] and r.get("session_id") == run["session_id"] and on_way
                     and not r.get("replies") and not r.get("reply_inflight") and time.time() - r["created"] <= keep):
                 log.info("an /agent reply after its turn answers the follow-up handed to the task's Agent")
                 return r
+        if handed:
+            return run  # (work handed to a task's Agent there: its results name the request, as before)
         taker, seen = run, {run["id"]}
         while taker.get("card_taker") and taker["card_taker"] not in seen and taker["state"] not in ACTIVE:
             nxt = self.store.run_get(taker["card_taker"])
@@ -2477,7 +2483,10 @@ class AgentRunner:
         run stops waiting (and can never post a fallback for the same turn). Its reply tool keeps working. An older run
         that waits for a card's outcome hands that wait to the newer one (_take_card_wait). False (and nothing changed)
         once another account's sign-in took the store since epoch, or the newer run is gone."""
-        before = self.store.run_get(prev_id)
+        with self._lock(prev_id):
+            before = self.store.run_get(prev_id)
+            if before is not None and before["state"] == "running" and _legacy(before):
+                self.store.run_put(before)
         if before is not None and before["state"] == "running" and self.app.owns(epoch) and (
                 before.get("card_hold") or before.get("card_resumed") or before.get("card_unsure")
                 or before.get("card_owed")):
@@ -2528,7 +2537,7 @@ class AgentRunner:
                 continue
             cur = self.store.run_get(run["id"])
             if cur is None or cur["state"] != "running" or time.time() >= until or self._stop.is_set() \
-                    or cur.get("owner_spoke"):
+                    or cur.get("owner_spoke") or "spoke" not in cur:
                 return  # (the owner wrote into it: taken over as it is, as before)
             if int(cur.get("last_seq") or 0) != int(run.get("last_seq") or 0):
                 run = cur  # (read on at once: a read stops where a turn ended and another starts, _poll)
@@ -2549,6 +2558,11 @@ class AgentRunner:
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] not in ACTIVE:
+                return
+            if prev.get("owner_spoke"):
+                # the owner wrote into its conversation: a card raised since may be theirs (opened in private), and
+                # what was said since may answer them. The follow-up goes on as its own, as before
+                log.info("/agent %s: takes over the conversation of %s, no wait for a card there", run_id, prev["id"])
                 return
             since = self._card_since(prev)
             cur["card_from"] = min(float(cur.get("card_from") or since), since)
@@ -2918,7 +2932,7 @@ class AgentRunner:
                 if run.get("card_unsure"):
                     # its turn's end was put off while the hub could not say whether a card waits: that is settled
                     # first, as it would be at last (the words go, or it is held, or the notice)
-                    if not (catching and run.get("owner_spoke")):
+                    if not run.get("owner_spoke"):
                         self._turn_ended(run["id"], last=True, seq=int(run.get("last_seq") or 0))
                     return
                 self._overdue(run["id"], held, int(run.get("last_seq") or 0))
@@ -2939,7 +2953,7 @@ class AgentRunner:
                 self._send_unseen(run)
                 return
             raise
-        ended = interrupted = False
+        ended = interrupted = went_on = False
         interrupted_at = 0.0
         if items:
             with self._lock(run["id"]):
@@ -2953,6 +2967,7 @@ class AgentRunner:
                 last_text = cur.get("last_text")
                 answered = bool(cur.get("answered"))
                 cmid, ref = cur.get("client_msg_id") or "", self._ref(cur)
+                _legacy(cur)
                 for it in items:
                     if "asked_ts" not in cur and _matches_send(it, cmid, ref):
                         # when the request came into its conversation, by the clock of the computer the conversation
@@ -2998,8 +3013,10 @@ class AgentRunner:
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
                     began = cur.get("spoke") or cur.get("card_hold") or cur.get("card_resumed") \
                         or cur.get("card_owed") or cur.get("card_unsure") or answered
-                    if role == "user" and kind != "tool_result" and (
-                            began or (kind == "text" and not _matches_send(it, cmid, ref))):
+                    own = (it.get("client_msg_id") == cmid) if cmid else _matches_send(it, cmid, ref)
+                    if role == "user" and kind != "tool_result" and ended:
+                        went_on = True  # (a turn ended in this read and another began: _catch_up does not settle it)
+                    if role == "user" and kind != "tool_result" and (began or not own):
                         # any message into the conversation but the request's own (the owner's, in Persona: a
                         # question about the card, say, or a picture; a card's outcome; a task's notice): what is said
                         # from here on may answer the owner, in private, so it is never kept for the chat (held_text:
@@ -3055,7 +3072,15 @@ class AgentRunner:
                 self.store.run_put(cur)
             self._post_once(cur, "agent:%s:app-stop" % run["id"], "已在 Persona 里停止", **self._where(cur))
         elif ended:
-            if catching and run.get("owner_spoke"):
+            if catching and (run.get("owner_spoke") or went_on or "spoke" not in run):
+                # read for a follow-up about to take it over: the owner wrote into the conversation, or a turn began
+                # after the one that ended in this read, or the run is from before this version (whether the owner
+                # wrote is not known): its last words may not be its answer. Taken over as it is, as before
+                return
+            if overdue and run.get("owner_spoke"):
+                # read only past its deadline, the owner having written into the conversation meanwhile: given up on as
+                # before, not answered with words that may be theirs
+                self._overdue(run["id"], held, int(run.get("last_seq") or 0))
                 return
             self._turn_ended(run["id"], seq=int(run.get("last_seq") or 0))
         elif overdue and not run.get("card_unsure") and \
@@ -3103,6 +3128,7 @@ class AgentRunner:
             if waits:
                 if gone:
                     del cur["card_gone_since"]
+                    cur.pop("gone_seq", None)
                     self.store.run_put(cur)
                 return
             if not gone:
@@ -3114,6 +3140,12 @@ class AgentRunner:
             if now - gone < t.agent_hold_gone or now - quiet < t.agent_hold_gone:
                 return
             expect = (float(cur["card_hold"]), int(cur.get("last_seq") or 0))
+            if cur.get("gone_seq") != expect[1]:
+                # confirmed at a later check, the conversation read in between with nothing new (an answer written
+                # as the hub was asked is read meanwhile)
+                cur["gone_seq"] = expect[1]
+                self.store.run_put(cur)
+                return
         try:  # (what came since its last read, as the hub was asked about its card: read first, at the next poll)
             items, _ = self._transcript(run["machine_id"], run["session_id"], expect[1], None)
         except Exception as e:
@@ -3337,6 +3369,8 @@ class AgentRunner:
                     cur.pop("card_unsure", None)
                     cur.pop("card_unsure_since", None)
                     cur.pop("card_gone_since", None)
+                    if "held_text" not in cur and cur.get("card_resumed"):
+                        cur["held_text"] = None  # (held before this version, which kept none: not its first hold)
                     if "held_text" not in cur:
                         # only the words of the request's own turn, decided the first time it is held (none, when it
                         # said nothing then): none said after anything else came into the conversation (they may
@@ -4391,6 +4425,17 @@ _CARD_CLARIFYING = ("The owner asked a question about this approval. It is not a
 _CARD_MARK = ("<persona-approval-result>", "</persona-approval-result>")
 _CARD_OUTCOME = re.compile(r"^Approval [A-Za-z0-9_.:-]+ is (?:[^.\n]+ and is no longer pending\.|no longer pending\. "
                            r"Its one-time continuation was already consumed or is no longer available\.)(?:\s|$)")
+
+
+def _legacy(run: dict) -> bool:
+    """A run kept by a version before this one, already waiting on a card: whether the owner wrote into its
+    conversation meanwhile is not known (that version kept no record), so it is taken that they may have (owner_spoke,
+    spoke_after; nothing it says is kept for the chat, nor settled for a follow-up). True when it marked the run."""
+    if "spoke" in run or not (run.get("card_hold") or run.get("card_resumed") or run.get("card_owed")
+                               or run.get("card_unsure")):
+        return False
+    run["spoke"] = run["spoke_after"] = run["owner_spoke"] = True
+    return True
 
 
 def _inherited_seq(latest: int, seq) -> int:

@@ -151,6 +151,23 @@ class ForwardTest(unittest.TestCase):
         h.tool("agent_reply", request=run1["id"], text="README 也改好了")
         self.assertEqual(h.sent()[-1]["reply_to"], msg.id)
 
+    def test_a_task_result_after_the_forwarded_follow_up_was_answered_names_the_request(self):
+        """Fifth codex review: the follow-up handed to the task's Agent was answered; a later one asked of the assistant
+        took the conversation over. A task's result naming the first request answers it, as before."""
+        h = agent(self)
+        first = ask(h, "/agent 帮我把发版说明整理一下")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        h.http.add_agent("agent-1")
+        h.http.add_todo("todo_1", sid, [("mac-agent", "agent-1")], title="整理发版说明")
+        msg, _ = forwarded(self, h, first, sid)
+        ask_msg, ask_run = went_to_the_assistant(self, h, first, sid, "/agent 问助手 顺便看看进度")
+        wait_until(lambda: "asked_ts" in h.app.store.run_get(ask_run["id"]), what="the later one read in its conversation")
+        h.tool("agent_reply", request=run1["id"], text="README 也改好了")
+        self.assertEqual(h.sent()[-1]["reply_to"], msg.id)
+        h.tool("agent_reply", request=run1["id"], text="发版说明也定稿了")
+        self.assertEqual(h.sent()[-1]["reply_to"], first.id)
+
     def test_a_stop_while_the_agent_is_looked_up_stops_the_conversation(self):
         h, first, run1, sid = dispatched(self)
         forwarded(self, h, first, sid)
