@@ -1088,24 +1088,22 @@ class Store:
 
     def run_put(self, run: dict, now: Optional[float] = None) -> bool:
         """Write the run; False (nothing written) for one an account switch wiped."""
-        now = now or time.time()
+        return self._tx(lambda db: self._put_run(db, run, now or time.time()), chat_ids=())
+
+    def _put_run(self, db, run: dict, now: float) -> bool:
+        if run["id"] in self._wiped_runs:
+            return False
         run["updated"] = now
         data = {k: v for k, v in run.items() if k not in ("id", "chat_id", "request_id", "thread_key", "state", "created", "updated")}
-
-        def put(db) -> bool:
-            if run["id"] in self._wiped_runs:
-                return False
-            db.execute(
-                """INSERT INTO runs (id, chat_id, request_id, thread_key, state, created, updated, data)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated = excluded.updated, data = excluded.data,
-                     thread_key = excluded.thread_key""",
-                (run["id"], run["chat_id"], run["request_id"], run["thread_key"], run["state"], run["created"], now,
-                 json.dumps(data, ensure_ascii=False)),
-            )
-            return True
-
-        return self._tx(put, chat_ids=())
+        db.execute(
+            """INSERT INTO runs (id, chat_id, request_id, thread_key, state, created, updated, data)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated = excluded.updated, data = excluded.data,
+                 thread_key = excluded.thread_key""",
+            (run["id"], run["chat_id"], run["request_id"], run["thread_key"], run["state"], run["created"], now,
+             json.dumps(data, ensure_ascii=False)),
+        )
+        return True
 
     def run_wiped(self, run_id: str) -> bool:
         """The run was the account's signed in before, wiped by the switch: nothing is said or sent for it."""
@@ -1406,6 +1404,30 @@ class Store:
         r = self._one("SELECT COUNT(*) AS n FROM guest_quota WHERE chat_id = ? AND kind = ? AND at >= ?",
                       (chat_id, kind, since))
         return int(r["n"]) if r else 0
+
+    def quota_reserve(self, chat_id: str, kind: str, at: float, limits: list, run: dict) -> tuple:
+        """Reserve once across all rolling windows and save the run's reservation in the same transaction."""
+        def reserve(db):
+            for seconds, limit in limits:
+                # The window remains full until the oldest admission that would restore capacity expires.
+                admissions = db.execute(
+                    "SELECT at FROM guest_quota WHERE chat_id = ? AND kind = ? AND at > ? ORDER BY at DESC LIMIT ?",
+                    (chat_id, kind, at - seconds, limit)).fetchall()
+                if len(admissions) == limit:
+                    oldest = admissions[-1]["at"]
+                    notice = (chat_id, "%s:notice:%d" % (kind, seconds), oldest)
+                    sent = db.execute("SELECT 1 FROM guest_quota WHERE chat_id = ? AND kind = ? AND at = ?",
+                                      notice).fetchone()
+                    if not sent:
+                        db.execute("INSERT INTO guest_quota (chat_id, kind, at) VALUES (?, ?, ?)", notice)
+                    return ("silent" if sent else "limited"), seconds, limit, oldest + seconds
+            if not self._put_run(db, run, at):
+                return "gone", 0, 0, 0
+            db.execute("INSERT INTO guest_quota (chat_id, kind, at) VALUES (?, ?, ?)", (chat_id, kind, at))
+            db.execute("DELETE FROM guest_quota WHERE at < ?", (at - 3 * 86400,))
+            return "ok", 0, 0, 0
+
+        return self._tx(reserve, chat_ids=())
 
     def wipe_account_data(self, owner: str = "") -> None:
         """Forget the chats of the account signed in before (another one signed in). Message seqs keep growing, so

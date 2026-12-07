@@ -130,6 +130,114 @@
         "title": "/agent 用哪个启动器",
         "description": "不设置就用 Persona 里“Lark /agent”的模型设置。"
       },
+      "agent_cdx": {
+        "type": "boolean",
+        "title": "启用 /cdx",
+        "description": "你自己发的 /cdx 请求使用 gpt-6.2-sol（ultra）。需先启用 /agent。",
+        "default": false
+      },
+      "agent_cdx_prefix": {
+        "type": "string",
+        "title": "/cdx 前缀",
+        "description": "以“/”开头、不含空格，不能与其他请求前缀或停止命令相同。",
+        "default": "/cdx",
+        "pattern": "^/\\S+$",
+        "maxLength": 32
+      },
+      "agent_cdx_launcher": {
+        "type": "string",
+        "title": "/cdx 启动器",
+        "default": "codex"
+      },
+      "agent_cdx_model": {
+        "type": "string",
+        "title": "/cdx 模型",
+        "default": "gpt-6.2-sol"
+      },
+      "agent_cdx_effort": {
+        "type": "string",
+        "title": "/cdx 思考强度",
+        "default": "ultra"
+      },
+      "agent_cdx_machine": {
+        "type": "string",
+        "format": "machine",
+        "title": "/cdx 在哪台电脑上跑",
+        "description": "留空时用助手所在的电脑。",
+        "default": ""
+      },
+      "agent_cdx_hourly_most": {
+        "type": "integer",
+        "title": "/cdx 每小时最多请求数",
+        "default": 6,
+        "minimum": 1
+      },
+      "agent_cdx_daily_most": {
+        "type": "integer",
+        "title": "/cdx 每天最多请求数",
+        "default": 30,
+        "minimum": 1
+      },
+      "agent_cdx_running_most": {
+        "type": "integer",
+        "title": "/cdx 最多同时处理的会话数",
+        "default": 2,
+        "minimum": 1
+      },
+      "agent_agy": {
+        "type": "boolean",
+        "title": "启用 /agy",
+        "description": "你自己发的 /agy 请求使用 gemini-4-neon-xhigh（xhigh）。需先启用 /agent。",
+        "default": false
+      },
+      "agent_agy_prefix": {
+        "type": "string",
+        "title": "/agy 前缀",
+        "description": "以“/”开头、不含空格，不能与其他请求前缀或停止命令相同。",
+        "default": "/agy",
+        "pattern": "^/\\S+$",
+        "maxLength": 32
+      },
+      "agent_agy_launcher": {
+        "type": "string",
+        "title": "/agy 启动器",
+        "default": "agy"
+      },
+      "agent_agy_model": {
+        "type": "string",
+        "title": "/agy 模型",
+        "default": "gemini-4-neon-xhigh"
+      },
+      "agent_agy_effort": {
+        "type": "string",
+        "title": "/agy 思考强度",
+        "default": "xhigh"
+      },
+      "agent_agy_machine": {
+        "type": "string",
+        "format": "machine",
+        "title": "/agy 在哪台电脑上跑",
+        "description": "留空时用助手所在的电脑。",
+        "default": ""
+      },
+      "agent_agy_hourly_most": {
+        "type": "integer",
+        "title": "/agy 每小时最多请求数",
+        "default": 5,
+        "minimum": 1
+      },
+      "agent_agy_daily_most": {
+        "type": "integer",
+        "title": "/agy 每天最多请求数",
+        "default": 20,
+        "minimum": 1
+      },
+      "agent_agy_running_most": {
+        "type": "integer",
+        "title": "/agy 最多同时处理的会话数",
+        "default": 1,
+        "minimum": 1
+      },
       "agent_forward": {
         "type": "boolean",
         "title": "话题里的追问直接转给干活的 Agent",

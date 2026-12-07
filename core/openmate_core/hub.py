@@ -192,15 +192,18 @@ class HubAPI:
                 return {}
             raise
 
-    def start_conversation(self, prompt: str, purpose: str, report_tasks: bool, machine_id: str = "", launcher: str = "",
+    def start_conversation(self, prompt: str, purpose: Optional[str], report_tasks: bool, machine_id: str = "", launcher: str = "",
                            guest_tools: Optional[List[str]] = None, op_id: str = "",
-                           images: Optional[List[dict]] = None, timeout: float = 120) -> dict:
+                           images: Optional[List[dict]] = None, timeout: float = 120, *, model: str = "", effort: str = "") -> dict:
         """A conversation; with guest_tools a guest one (docs/assistant/assistant.md "Guest conversations"): it answers
         someone else for the user, with none of the assistant's powers but these connector tools. With op_id the hub
         starts it once however often it is asked (assistant_start_ops): the same op_id and body get the first answer.
         HubError code "pending": that start is still under way (ask again); "unknown": nobody can tell whether it
         started (never ask again on your own)."""
-        body: Dict[str, Any] = {"prompt": prompt, "purpose": purpose, "report_tasks": bool(report_tasks)}
+        body: Dict[str, Any] = {"prompt": prompt}
+        if purpose is not None:
+            body["purpose"] = purpose
+        body["report_tasks"] = bool(report_tasks)
         if images:  # [{mime, data (base64)}]: pictures with the first message (only when some)
             body["images"] = list(images)
         if guest_tools:
@@ -209,6 +212,10 @@ class HubAPI:
             body["machine_id"] = machine_id
         if launcher:
             body["launcher"] = launcher
+        if model:
+            body["model"] = model
+        if effort:
+            body["effort"] = effort
         out = self.request("POST", "/api/v1/assistant/conversations", body, timeout=timeout, op_id=op_id)
         state = str((out or {}).get("state") or "") if isinstance(out, dict) else ""
         if state in ("pending", "unknown") and not (out or {}).get("session"):

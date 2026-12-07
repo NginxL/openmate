@@ -296,6 +296,43 @@ class BindingQueueTest(unittest.TestCase):
         self.assertGreater(len(sends), 1)
         self.assertEqual({p["body"]["client_msg_id"] for p in sends}, {"openmate-" + failed["id"]})
 
+    def test_definitely_unsent_retry_resets_if_the_session_becomes_busy(self):
+        h = bound(self, timing=fast(agent_hub_wait=0.35))
+
+        def refuse_then_turn_busy():
+            h.http.sessions[SID]["working"] = True
+            return 503, {"code": "manager_offline", "delivered": "none", "retryable": True}
+
+        h.http.send_hook[SID] = refuse_then_turn_busy
+        msg = ask(h, "/agent 发送失败以后 Persona 自己开始工作")
+        wait_until(lambda: h.http.messages_to(MID, SID), what="first send attempt")
+        time.sleep(h.timing.agent_hub_wait + 2 * h.timing.agent_poll)
+        queued = run_of(h, msg)
+        self.assertEqual(queued["state"], "starting")
+        self.assertNotIn("bound_send_retry_since", queued)
+        self.assertNotIn("bound_send_retry_error", queued)
+        self.assertEqual(len(h.http.messages_to(MID, SID)), 1)
+        h.http.end_turn(SID)
+        running(h, msg)
+        sends = h.http.messages_to(MID, SID)
+        self.assertEqual(len(sends), 2)
+        self.assertEqual(sends[0]["body"], sends[1]["body"])
+
+    def test_resume_after_read_deadline_still_attempts_a_read(self):
+        h = bound(self, timing=fast(agent_hub_wait=0.5))
+        h.http.offline = 10 ** 6
+        msg = ask(h, "/agent 读取失败后扩展重启")
+        since = wait_until(lambda: run_of(h, msg).get("bound_retry_since"), what="read retry window")
+        h.close()
+        h.http.offline = 0
+        time.sleep(max(0, since + h.timing.agent_hub_wait - time.time()) + 0.05)
+        resumed = h.restart()
+        resumed.wait_ok()
+        run = running(resumed, msg)
+        self.assertNotIn("bound_retry_since", run)
+        self.assertNotIn("bound_retry_error", run)
+        self.assertEqual(len(h.http.messages_to(MID, SID)), 1)
+
     def test_no_reply_uses_a_fixed_notice_and_allows_only_one_late_final_reply(self):
         h = bound(self, agent_ack_reaction="THINKING")
         request = ask(h, "/agent 修一下")
@@ -351,7 +388,7 @@ class BindingQueueTest(unittest.TestCase):
         state(h, first, "done")
 
     def test_replied_then_offline_finishes_and_releases_the_queue(self):
-        h = bound(self)
+        h = bound(self, timing=fast(agent_hub_wait=0.5))
         first = ask(h, "/agent 修一下")
         one = running(h, first)
         wait_until(lambda: run_of(h, first)["ours_seen"], what="input seen")
@@ -359,12 +396,42 @@ class BindingQueueTest(unittest.TestCase):
         second = ask(h, "/agent 下一个")
         self.assertEqual(run_of(h, second)["state"], "starting")
         h.http.sessions[SID].update(working=False, offline=True)  # no turn_duration when the session exits
-        state(h, first, "done")
+        finished = state(h, first, "done")
+        self.assertGreaterEqual(finished["updated"] - finished["bound_offline_since"], h.timing.agent_hub_wait)
+        with self.assertRaisesRegex(HubSideError, "已经结束并回复过"):
+            h.tool("agent_reply", request=one["id"], text="超过离线窗口")
         two = running(h, second)
         self.assertEqual([p["body"]["client_msg_id"] for p in h.http.messages_to(MID, SID)],
                          ["openmate-" + one["id"], "openmate-" + two["id"]])
         self.assertEqual(len(h.sent()), 1)
         self.assertIn("修好了", h.sent()[0]["text"])
+
+    def test_reply_after_an_offline_blip_is_accepted_and_online_clears_the_grace_period(self):
+        h = bound(self, timing=fast(agent_hub_wait=1.0))
+        msg = ask(h, "/agent 会话中途短暂离线")
+        run = running(h, msg)
+        wait_until(lambda: run_of(h, msg)["ours_seen"], what="request delivered")
+        h.tool("agent_reply", request=run["id"], text="先发一条")
+        h.http.sessions[SID]["offline"] = True
+        wait_until(lambda: run_of(h, msg).get("bound_offline_since") or run_of(h, msg)["state"] == "done",
+                   what="offline observed")
+        h.http.sessions[SID]["offline"] = False
+        h.tool("agent_reply", request=run["id"], text="接着发最终结果")
+        self.assertEqual(run_of(h, msg)["state"], "running")
+        wait_until(lambda: not run_of(h, msg).get("bound_offline_since"), what="offline timer reset")
+        self.assertEqual(len(h.sent()), 2)
+        h.http.end_turn(SID)
+        state(h, msg, "done")
+
+    def test_replied_bound_run_finishes_as_done_at_the_turn_timeout(self):
+        h = bound(self, timing=fast(agent_timeout=1.0))
+        msg = ask(h, "/agent 已回复但回合一直在运行")
+        run = running(h, msg)
+        h.tool("agent_reply", request=run["id"], text="已完成工作")
+        finished = state(h, msg, "done")
+        self.assertGreaterEqual(finished["updated"] - finished["submitted"], h.timing.agent_timeout)
+        self.assertNotIn("bound_offline_since", finished)
+        self.assertEqual(len(h.sent()), 1)
 
     def test_acknowledged_send_waits_for_transcript_through_a_hub_blip(self):
         h = bound(self, timing=fast(agent_send_wait=0.15, agent_timeout=2))

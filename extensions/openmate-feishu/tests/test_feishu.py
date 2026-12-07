@@ -88,9 +88,13 @@ class ManifestTest(unittest.TestCase):
 
     def test_configuration(self):
         props = MANIFEST["configuration"]["properties"]
+        engines = ["agent_" + engine + suffix for engine in ("cdx", "agy")
+                   for suffix in ("", "_prefix", "_launcher", "_model", "_effort", "_machine",
+                                  "_hourly_most", "_daily_most", "_running_most")]
         self.assertEqual(list(props), ["larkx_python", "larkx_commit", "region", "http_proxy", "agent", "agent_prefix",
                                        "agent_self_mention",
-                                       "agent_machine", "agent_balance", "agent_launcher", "agent_forward", "channel_chat", "agent_reply_header", "agent_mark_position",
+                                       "agent_machine", "agent_balance", "agent_launcher", *engines,
+                                       "agent_forward", "channel_chat", "agent_reply_header", "agent_mark_position",
                                        "agent_mark_effort",
                                        "agent_ack_reaction",
                                        "agent_done_reaction", "agent_fail_reaction",

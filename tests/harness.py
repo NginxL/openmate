@@ -235,6 +235,7 @@ class FakeHubHTTP:
         self.full: Dict[str, str] = {}  # item id → full text
         self.stop_status: Dict[str, int] = {}  # session id → HTTP status for …/stop
         self.start_fail: Optional[int] = None
+        self.launcher_fallbacks: Dict[str, tuple] = {}  # requested launcher → (actual launcher, agent, model, effort)
         self.offline = 0  # the next this many requests (any route) get the manager's 503 manager_offline
         self.lost_starts = 0  # the next this many conversation starts open a conversation, but the answer is lost (502)
         self.lost_code = "hub_unreachable"  # … with this code (the relay's, or the hub's node_unreachable)
@@ -294,11 +295,15 @@ class FakeHubHTTP:
                 query = dict(urllib.parse.parse_qsl(u.query))
                 body = None
                 n = int(self.headers.get("Content-Length") or 0)
+                raw = b""
                 if n:
-                    body = json.loads(self.rfile.read(n))
+                    raw = self.rfile.read(n)
+                    body = json.loads(raw)
                 rec = {"method": method, "path": urllib.parse.unquote(u.path), "query": query, "body": body,
                        "auth": self.headers.get("Authorization"), "lang": self.headers.get("Accept-Language"),
                        "op": self.headers.get("X-Persona-Op-Id") or ""}
+                if method == "POST" and rec["path"] == "/api/v1/assistant/conversations":
+                    rec["raw_body"] = raw
                 with hub.lock:
                     hub.requests.append(rec)
                 if rec["auth"] != "Bearer " + hub.token:
@@ -343,12 +348,24 @@ class FakeHubHTTP:
         with self.lock:
             self.sessions[sid]["working"] = False
 
+    def finish_agy(self, sid: str, thinking: str, answer: str) -> None:
+        with self.lock:
+            self.add(sid, "assistant", "text", thinking)
+            self.add(sid, "assistant", "text", answer)
+            self.finish(sid)
+
     def add_conversation(self, body: dict, sid: Optional[str] = None) -> str:
         with self.lock:
             sid = sid or ("sess-%d" % next(self._n))
-            mid = body.get("machine_id") or "mac-example"
+            mid = body.get("machine_id") or self.assistant_mid or "mac-example"
+            launcher = body.get("launcher") or "claude"
+            kind = launcher if launcher in ("agy", "codex") else "claude"
+            launcher, kind, model, effort = self.launcher_fallbacks.get(
+                launcher, (launcher, kind, body.get("model", "claude-opus-5-5"), body.get("effort", "xhigh")))
             self.sessions[sid] = {"machine": mid, "items": [], "assistant": True, "at": stamp(),
                                   "reporter": bool(body.get("report_tasks")), "guest": bool(body.get("guest")),
+                                  "launcher": launcher, "agent": kind, "model": model, "effort": effort,
+                                  "purpose": body.get("purpose"),
                                   "working": True, "stopped": False}
             self.add(sid, "user", "text", (body.get("prompt") or "")[:self.clip_start or None])
             return sid
@@ -455,8 +472,9 @@ class FakeHubHTTP:
                         self.ops[op] = {"body": body, "state": "done", "status": status, "answer": answer}
                     return status, answer
                 sid = self.add_conversation(body or {})
-                mid = self.sessions[sid]["machine"]
-                answer = {"session": {"machine_id": mid, "session_id": sid, "title": ""}}
+                session = self.sessions[sid]
+                answer = {"session": {"machine_id": session["machine"], "session_id": sid, "title": "",
+                                      **{k: session[k] for k in ("launcher", "model", "effort")}}}
                 if op:
                     self.ops[op] = {"body": body, "state": "done", "status": 200, "answer": answer}
                     if self.start_unknown:
@@ -540,6 +558,7 @@ class FakeHubHTTP:
                     roots, agents_only = query.get("roots") == "1", query.get("agents_only") == "1"
                     rows = [{"session_id": k, "machine_id": s["machine"], "updated_at": s.get("at", ""),
                              "assistant": bool(s.get("assistant")), "title": s.get("title", ""),
+                             "agent": s.get("agent", "claude"), "launcher": s.get("launcher", ""),
                              "state": "working" if s["working"] else "idle"} for k, s in self.sessions.items()
                             if self.list_sessions and (not s.get("assistant") if agents_only else roots or s.get("assistant"))
                             and not s.get("unlisted")
@@ -554,7 +573,8 @@ class FakeHubHTTP:
                 status = "offline" if s.get("offline") else "working" if s["working"] else "done"
                 state = {"offline": "offline", "working": "working"}.get(status, "unread")
                 row = {"session_id": sid, "machine_id": mid, "status": status, "state": state,
-                       "agent": s.get("agent", "claude")}  # the Agent is known from the start
+                       "agent": s.get("agent", "claude"), "launcher": s.get("launcher", ""),
+                       "purpose": s.get("purpose")}  # the Agent is known from the start
                 if s.get("archived"):
                     row.update(archived=True, state="archived")
                 if self.model_late > 0:  # a session just started is listed before its model

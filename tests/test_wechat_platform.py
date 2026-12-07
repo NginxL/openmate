@@ -44,6 +44,25 @@ def act(h, aid, values):
 
 
 class WeChatPlatformTest(unittest.TestCase):
+    def test_opt_in_engines_each_start_a_fresh_conversation_and_quote_the_request(self):
+        h = wechat(self, agent_cdx=True, agent_agy=True, agent_reply_header=None)
+        sessions = set()
+        quote = ""
+        for command, kind, model in (("/cdx", "codex", "GPT-6.2 Sol"), ("/agy", "agy", "Gemini 4 Neon XHigh"),
+                                     ("/cdx", "codex", "GPT-6.2 Sol")):
+            msg = ask(h, "@示例同事甲\u2005" + command + " 测试真实提及后的指令", parent_id=quote)
+            run = running(h, msg)
+            self.assertNotIn(run["session_id"], sessions)
+            sessions.add(run["session_id"])
+            self.assertEqual(h.http.starts()[-1]["body"]["launcher"], kind)
+            h.tool("agent_reply", request=run["id"], text="这是结果")
+            reply = h.sent()[-1]
+            self.assertEqual(reply["reply_to"], msg.id)
+            self.assertEqual(reply["text"], "这是结果\n\n> 🤖 AI 回复 · " + model)
+            self.assertTrue(h.app.agent.is_agent_text(reply["text"]))
+            quote = reply["id"]
+        self.assertEqual(len(h.http.starts()), 3)
+
     def test_its_own_page_and_tools(self):
         h = wechat(self)
         self.assertIn("sections", page(h))
@@ -120,6 +139,19 @@ class SelfMentionOffTest(unittest.TestCase):
 
 
 class AckOnlyForAgentTest(unittest.TestCase):
+    def test_rate_limited_engine_requests_do_not_send_a_wechat_ack(self):
+        h = wechat(self, agent_cdx=True, agent_cdx_hourly_most=1, agent_ack_reaction="处理中")
+        reacted = []
+        h.app.backend.react = lambda chat, mid, reaction: reacted.append((mid, reaction)) or "ack"
+        first = ask(h, "/cdx 第一次请求")
+        running(h, first)
+        for i in range(2):
+            denied = ask(h, "/cdx 超出限额 %d" % i)
+            wait_until(lambda: run_of(h, denied)["state"] == "failed", what="request refused")
+        wait_until(lambda: h.sent(), what="quota notice")
+        self.assertEqual(reacted, [(first.id, "处理中")])
+        self.assertEqual(len(h.sent()), 1)
+
     def test_agent_gets_the_taken_line_an_at_of_the_user_does_not(self):
         """WeChat has no reactions: the taken line is a message of its own in the chat. The user's /agent gets it;
         someone else's @ of the user (自动代答) is answered straight away, with nothing in front of the group."""
