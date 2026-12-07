@@ -42,8 +42,6 @@ def fast(**kw) -> Timing:
         base.update(channel_poll=0.05, channel_retry=(0.05, 0.05), channel_unseen=0.3)
     if "agent_hold_poll" in Timing.__dataclass_fields__:  # a run held for a card (older code has none)
         base.update(agent_hold_poll=0.05)
-    if "agent_hold_check" in Timing.__dataclass_fields__:  # …whose card is asked after, and a turn's end put off (older
-        base.update(agent_hold_check=0.05, agent_card_reask=0.05)  # code has neither)
     base.update(kw)
     return Timing(**base)
 
@@ -265,7 +263,6 @@ class FakeHubHTTP:
         self.interactions: List[dict] = []  # GET /api/v1/interactions (agents.read): the cards waiting for an answer
         self.interactions_status: Optional[int] = None  # an HTTP status that route answers instead
         self.history: List[dict] = []  # GET /api/v1/interactions/history: [{interaction: {id, machine_id, …}, status}]
-        self.item_skew = 0.0  # seconds the clock of the sessions' computer (items' ts, cards' created_at) is off this one's
         # placement (machines.read, assistant.ask): None leaves the route out (an older hub, or no permission: 404)
         self.assistant_mid: Optional[str] = None  # GET /api/v1/assistant's machine_id
         self.machine_list: Optional[List[dict]] = None  # GET /api/v1/machines: [{id, online}]
@@ -329,8 +326,7 @@ class FakeHubHTTP:
         with self.lock:
             s = self.sessions[sid]
             seq = (s["items"][-1]["seq"] + 1) if s["items"] else 1
-            # (the time the session's computer writes, item_skew off this one's)
-            it = {"id": "it%d#0" % seq, "seq": seq, "ts": stamp(time.time() + self.item_skew), "role": role, "kind": kind}
+            it = {"id": "it%d#0" % seq, "seq": seq, "ts": "2026-11-15T00:00:00Z", "role": role, "kind": kind}
             if text:
                 it["text"] = text
             it.update(kw)

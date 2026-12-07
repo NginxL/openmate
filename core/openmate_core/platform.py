@@ -164,8 +164,5 @@ class Timing:
     # A request whose turn ended while a card it raised waits for the owner (Persona's approval cards stay 24 h after
     # the tool call gave up waiting, then say they expired) waits this long for the turn after the card's outcome…
     agent_approval_wait: float = 25 * 3600.0
-    agent_hold_poll: float = 30.0  # …and its conversation is read this often meanwhile…
-    agent_hold_check: float = 300.0  # …and the hub asked this often whether its card still waits…
-    agent_hold_gone: float = 600.0  # …and once the card is gone this long, the conversation quiet as long: it ends early
-    agent_card_reask: float = 8.0  # the hub could not say whether a card waits at a turn's end: asked again this often
+    agent_hold_poll: float = 30.0  # …and its conversation is read this often meanwhile
     extra: Dict[str, float] = field(default_factory=dict)
