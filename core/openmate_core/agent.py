@@ -3747,8 +3747,8 @@ class AgentRunner:
         early_outcome_at = run.get("early_card_outcome_at")
         outcome_at = early_outcome_at or run.get("card_resumed")
         grace_start = float(run.get("submitted") or run["created"])
-        if outcome_at and not (error or notice) and not (early_outcome_at and early_outcome_at > now):
-            # Give the card's next turn the full grace. A clock rollback expires the early approval's grace.
+        if outcome_at and outcome_at <= now and not (error or notice):
+            # Give the card's next turn the full grace unless the clock moved back past the outcome.
             grace_start = outcome_at
         past_grace = now - grace_start >= 8 * settle
         # An outcome starts a new turn while the row can still describe the turn that waited on the card.

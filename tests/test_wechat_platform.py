@@ -13,8 +13,9 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from harness import ROOT, Harness, wait_until  # noqa: F401
+from harness import ROOT, Harness, HubSideError, wait_until  # noqa: F401
 from test_agent import ask, run_of, running
 
 sys.path.insert(0, os.path.join(ROOT, "extensions", "openmate-wechat"))
@@ -263,20 +264,40 @@ class MarksAndMentionsTest(unittest.TestCase):
     def test_a_late_reply_after_a_timeout_notice_is_refused(self):
         h = wechat(self)
         msg = ask(h, "/agent 慢活")
-        run = running(h, msg)
-        cur = h.app.store.run_get(run["id"])
-        cur["state"] = "timeout"
-        cur["timeout_notice"] = "claimed"  # the timeout thread is sending its notice
-        h.app.store.run_put(cur)
-        with self.assertRaises(Exception) as c:
-            h.tool("agent_reply", request=run["id"], text="终于好了")
-        self.assertIn("只回复一次", str(c.exception))
-        cur = h.app.store.run_get(run["id"])
-        cur["timeout_notice"] = "done"  # it surely failed: nothing in the journal
-        h.app.store.run_put(cur)
-        n = len(h.sent())
-        h.tool("agent_reply", request=run["id"], text="终于好了")
-        self.assertEqual(len(h.sent()), n + 1, "a notice that never went out does not take the reply")
+        rid = running(h, msg)["id"]
+        agent = h.app.agent
+        post_once = agent._post_once
+
+        def assert_refused():
+            with self.assertRaisesRegex(HubSideError, "只回复一次"):
+                h.tool("agent_reply", request=rid, text="终于好了")
+
+        def post_notice(*args, **kwargs):
+            # The run has claimed the timeout notice and has yet to write the send journal.
+            assert_refused()
+            self.assertEqual(h.sent(), [])
+            return post_once(*args, **kwargs)
+
+        with patch.object(agent, "_post_once", side_effect=post_notice):
+            agent._timeout(rid)
+        notice, = h.sent()
+        self.assertIn("不再等待", notice["text"])
+        self.assertEqual(notice["reply_to"], msg.id)
+        assert_refused()
+        self.assertEqual(h.sent(), [notice])
+
+    def test_a_late_reply_after_a_rejected_timeout_notice_is_sent(self):
+        h = wechat(self)
+        msg = ask(h, "/agent 慢活")
+        rid = running(h, msg)["id"]
+        h.world.send_fail = "rejected"
+        h.app.agent._timeout(rid)
+        self.assertEqual(h.app.store.run_get(rid)["state"], "timeout")
+        self.assertEqual(h.sent(), [])
+
+        h.tool("agent_reply", request=rid, text="终于好了")
+        reply, = h.sent()
+        self.assertEqual((reply["reply_to"], reply["text"]), (msg.id, "终于好了"))
 
     def test_a_typed_at_before_a_real_one_is_not_a_command(self):
         h = wechat(self)

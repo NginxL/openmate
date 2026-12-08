@@ -818,6 +818,16 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(9)["state"], "running")
         self.assert_failed_with(self.poll(10), "这一轮结束了，但没有产生回复。")
 
+    def test_clock_rollback_restarts_end_confirmation_with_a_turn_error(self):
+        self.make_run()
+        self.approval_items()
+        self.approve()
+        self.hub.session_row.return_value["turn_error"] = "Codex process exited"
+        self.assertEqual(self.poll(12)["state"], "running")
+        # The error would confirm the end on this read if the pre-rollback read still counted.
+        self.assertEqual(self.poll(9)["state"], "running")
+        self.assert_failed_with(self.poll(10), "这一轮结束了，但没有产生回复：Codex process exited")
+
     def test_early_card_approval_survives_a_restart_while_the_row_lags(self):
         self.make_run()
         self.approval_items()
@@ -950,6 +960,12 @@ class EngineEndConfirmationTest(unittest.TestCase):
                 self.assertEqual(self.poll(elapsed)["state"], "running")
         self.posts.assert_not_called()
         self.assert_failed_with(self.poll(19), "这一轮结束了，但没有产生回复。")
+
+    def test_resumed_card_grace_expires_when_the_clock_goes_back(self):
+        self.resume_held_card()
+        # Both reads are before the stored resume time, but the original request's grace has elapsed.
+        self.assertEqual(self.poll(8)["state"], "running")
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复。")
 
     def test_held_card_with_a_resumed_turn_notice_fails_on_the_short_grace(self):
         self.resume_held_card()
