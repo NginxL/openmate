@@ -8,7 +8,6 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import datetime as dt
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,10 +71,10 @@ def INPLACE(fn):
     fn()  # a background read, here in place
 
 
-def pages(config=None, runner=None, clock=None):
-    tmp = tempfile.mkdtemp(prefix="openmate-agenda-")
-    unittest.addModuleCleanup(shutil.rmtree, tmp, ignore_errors=True)
-    fake = os.path.join(tmp, "lark-cli")
+def pages(test, config=None, runner=None, clock=None):
+    tmp = tempfile.TemporaryDirectory(prefix="openmate-agenda-")
+    test.addCleanup(tmp.cleanup)
+    fake = os.path.join(tmp.name, "lark-cli")
     with open(fake, "w") as f:
         f.write("#!/bin/sh\nexit 0\n")
     os.chmod(fake, 0o755)
@@ -102,7 +101,7 @@ def section(view, title):
 
 class AgendaTest(unittest.TestCase):
     def test_the_command_is_a_read_of_the_next_days(self):
-        page, _, runner, fake = pages()
+        page, _, runner, fake = pages(self)
         page.render({"ui_version": 6})
         args, kw = runner.calls[0]
         self.assertEqual(args[:7], [fake, "--profile", "persona", "calendar", "+agenda", "--as", "user"])
@@ -111,7 +110,7 @@ class AgendaTest(unittest.TestCase):
         self.assertEqual(args[11:], ["--format", "json"])
         self.assertTrue(kw["env"]["PATH"].startswith(os.path.dirname(fake) + os.pathsep), "its own dir first (env node)")
         self.assertEqual(kw["stdin"], subprocess.DEVNULL)
-        _, _, runner2, fake2 = pages(config={"lark_cli_profile": ""})
+        _, _, runner2, fake2 = pages(self, config={"lark_cli_profile": ""})
         pages_default = agenda.CalendarPage(types.SimpleNamespace(config={}, tz=TZ), agenda.Agenda(
             types.SimpleNamespace(config={"lark_cli": fake2}, tz=TZ), clock=lambda: NOW,
             cli=agenda.LarkCLI({"lark_cli": fake2}, run=runner2), spawn=INPLACE))
@@ -120,14 +119,14 @@ class AgendaTest(unittest.TestCase):
 
     def test_an_event_marked_free_is_no_meeting(self):
         free = dict(ev("f1", "给自己的提醒", 16, (9, 0), (12, 0)), free_busy_status="free")
-        page, _, _, _ = pages(runner=Runner({"ok": True, "data": [free]}))
+        page, _, _, _ = pages(self, runner=Runner({"ok": True, "data": [free]}))
         grid = items(page.render({"ui_version": 6}))[0]["stats"]
         self.assertNotIn(("现在", "会议中"), [(s["label"], s["value"]) for s in grid])
         self.assertIn("给自己的提醒", [r["title"] for r in section(page.render({"ui_version": 6}), "今天")])
 
     def test_150_invitations_stay_within_a_page(self):
         many = [ev("p%d" % i, "邀请%d" % i, 16, (11, 0), (11, 30), rsvp="needs_action") for i in range(150)]
-        page, _, _, _ = pages(runner=Runner({"ok": True, "data": many}))
+        page, _, _, _ = pages(self, runner=Runner({"ok": True, "data": many}))
         view = page.render({"ui_version": 6})
         n = len(items(view))  # check_view: within 300 items
         self.assertLessEqual(n, 300)
@@ -160,7 +159,7 @@ class AgendaTest(unittest.TestCase):
         self.assertNotIn("正在读取", str(page.render({"ui_version": 6})), "drawn once the read is in")
 
     def test_the_page(self):
-        page, _, _, _ = pages()
+        page, _, _, _ = pages(self)
         view = page.render({"ui_version": 6})
         self.assertEqual(view["title"], "日程")
         grid = items(view)[0]["stats"]
@@ -183,17 +182,17 @@ class AgendaTest(unittest.TestCase):
                          [("周会", "11-17 周二 10:00–11:00"), ("明天的邀请", "11-17 周二 15:00–16:00"), ("团建", "11-18 周三 全天")])
 
     def test_free_until_the_next_and_none_left(self):
-        page, _, _, _ = pages(clock=lambda: dt.datetime(2026, 11, 16, 11, 0, tzinfo=TZ).timestamp())
+        page, _, _, _ = pages(self, clock=lambda: dt.datetime(2026, 11, 16, 11, 0, tzinfo=TZ).timestamp())
         grid = items(page.render({"ui_version": 6}))[0]["stats"]
         self.assertEqual((grid[2]["label"], grid[2]["value"]), ("空闲", "到 14:00"))
         self.assertEqual(grid[0]["detail"], "已过 1 个")
-        page, card, _, _ = pages(clock=lambda: dt.datetime(2026, 11, 16, 22, 0, tzinfo=TZ).timestamp())
+        page, card, _, _ = pages(self, clock=lambda: dt.datetime(2026, 11, 16, 22, 0, tzinfo=TZ).timestamp())
         grid = items(page.render({"ui_version": 6}))[0]["stats"]
         self.assertEqual((grid[1]["value"], grid[1]["detail"], grid[2]["value"]), ("—", "今天没有了", "今天都空"))
         self.assertEqual(items(card.render({"ui_version": 6}))[1]["title"], "今天没有日程了")
 
     def test_the_card(self):
-        _, card, _, _ = pages()
+        _, card, _, _ = pages(self)
         view = card.render({"ui_version": 6, "size": "compact"})
         self.assertLessEqual(len(view["sections"]), 2)
         self.assertLessEqual(len(items(view)), 12)
@@ -204,27 +203,27 @@ class AgendaTest(unittest.TestCase):
         self.assertFalse(any("action" in r for r in rows))
 
     def test_opening_an_event(self):
-        page, _, _, _ = pages()
+        page, _, _, _ = pages(self)
         self.assertEqual(page.action({"action": {"id": "open:e2"}}),
                          {"open_url": "https://applink.example.com/client/calendar/event/detail?id=e2"})
         runner = Runner({"ok": True, "data": [ev("x", "无链接", 16, (12, 0), (13, 0), link=False)]})
-        page, _, _, _ = pages(runner=runner)
+        page, _, _, _ = pages(self, runner=runner)
         self.assertIn("没有可以打开的链接", page.action({"action": {"id": "open:x"}})["toast"])
         self.assertIn("不在", page.action({"action": {"id": "open:gone"}})["toast"])
 
     def test_not_signed_in_missing_and_slow(self):
         runner = Runner({"ok": False, "error": {"type": "authorization", "subtype": "missing_scope", "message": "secret-ish"}})
-        page, card, _, _ = pages(runner=runner)
+        page, card, _, _ = pages(self, runner=runner)
         view = page.render({"ui_version": 6})
         detail = items(view)[0]["detail"]
         self.assertIn("lark-cli --profile persona auth login --scope calendar:calendar.event:read", detail)
         self.assertNotIn("secret-ish", detail, "never lark-cli's own words")
         self.assertEqual(items(card.render({"ui_version": 6}))[0]["title"], "日程读不到")
-        page, _, _, _ = pages(config={"lark_cli": "/nonexistent/lark-cli"})
+        page, _, _, _ = pages(self, config={"lark_cli": "/nonexistent/lark-cli"})
         self.assertIn("没找到 lark-cli", items(page.render({"ui_version": 6}))[0]["detail"])
-        page, _, _, _ = pages(runner=Runner(raise_=subprocess.TimeoutExpired("lark-cli", 25)))
+        page, _, _, _ = pages(self, runner=Runner(raise_=subprocess.TimeoutExpired("lark-cli", 25)))
         self.assertIn("超时", items(page.render({"ui_version": 6}))[0]["detail"])
-        page, _, _, _ = pages(runner=Runner("not json"))
+        page, _, _, _ = pages(self, runner=Runner("not json"))
         self.assertIn("看不懂", items(page.render({"ui_version": 6}))[0]["detail"])
         old = items(page.render({"ui_version": 1}))[0]
         self.assertEqual(old["type"], "text", "old apps get text")
@@ -232,7 +231,7 @@ class AgendaTest(unittest.TestCase):
     def test_a_failed_read_keeps_the_last_events(self):
         now = [NOW]
         runner = Runner()
-        page, _, _, _ = pages(runner=runner, clock=lambda: now[0])
+        page, _, _, _ = pages(self, runner=runner, clock=lambda: now[0])
         page.render({"ui_version": 6})
         runner.answer = {"ok": False, "error": {"type": "authorization", "subtype": "token_expired"}}
         now[0] += 61
@@ -245,7 +244,7 @@ class AgendaTest(unittest.TestCase):
 
     def test_a_comment_reply(self):
         runner = Runner({"ok": True, "data": {"reply_id": "r7"}})
-        _, _, _, fake = pages(runner=runner)
+        _, _, _, fake = pages(self, runner=runner)
         cli = agenda.LarkCLI({"lark_cli": fake, "lark_cli_profile": "persona"}, run=runner)
         self.assertEqual(cli.add_reply("https://example.feishu.cn/wiki/W1", "c1", "第一行\n第二行"), "r7")
         args = runner.calls[-1][0]
@@ -279,7 +278,7 @@ class AgendaTest(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, "", err)
 
         runner = Refusing()
-        _, _, _, fake = pages(runner=runner)
+        _, _, _, fake = pages(self, runner=runner)
         cli = agenda.LarkCLI({"lark_cli": fake}, run=runner)
         with self.assertRaises(agenda.CalendarError) as e:
             cli.add_reply("https://example.feishu.cn/wiki/W1", "c1", "好")
@@ -293,7 +292,7 @@ class AgendaTest(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, "", err)
 
         runner = Timing()
-        _, _, _, fake = pages(runner=runner)
+        _, _, _, fake = pages(self, runner=runner)
         cli = agenda.LarkCLI({"lark_cli": fake}, run=runner)
         with self.assertRaises(agenda.CalendarError) as e:
             cli.add_reply("https://example.feishu.cn/wiki/W1", "c1", "好")
@@ -302,7 +301,7 @@ class AgendaTest(unittest.TestCase):
     def test_who_lark_cli_writes_as(self):
         runner = Runner({"identity": "user", "identities": {"user": {"available": True, "userName": "示例用户"},
                                                             "bot": {"available": True}}})
-        _, _, _, fake = pages(runner=runner)
+        _, _, _, fake = pages(self, runner=runner)
         cli = agenda.LarkCLI({"lark_cli": fake, "lark_cli_profile": "persona"}, run=runner)
         self.assertEqual(cli.user_name(), "示例用户")
         self.assertEqual(runner.calls[-1][0], [fake, "--profile", "persona", "auth", "status"])
@@ -313,7 +312,7 @@ class AgendaTest(unittest.TestCase):
 
     def test_read_once_a_minute(self):
         now = [NOW]
-        page, card, runner, _ = pages(clock=lambda: now[0])
+        page, card, runner, _ = pages(self, clock=lambda: now[0])
         page.render({"ui_version": 6})
         card.render({"ui_version": 6})
         self.assertEqual(len(runner.calls), 1, "the page and the card share one read")

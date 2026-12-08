@@ -26,7 +26,7 @@ def failed(args, data):
 class ApprovalsTest(unittest.TestCase):
     def setUp(self):
         self.now = NOW
-        self.page, _, _ = make(clock=lambda: self.now)
+        self.page, _, _ = make(self, clock=lambda: self.now)
         self.app = self.page.app
         self.addCleanup(self.app.store.close)
         self.app.closing = threading.Event()

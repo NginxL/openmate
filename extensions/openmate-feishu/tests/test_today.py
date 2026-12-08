@@ -7,7 +7,6 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import datetime as dt
 import os
 import re
-import shutil
 import sys
 import tempfile
 import types
@@ -88,14 +87,14 @@ CHAT_NEEDS = [{"kind": "mention", "title": "示例项目群", "sender": "示例�
               {"kind": "dm", "title": "示例同事甲", "sender": "示例同事甲", "preview": "在吗", "thread": "c2", "_chat": {"id": "c2"}}]
 
 
-def make(answers=None, needs=None, runner=None, clock=None, groups=None):
+def make(test, answers=None, needs=None, runner=None, clock=None, groups=None):
     clock = clock or (lambda: NOW)
     cfg = {"lark_cli": "/bin/sh", "lark_cli_profile": "persona"}
     hub = Hub(answers if answers is not None else PERSONA)
-    d = tempfile.mkdtemp(prefix="openmate-today-")
-    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
-    store = Store(os.path.join(d, "t.db"))
-    unittest.addModuleCleanup(store.close)
+    tmp = tempfile.TemporaryDirectory(prefix="openmate-today-")
+    test.addCleanup(tmp.cleanup)
+    store = Store(os.path.join(tmp.name, "t.db"))
+    test.addCleanup(store.close)
     app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=store, me_name=lambda: "我")
     shared = agenda.Agenda(app, clock=clock, cli=agenda.LarkCLI(cfg, run=runner or Runner()), spawn=INPLACE)
     persona = today.PersonaToday(app, clock=clock, spawn=INPLACE)
@@ -127,7 +126,7 @@ def rows(sec):
 
 class TodayTest(unittest.TestCase):
     def test_the_page_is_cards(self):
-        page, _, hub = make()
+        page, _, hub = make(self)
         view = page.render({"ui_version": 6})
         items(view)
         self.assertEqual(view["title"], "今天 · 11月16日 周一")
@@ -163,7 +162,7 @@ class TodayTest(unittest.TestCase):
         self.assertTrue(all(t == 8.0 for _, _, t in hub.calls), "short waits")
 
     def test_ui_version_8_lays_the_cards_out_two_by_two(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         view = page.render({"ui_version": 8})
         items(view)
         self.assertEqual(view["layout"], "columns")
@@ -182,12 +181,12 @@ class TodayTest(unittest.TestCase):
         self.assertEqual(rows(cal)[-1]["title"], "本周还有 3 个 ›", "the week's rest stays at the bottom")
         self.assertEqual(texts(needs), ["飞书 2 · 收件箱 1 · Agent 等你 1 · 待办等你拍板 1"])
         # nothing waits: no link on 需要我, a gray bell
-        page, _, _ = make(answers={"/api/v1/todos": {"todos": []}}, needs=[], groups=[])
+        page, _, _ = make(self, answers={"/api/v1/todos": {"todos": []}}, needs=[], groups=[])
         quiet = body(page.render({"ui_version": 8}))[0]
         self.assertEqual((quiet["icon_color"], "link" in quiet), ("gray", False))
 
     def test_before_8_no_columns_fields(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         for v in (6, 7):
             view = page.render({"ui_version": v})
             self.assertNotIn("layout", view)
@@ -196,7 +195,7 @@ class TodayTest(unittest.TestCase):
     def test_a_page_drawn_before_a_change_does_not_hide_it(self):
         now = [NOW]
         answers = {k: (dict(v) if isinstance(v, dict) else v) for k, v in PERSONA.items()}
-        page, _, _ = make(answers=answers, clock=lambda: now[0])
+        page, _, _ = make(self, answers=answers, clock=lambda: now[0])
         view = page.render({"ui_version": 6})
         aid = rows(body(view)[0])[1]["actions"][0]["action"]["id"]  # the inbox item, as drawn
         answers["/api/v1/inbox"] = {"items": [dict(PERSONA["/api/v1/inbox"]["items"][0], updated_at="2026-11-16T03:00:00Z")]}
@@ -212,7 +211,7 @@ class TodayTest(unittest.TestCase):
             {"id": "i1", "title": "示例告警", "tier": "action", "status": "action", "updated_at": "2026-11-16T01:00:00Z"},
             {"id": "i3", "title": "已处理的告警", "tier": "action", "done_at": "2026-11-16T02:00:00Z"},
             {"id": "i4", "title": "在跑的", "tier": "action", "status": "working"}]}
-        page, _, _ = make(answers=answers)
+        page, _, _ = make(self, answers=answers)
         titles = [r["title"] for r in rows(body(page.render({"ui_version": 6}))[0])]
         self.assertIn("示例告警", titles)
         self.assertNotIn("已处理的告警", titles, "done: listed by Persona for 3 days, not a need")
@@ -223,7 +222,7 @@ class TodayTest(unittest.TestCase):
         answers["/api/v1/inbox"] = HubError(503, "离线", "assistant_offline")
         answers["/api/v1/sessions?state=needs_you"] = {"sessions": []}
         answers["/api/v1/todos"] = {"todos": []}
-        page, _, _ = make(answers=answers, needs=[])
+        page, _, _ = make(self, answers=answers, needs=[])
         status = page.render({"ui_version": 6})["sections"][1]["items"][0]
         needs_tile = [t for t in status["tiles"] if t["title"] == "需要我"][0]
         self.assertEqual(needs_tile["badge"]["text"], "读不全", "the inbox could not be read: not 清空")
@@ -232,7 +231,7 @@ class TodayTest(unittest.TestCase):
         now = [NOW]
         answers = {k: (dict(v) if isinstance(v, dict) else v) for k, v in PERSONA.items()}
         answers["/api/v1/inbox"] = {"items": [dict(PERSONA["/api/v1/inbox"]["items"][0], version="v1")]}
-        page, _, _ = make(answers=answers, clock=lambda: now[0])
+        page, _, _ = make(self, answers=answers, clock=lambda: now[0])
         aid = rows(body(page.render({"ui_version": 6}))[0])[1]["actions"][0]["action"]["id"]
         answers["/api/v1/inbox"] = {"items": [dict(PERSONA["/api/v1/inbox"]["items"][0], version="v2")]}  # same time
         now[0] += 700
@@ -242,14 +241,14 @@ class TodayTest(unittest.TestCase):
     def test_a_free_reminder_is_no_meeting_here_either(self):
         free = {"event_id": "f1", "summary": "提醒", "free_busy_status": "free", "self_rsvp_status": "accept",
                 "start_time": {"datetime": "2026-11-16T09:00:00+08:00"}, "end_time": {"datetime": "2026-11-16T12:00:00+08:00"}}
-        page, _, _ = make(runner=Runner({"ok": True, "data": [free]}))
+        page, _, _ = make(self, runner=Runner({"ok": True, "data": [free]}))
         view = page.render({"ui_version": 6})
         self.assertNotIn("会议中", str(view))
 
     def test_marked_done(self):
         now = [NOW]
         answers = {k: (dict(v) if isinstance(v, dict) else v) for k, v in PERSONA.items()}
-        page, card, _ = make(answers=answers, clock=lambda: now[0])
+        page, card, _ = make(self, answers=answers, clock=lambda: now[0])
         view = page.render({"ui_version": 6})
         needs = rows(body(view)[0])
         from openmate_core.ui import parse_done
@@ -280,7 +279,7 @@ class TodayTest(unittest.TestCase):
         self.assertIn("已处理 2", texts(body(view)[0])[0])
 
     def test_what_ai_answered_today(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         store = page.app.store
         base = {"request_id": "m1", "thread_key": "m1", "root_id": "", "created": NOW - 600, "replies": 1,
                 "request_text": "接口什么时候好？", "asker": "示例同事乙"}
@@ -301,7 +300,7 @@ class TodayTest(unittest.TestCase):
     def test_the_starkmesh_block(self):
         import test_starkmesh
 
-        page, _, _ = make()
+        page, _, _ = make(self)
         mesh_page, _ = test_starkmesh.make()
         page.mesh = mesh_page
         view = page.render({"ui_version": 6})
@@ -316,13 +315,13 @@ class TodayTest(unittest.TestCase):
         self.assertNotIn("中转站", [s.get("title") for s in page.render({"ui_version": 6})["sections"]], "no key: no block")
 
     def test_bot_notices_are_counted_apart(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         page.chats.bots = 7
         feishu = section(page.render({"ui_version": 6}), "飞书今天")
         self.assertEqual(texts(feishu), ["@我 1 · 私聊 1 · 今天收到 120 条，9 个会话 · 机器人通知 7"])
 
     def test_links_open_pages_on_top(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         self.assertEqual(page.action({"action": {"id": "go:calendar"}}), {"push": {"ui": "calendar", "title": "日程"}})
         self.assertEqual(page.action({"action": {"id": "go:chats"}}), {"push": {"ui": "chats", "title": "飞书今天"}})
         self.assertEqual(page.action({"action": {"id": "chat:g1"}}),
@@ -332,7 +331,7 @@ class TodayTest(unittest.TestCase):
         self.assertIn("不在", page.action({"action": {"id": "open:gone"}})["toast"])
 
     def test_the_card(self):
-        _, card, _ = make()
+        _, card, _ = make(self)
         view = card.render({"ui_version": 6, "size": "compact"})
         self.assertEqual(len(items(view, compact=True)), 4)
         grid = view["sections"][0]["items"][0]
@@ -352,7 +351,7 @@ class TodayTest(unittest.TestCase):
         answers = dict(PERSONA)
         answers["/api/v1/inbox"] = HubError(502, "the manager could not reach the hub", "hub_unreachable")
         answers["/api/v1/todos"] = HubError(403, "forbidden", "forbidden")
-        page, _, _ = make(answers=answers)
+        page, _, _ = make(self, answers=answers)
         view = page.render({"ui_version": 6})
         items(view)
         self.assertEqual(body(view)[0]["title"], "需要我 · 3")
@@ -360,7 +359,7 @@ class TodayTest(unittest.TestCase):
         self.assertEqual(note["text"], "暂时读不到：Persona 收件箱、待办（稍后自动重试）")
         self.assertNotIn("manager", note["text"])
         self.assertNotIn("待办 · 0", [s.get("title") for s in body(view)])
-        page, card, _ = make(runner=Runner({"ok": False, "error": {"type": "authorization"}}))
+        page, card, _ = make(self, runner=Runner({"ok": False, "error": {"type": "authorization"}}))
         view = page.render({"ui_version": 6})
         self.assertEqual(section(view, "日程")["items"][0]["title"], "日程读不到")
         tiles = card.render({"ui_version": 6})["sections"][0]["items"][0]["tiles"]
@@ -368,7 +367,7 @@ class TodayTest(unittest.TestCase):
         self.assertEqual(tiles[1]["badge"], {"text": "读不到", "tone": "caution"})
 
     def test_nothing_to_do(self):
-        page, card, _ = make(answers={"/api/v1/todos": {"todos": []}}, needs=[], groups=[])
+        page, card, _ = make(self, answers={"/api/v1/todos": {"todos": []}}, needs=[], groups=[])
         view = page.render({"ui_version": 6})
         items(view)
         self.assertEqual(section(view, "需要我")["items"][1]["title"], "没有要你处理的事")
@@ -380,7 +379,7 @@ class TodayTest(unittest.TestCase):
 
     def test_persona_read_once_a_minute(self):
         now = [NOW]
-        page, card, hub = make(clock=lambda: now[0])
+        page, card, hub = make(self, clock=lambda: now[0])
         page.render({"ui_version": 6})
         card.render({"ui_version": 6})
         self.assertEqual(len(hub.calls), 4, "the page and the card share one read")
@@ -391,7 +390,7 @@ class TodayTest(unittest.TestCase):
     def test_a_part_missing_later_keeps_the_last_whole_read(self):
         now = [NOW]
         answers = dict(PERSONA)
-        page, _, hub = make(answers=answers, clock=lambda: now[0])
+        page, _, hub = make(self, answers=answers, clock=lambda: now[0])
         page.render({"ui_version": 6})
         answers["/api/v1/inbox"] = HubError(502, "the manager could not reach the hub", "hub_unreachable")
         now[0] += 61
@@ -402,7 +401,7 @@ class TodayTest(unittest.TestCase):
         self.assertIn("暂时读不到：Persona 收件箱", str(page.render({"ui_version": 6})))
 
     def test_old_apps(self):
-        page, card, _ = make()
+        page, card, _ = make(self)
         v5 = page.render({"ui_version": 5})
         items(v5)
         self.assertFalse(any("icon" in it for s in v5["sections"] for it in s["items"]), "no row icons before 6")
@@ -415,7 +414,7 @@ class TodayTest(unittest.TestCase):
     def test_persona_reuses_only_the_failed_part_and_throttles_draws(self):
         now = [NOW]
         answers = dict(PERSONA)
-        page, card, hub = make(answers=answers, clock=lambda: now[0])
+        page, card, hub = make(self, answers=answers, clock=lambda: now[0])
         page.render({"ui_version": 6})
         answers["/api/v1/inbox"] = HubError(503, "fixture offline")
         answers["/api/v1/todos"] = {"todos": [{"id": "new", "title": "新待办"}]}
@@ -432,7 +431,7 @@ class TodayTest(unittest.TestCase):
         self.assertEqual(len(hub.calls), 8)
 
     def test_a_slow_draw_says_where_the_time_went(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         with self.assertLogs("openmate.today", "INFO") as logs:
             page.persona.read = lambda wait=None: (__import__("time").sleep(0.35), dict(PERSONA_PARTS))[1]
             page.render({"ui_version": 6})

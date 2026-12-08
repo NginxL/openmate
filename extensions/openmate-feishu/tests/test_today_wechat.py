@@ -6,7 +6,6 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
     pass
 import json
 import os
-import shutil
 import sys
 import tempfile
 import types
@@ -55,17 +54,17 @@ class WxHub(Hub):
         return super().request(method, path, body, query, timeout)
 
 
-def make(wx=WX, needs=None, answers=None, persona=PERSONA):
+def make(test, wx=WX, needs=None, answers=None, persona=PERSONA):
     hub_answers = dict(persona)
     if wx is not None:
         hub_answers[BASE + "today"] = json.loads(json.dumps(wx)) if isinstance(wx, dict) else wx
     hub_answers.update(answers or {})
     hub = WxHub(hub_answers)
     cfg = {"lark_cli": "/bin/sh", "lark_cli_profile": "persona"}
-    d = tempfile.mkdtemp(prefix="openmate-today-wx-")
-    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
-    store = Store(os.path.join(d, "t.db"))
-    unittest.addModuleCleanup(store.close)
+    tmp = tempfile.TemporaryDirectory(prefix="openmate-today-wx-")
+    test.addCleanup(tmp.cleanup)
+    store = Store(os.path.join(tmp.name, "t.db"))
+    test.addCleanup(store.close)
     notes = []
     app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=store, me_name=lambda: "我",
                                 peer=types.SimpleNamespace(notify=lambda e, p: notes.append((e, p))))
@@ -85,7 +84,7 @@ def tiles(view):
 
 class WeChatTodayTest(unittest.TestCase):
     def test_the_card_has_a_wechat_tile_and_its_needs(self):
-        _, card, _, _ = make()
+        _, card, _, _ = make(self)
         view = card.render({"ui_version": 6})
         items(view, compact=True)
         grids = [it for it in view["sections"][0]["items"] if it["type"] == "grid"]
@@ -99,7 +98,7 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual([r["title"] for r in first], ["修复登录问题", "示例告警", "提交评审材料"], "Persona's come first")
 
     def test_the_page_merges_feishu_and_wechat_by_time(self):
-        page, _, _, _ = make()
+        page, _, _, _ = make(self)
         view = page.render({"ui_version": 6})
         items(view)
         needs = section(view, "需要我 · 7")
@@ -117,7 +116,7 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual([t["title"] for t in view["sections"][1]["items"][0]["tiles"]], ["需要我", "日程", "飞书", "微信", "Agent"])
 
     def test_without_wechat_nothing_of_it(self):
-        page, card, _, _ = make(wx=HubError(404, "no such extension", "not_found"))
+        page, card, _, _ = make(self, wx=HubError(404, "no such extension", "not_found"))
         view = page.render({"ui_version": 6})
         items(view)
         self.assertNotIn("微信", [t["title"] for t in tiles(view)])
@@ -130,11 +129,11 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertNotIn("微信今天", [r["title"] for r in rows(edit["sections"][0])], "not offered in 调整布局")
 
     def test_denied_is_left_out_too(self):
-        page, _, _, _ = make(wx=HubError(403, "missing scope", "permission_denied"))
+        page, _, _, _ = make(self, wx=HubError(403, "missing scope", "permission_denied"))
         self.assertNotIn("微信", [t["title"] for t in tiles(page.render({"ui_version": 6}))])
 
     def test_signed_out(self):
-        page, _, _, _ = make(wx={"state": "signed_out", "platform": "微信", "account": ""})
+        page, _, _, _ = make(self, wx={"state": "signed_out", "platform": "微信", "account": ""})
         view = page.render({"ui_version": 6})
         items(view)
         ts = {t["title"]: t for t in tiles(view)}
@@ -145,7 +144,7 @@ class WeChatTodayTest(unittest.TestCase):
 
     def test_unreachable_is_not_all_clear(self):
         quiet = {k: ({"sessions": []} if "sessions" in k else {"items": []} if "inbox" in k else {"todos": []}) for k in PERSONA}
-        page, card, _, _ = make(wx=HubError(502, "the manager could not reach the hub", "hub_unreachable"), needs=[],
+        page, card, _, _ = make(self, wx=HubError(502, "the manager could not reach the hub", "hub_unreachable"), needs=[],
                                 persona=quiet)
         view = page.render({"ui_version": 6})
         items(view)
@@ -156,7 +155,7 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual(c["sections"][1]["items"][0]["title"], "微信暂时读不到，其他的没有要你处理的事")
 
     def test_done_writes_back_the_version_seen(self):
-        page, _, hub, notes = make()
+        page, _, hub, notes = make(self)
         hub.answers[BASE + "done"] = {"ok": True}
         view = page.render({"ui_version": 6})
         after = json.loads(json.dumps(WX))
@@ -171,7 +170,7 @@ class WeChatTodayTest(unittest.TestCase):
         del view
 
     def test_done_on_a_need_that_changed(self):
-        page, _, hub, _ = make()
+        page, _, hub, _ = make(self)
         hub.answers[BASE + "done"] = HubError(409, "有新消息，已刷新", "changed")
         out = page.action({"ui_version": 6, "action": {"id": "done:wx:w1%40chatroom:m-901:wxid_me"}, "state": ""})
         self.assertEqual(out["toast"], "有新消息，已刷新")
@@ -185,7 +184,7 @@ class WeChatTodayTest(unittest.TestCase):
         self.assertEqual(hub.posts[-1][1]["account"], "wxid_old", "the account the page was drawn for, not today's")
 
     def test_a_wechat_chat_opens_here(self):
-        page, _, hub, _ = make()
+        page, _, hub, _ = make(self)
         out = page.action({"ui_version": 6, "action": {"id": "wx:w1%40chatroom:wxid_me"}, "state": ""})
         self.assertEqual(out["push"]["ui"], today.PAGE)
         self.assertEqual(json.loads(out["push"]["state"]), {"wx": "w1@chatroom", "acct": "wxid_me"})
@@ -216,7 +215,7 @@ class WeChatTodayTest(unittest.TestCase):
                          "a page drawn for the account before shows nothing of this one's")
 
     def test_chat_detail_render_schedules_hub_reads(self):
-        page, _, hub, _ = make()
+        page, _, hub, _ = make(self)
         jobs = []
         page.wechat = today.PeerToday(page.app, clock=lambda: NOW, spawn=jobs.append)
         hub.answers[BASE + "chat"] = {"chat": "w1@chatroom", "title": "示例家庭群", "kind": "mention",
@@ -238,7 +237,7 @@ class WeChatTodayTest(unittest.TestCase):
         many["needs"] = [{"chat": "w%d" % i, "kind": "dm", "title": "朋友%d" % i, "sender": "朋友%d" % i, "preview": "在吗",
                           "at": NOW - 60 * i, "version": "v%d" % i} for i in range(15)]
         many["counts"].update(needs=15, mentions=0, dms=15)
-        page, _, _, _ = make(wx=many)
+        page, _, _, _ = make(self, wx=many)
         view = page.render({"ui_version": 6})
         needs = [s for s in body(view) if s["title"].startswith("需要我")][0]
         more = [r for r in rows(needs) if r["title"].startswith("展开全部")]
@@ -255,7 +254,7 @@ class WeChatTodayTest(unittest.TestCase):
     def test_a_malformed_need_is_left_out_not_the_page(self):
         bad = json.loads(json.dumps(WX))
         bad["needs"] += [{"chat": "w9", "version": "v9"}, {"chat": "w8", "kind": "dm", "version": "v8", "at": "soon"}, "x"]
-        page, _, _, _ = make(wx=bad)
+        page, _, _, _ = make(self, wx=bad)
         view = page.render({"ui_version": 6})
         items(view)
         titles = [r["title"] for r in rows(section(view, "需要我 · 8"))]
@@ -264,19 +263,19 @@ class WeChatTodayTest(unittest.TestCase):
 
     def test_the_page_says_wechat_is_unknown_too(self):
         quiet = {k: ({"sessions": []} if "sessions" in k else {"items": []} if "inbox" in k else {"todos": []}) for k in PERSONA}
-        page, _, _, _ = make(wx=HubError(502, "down", "hub_unreachable"), needs=[], persona=quiet)
+        page, _, _, _ = make(self, wx=HubError(502, "down", "hub_unreachable"), needs=[], persona=quiet)
         needs = [s for s in body(page.render({"ui_version": 6})) if s["title"].startswith("需要我")][0]
         self.assertEqual(needs["items"][1]["title"], "微信暂时读不到，其他的没有要你处理的事")
 
     def test_a_layout_keeps_its_order_while_wechat_is_away(self):
-        page, _, _, _ = make(wx=HubError(404, "no such extension", "not_found"))
+        page, _, _, _ = make(self, wx=HubError(404, "no such extension", "not_found"))
         st = json.dumps({"edit": 1})
         page.action({"ui_version": 6, "action": {"id": "layout:down:feishu"}, "state": st})
         page.action({"ui_version": 6, "action": {"id": "layout:up:feishu"}, "state": st})
         self.assertEqual(page.layout().order, layout.Layout.default().order, "back as it was, 微信今天 in its place")
 
     def test_one_read_for_the_page_and_the_card(self):
-        page, card, hub, _ = make()
+        page, card, hub, _ = make(self)
         page.render({"ui_version": 6})
         card.render({"ui_version": 6})
         self.assertEqual(len([c for c in hub.calls if c[1] == BASE + "today"]), 1)

@@ -294,7 +294,7 @@ class MailTest(unittest.TestCase):
         self.assertEqual(off, {"batches": [], "next": "v1:0:mail=3:meetings=1", "more": False})
 
     def test_today_mail_and_detail_are_local_with_return_and_truncation(self):
-        page, _, _ = make(clock=lambda: self.now)
+        page, _, _ = make(self, clock=lambda: self.now)
         self.addCleanup(page.app.store.close)
         page.mail = self.mail
         params = {"ui_version": 8}
@@ -329,7 +329,7 @@ class MailTest(unittest.TestCase):
         self.assertIn("现在看不到", str(page.render(dict(params, state=target["state"]))))
 
     def test_today_layout_and_empty_mail_block(self):
-        page, _, _ = make(clock=lambda: self.now)
+        page, _, _ = make(self, clock=lambda: self.now)
         self.addCleanup(page.app.store.close)
         page.mail = self.mail
         layout = Layout.load(page.app.store)

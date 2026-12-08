@@ -36,7 +36,7 @@ def titles(view):
 
 class LayoutTest(unittest.TestCase):
     def test_edit_mode_moves_hides_and_widens(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         out = act(page, "layout:edit")
         edit = out["view"]
         self.assertEqual(json.loads(edit["state"]), {"edit": 1})
@@ -66,7 +66,7 @@ class LayoutTest(unittest.TestCase):
                          ["需要我 · 5", "日程", "飞书今天", "正在跑的 Agent · 2", "待办 · 1", "快捷入口"])
 
     def test_a_stored_layout_meets_a_newer_version(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         older = ["todos"] + [b[0] for b in layout.BLOCKS if b[0] not in ("todos", "agents", "meetings", "approvals", "mail")]
         page.app.store.meta_set(layout.KEY, json.dumps({"order": older[:3] + ["gone", "needs"] + older[3:], "hidden": ["gone", "status"],
                                                         "wide": {"todos": True, "needs": "yes"}}))
@@ -80,7 +80,7 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(page.layout().order, layout.Layout.default().order)
 
     def test_old_apps_edit_with_buttons(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         edit = page.render({"ui_version": 5, "state": json.dumps({"edit": 1})})
         self.assertFalse(check_view(edit))
         buttons = [it["action"]["id"] for it in edit["sections"][0]["items"] if it["type"] == "button"]
@@ -92,7 +92,7 @@ class BlocksTest(unittest.TestCase):
     def test_status_tiles_have_starkmesh_when_set(self):
         from test_starkmesh import make as make_mesh
 
-        page, card, _ = make()
+        page, card, _ = make(self)
         page.mesh, _ = make_mesh()
         tiles = page.render({"ui_version": 6})["sections"][1]["items"][0]["tiles"]
         self.assertEqual([t["title"] for t in tiles], ["需要我", "日程", "飞书", "Agent", "中转站"])
@@ -106,7 +106,7 @@ class BlocksTest(unittest.TestCase):
             {"session_id": "a1", "title": "长任务", "space_name": "示例仓库", "state": "working", "state_since": stamp(90), "updated_at": stamp(50)},
             {"session_id": "a2", "title": "写文档", "space_name": "示例仓库", "state": "working", "state_since": stamp(5), "updated_at": stamp(1)},
             {"session_id": "a3", "title": "早上的", "space_name": "示例仓库", "state": "idle", "state_since": stamp(60), "updated_at": stamp(60)}]}
-        page, _, _ = make(answers=answers)
+        page, _, _ = make(self, answers=answers)
         page.agents = agents.AgentsRead(page.app, clock=lambda: NOW, spawn=INPLACE)
         view = page.render({"ui_version": 6})
         sec = [s for s in body(view) if s["title"].startswith("Agent")][0]
@@ -120,7 +120,7 @@ class BlocksTest(unittest.TestCase):
         self.assertEqual(act(page, "go:agents")["push"]["ui"], agents.PAGE)
 
     def test_shortcuts_and_bookmarks(self):
-        page, _, _ = make()
+        page, _, _ = make(self)
         view = page.render({"ui_version": 6})
         grid = [s for s in body(view) if s["title"] == "快捷入口"][0]["items"][0]
         self.assertEqual([(t["title"], t["action"]["id"]) for t in grid["tiles"]],

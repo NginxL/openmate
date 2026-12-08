@@ -484,7 +484,7 @@ class MeetingsTest(unittest.TestCase):
         self.assertEqual(lines[4]["sender_name"], "张三")
 
     def test_today_and_calendar_are_local_and_open_links(self):
-        page, card, _ = make()
+        page, card, _ = make(self)
         page.meetings = self.service
         app = self.app
         sample = agenda.Agenda(app, clock=lambda: self.now, cli=LarkCLI(app.config, run=Runner()), spawn=INPLACE)

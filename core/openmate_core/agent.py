@@ -3355,12 +3355,15 @@ class AgentRunner:
                         # Persona let a tool call of this request go while its card waits for the owner: the card's
                         # outcome is owed, as a later message that starts the turn that answers (_turn_ended)
                         cur["card_owed"] = time.time()
-                    elif cur.get("card_owed") and _card_outcome(it):
+                    elif (cur.get("card_owed") or cur.get("card_hold")) and _card_outcome(it):
                         # that message: the words before it only said the card waits, and the turn it starts (still
                         # under way, though the one before may have ended in this same read) is the one that answers
-                        del cur["card_owed"]
+                        cur.pop("card_owed", None)
                         cur.pop("last_notice", None)
-                        if alternate and not cur.get("card_hold"):
+                        if cur.get("card_hold"):
+                            cur["card_hold"], cur["card_resumed"] = 0, time.time()
+                            cur.pop("early_card_outcome_at", None)
+                        elif alternate:
                             cur["early_card_outcome_at"] = time.time()
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
@@ -3379,7 +3382,7 @@ class AgentRunner:
                     elif kind == "notice" and _interrupted(it.get("text") or ""):
                         interrupted = True
                         interrupted_at = _item_time(it)
-                    elif alternate and role == "system" and kind == "notice":
+                    elif (alternate or cur.get("card_resumed")) and role == "system" and kind == "notice":
                         notice = one_line(it.get("text") or "", 200)
                         if notice:
                             cur["last_notice"] = notice
@@ -3469,7 +3472,7 @@ class AgentRunner:
 
     def _ended_unanswered(self, run: dict) -> Optional[str]:
         """Two status reads confirm an unanswered turn ended without transcript progress between them."""
-        if self._engine(run) not in ("cdx", "agy"):
+        if self._engine(run) not in ("cdx", "agy") and not run.get("card_resumed"):
             return None
         rid = run["id"]
         if (not run.get("ours_seen") or run.get("answered") or not self._unanswered(run)
@@ -3489,9 +3492,9 @@ class AgentRunner:
         new_error = error and (not run.get("continued") or (prior_error is not None and prior_error != self._digest(row_error)))
         settle = self.app.timing.agent_settle
         past_grace = now - float(run.get("submitted") or run["created"]) >= 8 * settle
-        outcome_at = run.get("early_card_outcome_at")
-        # After an early card outcome, the row can still describe the turn that waited on the card.
-        card_grace = outcome_at and now - outcome_at < 3 * settle
+        outcome_at = run.get("early_card_outcome_at") or run.get("card_resumed")
+        # An outcome starts a new turn while the row can still describe the turn that waited on the card.
+        card_grace = outcome_at and 0 <= now - outcome_at < 3 * settle
         ended = (row.get("status") in ("done", "idle") and row.get("state") != "needs_you"
                  and not row.get("pending_interactions") and (new_error or past_grace))
         seq = int(run.get("last_seq") or 0)
@@ -3502,14 +3505,19 @@ class AgentRunner:
             if first_seq != seq or card_grace:
                 self._ended_seen[rid] = seq
                 return None
-        # An empty reason means neither the row nor the transcript gave an error.
-        return error or run.get("last_notice") or ""
+        notice = run.get("last_notice") or ""
+        if new_error or notice == error:
+            return error
+        return one_line("；".join(filter(None, (notice, error))), 200)
 
     def _settle_row(self, run: dict, now: float) -> Optional[dict]:
         """Read the status at most once per settle interval. None means no read, or a failed read."""
         with self._mu:
-            if now - self._asked.get(run["id"], 0.0) < self.app.timing.agent_settle:
+            since_last_read = now - self._asked.get(run["id"], 0.0)
+            if 0 <= since_last_read < self.app.timing.agent_settle:
                 return None
+            if since_last_read < 0:
+                self._ended_seen.pop(run["id"], None)  # the wall clock moved back; confirm again at the new time
             self._asked[run["id"]] = now
             for k in [k for k, at in self._asked.items() if now - at > 3600]:
                 del self._asked[k]

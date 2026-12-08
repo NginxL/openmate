@@ -622,25 +622,50 @@ class EngineEndConfirmationTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.store = Store(os.path.join(tmp.name, "openmate.db"))
-        self.addCleanup(self.store.close)
+        self.store_path = os.path.join(tmp.name, "openmate.db")
         self.hub = Mock()
         self.items = []
         self.hub.items.side_effect = lambda mid, sid, after_seq, **kw: {
             "items": [item for item in self.items if item["seq"] > after_seq]}
         self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.hub.pending_interactions.return_value = []
         self.timing = fast(agent_settle=8, agent_timeout=600)
         clock = patch("openmate_core.agent.time", wraps=time)
         self.clock = clock.start()
         self.addCleanup(clock.stop)
         self.submitted = 1000
         self.clock.time.return_value = self.submitted
+        self.posts = Mock(return_value="outbound-message")
+        self.open_runner()
+
+    def open_runner(self):
+        self.store = Store(self.store_path)
+        self.addCleanup(self.store.close)
         self.agent = AgentRunner(SimpleNamespace(config={"agent_reply_header": ""}, platform=SimpleNamespace(), backend=None,
                                                  hub=self.hub, store=self.store, timing=self.timing))
-        self.posts = Mock(return_value="outbound-message")
-        post = patch.object(self.agent, "_post_once", self.posts)
-        post.start()
-        self.addCleanup(post.stop)
+        self.agent._post_once = self.posts
+
+    def restart_at(self, elapsed_settles):
+        self.store.close()
+        self.clock.time.return_value = self.submitted + elapsed_settles * self.timing.agent_settle
+        self.open_runner()
+
+    def approval_items(self):
+        self.items[:] = [
+            {"seq": 1, "role": "user", "kind": "tool_result", "text": test_agent_approval.WAITING},
+            {"seq": 2, "role": "assistant", "kind": "text", "text": "等待批准"},
+            {"seq": 3, "role": "system", "kind": "turn_duration"},
+        ]
+
+    def approve(self):
+        self.items.append({"seq": 4, "role": "user", "kind": "text",
+                           "injected": {"kind": "system", "state": "approval_approved"}})
+
+    def answer_after_approval(self):
+        self.items += [
+            {"seq": 5, "role": "assistant", "kind": "text", "text": "批准后做完了。"},
+            {"seq": 6, "role": "system", "kind": "turn_duration"},
+        ]
 
     def make_run(self, run_id="run", **fields):
         run = dict(id=run_id, request_id=run_id, chat_id="chat", thread_key="thread", machine_id=MID, session_id=SID,
@@ -665,10 +690,19 @@ class EngineEndConfirmationTest(unittest.TestCase):
         for elapsed in (0, 1, 7, 8):
             self.assertEqual(self.poll(elapsed)["state"], "running")
         self.posts.assert_not_called()
-        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：Codex process exited Please retry.")
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：Waiting to retry；Codex process exited Please retry.")
+
+    def test_followup_quota_notice_precedes_stale_error(self):
+        stale = "stream disconnected before completion"
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest(stale))
+        self.hub.session_row.return_value["turn_error"] = stale
+        self.items.append({"seq": 1, "role": "system", "kind": "notice", "text": "API Error: quota exhausted, resets 15:00"})
+        for elapsed in (0, 1, 7, 8):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：API Error: quota exhausted, resets 15:00；" + stale)
 
     def test_new_followup_error_is_reported_before_grace(self):
-        self.make_run(continued="previous", prior_turn_error=self.agent._digest("Previous error"))
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest("Previous error"), last_notice="Reconnecting")
         self.hub.session_row.return_value["turn_error"] = "Codex process exited"
         self.assertEqual(self.poll(0)["state"], "running")
         self.assert_failed_with(self.poll(1), "这一轮结束了，但没有产生回复：Codex process exited")
@@ -710,12 +744,8 @@ class EngineEndConfirmationTest(unittest.TestCase):
                 run_id = "approval-%s" % lag
                 self.make_run(run_id)
                 self.posts.reset_mock()
-                self.items[:] = [
-                    {"seq": 1, "role": "user", "kind": "tool_result", "text": test_agent_approval.WAITING},
-                    {"seq": 2, "role": "assistant", "kind": "text", "text": "等待批准"},
-                    {"seq": 3, "role": "system", "kind": "turn_duration"},
-                    {"seq": 4, "role": "user", "kind": "text", "injected": {"kind": "system", "state": "approval_approved"}},
-                ]
+                self.approval_items()
+                self.approve()
                 # The original turn is past its grace. Only the card's outcome appears before the status catches up.
                 for elapsed in (0, 1, 2, 3):
                     self.hub.session_row.return_value = ({"status": "done", "state": "unread"} if elapsed < lag
@@ -727,13 +757,102 @@ class EngineEndConfirmationTest(unittest.TestCase):
                         self.assertEqual(current["state"], "running", current.get("error"))
                         self.posts.assert_not_called()
                 if lag < 4:
-                    self.items += [
-                        {"seq": 5, "role": "assistant", "kind": "text", "text": "批准后做完了。"},
-                        {"seq": 6, "role": "system", "kind": "turn_duration"},
-                    ]
+                    self.answer_after_approval()
                     self.assertEqual(self.poll(13, run_id)["state"], "done")
                     self.posts.assert_called_once()
                     self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_early_card_grace_expires_when_the_clock_goes_back(self):
+        self.make_run()
+        self.approval_items()
+        self.approve()
+        self.assertEqual(self.poll(12)["state"], "running")
+        # The outcome and the last status read are in the future after the clock is corrected.
+        self.assertEqual(self.poll(9)["state"], "running")
+        self.assert_failed_with(self.poll(10), "这一轮结束了，但没有产生回复。")
+
+    def test_early_card_approval_survives_a_restart_while_the_row_lags(self):
+        self.make_run()
+        self.approval_items()
+        self.approve()
+        self.assertEqual(self.poll(9)["state"], "running")
+        self.restart_at(10)  # one settle after the outcome
+        for elapsed in (10, 11):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        # The old row stays visible until 2.6 settles after the outcome.
+        self.hub.session_row.return_value = {"status": "working"}
+        self.assertEqual(self.poll(11.6)["state"], "running")
+        self.assertEqual(self.poll(12)["state"], "running")
+        self.assertEqual(self.poll(14)["state"], "running")
+        self.posts.assert_not_called()
+        self.answer_after_approval()
+        self.assertEqual(self.poll(15)["state"], "done")
+        self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_failed_early_card_resume_still_fails_after_restart(self):
+        self.make_run()
+        self.approval_items()
+        self.approve()
+        self.hub.session_row.return_value["turn_error"] = "Codex process exited"
+        self.assertEqual(self.poll(9)["state"], "running")
+        self.restart_at(10)
+        for elapsed in (10, 11):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(12), "这一轮结束了，但没有产生回复：Codex process exited")
+
+    def test_approved_held_card_fails_when_resumed_turn_ends_silently(self):
+        self.make_run()
+        self.approval_items()
+        self.hub.session_row.return_value["pending_interactions"] = 1
+        self.assertTrue(self.poll(9)["card_hold"])
+
+        self.approve()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread", "turn_error": "Codex process exited"}
+        self.assertEqual(self.poll(10)["state"], "running")
+        self.restart_at(11)
+        for elapsed in (11, 12):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(13), "这一轮结束了，但没有产生回复：Codex process exited")
+        self.assertEqual(self.store.runs_in_state(["running"]), [])
+
+    def test_unbound_agent_held_card_checks_two_reads_after_restart(self):
+        self.make_run(engine="agent")
+        self.approval_items()
+        self.items.pop(0)  # the pending card is visible in the row without a non-final tool result
+        self.hub.session_row.return_value["pending_interactions"] = 1
+        self.assertTrue(self.poll(9)["card_hold"])
+
+        self.approve()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread", "turn_error": "Agent process exited"}
+        self.assertEqual(self.poll(10)["state"], "running")
+        self.restart_at(13)
+        self.assertEqual(self.poll(13)["state"], "running")
+        self.assert_failed_with(self.poll(14), "这一轮结束了，但没有产生回复：Agent process exited")
+
+    def test_pending_card_still_waits_and_the_approved_turn_can_answer_after_restart(self):
+        self.make_run()
+        self.approval_items()
+        self.hub.session_row.return_value.update(pending_interactions=1, turn_error="The earlier turn ended")
+        self.assertTrue(self.poll(9)["card_hold"])
+        for elapsed in (10, 11, 15):
+            waiting = self.poll(elapsed)
+            self.assertEqual(waiting["state"], "running")
+            self.assertTrue(waiting["card_hold"])
+        self.posts.assert_not_called()
+
+        self.approve()
+        self.hub.session_row.return_value = {"status": "working"}
+        resumed = self.poll(16)
+        self.assertFalse(resumed.get("card_hold"))
+        self.assertTrue(resumed.get("card_resumed"))
+        self.restart_at(17)
+        self.assertEqual(self.poll(17)["state"], "running")
+        self.posts.assert_not_called()
+        self.answer_after_approval()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.assertEqual(self.poll(18)["state"], "done")
+        self.posts.assert_called_once()
+        self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
 
 
 class EngineSettingsTest(unittest.TestCase):
