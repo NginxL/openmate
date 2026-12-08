@@ -609,21 +609,23 @@ class Fetcher:
             self._queue.clear()
 
     def clear_files(self) -> None:
-        """Clear the previous account's files while preserving the managed media link."""
+        """Try to clear the previous account's files while preserving the managed media link."""
         root = Path(self.root)
-        cached = root.parent.resolve() / MEDIA_CACHE
-        with self._clean_mu:
-            if not root.is_symlink():
-                target = root
-            elif not cached.parent.is_symlink() and Path(os.path.realpath(root)) == cached:
-                target = cached
-            else:
-                target = None  # an unmanaged link can point to a shared directory
-            if target is not None:
-                if target.is_dir():
-                    shutil.rmtree(target)
-                target.mkdir(mode=0o700, exist_ok=True)
-            _remove_restored_media(cached.parent)
+        try:
+            with self._clean_mu:
+                cached = Path(os.path.realpath(root.parent)) / MEDIA_CACHE
+                if not root.is_symlink():
+                    target = root
+                elif not cached.parent.is_symlink() and Path(os.path.realpath(root)) == cached:
+                    target = cached
+                else:
+                    target = None  # an unmanaged link can point to a shared directory
+                if target is not None:
+                    shutil.rmtree(target, ignore_errors=True)
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                _remove_restored_media(cached.parent)
+        except OSError as e:
+            log.warning("WeChat media cleanup on account switch deferred: %s", e)
 
     def _work(self) -> None:
         while True:

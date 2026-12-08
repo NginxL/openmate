@@ -7,6 +7,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
 import base64
+import errno
 import json
 import os
 import shutil
@@ -388,6 +389,22 @@ class MediaTest(Base):
         self.assertEqual(b.fetcher.prune(now=time.time() + (wm.MEDIA_KEEP_DAYS + 1) * 86400), ["missing"])
         self.assertEqual(b.fetcher.state("missing")["state"], "gone")
 
+    def test_age_pruning_continues_after_restored_media_cleanup_fails(self):
+        b = self.backend()
+        picture = Path(b.fetcher.path("p1", ".jpg"))
+        picture.write_bytes(b"old picture")
+        b.fetcher._set("p1", "done", {"image": str(picture)}, "")
+        now = time.time() + (wm.MEDIA_KEEP_DAYS + 1) * 86400
+        error = OSError(errno.EACCES, "Cannot remove restored media")
+
+        with patch.object(wm, "_remove_restored_media", side_effect=error), \
+                self.assertLogs(wm.log, "WARNING") as logs:
+            self.assertEqual(b.fetcher.prune(now=now), ["p1"])
+
+        self.assertIn("restored media cleanup deferred", logs.output[0])
+        self.assertFalse(picture.exists())
+        self.assertEqual(b.fetcher.state("p1")["state"], "gone")
+
     def test_a_video_ref_gives_the_video_and_its_cover_has_its_own(self):
         small = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}
         b, got, _ = self.run_events([media_msg("v1", "VIDEO", small)],
@@ -432,7 +449,11 @@ class MediaTest(Base):
         restored = cached.parent / "media-restored-older" / "media"
         restored.mkdir(parents=True)
         (restored / "p5.jpg").write_bytes(b"restored picture")
-        unrelated = cached.parent / "keep.txt"
+        merge = cached.parent / ".media-merge-leftover"
+        merge.mkdir()
+        (merge / "p5.jpg").write_bytes(b"staged picture")
+        unrelated = cached.parent / "unrelated" / "keep.txt"
+        unrelated.parent.mkdir()
         unrelated.write_bytes(b"keep")
 
         switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
@@ -441,9 +462,92 @@ class MediaTest(Base):
         self.assertEqual(os.readlink(root), "cache/media")
         self.assertEqual(list(cached.iterdir()), [])
         self.assertEqual(list(cached.parent.glob("media-restored-*")), [])
+        self.assertFalse(merge.exists())
         self.assertEqual(unrelated.read_bytes(), b"keep")
         self.assertEqual(b.history("1@chatroom"), [])
         self.assertEqual(b.store.db("SELECT id FROM media", (), True), [])
+
+    def test_another_account_signs_in_when_clearing_media_fails(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+
+        with patch.object(wm.shutil, "rmtree", side_effect=OSError(errno.ENOTEMPTY, "Directory not empty")) as remove, \
+                self.assertLogs(wm.log, "WARNING") as logs:
+            switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        remove.assert_called_once()
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertEqual(b.store.get("account"), "wxid_other")
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Directory not empty", logs.output[0])
+
+    def test_another_account_recreates_a_missing_cache(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        root = Path(b.fetcher.root)
+        cache = root.parent / "cache"
+        shutil.rmtree(cache)
+
+        switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertEqual(os.readlink(root), "cache/media")
+        self.assertEqual(list((cache / "media").iterdir()), [])
+
+    def test_another_account_clears_a_real_media_directory(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        root = Path(b.fetcher.root)
+        root.unlink()
+        root.mkdir()
+        (root / "old.jpg").write_bytes(b"old picture")
+
+        switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertFalse(root.is_symlink())
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_another_account_leaves_external_media_links_alone(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        root = Path(b.fetcher.root)
+        shared = Path(self.dir) / "shared"
+        shared.mkdir()
+        picture = shared / "keep.jpg"
+        picture.write_bytes(b"shared picture")
+        root.unlink()
+        root.symlink_to(shared)
+        restored_link = root.parent / "cache" / "media-restored-shared"
+        restored_link.symlink_to(shared)
+
+        with patch.object(wm.log, "warning") as warning:
+            switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        warning.assert_not_called()
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertEqual(root.readlink(), shared)
+        self.assertEqual(restored_link.readlink(), shared)
+        self.assertEqual(picture.read_bytes(), b"shared picture")
+
+    def test_another_account_leaves_an_external_cache_link_alone(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        root = Path(b.fetcher.root)
+        cache = root.parent / "cache"
+        shared = Path(self.dir) / "shared"
+        for directory in (shared / "media", shared / "media-restored-shared" / "media"):
+            directory.mkdir(parents=True)
+            (directory / "keep.jpg").write_bytes(b"shared picture")
+        shutil.rmtree(cache)
+        cache.symlink_to(shared)
+
+        switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertEqual(cache.readlink(), shared)
+        self.assertEqual((shared / "media" / "keep.jpg").read_bytes(), b"shared picture")
+        self.assertEqual((shared / "media-restored-shared" / "media" / "keep.jpg").read_bytes(), b"shared picture")
 
     def test_a_fetch_again_that_fails_keeps_the_copy_from_before(self):
         b, _, kept = self.run_events([media_msg("p7", "IMAGE", image())],
