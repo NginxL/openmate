@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.91",
+        "version": "0.11.92",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -208,10 +208,21 @@
             "agent_prefix": {
               "type": "string",
               "title": "/agent 前缀",
-              "description": "以“/”开头、不含空格，不能是 /stop。",
+              "description": "默认 /agent。可以不带斜杠（例如“助手”）：2–32 个字符，不含空格，不以 @ 开头，不能是 /stop。前缀后面要跟空格、冒号或换行才算请求（“助手 帮我看看”）。不带斜杠的前缀容易被平常说的话碰到，请挑一个不常用的词。",
               "default": "/agent",
-              "pattern": "^/\\S+$",
+              "pattern": "^[^\\s@]\\S{1,31}$",
               "maxLength": 32
+            },
+            "agent_prefix_aliases": {
+              "type": "array",
+              "title": "/agent 前缀的别名",
+              "description": "默认不填（关）。一行一个，和“/agent 前缀”一样能唤起 /agent（例如 /a、助手），写法规则同上；和“/agent 前缀”、已打开的 /cdx /agy 前缀或“按前缀交给不同的 Agent”里的前缀相同的会被忽略。需要先打开“启用 /agent”。",
+              "items": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "maxItems": 10,
+              "default": []
             },
             "agent_self_mention": {
               "type": "boolean",
@@ -236,6 +247,17 @@
               "format": "launcher",
               "title": "/agent 用哪个启动器",
               "description": "不设置就用 Persona 里“Lark /agent”的模型设置。"
+            },
+            "agent_models": {
+              "type": "array",
+              "title": "/agent 模型简称",
+              "description": "默认不填（关）。一行一条：简称=模型 id，后面可以再写思考强度，例如 opus=claude-opus-5-5 high。之后在 /agent 后面先写简称（“/agent opus 帮我看看”），这次请求新开的对话就用这个模型（和思考强度）处理，简称不会发给 Agent。简称只认字母、数字、- 和 _，不分大小写；接着已有对话的追问照旧用那个对话的模型。需要先打开“启用 /agent”。",
+              "items": {
+                "type": "string",
+                "maxLength": 120
+              },
+              "maxItems": 20,
+              "default": []
             },
             "agent_cdx": {
               "type": "boolean",
@@ -387,6 +409,22 @@
               "title": "/agent 在群主界面的请求开话题回复",
               "description": "默认关：在群聊主界面（不在话题里）发的 /agent 或 @自己 请求，回复在主消息流里引用这条请求发出。打开后改为在这条请求下开一个话题回复，之后在话题里追问接着同一段对话。本来就在话题里的请求、私聊和话题群照旧回到原话题。只管飞书里回复发在哪，不影响「Persona 渠道会话」。",
               "default": false
+            },
+            "agent_quoted_reply_target": {
+              "type": "string",
+              "title": "/agent 引用回复落点",
+              "description": "默认“回复到我的请求下”（和以前一样）。在群聊主界面引用别人的消息发 /agent（或 @自己）时，可以改成“回复到被引用的消息下”：打开了“/agent 在群主界面的请求开话题回复”就在被引用的那条消息下开话题回复（之后在那个话题里追问接着同一段对话），没打开就在主消息流里引用那条消息回复。本来就在话题里的请求、私聊和话题群照旧回到原话题；被引用的消息撤回了就回到请求下。只管飞书里回复发在哪。",
+              "oneOf": [
+                {
+                  "const": "request",
+                  "title": "回复到我的请求下"
+                },
+                {
+                  "const": "quoted",
+                  "title": "回复到被引用的消息下"
+                }
+              ],
+              "default": "request"
             },
             "channel_chat": {
               "type": "string",
@@ -542,6 +580,24 @@
               "maxItems": 100,
               "default": []
             },
+            "inbox_reply_text_ats": {
+              "type": "boolean",
+              "title": "收件箱回复里的 @名字 变成真 @",
+              "description": "默认关。打开后，在收件箱里回复群消息时，正文里手写的“@名字”在这个群里只对得上一个人（群昵称或本名完全一样）就变成真正的 @（会提醒到他）；对不上、有重名、群太大成员没读全、或者是你自己时不 @，照原样发文字。收件箱建议里已经带上的 @ 不受影响。",
+              "default": false
+            },
+            "inbox_read_reply": {
+              "type": "boolean",
+              "title": "读过再在会话里发言也算回复",
+              "description": "默认关。打开后，私聊和 @你 的消息：飞书显示你已读过最新那条，之后你又在同一个会话里发过言（不一定是回复那条，比如在群主界面或另一个话题里），就把你这次发言作为“你已回复”的证据交给收件箱，由收件箱判断要不要收起。只交证据，不会替你标成已处理。",
+              "default": false
+            },
+            "sender_kinds": {
+              "type": "boolean",
+              "title": "消息带上发送者类型",
+              "description": "默认关。打开后，交给 Persona 的消息（收件箱条目、知识库归档、会话页面、/agent 和收件箱 AI 读到的上下文）都标明发送者是本人、他人还是机器人（机器人按飞书说的类型认，还没认出来的先算他人）。",
+              "default": false
+            },
             "lark_cli": {
               "type": "string",
               "title": "lark-cli 路径",
@@ -693,9 +749,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.91/openmate-feishu-0.11.91.tar.gz",
-          "sha256": "76ebad9286d2adb287cb59db5f5cd23df7b3327ddef1c9cc55cb569612552f40",
-          "size": 456565
+          "url": "packages/openmate-feishu/0.11.92/openmate-feishu-0.11.92.tar.gz",
+          "sha256": "e6a27a2ed226ee14b625468d2e838f0c1d7fc5e796617b1c3373bba23ba14f9b",
+          "size": 472388
         }
       ]
     },
@@ -704,7 +760,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.87",
+        "version": "0.1.88",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1108,9 +1164,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.87/openmate-wechat-0.1.87.tar.gz",
-          "sha256": "89a43195e16da7ab4ad45bf66db493a3203ee4798f299f61f03b08e8e89f11ea",
-          "size": 355560
+          "url": "packages/openmate-wechat/0.1.88/openmate-wechat-0.1.88.tar.gz",
+          "sha256": "92c56c239c59e13872205e3cf556123edb126f16a8f7ee817b2068f022c258ab",
+          "size": 361334
         }
       ]
     }
