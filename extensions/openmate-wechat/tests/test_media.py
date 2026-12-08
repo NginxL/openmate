@@ -9,6 +9,7 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import base64
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -215,6 +216,43 @@ class MediaTest(Base):
         self.assertFalse(os.path.exists(path))
         self.assertIn("本地副本已按 30 天清理", b.history("1@chatroom")[0].text)
 
+    def test_a_wiped_cache_is_recreated_and_old_media_is_fetched_on_demand(self):
+        b, _, _ = self.run_events([media_msg("wiped", "IMAGE", image())],
+                                  lambda g, k: any("本地文件" in t for t in self.texts(k, "wiped")))
+        root = b.fetcher.root
+        path = os.path.join(root, "wiped.jpg")
+        b.close()
+        shutil.rmtree(root)
+        self.assertFalse(os.path.exists(root))
+
+        b = self.backend()
+        self.assertFalse(os.path.islink(root))
+        self.assertEqual(os.listdir(root), [])
+        self.assertEqual(b.history("1@chatroom")[0].text, "[图片]")
+        b.restore({"state": {"k": "v1"}})
+        n = len(self.requests("media"))
+        mime, data = b.media("wx:wiped", 1 << 20)
+        self.assertEqual(mime, "image/jpeg")
+        self.assertTrue(data.startswith(b"\xff\xd8\xff"))
+        self.assertEqual(len(self.requests("media")), n + 1)
+        self.assertEqual(b.fetcher.state("wiped")["files"]["image"], path)
+
+    def test_a_missing_video_is_fetched_even_when_its_cover_remains(self):
+        video = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}
+        b, _, _ = self.run_events([media_msg("partial", "VIDEO", video)],
+                                  lambda g, k: any("视频：" in t for t in self.texts(k, "partial")))
+        os.unlink(b.fetcher.state("partial")["files"]["video"])
+        text = b.history("1@chatroom")[0].text
+        self.assertIn("封面：", text)
+        self.assertNotIn("视频：", text)
+        self.assertEqual(b.media("wx:partial", 1 << 20)[0], "video/mp4")
+
+    def test_age_pruning_still_marks_a_missing_copy_as_gone(self):
+        b = self.backend()
+        b.fetcher._set("missing", "done", {"image": b.fetcher.path("missing", ".jpg")}, "")
+        self.assertIsNone(b.fetcher.state("missing"))
+        self.assertEqual(b.fetcher.prune(now=time.time() + (wm.MEDIA_KEEP_DAYS + 1) * 86400), ["missing"])
+        self.assertEqual(b.fetcher.state("missing")["state"], "gone")
 
     def test_a_video_ref_gives_the_video_and_its_cover_has_its_own(self):
         small = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}

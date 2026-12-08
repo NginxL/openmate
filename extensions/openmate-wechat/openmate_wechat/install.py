@@ -13,6 +13,10 @@ import hashlib
 import logging
 import os
 import platform
+import re
+import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +35,7 @@ ASSETS = {
     },
 }
 DOWNLOAD_TIMEOUT = 120.0
+VERSION_DIR = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
 
 def host() -> tuple:
@@ -39,6 +44,19 @@ def host() -> tuple:
 
 def asset() -> Optional[dict]:
     return ASSETS.get(host())
+
+
+def _running_versions(root: str) -> set:
+    """Directories in use by a process on this Mac, including helpers left over from another extension version."""
+    # Inspect mapped executables, not command args. A running executable can still be mapped after a reinstall
+    # replaces its file. NUL-delimited names also handle spaces in a Persona data path.
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-d", "txt,cwd", "-F0n"], capture_output=True, check=True,
+                            timeout=10)
+    paths = [field[1:] for field in result.stdout.split(b"\0") if field.startswith(b"n/")]
+    if result.stderr or not paths:
+        raise OSError("incomplete native process inspection")
+    prefix = os.fsencode(os.path.realpath(root) + os.sep)
+    return {os.fsdecode(path[len(prefix):].split(b"/", 1)[0]) for path in paths if path.startswith(prefix)}
 
 
 class Installer:
@@ -71,10 +89,7 @@ class Installer:
             self.error = "微信组件只支持 Apple 芯片的 Mac（这台是 %s %s）" % host()
             self._done.set()
             return
-        if self._valid(self.target(), a):
-            self._done.set()
-            return
-        threading.Thread(target=self._fetch, args=(a,), name="matewechat-install", daemon=True).start()
+        threading.Thread(target=self._install, args=(a,), name="matewechat-install", daemon=True).start()
 
     def path(self, wait: float = 8.0) -> str:
         self.start()
@@ -94,7 +109,20 @@ class Installer:
                 h.update(chunk)
         return h.hexdigest() == a["sha256"]
 
-    def _fetch(self, a: dict) -> None:
+    def _install(self, a: dict) -> None:
+        target = os.path.join(self.dir, a["name"])
+        try:
+            if not self._valid(target, a):
+                self._fetch(a, target)
+        except Exception as e:  # network, disk, checksum
+            self.error = "下载微信组件失败（%s），重启扩展可以再试" % e
+            log.warning("matewechat-native install failed: %s", e)
+        finally:
+            self._done.set()
+        if not self.error:
+            self._prune(target)
+
+    def _fetch(self, a: dict, target: str) -> None:
         url = URL.format(version=VERSION, name=a["name"])
         tmp = None
         try:
@@ -117,19 +145,58 @@ class Installer:
             if got != a["size"] or h.hexdigest() != a["sha256"]:
                 raise ValueError("校验不对（大小 %d，期望 %d）" % (got, a["size"]))
             os.chmod(tmp, 0o755)
-            os.replace(tmp, self.target())
+            os.replace(tmp, target)
             tmp = None
             log.info("matewechat-native %s installed", VERSION)
-        except Exception as e:  # network, disk, checksum
-            self.error = "下载微信组件失败（%s），重启扩展可以再试" % e
-            log.warning("matewechat-native download failed: %s", e)
         finally:
             if tmp and os.path.exists(tmp):
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
-            self._done.set()
+
+    def _prune(self, target: str) -> None:
+        root = os.path.dirname(self.dir)
+        # Leave manually linked installs alone, including a current binary linked to an older directory.
+        if any(os.path.islink(path) for path in (root, self.dir, target)):
+            return
+        try:
+            with os.scandir(root) as entries:
+                versions = sorted((tuple(map(int, entry.name.split("."))), entry.path) for entry in entries
+                                  if VERSION_DIR.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
+            current = tuple(map(int, VERSION.split(".")))
+            previous = max((version for version, _ in versions if version < current), default=None)
+            old = [path for version, path in versions if version != current and version != previous]
+            if not old:
+                return
+            # Persona stops the old extension before launching this one. This also protects a helper that has
+            # not yet exited on stdin EOF. This extension only starts its own pinned version, which stays.
+            in_use = _running_versions(root)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("matewechat-native cleanup skipped: %s", e)
+            return
+
+        removed = []
+        freed = 0
+        for path in old:
+            name = os.path.basename(path)
+            if name in in_use:
+                continue
+            try:
+                size = 0
+                for top, _, files in os.walk(path):
+                    for file in files:
+                        info = os.lstat(os.path.join(top, file))
+                        if stat.S_ISREG(info.st_mode):
+                            size += info.st_size
+                shutil.rmtree(path)
+            except OSError as e:
+                log.warning("matewechat-native %s cleanup failed: %s", name, e)
+                continue
+            removed.append(name)
+            freed += size
+        if removed:
+            log.info("matewechat-native removed versions %s (%d bytes freed)", ", ".join(removed), freed)
 
 
 def _not_ready(message: str):

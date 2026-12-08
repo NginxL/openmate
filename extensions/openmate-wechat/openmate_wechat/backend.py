@@ -334,6 +334,8 @@ class WeChatBackend(Backend):
         self.hub_url = hub_url or ""  # as written: its checks see what was typed (control characters too)
         self._sealed: List[str] = []  # the accounts the core's saved sign-in names (restore tells them)
         os.makedirs(data_dir, exist_ok=True)
+        media_dir = os.path.join(data_dir, "media")
+        wm.restore_media_directory(media_dir)
         self.store = Store(os.path.join(data_dir, "wechat.db"))
         self._native: Optional[Native] = None
         BUSINESS.update(k[4:] for k in self.store.keys("biz:"))
@@ -364,7 +366,7 @@ class WeChatBackend(Backend):
         self._groups_full_at = 0.0  # the last time the contacts' group list was read (this run)
         self._ready_for: Optional[Native] = None  # the program that has the sign-in (restored or just signed in)
         # pictures, voice notes, videos and files, fetched into data/media (see media.py)
-        self.fetcher = wm.Fetcher(os.path.join(data_dir, "media"), self.store.db, self._media_call, self._media_fetched,
+        self.fetcher = wm.Fetcher(media_dir, self.store.db, self._media_call, self._media_fetched,
                                   voice_cmd=voice_cmd)
         self._pruned_at = 0.0
 
@@ -1357,10 +1359,10 @@ class WeChatBackend(Backend):
                 self._media_fetched(mid)
 
     def fetch_media(self, mid: str, again: bool = False, wait: float = 200.0) -> Tuple[dict, Optional[dict], str]:
-        if self._foreign_store():
-            raise BackendError(OTHER_ACCOUNT, "not_found")
         """(the kept event, the fetch state, the message's text) of a message, fetching its media first when that has
         not been done (or again). BackendError(not_found) for a message not kept here."""
+        if self._foreign_store():
+            raise BackendError(OTHER_ACCOUNT, "not_found")
         got = self.store.message(mid)
         if got is None:
             raise BackendError("这里没有这条微信消息：%s" % mid, "not_found")
@@ -1368,8 +1370,8 @@ class WeChatBackend(Backend):
         m = self._media_of(ev)
         if isinstance(m, dict) and m.get("kind") in wm.KINDS:
             st = self.fetcher.state(mid)
-            if st is None or again or st["state"] == "pending":
-                self.fetcher.want(mid, m, force=again or st is None)
+            if st is None or again or st["state"] == "pending" or st.get("missing_files"):
+                self.fetcher.want(mid, m, force=again)
                 self.fetcher.wait(mid, wait)
         return ev, self.fetcher.state(mid), self._message(ev, pos).text
 

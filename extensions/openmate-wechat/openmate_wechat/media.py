@@ -20,12 +20,16 @@ How it goes:
 from __future__ import annotations
 
 import base64
+import errno
+import fcntl
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -197,6 +201,93 @@ def render(ev: dict, row: Optional[dict]) -> str:
 # ---------------------------------------------------------------- fetching
 
 
+def restore_media_directory(media_dir: str) -> None:
+    """Put media back under data/ if startup finds a link from the old cache layout."""
+    root = Path(media_dir)
+    staged = root.with_name(".media-restoring")
+    if not root.is_symlink() and not staged.exists():
+        return
+    fd = os.open(root.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if root.is_symlink() or (not root.exists() and staged.exists()):
+            _restore_media_link(root, staged)
+    finally:
+        os.close(fd)
+
+
+def _restore_media_link(root: Path, staged: Path) -> None:
+    copying = root.with_name(".media-restore-copying")
+    data_dir = root.parent.resolve()
+    try:
+        target = root.resolve(strict=True)
+    except FileNotFoundError:
+        target = None  # either a dangling link or an interruption after staging the directory
+    if target is not None and (
+        not target.is_dir() or data_dir.is_relative_to(target)
+        or target.is_relative_to(data_dir / staged.name) or target.is_relative_to(data_dir / copying.name)
+    ):
+        raise OSError("WeChat media link must point to a separate directory")
+    if staged.is_symlink():
+        raise OSError("WeChat media restore staging path is a symlink")
+
+    if staged.is_dir():
+        if target is not None:
+            _verify_media_copy(target, staged)
+    elif target is None:
+        staged.mkdir(mode=0o700)
+    else:
+        try:
+            target.rename(staged)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            if copying.is_symlink():
+                raise OSError("WeChat media restore copy path is a symlink")
+            if copying.exists():
+                shutil.rmtree(copying)  # an interrupted copy left the source intact
+            try:
+                shutil.copytree(target, copying, symlinks=True)
+                _verify_media_copy(target, copying)
+                copying.rename(staged)
+            finally:
+                shutil.rmtree(copying, ignore_errors=True)
+        else:
+            target = None  # the rename moved the source itself
+
+    # A directory cannot atomically replace a symlink. Keep the staged directory for the next start if interrupted.
+    root.unlink(missing_ok=True)
+    staged.rename(root)
+    if target is not None:
+        try:
+            shutil.rmtree(target)
+        except OSError as e:
+            log.warning("WeChat media restored to data/media, but the old cache could not be removed: %s", e)
+            return
+    log.info("WeChat media symlink replaced with a local directory")
+
+
+def _verify_media_copy(source: Path, copied: Path) -> None:
+    for entry in source.iterdir():
+        other = copied / entry.name
+        kind = stat.S_IFMT(entry.lstat().st_mode)
+        if kind == stat.S_IFMT(other.lstat().st_mode):
+            if kind == stat.S_IFDIR:
+                _verify_media_copy(entry, other)
+                continue
+            if kind == stat.S_IFLNK and entry.readlink() == other.readlink():
+                continue
+            if kind == stat.S_IFREG:
+                with entry.open("rb") as original, other.open("rb") as copy:
+                    for chunk in iter(lambda: original.read(1 << 20), b""):
+                        if chunk != copy.read(len(chunk)):
+                            break
+                    else:
+                        if not copy.read(1):
+                            continue
+        raise OSError("WeChat media copy does not match the original")
+
+
 class Fetcher:
     """Fetches media into `root` with the program, one message at a time per worker; tells `done(id)` after each."""
 
@@ -226,7 +317,7 @@ class Fetcher:
 
     # ---- state
 
-    def state(self, mid: str) -> Optional[dict]:
+    def _stored_state(self, mid: str) -> Optional[dict]:
         rows = self._db("SELECT state, files, note, at FROM media WHERE id=?", (mid,), True)
         if not rows:
             return None
@@ -236,6 +327,20 @@ class Fetcher:
         except ValueError:
             files = {}
         return {"state": state, "files": files, "note": note, "at": at}
+
+    def state(self, mid: str) -> Optional[dict]:
+        result = self._stored_state(mid)
+        if result and result["state"] == "done":
+            files = result["files"]
+            there = self._still_there(files)
+            if not there:
+                return None  # the cache disappeared: treat it like a message we never fetched
+            for kind, metadata in (("image", "thumbnail_only"), ("audio", "transcript")):
+                if kind in there and metadata in files:
+                    there[metadata] = files[metadata]
+            if there != files:
+                result.update(files=there, missing_files=True)
+        return result
 
     def _set(self, mid: str, state: str, files: dict, note: str) -> None:
         self._db("INSERT OR REPLACE INTO media (id, state, files, note, at) VALUES (?, ?, ?, ?, ?)",
@@ -278,9 +383,9 @@ class Fetcher:
             if self._closed or mid in self._recalled or mid in self._busy or any(q[0] == mid for q in self._queue):
                 return
             st = self.state(mid)
-            if st is not None and not force and st["state"] in ("done", "failed", "gone"):
+            if st is not None and not force and st["state"] in ("done", "failed", "gone") and not st.get("missing_files"):
                 return
-            if st is None or force:
+            if st is None or force or st["state"] != "pending":
                 self._set(mid, "pending", (st or {}).get("files") or {}, "")
             self._queue.append((mid, media))
             self._cv.notify()
@@ -315,7 +420,7 @@ class Fetcher:
         with self._cv:
             self._recalled.add(mid)
             self._queue[:] = [q for q in self._queue if q[0] != mid]
-            st = self.state(mid)
+            st = self._stored_state(mid)
             self._db("DELETE FROM media WHERE id=?", (mid,), False)
         self._remove(mid, (st or {}).get("files"))
 
@@ -384,7 +489,8 @@ class Fetcher:
         out: dict = {}
         if not isinstance(files, dict):
             return out
-        for k, p in files.items():
+        for k in ("image", "audio", "cover", "video", "file", "frames"):
+            p = files.get(k)
             if isinstance(p, str) and p.startswith(self.root + os.sep) and os.path.isfile(p):
                 out[k] = p
             elif isinstance(p, list):
@@ -637,7 +743,7 @@ class Fetcher:
         with self._cv:
             if mid in self._busy or any(q[0] == mid for q in self._queue):
                 return None
-            st = self.state(mid)
+            st = self._stored_state(mid)
             if not st or st["state"] != "done" or st["at"] != at:
                 return None
             freed = self._remove(mid, st["files"])
