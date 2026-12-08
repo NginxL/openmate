@@ -335,7 +335,10 @@ class WeChatBackend(Backend):
         self._sealed: List[str] = []  # the accounts the core's saved sign-in names (restore tells them)
         os.makedirs(data_dir, exist_ok=True)
         media_dir = os.path.join(data_dir, "media")
-        wm.restore_media_directory(media_dir)
+        try:
+            wm.restore_media_directory(media_dir)
+        except Exception as e:
+            log.warning("WeChat media directory repair deferred: %r", e)
         self.store = Store(os.path.join(data_dir, "wechat.db"))
         self._native: Optional[Native] = None
         BUSINESS.update(k[4:] for k in self.store.keys("biz:"))

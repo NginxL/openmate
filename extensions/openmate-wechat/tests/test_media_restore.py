@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from test_backend import Base
+from test_backend import Base, wb
 
 
 class MediaRestoreTest(Base):
@@ -15,11 +15,17 @@ class MediaRestoreTest(Base):
         self.data = Path(self.dir) / "data"
         self.data.mkdir()
         self.root = self.data / "media"
-        self.target = Path(self.dir).resolve() / "previous-cache" / "media"
+        home = Path(self.dir).resolve() / "home"
+        patcher = patch.object(Path, "home", return_value=home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.target = home / "Library" / "Caches" / "openmate-wechat" / "012345abcdef" / "media"
         (self.target / "message").mkdir(parents=True)
         (self.target / "pic-inline.jpg").write_bytes(b"inline thumbnail")
         (self.target / "message" / "file.txt").write_bytes(b"attachment")
         self.root.symlink_to(self.target, target_is_directory=True)
+        self.staged = self.data / ".media-restoring"
+        self.copying = self.data / ".media-restore-copying"
 
     def assert_restored(self):
         self.assertFalse(self.root.is_symlink())
@@ -50,26 +56,73 @@ class MediaRestoreTest(Base):
         self.assertEqual(self.root.stat().st_ino, inode)
 
     def test_cross_device_restores_the_verified_copy(self):
+        with self.force_cross_device(), patch("shutil.copytree", wraps=shutil.copytree) as copy:
+            self.backend()
+        copy.assert_any_call(self.target, self.copying, symlinks=True)
+        self.assert_restored()
+
+    def test_bad_copies_leave_the_original_and_link_intact(self):
+        copytree = shutil.copytree
+
+        def damage_copy(damage):
+            def copy(source, dest, *args, **kwargs):
+                copied = copytree(source, dest, *args, **kwargs)
+                if source == self.target:
+                    picture = dest / "pic-inline.jpg"
+                    if damage == "wrong bytes":
+                        picture.write_bytes(b"INLiNE thumbnail")
+                    elif damage == "longer file":
+                        picture.write_bytes(b"inline thumbnail plus more")
+                    elif damage == "nested mismatch":
+                        (dest / "message" / "file.txt").write_bytes(b"ATTACHMENT")
+                    elif damage == "wrong type":
+                        picture.unlink()
+                        picture.symlink_to(source / picture.name)
+                return copied
+            return copy
+
+        for damage in ("wrong bytes", "longer file", "nested mismatch", "wrong type"):
+            with self.subTest(damage=damage), self.force_cross_device(), \
+                    patch("shutil.copytree", side_effect=damage_copy(damage)):
+                self.assert_repair_deferred("copy does not match")
+                self.assertFalse(self.staged.exists())
+                self.assertFalse(self.copying.exists())
         with self.force_cross_device():
             self.backend()
         self.assert_restored()
 
-    def test_wrong_copy_bytes_leave_the_original_and_link_intact(self):
-        copytree = shutil.copytree
-
-        def damage_copy(source, dest, *args, **kwargs):
-            copied = copytree(source, dest, *args, **kwargs)
-            if source == self.target:
-                (dest / "pic-inline.jpg").write_bytes(b"INLiNE thumbnail")
-            return copied
-
-        with self.force_cross_device(), patch("shutil.copytree", side_effect=damage_copy):
-            with self.assertRaisesRegex(OSError, "copy does not match"):
-                self.backend()
+    def assert_repair_deferred(self, reason):
+        with self.assertLogs(wb.log, level="WARNING") as logs:
+            backend = self.backend()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(reason, logs.output[0])
+        self.assertEqual(backend.fetcher.root, str(self.root))
         self.assertTrue(self.root.is_symlink())
         self.assertEqual((self.root / "pic-inline.jpg").read_bytes(), b"inline thumbnail")
+
+    def test_copy_failure_leaves_the_link_usable_and_startup_continues(self):
+        def disk_full(source, dest, **kwargs):
+            dest.mkdir()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with self.force_cross_device(), patch("shutil.copytree", side_effect=disk_full):
+            self.assert_repair_deferred("No space left")
+        self.assertFalse(self.copying.exists())
         with self.force_cross_device():
             self.backend()
+        self.assert_restored()
+
+    def test_failed_publish_puts_back_the_existing_link_and_its_target(self):
+        rename = os.rename
+
+        def fail_publish(source, dest):
+            if dest == self.root:
+                raise OSError(errno.ENOSPC, "Cannot publish the staged copy")
+            return rename(source, dest)
+
+        with patch("os.rename", side_effect=fail_publish):
+            self.assert_repair_deferred("Cannot publish")
+        self.backend()
         self.assert_restored()
 
     def test_an_interrupted_publish_finishes_on_the_next_start(self):
@@ -82,7 +135,85 @@ class MediaRestoreTest(Base):
 
         with patch("os.rename", side_effect=interrupt_publish), self.assertRaises(KeyboardInterrupt):
             self.backend()
+        self.assertTrue(self.staged.is_dir())
+        self.assertFalse(self.root.exists())
         self.backend()
+        self.assert_restored()
+
+    def test_resuming_publishes_a_verified_stage_without_recopying(self):
+        shutil.copytree(self.target, self.staged)
+        inode = self.staged.stat().st_ino
+        with self.force_cross_device(), patch("shutil.copytree") as copy:
+            self.backend()
+        copy.assert_not_called()
+        self.assert_restored()
+        self.assertEqual(self.root.stat().st_ino, inode)
+
+    def test_stale_stage_is_rebuilt_on_start(self):
+        shutil.copytree(self.target, self.staged)
+        (self.staged / "message" / "file.txt").unlink()
+        (self.target / "new.jpg").write_bytes(b"new after interruption")
+        with self.force_cross_device():
+            self.backend()
+        self.assert_restored()
+        self.assertEqual((self.root / "new.jpg").read_bytes(), b"new after interruption")
+
+    def test_staged_files_removed_from_the_source_are_not_restored(self):
+        stale = self.target / "stale.jpg"
+        stale.write_bytes(b"old")
+        shutil.copytree(self.target, self.staged)
+        stale.unlink()
+        self.backend()
+        self.assert_restored()
+        self.assertFalse((self.root / stale.name).exists())
+
+    def test_leftover_partial_copy_is_removed_before_retrying(self):
+        self.copying.mkdir()
+        (self.copying / "pic-inline.jpg").write_bytes(b"partial copy")
+        with self.force_cross_device():
+            self.backend()
+        self.assert_restored()
+        self.assertFalse(self.copying.exists())
+
+    def test_link_to_a_shared_directory_is_untouched(self):
+        shared = self.target.parent.with_name("shared") / "media"  # inside the cache tree, with a non-r2 name
+        shared.mkdir(parents=True, mode=0o755)
+        (shared / "keep.txt").write_bytes(b"another app's files")
+        self.root.unlink()
+        self.root.symlink_to(shared, target_is_directory=True)
+        mode = shared.stat().st_mode
+        self.backend()
+        self.assertEqual(self.root.readlink(), shared)
+        self.assertEqual((shared / "keep.txt").read_bytes(), b"another app's files")
+        self.assertEqual(shared.stat().st_mode, mode)
+        self.assertFalse(self.staged.exists())
+
+    def test_link_to_an_ancestor_is_left_intact(self):
+        data = self.target / "nested-data"
+        data.mkdir()
+        root = data / "media"
+        root.symlink_to(self.target, target_is_directory=True)
+        with self.assertRaisesRegex(OSError, "separate directory"):
+            wb.wm.restore_media_directory(str(root))
+        self.assertTrue(root.is_symlink())
+
+    def test_link_at_the_staging_path_is_left_intact(self):
+        self.staged.symlink_to(self.target, target_is_directory=True)
+        self.assert_repair_deferred("staging path is a symlink")
+        self.assertEqual(self.staged.readlink(), self.target)
+
+    def test_restore_locks_the_data_directory_before_moving_a_cache(self):
+        rename = os.rename
+        with patch.object(wb.wm.fcntl, "flock", wraps=wb.wm.fcntl.flock) as lock:
+            def locked_rename(source, dest):
+                lock.assert_called_once()
+                fd, op = lock.call_args.args
+                self.assertEqual(os.fstat(fd).st_ino, self.data.stat().st_ino)
+                self.assertEqual(op, wb.wm.fcntl.LOCK_EX)
+                return rename(source, dest)
+
+            with patch("os.rename", side_effect=locked_rename):
+                self.backend()
         self.assert_restored()
 
     def test_dangling_link_becomes_an_empty_local_directory(self):

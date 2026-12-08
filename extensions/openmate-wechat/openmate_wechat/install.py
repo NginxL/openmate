@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from pathlib import Path
 import platform
 import re
 import shutil
@@ -36,6 +37,7 @@ ASSETS = {
 }
 DOWNLOAD_TIMEOUT = 120.0
 VERSION_DIR = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+LSOF = shutil.which("lsof", path="/usr/sbin:/usr/bin:/sbin:/bin") or "/usr/sbin/lsof"
 
 
 def host() -> tuple:
@@ -50,13 +52,81 @@ def _running_versions(root: str) -> set:
     """Directories in use by a process on this Mac, including helpers left over from another extension version."""
     # Inspect mapped executables, not command args. A running executable can still be mapped after a reinstall
     # replaces its file. NUL-delimited names also handle spaces in a Persona data path.
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-d", "txt,cwd", "-F0n"], capture_output=True, check=True,
-                            timeout=10)
-    paths = [field[1:] for field in result.stdout.split(b"\0") if field.startswith(b"n/")]
+    result = subprocess.run([LSOF, "-nP", "-d", "txt,cwd", "-F0fn"], capture_output=True, check=True,
+                            timeout=10, env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+    fields = [field.removeprefix(b"\n") for field in result.stdout.split(b"\0")]
+    paths = [(field[1:], name) for field, name in zip(fields, fields[1:]) if field.startswith(b"f")]
     if result.stderr or not paths:
         raise OSError("incomplete native process inspection")
-    prefix = os.fsencode(os.path.realpath(root) + os.sep)
-    return {os.fsdecode(path[len(prefix):].split(b"/", 1)[0]) for path in paths if path.startswith(prefix)}
+    in_use = set()
+    for kind, name in paths:
+        if kind not in (b"cwd", b"txt") or not name.startswith(b"n/") or b"\\x" in name:
+            raise OSError("unparseable native process path")
+        path = Path(name[1:].decode("utf-8"))
+        if kind == b"cwd":
+            candidates = (path, *path.parents)
+        elif path.name.startswith("matewechat-native-"):
+            candidates = (path.parent,)
+        else:
+            continue
+        for candidate in candidates:
+            if VERSION_DIR.fullmatch(candidate.name) and os.path.samefile(candidate.parent, root):
+                in_use.add(candidate.name)
+    return in_use
+
+
+def prune_versions(root: str, target: str = "") -> None:
+    """Keep the pinned version, the newest other version, and any directories in use."""
+    pinned = os.path.join(root, VERSION)
+    if not target:
+        a = asset()
+        target = os.path.join(pinned, a["name"]) if a else ""
+    # Leave manually linked installs alone, including a current binary linked to an older directory.
+    if any(os.path.islink(path) for path in (root, pinned, target)):
+        return
+    try:
+        current = tuple(map(int, VERSION.split(".")))
+        if not VERSION_DIR.fullmatch(VERSION):
+            raise ValueError("invalid pinned version %s" % VERSION)
+        with os.scandir(root) as entries:
+            versions = sorted((tuple(map(int, entry.name.split("."))), entry.path) for entry in entries
+                              if VERSION_DIR.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
+        newest_other = max((version for version, _ in versions if version != current), default=None)
+        old = [path for version, path in versions if version != current and version != newest_other]
+        if not old:
+            return
+        # Persona stops the old extension before launching this one. Its helper may still be exiting.
+        in_use = _running_versions(root)
+    except FileNotFoundError as e:
+        if not os.path.isdir(root):  # a hub-only install may never have made this directory
+            return
+        log.warning("matewechat-native cleanup skipped: %s", e)
+        return
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        log.warning("matewechat-native cleanup skipped: %s", e)
+        return
+
+    removed = []
+    freed = 0
+    for path in old:
+        name = os.path.basename(path)
+        if name in in_use:
+            continue
+        try:
+            size = 0
+            for top, _, files in os.walk(path):
+                for file in files:
+                    info = os.lstat(os.path.join(top, file))
+                    if stat.S_ISREG(info.st_mode):
+                        size += info.st_size
+            shutil.rmtree(path)
+        except OSError as e:
+            log.warning("matewechat-native %s cleanup failed: %s", name, e)
+            continue
+        removed.append(name)
+        freed += size
+    if removed:
+        log.info("matewechat-native removed versions %s (%d bytes freed)", ", ".join(removed), freed)
 
 
 class Installer:
@@ -120,7 +190,7 @@ class Installer:
         finally:
             self._done.set()
         if not self.error:
-            self._prune(target)
+            prune_versions(os.path.dirname(self.dir), target)
 
     def _fetch(self, a: dict, target: str) -> None:
         url = URL.format(version=VERSION, name=a["name"])
@@ -154,49 +224,6 @@ class Installer:
                     os.unlink(tmp)
                 except OSError:
                     pass
-
-    def _prune(self, target: str) -> None:
-        root = os.path.dirname(self.dir)
-        # Leave manually linked installs alone, including a current binary linked to an older directory.
-        if any(os.path.islink(path) for path in (root, self.dir, target)):
-            return
-        try:
-            with os.scandir(root) as entries:
-                versions = sorted((tuple(map(int, entry.name.split("."))), entry.path) for entry in entries
-                                  if VERSION_DIR.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
-            current = tuple(map(int, VERSION.split(".")))
-            previous = max((version for version, _ in versions if version < current), default=None)
-            old = [path for version, path in versions if version != current and version != previous]
-            if not old:
-                return
-            # Persona stops the old extension before launching this one. This also protects a helper that has
-            # not yet exited on stdin EOF. This extension only starts its own pinned version, which stays.
-            in_use = _running_versions(root)
-        except (OSError, subprocess.SubprocessError) as e:
-            log.warning("matewechat-native cleanup skipped: %s", e)
-            return
-
-        removed = []
-        freed = 0
-        for path in old:
-            name = os.path.basename(path)
-            if name in in_use:
-                continue
-            try:
-                size = 0
-                for top, _, files in os.walk(path):
-                    for file in files:
-                        info = os.lstat(os.path.join(top, file))
-                        if stat.S_ISREG(info.st_mode):
-                            size += info.st_size
-                shutil.rmtree(path)
-            except OSError as e:
-                log.warning("matewechat-native %s cleanup failed: %s", name, e)
-                continue
-            removed.append(name)
-            freed += size
-        if removed:
-            log.info("matewechat-native removed versions %s (%d bytes freed)", ", ".join(removed), freed)
 
 
 def _not_ready(message: str):

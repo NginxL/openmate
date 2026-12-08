@@ -12,8 +12,10 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -147,6 +149,26 @@ class MediaTest(Base):
         asked = self.requests("voice")[0]
         self.assertEqual((asked["server_id"], asked["length"]), ("v2", 900))
 
+    def test_voice_transcript_survives_a_missing_wav_and_failed_refetch(self):
+        b = self.backend()
+        voice = {"kind": "voice", "ms": 3000}
+        b.store.add_message(media_msg("voice", "AUDIO", voice))
+        wav = b.fetcher.path("voice", ".wav")
+        with open(wav, "wb") as f:
+            f.write(b"RIFF")
+        transcript = "今晚八点开团"
+        b.fetcher._set("voice", "done", {"audio": wav, "transcript": transcript}, "")
+        os.unlink(wav)
+        self.assertEqual(b.history("1@chatroom")[0].text, "[语音 3 秒] 转文字：" + transcript)
+
+        _, st, text = b.fetch_media("voice")
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("没有下载信息", text)
+        self.assertIn("转文字：" + transcript, text)
+        self.assertNotIn(wav, text)
+        files, = b.store.db("SELECT files FROM media WHERE id=?", ("voice",), True)[0]
+        self.assertEqual(json.loads(files), {"transcript": transcript})
+
     def test_a_video_gives_its_cover_and_the_video_within_the_limit(self):
         small = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}
         big = dict(small, size=wm.MOST + 1)
@@ -245,7 +267,53 @@ class MediaTest(Base):
         text = b.history("1@chatroom")[0].text
         self.assertIn("封面：", text)
         self.assertNotIn("视频：", text)
+        release = threading.Event()
+        fetch = b.fetcher.fetch
+
+        def blocked_fetch(mid, media):
+            release.wait(timeout=10)
+            return fetch(mid, media)
+
+        with patch.object(b.fetcher, "fetch", side_effect=blocked_fetch):
+            try:
+                _, state, text = b.fetch_media("partial", wait=0)
+                self.assertEqual(state["state"], "pending")
+                self.assertIn("（正在下载）", text)
+            finally:
+                release.set()
+                b.fetcher.wait("partial", 10)
         self.assertEqual(b.media("wx:partial", 1 << 20)[0], "video/mp4")
+
+    def test_failed_video_refetch_preserves_the_cover_and_reason_then_retries(self):
+        b = self.backend()
+        video = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH"}
+        b.store.add_message(media_msg("video", "VIDEO", video))
+        path = b.fetcher.path("video", ".mp4")
+        cover = b.fetcher.path("video", "-cover.jpg")
+        with open(cover, "wb") as f:
+            f.write(b"\xff\xd8\xff")
+        b.fetcher._set("video", "done", {"video": path, "cover": cover}, "")
+
+        note = "视频没下载到：网络暂不可用"
+        with patch.object(b.fetcher, "fetch", return_value=({}, note)) as fetch:
+            with self.assertRaisesRegex(BackendError, note):
+                b.media("wx:video", 1 << 20)
+            fetch.assert_called_once()
+        state = b.fetcher.state("video")
+        text = b.history("1@chatroom")[0].text
+        self.assertEqual(state["files"], {"cover": cover})
+        self.assertIn("封面：" + cover, text)
+        self.assertIn(note, text)
+
+        def retry(mid, media):
+            with open(path, "wb") as f:
+                f.write(b"video")
+            return {"video": path}, ""
+
+        with patch.object(b.fetcher, "fetch", side_effect=retry) as fetch:
+            self.assertEqual(b.media("wx:video", 1 << 20), ("video/mp4", b"video"))
+            fetch.assert_called_once()
+        self.assertEqual(b.fetcher.state("video")["files"], {"video": path, "cover": cover})
 
     def test_age_pruning_still_marks_a_missing_copy_as_gone(self):
         b = self.backend()
