@@ -114,9 +114,12 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(h.http.starts(), [])
         ask(h, "/AI 用这个")
         started(h)
-        for bad in ("/stop", "agent", "/a b", ""):
+        for bad in ("/stop", "/a b", "", "@me"):
             hb = Harness(self, config={"agent": True, "agent_prefix": bad})
             self.assertEqual(hb.app.agent.prefix, "/agent", bad)
+        # Feishu (agent_prefix_aliases declared): a prefix without its "/" is one too (test_agent_align_1208)
+        hb = Harness(self, config={"agent": True, "agent_prefix": "agent"})
+        self.assertEqual(hb.app.agent.prefix, "agent")
 
 
 class SelfMentionTest(unittest.TestCase):

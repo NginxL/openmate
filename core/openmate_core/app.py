@@ -1862,8 +1862,9 @@ class ConnectorApp:
             has_avatars = getattr(self.backend, "has_avatars", False)
             # Effective Inbox settings, including presentation and sign-in state.
             # inbox_read_reply (Feishu, off by default): the read-then-replied evidence, where the backend can tell
+            # (no backend yet, or none could be made: the Inbox still reads what is kept, without it)
             read_reply = bool(self._declared("inbox_read_reply")) and bool(self.platform.owner_response) and \
-                type(self.backend).my_reads is not Backend.my_reads
+                self.backend is not None and type(self.backend).my_reads is not Backend.my_reads
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
                         self.platform.name, self.platform.inbox_topics, read_reply)
             key = (store, store.snapshot_scope, epoch, store.changes, settings,
@@ -2066,8 +2067,11 @@ class ConnectorApp:
         try:
             if self.closing.is_set() or not self.owns(epoch):
                 return
+            backend = self.backend
+            if backend is None:
+                return
             try:
-                read = self.backend.my_reads([m for _, m in due]) or {}
+                read = backend.my_reads([m for _, m in due]) or {}
             except BackendError as e:
                 log.info("whether messages were read was not asked: %s", e.kind)
                 return

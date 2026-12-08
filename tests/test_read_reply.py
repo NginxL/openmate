@@ -84,6 +84,18 @@ class ReadReplyTest(unittest.TestCase):
         self.assertNotIn("owner_response", things(h)[thread])
         self.assertEqual(h.world.reads_asks, [], "read only what the user spoke after")
 
+    def test_no_backend_the_inbox_reads_what_is_kept(self):
+        # codex review: with no backend (still starting, or it could not be made) inbox.collect stays as it is
+        h = ready(self, inbox_read_reply=True)
+        thread, ask, _ = asked_topic(h, read=True)
+        backend, h.app.backend = h.app.backend, None
+        try:
+            got = things(h)
+        finally:
+            h.app.backend = backend
+        self.assertIn(thread, got)
+        self.assertNotIn("owner_response", got[thread])
+
 
 class ReadReplyOffTest(unittest.TestCase):
     def test_off_by_default(self):
