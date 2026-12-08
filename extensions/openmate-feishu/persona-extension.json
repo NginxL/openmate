@@ -242,6 +242,45 @@
         "description": "/agent 派出的任务还在做时，你在同一话题里再发的 /agent 直接转给做这件事的 Agent，话题里回一句“已转给正在做这件事的 Agent”，结果照常回到话题。写“问 Persona”或“问助手”，或者任务已经结束，仍交给助手。关掉就总是交给助手。",
         "default": true
       },
+      "agent_trusted_senders": {
+        "type": "array",
+        "title": "可以用 /agent 的其他人",
+        "description": "默认不填：只有你自己发的 /agent 交给 Agent。这里列的人（填飞书用户 id，问 Persona 助手或看 matefeishu_members 里的 id，一行一个）发的以 /agent（或下面路由里的前缀）开头的消息，也像你自己发的一样交给 Agent 处理，回复照样以你的身份发出。Agent 会知道提问的人不是你，但它能在你的电脑上做事：只填你完全信任的人。他们发 /stop 不算数。需要先打开“启用 /agent”。",
+        "items": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "maxItems": 50,
+        "default": []
+      },
+      "agent_trusted_chats": {
+        "type": "array",
+        "title": "谁都可以用 /agent 的会话",
+        "description": "默认不填。这里列的会话（填会话 id，一行一个）里任何人发的以 /agent（或下面路由里的前缀）开头的消息，都像你自己发的一样交给 Agent 处理，回复以你的身份发出。群里每个人都能借此让 Agent 在你的电脑上做事：只填只有你信任的人在的会话。需要先打开“启用 /agent”。",
+        "items": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "maxItems": 50,
+        "default": []
+      },
+      "agent_routes": {
+        "type": "array",
+        "title": "按前缀交给不同的 Agent",
+        "description": "默认不填（关）。一行一条：前缀 launcher=启动器 id machine=电脑 id（两项至少写一个），例如 /c launcher=xxx。以这个前缀开头的请求按 /agent 处理，但新开的对话用这里写的启动器、在这里写的电脑上跑，不按负载分配；同一话题里只接着同一个前缀开过的对话。前缀要以 / 开头，不能和“/agent 前缀”或已打开的 /cdx、/agy 前缀相同；群绑定了 Persona 会话时，路由前缀的请求也新开对话。写错的行会被忽略。需要先打开“启用 /agent”。",
+        "items": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "maxItems": 20,
+        "default": []
+      },
+      "agent_reply_in_thread": {
+        "type": "boolean",
+        "title": "/agent 在群主界面的请求开话题回复",
+        "description": "默认关：在群聊主界面（不在话题里）发的 /agent 或 @自己 请求，回复在主消息流里引用这条请求发出。打开后改为在这条请求下开一个话题回复，之后在话题里追问接着同一段对话。本来就在话题里的请求、私聊和话题群照旧回到原话题。只管飞书里回复发在哪，不影响「Persona 渠道会话」。",
+        "default": false
+      },
       "channel_chat": {
         "type": "string",
         "title": "Persona 渠道会话",
@@ -343,6 +382,14 @@
         "default": "",
         "maxLength": 200
       },
+      "message_retention_days": {
+        "type": "integer",
+        "title": "本地消息保留天数",
+        "description": "本机缓存里的飞书消息保留多少天，1 到 3650；0 是一直保留（默认）。设了天数后每 6 小时清一次，和知识库归档互不影响：知识库还在读的时候，只删它已经读过的；知识库不读了，超过天数的都删。每个会话最新的一条留着，用来接着补收。删掉的只是本机缓存：收件箱、/agent 上下文、本机搜索和知识库补导入只能看到留下的消息，会话页往前翻仍会从飞书补拉。",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 3650
+      },
       "history_chats": {
         "type": "integer",
         "title": "首次补收的会话数",
@@ -354,7 +401,7 @@
       "triage_rules": {
         "type": "string",
         "title": "收件箱分拣规则",
-        "description": "用你自己的话写飞书消息该怎么分拣（哪些要你处理、哪些看看就行、哪些是噪音）。留空就用 Persona 的全局规则。没有 @你 的群消息按噪音处理，不调用模型；在飞书里设了消息免打扰的群，没有 @你 的消息直接算已读，不留在待处理里（照旧存进知识库）。下面“照常分拣的群”里列的群例外。",
+        "description": "用你自己的话写飞书消息该怎么分拣（哪些要你处理、哪些看看就行、哪些是噪音）。留空就用 Persona 的全局规则。没有 @你 的群消息按噪音处理，不调用模型；在飞书里设了消息免打扰的群，没有 @你 的消息直接算已读，不留在待处理里（存不存进知识库，按 Persona 知识库对免打扰群的设置；免打扰状态读不到的群按免打扰算）。下面“照常分拣的群”里列的群例外。",
         "maxLength": 4000
       },
       "inbox_triage_chats": {

@@ -109,6 +109,9 @@ _SCHEMA = [
     # a message as safe Markdown for the thread page (Message.markdown), only one with formatting: a table of its own
     "CREATE TABLE IF NOT EXISTS markdown (chat_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, "
     "PRIMARY KEY (chat_id, id))",
+    # the account's own reactions on messages that need the user, as the done check last read them (owner_response)
+    "CREATE TABLE IF NOT EXISTS owner_reactions (chat_id TEXT NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL, "
+    "PRIMARY KEY (chat_id, id))",
     "CREATE TABLE IF NOT EXISTS mutes (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked REAL NOT NULL, "
     "owner TEXT NOT NULL DEFAULT '')",
     # one row per automatic reply started (自动代答, 文档代答): the hourly and daily most count these, not the pruned runs
@@ -497,6 +500,35 @@ class Store:
                              [chat_id] + part)
             out.update({r["id"]: r["text"] for r in rows})
         return out
+
+    def owner_reactions(self, chat_ids: Iterable[str]) -> Dict[str, Dict[str, str]]:
+        """{chat id: {message id: the type of the account's reaction there}} of these chats."""
+        ids = sorted({str(i) for i in chat_ids if i})
+        out: Dict[str, Dict[str, str]] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in self._all("SELECT chat_id, id, type FROM owner_reactions WHERE chat_id IN (%s)"
+                               % ",".join("?" * len(part)), part):
+                out.setdefault(r["chat_id"], {})[r["id"]] = r["type"]
+        return out
+
+    def set_owner_reactions(self, read: List[Tuple[str, str, Optional[str]]]) -> None:
+        """What a read of the account's reactions found: (chat id, message id, the type, or None for none). Only what
+        changed is written (the chats it changed are read again by the Inbox)."""
+        if not read:
+            return
+        known = self.owner_reactions({c for c, _, _ in read})
+        put = [(c, m, t) for c, m, t in read if t is not None and known.get(c, {}).get(m) != t]
+        gone = [(c, m) for c, m, t in read if t is None and m in known.get(c, {})]
+        if not put and not gone:
+            return
+        chats = {c for c, _, _ in put} | {c for c, _ in gone}
+
+        def go(db):
+            db.executemany("INSERT INTO owner_reactions (chat_id, id, type) VALUES (?, ?, ?) "
+                           "ON CONFLICT(chat_id, id) DO UPDATE SET type = excluded.type", put)
+            db.executemany("DELETE FROM owner_reactions WHERE chat_id = ? AND id = ?", gone)
+        self._tx(go, chat_ids=chats)
 
     def set_mute(self, chat_id: str, state: str, owner: str = "", now: Optional[float] = None) -> None:
         """A group's mute state as the service says it now: "muted", "normal" or "unknown", for the account owner."""
@@ -1011,6 +1043,23 @@ class Store:
                 continue
         return out
 
+    def messages_prune(self, before: float, upto_seq: Optional[int] = None) -> int:
+        """Delete the messages from before `before` (their time, or when they came when it is not known), only those
+        up to upto_seq when given (what the knowledge base has read); each chat's newest message stays, so a catch-up
+        still reads back only to it. Their Markdown goes with them. How many went (message_retention_days)."""
+        bound = "" if upto_seq is None else " AND seq <= %d" % int(upto_seq)
+
+        def go(db) -> int:
+            n = db.execute(
+                "DELETE FROM messages WHERE (CASE WHEN at > 0 THEN at ELSE received END) < ?" + bound +
+                " AND EXISTS (SELECT 1 FROM messages n WHERE n.chat_id = messages.chat_id"
+                " AND n.position > messages.position)", (before,)).rowcount
+            if n:
+                db.execute("DELETE FROM markdown WHERE NOT EXISTS "
+                           "(SELECT 1 FROM messages m WHERE m.chat_id = markdown.chat_id AND m.id = markdown.id)")
+            return n
+        return self._tx(go)
+
     def sends_prune(self, before: float) -> None:
         # an outbound send's key (outbound.py, "outbound:<request_key>") is the hub's and may come again any time: it
         # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
@@ -1438,7 +1487,8 @@ class Store:
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
-                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots"):
+                          "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
+                          "owner_reactions"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)

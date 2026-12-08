@@ -368,7 +368,9 @@ class Backend(abc.ABC):
         """Of these messages, the ones the account has a reaction on now (a DONE, a 👍 …: an answer without words),
         reactions of the types in ignore not counted (the /agent's own 🤔 and ❌ say nothing was answered):
         {message_id: when (unix seconds, 0 when unknown)}. BackendError when it could ask about none. With
-        done_marks; the core counts the need that message made as 处理完, as a reply would."""
+        done_marks; the core counts the need that message made as 处理完, as a reply would. The answer may carry
+        `types` ({message_id: the type of the account's newest reaction there}): handed to the Inbox as the owner's
+        response (owner_response)."""
         return {}
 
     def doc_text(self, doc_url: str, most: int) -> str:

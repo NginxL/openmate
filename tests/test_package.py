@@ -137,7 +137,7 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(m, entry["manifest"])
             hub.request("initialize", {"protocol": 1, "hub": {"build": 1, "extension_points": {}},
                                        "extension": {"id": ext, "version": v}, "granted": {}})
-            st = wait_until(lambda: (lambda s: s if s["state"] != "error" else None)(
+            st = wait_until(lambda: (lambda s: s if s["state"] not in ("error", "starting") else None)(
                 hub.request("connector.status", {"contribution": cid})), what="startup")
             self.assertEqual(st["state"], "not_signed_in")
             p.stdin.close()

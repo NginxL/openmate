@@ -253,6 +253,9 @@ class CollectCacheTest(unittest.TestCase):
 class ReplyTest(unittest.TestCase):
     def setUp(self):
         self.h = Harness(self)
+        self.h.world.members["chat_example_team"] = [  # the group's list the @s are checked against
+            {"id": "user_example_a", "name": "示例同事甲", "real_name": "示例同事甲", "kind": "user"},
+            {"id": "user_example_b", "name": "乙在群里", "real_name": "示例同事乙", "kind": "user"}]
         self.h.sign_in()
         wait_until(lambda: len(things(self.h)) >= 4, what="the seeded chats")
 
@@ -268,6 +271,64 @@ class ReplyTest(unittest.TestCase):
         self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="明天给")
         self.assertEqual(len(self.h.sent()), 2)
         wait_until(lambda: things(self.h)["chat_example_team"].get("done") == "replied", what="done")
+
+    def test_a_reply_s_mentions_are_real_ats_and_its_markdown_formatted(self):
+        t = things(self.h)["chat_example_team"]
+        self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事甲 **今天**给你",
+                 mentions=[{"id": "user_example_a", "name": "示例同事甲"}])
+        s = self.h.sent()[-1]
+        self.assertEqual((s["text"], s["rich"]), ("@示例同事甲 **今天**给你", True), "larkx #1262")
+        self.assertEqual([(u, s["text"][at:at + len(n) + 1]) for u, n, at in s["mentions"]],
+                         [("user_example_a", "@示例同事甲")])
+        # the same words with other @s are another reply; the same again is not
+        self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事甲 **今天**给你")
+        self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事甲 **今天**给你",
+                 mentions=[{"id": "user_example_a", "name": "示例同事甲"}])
+        self.assertEqual(len(self.h.sent()), 2)
+        self.assertFalse(self.h.sent()[-1]["mentions"], "without mentions: the @ is only words")
+
+    def test_a_reply_s_mention_whose_name_is_another_s_is_refused(self):
+        t = things(self.h)["chat_example_team"]
+        with self.assertRaises(HubSideError) as e:
+            self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事乙 好",
+                     mentions=[{"id": "user_example_a", "name": "示例同事乙"}])
+        self.assertIn("对不上", e.exception.message)
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_reply_never_ats_myself_nor_two_of_one_name(self):
+        t = things(self.h)["chat_example_team"]
+        me = self.h.app.account.id
+        for mentions in ([{"id": me, "name": "示例用户"}],
+                         [{"id": "user_example_a", "name": "同名"}, {"id": "user_example_b", "name": "同名"}]):
+            with self.assertRaises(HubSideError):
+                self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="好", mentions=mentions)
+        self.assertEqual(self.h.sent(), [])
+
+    def test_a_mention_without_a_name_is_checked_by_the_name_known(self):
+        t = things(self.h)["chat_example_team"]
+        self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="好",
+                 mentions=[{"id": "user_example_a"}])
+        self.assertEqual([u for u, _, _ in self.h.sent()[-1]["mentions"]], ["user_example_a"])
+
+    def test_a_group_nickname_is_a_member_s_name_too(self):
+        t = things(self.h)["chat_example_team"]
+        self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@乙在群里 好",
+                 mentions=[{"id": "user_example_b", "name": "乙在群里"}])
+        s = self.h.sent()[-1]
+        self.assertEqual([u for u, _, _ in s["mentions"]], ["user_example_b"])
+
+    def test_the_same_reply_with_an_id_twice_is_one_reply(self):
+        t = things(self.h)["chat_example_team"]
+        for ids in (["user_example_a", "user_example_a"], ["user_example_a"]):
+            self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事甲 好",
+                     mentions=[{"id": i, "name": "示例同事甲"} for i in ids])
+        self.assertEqual(len(self.h.sent()), 1)
+
+    def test_a_reply_s_unknown_mention_is_refused(self):
+        t = things(self.h)["chat_example_team"]
+        with self.assertRaises(HubSideError):
+            self.h.c("inbox.reply", thread=t["thread"], last=t["last"], text="好", mentions=[{"id": "07", "name": "x"}])
+        self.assertEqual(self.h.sent(), [])
 
     def test_reply_once_per_client_id(self):
         t = things(self.h)["chat_example_dm_a"]
@@ -306,6 +367,20 @@ class ReplyTest(unittest.TestCase):
         with self.assertRaises(HubSideError):
             self.h.c("inbox.reply", thread="chat_unknown", text="你好")
         self.assertEqual(self.h.sent(), [])
+
+
+class WechatReplyTest(unittest.TestCase):
+    def test_wechat_s_reply_ignores_mentions_and_formats_nothing(self):
+        from test_wechat_platform import wechat
+
+        h = wechat(self)
+        h.world.format_ok = False  # as WeChat's backend: no formatted text (Backend.can_format)
+        h.c("inbox.reply", thread="chat_example_dm_a", text="@示例同事甲 **好的**",
+            mentions=[{"id": "user_example_a", "name": "示例同事甲"}])
+        s = h.sent()[-1]
+        self.assertEqual(s["text"], "@示例同事甲 **好的**")
+        self.assertFalse(s.get("rich"))
+        self.assertFalse(s.get("mentions"))
 
 
 if __name__ == "__main__":

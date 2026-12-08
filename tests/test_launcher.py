@@ -57,7 +57,7 @@ class LauncherTest(unittest.TestCase):
         p, hub, data = spawn(self)
         res = init(hub)
         self.assertEqual(res["id"], EXT)
-        st = wait_until(lambda: (lambda s: s if s["state"] != "error" else None)(c(hub, "status")), what="startup")
+        st = wait_until(lambda: (lambda s: s if s["state"] not in ("error", "starting") else None)(c(hub, "status")), what="startup")
         self.assertEqual(st["state"], "not_signed_in")
         prompt = c(hub, "login.step", step="")
         while not prompt.get("done"):
@@ -80,7 +80,7 @@ class LauncherTest(unittest.TestCase):
     def test_the_default_backend_says_what_is_missing(self):
         p, hub, _ = spawn(self, backend=None)
         init(hub)
-        st = wait_until(lambda: (lambda s: s if s["state"] != "error" else None)(c(hub, "status")), what="startup")
+        st = wait_until(lambda: (lambda s: s if s["state"] not in ("error", "starting") else None)(c(hub, "status")), what="startup")
         self.assertEqual(st["state"], "not_configured")
         self.assertIn("larkx_python", st["error"])
 

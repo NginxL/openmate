@@ -407,7 +407,10 @@ class FixtureBackend(Backend):
                 out = _Reacted()
                 out.unasked = set(message_ids)
                 return out
-            return {m: w.my_reacted[m][0] for m in message_ids if m in w.my_reacted and w.my_reacted[m][1] not in ignore}
+            out = _Reacted({m: w.my_reacted[m][0] for m in message_ids
+                            if m in w.my_reacted and w.my_reacted[m][1] not in ignore})
+            out.types = {m: w.my_reacted[m][1] for m in out}
+            return out
 
     def doc_text(self, doc_url: str, most: int) -> str:
         with self.world.lock:

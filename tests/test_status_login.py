@@ -22,6 +22,25 @@ class StatusTest(unittest.TestCase):
         self.assertTrue(st["guide"])
         self.assertNotIn("account", st)
 
+    def test_wechat_still_says_error_while_connecting(self):
+        import test_wechat_platform  # noqa: F401  (puts openmate-wechat on the path)
+        import openmate_wechat
+
+        h = Harness(self, platform=openmate_wechat.platform())
+        h.app.ready.set()
+        h.app.creds = "loading"
+        self.assertEqual(h.status()["state"], "error", "WeChat's status is as before")
+        h.app.creds = "present"
+        h.app.link = "connecting"
+        self.assertEqual(h.status()["state"], "error")
+
+    def test_starting_while_the_sign_in_is_read(self):
+        h = Harness(self)
+        h.app.ready.clear()
+        st = h.status()
+        self.assertEqual(st["state"], "starting")
+        self.assertIn("正在启动", st["error"])
+
     def test_ok_only_when_the_link_is_really_up(self):
         h = Harness(self)
         h.world.hold_up = True  # connected, not receiving yet
@@ -30,8 +49,9 @@ class StatusTest(unittest.TestCase):
         p = h.c("login.step", step=p["step"])  # done after waiting login_wait at most
         self.assertTrue(p["done"])
         st = h.status()
-        self.assertEqual(st["state"], "error")
+        self.assertEqual(st["state"], "starting", "connecting is starting, not an error (larkx #1489)")
         self.assertIn("正在连接", st["error"])
+        self.assertIn("正在启动", h.tool("status"))
         self.assertEqual(h.world.history_calls, [], "history before the link was up")
         h.world.hold_up = False
         h.wait_ok()

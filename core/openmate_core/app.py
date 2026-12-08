@@ -72,6 +72,9 @@ ARCHIVE_MEDIA_MOST = 20 << 20
 ARCHIVE_ROWS_MOST = 2000
 ARCHIVE_UNDECIDED_HOURS = 6  # a message of a chat the archive rule cannot decide on waits this long at most
 ARCHIVE_ASK_MOST = 3  # undecided chats the backend is asked about per archive read
+RETENTION_DAYS_MOST = 3650  # message_retention_days: 0 keeps every message (the default), else 1 to this
+ARCHIVE_MUTE_MOST = 8  # groups whose mute state an archive read asks the service about, at most (larkx #1626)…
+ARCHIVE_MUTE_SECONDS = 8.0  # …and for this long at most (the hub waits for the answer)
 STARTUP_WAIT = 20.0  # a call that arrives while the program starts (store, backend, saved sign-in) waits this long
 PREPARE_STARTUP_WAIT = 1.0  # …and outbound.prepare this long (the hub gives every sender 4 seconds in all)
 SENT_TEXT_MOST = 4000  # sent.record keeps this many characters of what was said
@@ -184,6 +187,8 @@ class ConnectorApp:
         self.done_rounds = 0  # finished rounds (tests wait on it)
         self.ready = threading.Event()
         self.closing = threading.Event()
+        self._started_at = time.time()
+        self._archive_seen: Optional[Tuple[int, float]] = None  # (cursor, when) of the last archive.changes in this run
         self._inflight: set = set()
         self._names: Dict[str, str] = {}
         self.changed: Optional[Changed] = None
@@ -386,6 +391,8 @@ class ConnectorApp:
             self.channel.start()
             if self.backend is not None and getattr(self.backend, "done_marks", False):
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
+            if self._retention_days():
+                threading.Thread(target=self._prune_loop, name="openmate-prune", daemon=True).start()
             self._ui().update_badge()  # the hub forgets an extension's badges when it restarts
             if self.timing.warm_pages:
                 self._ui().warm()
@@ -696,6 +703,59 @@ class ConnectorApp:
             self._done_ask = True
         self._done_wake.set()
 
+    def _retention_days(self) -> int:
+        """message_retention_days, where the manifest has it (Feishu): 0 (the default) keeps every message."""
+        return _int(self._declared("message_retention_days"), 0, 0, RETENTION_DAYS_MOST)
+
+    def _prune_loop(self) -> None:
+        wait = self.timing.prune_first
+        while not self.closing.wait(wait):
+            wait = self.timing.prune_every
+            try:
+                self.prune_messages()
+            except Exception:
+                log.exception("pruning the local messages failed")
+
+    def prune_messages(self, before: Optional[float] = None) -> int:
+        """Delete the local messages older than message_retention_days (larkx #1606): apart from the knowledge base,
+        whose archive reads them from here; while it reads (archive.changes within archive_idle) only what it has read
+        goes, once it stopped every old one does. Each chat keeps its newest message (Store.messages_prune)."""
+        days = self._retention_days()
+        if not days or self.store is None:
+            return 0
+        now = time.time()
+        seq, seen = self._archive_mark()
+        if self._archive_seen:  # read in this run: the very time (the kept one is at most an hour behind)
+            seq, seen, slack = self._archive_seen[0], self._archive_seen[1], 0.0
+        else:
+            slack = 3600.0
+        if not seen and now - self._started_at < self.timing.archive_idle:
+            return 0  # turned on just now: whether the knowledge base reads is not known yet (it may, any minute)
+        upto = seq if now - seen < self.timing.archive_idle + slack else None
+        gone = self.store.messages_prune(now - days * 86400.0 if before is None else before, upto)
+        if gone:
+            log.info("%d local message(s) older than %d day(s) deleted", gone, days)
+        return gone
+
+    def _archive_mark(self) -> Tuple[int, float]:
+        """(the archive cursor, when it was read) as kept in the store; (0, 0.0) when never."""
+        seq, _, at = (self.store.meta_get("archive_read") or "").partition(":")
+        try:
+            return int(seq or 0), float(at or 0)
+        except ValueError:
+            return 0, 0.0
+
+    def _archive_read(self, after: int) -> None:
+        """What archive.changes was asked from: the knowledge base has every message up to it (prune_messages). Known
+        at once in this run; kept in the store when it moves, or once an hour (each write is a store change)."""
+        if self.store is None or not self._retention_days():
+            return
+        now = time.time()
+        self._archive_seen = (after, now)
+        seq, at = self._archive_mark()
+        if after != seq or now - at > 3600:
+            self.store.meta_set("archive_read", "%d:%r" % (after, now))
+
     def _done_loop(self) -> None:
         """The service's done mark as 处理完: the chats the live link heard about, at once; every chat that needs the
         user after each catch-up and every done_check (marks made while the link was down, or never pushed). While
@@ -765,6 +825,17 @@ class ConnectorApp:
         if failed is not None and not states and not reacted:
             raise failed
         unasked = set(getattr(reacted, "unasked", ()) or ())
+        if failed is None or reacted:  # the Inbox's evidence of what the user did (owner_response): as read now
+            types = getattr(reacted, "types", None) or {}
+            try:
+                with self.owned(epoch) as ok:
+                    if ok:
+                        self.store.set_owner_reactions([
+                            (t["_chat"]["id"], t["_version"],
+                             (types.get(t["_version"]) or "") if t["_version"] in reacted else None)
+                            for t in needs if t["_version"] not in unasked])
+            except Exception:
+                log.exception("keeping the reactions read failed")
         for t in needs:
             if t["_version"] in reacted:  # that very message: its version (no time to weigh), whatever 完成 said
                 states[t["_chat"]["id"]] = 0.0
@@ -1350,8 +1421,9 @@ class ConnectorApp:
             else:
                 out.update(state="error", error=self.setup_error)
             return out
+        starting = "starting" if self.platform.status_starting else "error"
         if not self.ready.is_set() or self.creds == "loading":
-            out.update(state="error", error="正在启动，读取登录信息…")
+            out.update(state=starting, error="正在启动，读取登录信息…")
             return out
         if self.creds == "error":
             out.update(state="error", error=self.creds_error)
@@ -1372,7 +1444,7 @@ class ConnectorApp:
         elif link == "down":
             out.update(state="error", error="连不上%s：%s，正在自动重连" % (pname, reason or "连接断开了"))
         else:
-            out.update(state="error", error="正在连接%s…" % pname)
+            out.update(state=starting, error="正在连接%s…" % pname)
         return out
 
     # ------------------------------------------------------------------ sign-in
@@ -1850,6 +1922,7 @@ class ConnectorApp:
         for limit, pending in missing.items():
             if not pending:
                 continue
+            reacted = store.owner_reactions(pending)
             for cid, rows in store.inbox_rows_many(pending, limit).items():
                 chat_key = pending[cid]
                 _, _, chat, topics, _, mute, sort_by_model, _ = chat_key
@@ -1859,7 +1932,8 @@ class ConnectorApp:
                 topic_times: Dict[str, float] = {}
                 items = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                            topic_times=topic_times, platform=platform, tz=tz, me=me, rules=rules,
-                                           can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden)
+                                           can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden,
+                                           reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response)
                 entries[cid] = chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items]
         self._inbox_chats = entries
 
@@ -2037,16 +2111,55 @@ class ConnectorApp:
                 reply_to, root = last_row["id"], last_row["root_id"]
             elif chat.get("kind") != "dm":
                 reply_to = last_row["id"]
+        # the reply's @s ([{"id", "name"}], as the Inbox's suggestion gives them, larkx #1262) as real @s, and its
+        # Markdown as formatted text, where the backend can (Feishu); elsewhere the text goes plain, as before
+        raw = params.get("mentions") if getattr(self.backend, "can_mention", False) else None
+        named: Dict[str, str] = {}  # id → the name the suggestion gave it
+        for m in raw if isinstance(raw, list) else []:
+            uid = str(m.get("id") or "").strip() if isinstance(m, dict) else ""
+            name = str(m.get("name") or "").strip().lstrip("@").strip() if uid else ""
+            if uid and uid in named and named[uid] != name:
+                raise RPCError("要 @ 的人 %s 给了两个名字（%s、%s），这条回复没有发出" % (uid, named[uid], name))
+            if uid:
+                named[uid] = name
+        ids = list(named)
         client_id = str(params.get("client_id") or "")
         if client_id:
             key = "inbox:" + client_id
         else:
-            key = "inbox:" + hashlib.sha256("\x00".join([thread, last, text]).encode("utf-8")).hexdigest()
+            key = "inbox:" + hashlib.sha256("\x00".join([thread, last, text] + (
+                [json.dumps(sorted(ids))] if ids else [])).encode("utf-8")).hexdigest()
+        sent = self.send_known(key)
+        if sent is not None:
+            return {}  # asked before: answered from the journal (send_once), whatever the names read now
+        me = getattr(self, "account", None)
+        if me is not None and me.id in named:  # sent as you, an @ of you reads as an @自己 request
+            raise RPCError("要 @ 的人里不能有你自己，这条回复没有发出")
+        for uid in ids:  # one given without a name: the name this chat's list is checked by is the one known for it
+            named[uid] = named[uid] or (self.store.name(uid) if self.store is not None else "")
+        given = [n for n in named.values() if n]  # (a name not known yet is no name another one shares)
+        if len(set(given)) < len(given):
+            raise RPCError("要 @ 的人里有两个同名的，分不清，这条回复没有发出")
+        verify = getattr(self.platform, "verify_at", None)
+        if ids and verify is not None and all(named.values()):
+            # each id a member of this chat by the name given (its name there or its own), as an /agent reply's `at`
+            try:
+                people = list(verify(self, chat_id, [{"id": u, "name": named[u]} for u in ids]))
+            except RPCError:
+                raise
+            except Exception as e:
+                raise RPCError("要 @ 的人对不上：%s，这条回复没有发出" % (getattr(e, "message", "") or e))
+        else:
+            people = toolmod._mentions(self, {"at": ids}, chat_id) if ids else []
+            for uid, name in people:  # the suggestion's name is the one this id has: else it might @ someone else
+                if named.get(uid) and named[uid] != name:
+                    raise RPCError("要 @ 的人对不上：%s 是「%s」，不是「%s」，这条回复没有发出" % (uid, name, named[uid]))
+        text, spans, rich = toolmod.shaped(self, text, people)
 
         def send():
             if not self.owns(epoch):  # another account signed in since it was asked: not said as that one
                 raise RPCError("刚换了%s账号，这条回复没有发出" % self.platform.name)
-            mid = self.send_as_user(chat_id, text, reply_to, root)
+            mid = self.send_as_user(chat_id, text, reply_to, root, mentions=spans or None, rich=rich)
             return {"text": "已发送", "message_ref": mid}
 
         self.send_once(key, "inbox", send)
@@ -2248,6 +2361,8 @@ class ConnectorApp:
         most_chats = _int(params.get("limit"), 100, 1, 500)
         if self.store is None:
             return {"batches": [], "next": cursor, "more": False}
+        epoch = self.account_epoch()  # the rows and the mute states are one account's, or nothing goes
+        self._archive_read(after)
         rows = self.store.archive_rows(after, ARCHIVE_ROWS_MOST)
         batches: Dict[str, List[dict]] = {}
         scanned = after
@@ -2301,10 +2416,27 @@ class ConnectorApp:
             batches.setdefault(r["chat_id"], []).append(r)
         me = self.me_name()
         out = []
+        chats = {chat_id: self.store.get_chat(chat_id) for chat_id in batches}
+        mutes, waiting, asked = self._archive_mutes([c for c, chat in chats.items() if views.chat_kind(chat) == "group"],
+                                                    epoch)
+        if not self.owns(epoch):  # another account signed in during the read: nothing of it goes, read again later
+            return {"batches": [], "next": cursor, "more": False}
+        if waiting:
+            # a group whose mute state is not known yet: its messages and every later one wait for a later read
+            cut = min(r["seq"] for c in waiting for r in batches[c])
+            for c in list(batches):
+                batches[c] = [r for r in batches[c] if r["seq"] < cut]
+                if not batches[c]:
+                    del batches[c]
+            scanned = min(scanned, cut - 1)
+            more = asked  # asked about some now: the next read goes on at once; else later (offline, say)
         for chat_id, msgs in batches.items():
             msgs.sort(key=lambda r: (r.get("at") or 0, r["position"]))
-            chat = self.store.get_chat(chat_id)
-            out.append({"chat": views.archive_chat(chat, chat_id),
+            chat = chats[chat_id]
+            info = views.archive_chat(chat, chat_id)
+            if chat_id in mutes:
+                info["muted"] = mutes[chat_id]
+            out.append({"chat": info,
                         "messages": [views.archive_message(r, me, self.platform.handle_kind) for r in msgs]})
         next_cursor = str(scanned)
         if feeds:
@@ -2313,7 +2445,64 @@ class ConnectorApp:
                 out.extend(extra)
                 more = more or pending
             next_cursor = "v1:" + next_cursor + "".join(":%s=%d" % entry for entry in sorted(checkpoints.items()))
+        if not self.owns(epoch):  # another account signed in during the read (its feeds too): nothing goes
+            return {"batches": [], "next": cursor, "more": False}
         return {"batches": out, "next": next_cursor, "more": more}
+
+    def _archive_mutes(self, groups: List[str], epoch: int) -> Tuple[Dict[str, bool], set, bool]:
+        """({group id: muted}, the groups that wait, whether the service was asked) for the archive's batches
+        (Platform.archive_mutes; elsewhere, or a backend that reads no mute states: nothing). The hub keeps a muted
+        group's messages only by the owner's own rules (mentions, mine) and a group with no muted at all as a normal
+        one, so a group not surely "normal" goes as muted (fail closed, as larkx #1626): one whose read failed (within
+        mute_retry) is muted. A state never read or older than mute_ttl is read first, ARCHIVE_MUTE_MOST in
+        ARCHIVE_MUTE_SECONDS at most, the never read first; one not read now (no time left, offline) waits; without a
+        backend at all (it could not be made) it goes as muted."""
+        backend = self.backend
+        if (not groups or self.store is None or not getattr(self.platform, "archive_mutes", False)
+                or (backend is not None and not getattr(backend, "has_mute", False))):
+            return {}, set(), False
+        t = self.timing
+        owner = self.store.meta_get("account_id")  # (epoch: taken before the rows were read)
+        known = self.store.mutes(groups, owner)
+        now = time.time()
+
+        def decided(c: str) -> bool:
+            if c not in known or known[c][1] < now - t.mute_ttl:
+                return False
+            return known[c][0] != "unknown" or known[c][1] >= now - t.mute_retry  # (a failed read: muted for now)
+        due = [c for c in groups if not decided(c)]
+        due.sort(key=lambda c: (c in known, known.get(c, ("", 0.0))[1]))
+        asked: set = set()
+        started = time.monotonic()
+        if due and backend is not None and self.signed_in and self.link == "up":
+            for chat_id in due[:ARCHIVE_MUTE_MOST]:
+                if self.closing.is_set() or time.monotonic() - started > ARCHIVE_MUTE_SECONDS:
+                    break
+                asked.add(chat_id)
+                try:
+                    muted = self.backend.chat_mute(chat_id)
+                except BackendError as e:
+                    log.info("a group's mute state was not read for the archive: %s", e.kind)
+                    muted = None
+                except Exception:
+                    log.exception("chat_mute failed")
+                    muted = None
+                if muted is None and not (self.signed_in and self.link == "up"):
+                    asked.discard(chat_id)  # signed out or offline meanwhile: it and the rest wait, not muted
+                    break
+                state = "unknown" if muted is None else ("muted" if muted else "normal")
+                with self.owned(epoch) as ok:
+                    if not ok:
+                        break
+                    self.store.set_mute(chat_id, state, owner)
+                known[chat_id] = (state, now)
+        if not self.owns(epoch):
+            return {}, set(groups), False  # another account signed in meanwhile: every group waits
+        # no backend at all (it could not be made: that lasts): fail closed rather than hold the archive for ever
+        waiting = {c for c in due if c not in asked} if backend is not None else set()
+        unread = set(due) - asked  # not read now: without a backend at all, muted (a stale "normal" is not trusted)
+        return ({c: c in unread or known.get(c, ("unknown", 0.0))[0] != "normal" for c in groups if c not in waiting},
+                waiting, bool(asked))
 
     # ------------------------------------------------------------------ history (the knowledge base's import and its
     # per-chat settings: Persona lists history.chats in 设置 → 知识库选择 → 添加聊天)

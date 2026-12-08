@@ -112,6 +112,19 @@ class Platform:
     #: the channels of Persona's outbound sends this platform delivers as the user (outbound.py; the manifest declares
     #: outbound_send): the hub's channel family ("lark" for Feishu). Empty: none (WeChat)
     outbound_channels: Tuple[str, ...] = ()
+    #: the status while it is still starting (reading the sign-in, connecting) says "starting" rather than "error", as
+    #: larkx does since nwverse/persona-extensions#1489 (a hub that does not know "starting" shows it like an error,
+    #: as before). Feishu: yes. WeChat: no (as before)
+    status_starting: bool = False
+    #: Inbox things carry what the user did after their newest messages as evidence (owner_response, larkx #1603): the
+    #: reply itself, or a reaction the done check read. Feishu: yes. WeChat: no (as before)
+    owner_response: bool = False
+    #: <connector>_send and _send_dm take an `image` (a local PNG or JPEG, as the /agent reply's), shown on the card with
+    #: its SHA-256 and sent only as it was there (larkx #1449). Feishu: yes. WeChat: no (as before)
+    send_tool_images: bool = False
+    #: archive.changes says each group's mute state (larkx #1626): a group not surely normal goes as muted, one whose
+    #: state cannot be read now waits (the cursor stops before it). Feishu: yes. WeChat: no (as before)
+    archive_mutes: bool = False
 
 
 @dataclass
@@ -133,6 +146,9 @@ class Timing:
     rerender_window: float = 14 * 86400.0  # a newer reading renews the chats with such messages this recent…
     rerender_chats: int = 30  # …at most this many of them…
     rerender_messages: int = 50  # …their latest messages
+    prune_first: float = 600.0  # message_retention_days: the first look this long after the start…
+    prune_every: float = 6 * 3600.0  # …then this often
+    archive_idle: float = 6 * 3600.0  # the knowledge base read archive.changes this recently: only what it read goes
     agent_poll: float = 4.0  # how often a running /agent's chat is read
     agent_timeout: float = 4 * 3600.0
     agent_fresh: float = 600.0  # a request older than this is not taken

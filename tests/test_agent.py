@@ -1104,6 +1104,19 @@ class PlacementTest(unittest.TestCase):
         h.tool("agent_reply", request=run2["id"], text="好的")
         self.assertEqual(self.where(h.sent()[-1]), (plain.id, None, False))
 
+    def test_in_the_main_stream_with_reply_in_thread_opens_a_thread_on_it(self):
+        h = self.make(agent_reply_in_thread=True)
+        root, under = self.thread(h)
+        msg = ask(h, "/agent 这个是什么货", parent_id=under.id, placement="chat")  # a quote in the main stream
+        run, places = self.progress_answer_and_where(h, msg)
+        self.assertEqual(places, [(msg.id, msg.id, False)] * 2, "a thread opened on the request (larkx #1500)")
+        self.assertIn("在这条请求下开一个话题发出去", started(h)["body"]["prompt"])
+        inside = ask(h, "/agent 话题里接着问", root_id=root.id, thread_id=root.id, parent_id=under.id,
+                     placement="thread")
+        run2 = running(h, inside)
+        h.tool("agent_reply", request=run2["id"], text="好的")
+        self.assertEqual(self.where(h.sent()[-1]), (inside.id, root.id, False), "a thread's request: its thread")
+
     def test_the_run_s_own_notices_go_there_too(self):
         h = self.make(agent_reply_header=" ", agent_reply_suffix=SUFFIX, agent_ack_reaction="")
         root, under = self.thread(h)

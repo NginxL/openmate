@@ -69,6 +69,10 @@ def platform(manifest_path: str = "") -> Platform:
         # Persona's outbound sends of the Lark family (the hub's "lark"; "larkcli" as an older call may name it): this
         # connector is the "as yourself" choice there (outbound.py)
         outbound_channels=("lark", "larkcli"),
+        status_starting=True,
+        owner_response=True,
+        send_tool_images=True,
+        archive_mutes=True,  # archive.changes says which groups are muted, fail closed (larkx #1626)  # matefeishu_send / _send_dm can carry a picture (larkx #1449)  # the user's reply or reaction goes to the Inbox as evidence (larkx #1603)  # 正在启动 / 正在连接 read as "starting", not "error" (larkx #1489)
         verify_at=_verify_at,  # an /agent reply's `at`: checked against the chat's members (matefeishu_members)  # a group's topics are Inbox items of their own ("<chat>:<root>")
     )
 

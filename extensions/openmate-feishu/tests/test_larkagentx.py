@@ -2313,12 +2313,17 @@ class ReadTest(Base):
         self.assertEqual(f(d, "me", {"m1"}), {"m1": 1763000000.0}, "only the messages asked about")
         self.assertEqual(f(d, "me", None, ("done", "OK")), {}, "the types ignored (the /agent's own 🤔 and ❌)")
         self.assertEqual(f(d, ""), {})
+        types = {}
+        f(d, "me", None, (), types)
+        self.assertEqual(types, {"m1": "DONE", "m3": "OK", "m4": "DONE"}, "each one's type (owner_response)")
 
     def test_my_reactions_asks_by_message(self):
         client, me = self.b._signed_in()
         S.api_answers["reactions.PullReactionsRequest"] = {"messageReactions": [
             {"messageId": "201", "reactions": [{"type": "DONE", "userIds": [me.id]}]}]}
-        self.assertEqual(self.b.my_reactions(["201", "202", "201", ""]), {"201": 0.0})
+        got = self.b.my_reactions(["201", "202", "201", ""])
+        self.assertEqual(got, {"201": 0.0})
+        self.assertEqual(got.types, {"201": "DONE"})
         self.assertEqual(S.api_calls[-1], ("reactions.PullReactionsRequest", {"messageIds": ["201", "202"]}))
         S.api_answers["reactions.PullReactionsRequest"] = {"status": 503}
         with self.assertRaises(BackendError):

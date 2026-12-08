@@ -409,12 +409,19 @@ def mute_of(info) -> Optional[bool]:
     return says[0] if says and len(set(says)) == 1 else None
 
 
-def reacted_by(d: dict, user_id: str, only: Optional[Set[str]] = None, ignore: Tuple[str, ...] = ()) -> Dict[str, float]:
+def reacted_by(d: dict, user_id: str, only: Optional[Set[str]] = None, ignore: Tuple[str, ...] = (),
+               types: Optional[Dict[str, str]] = None) -> Dict[str, float]:
     """{message id: when (seconds, 0 when unknown)} of the messages user_id has a reaction on, from a
     reactions.PullReactionsResponse or a reactions.PushReactions read back (protobuf_to_dict): each message's
     reactions with the users on them, and a response's own selfReactionStatus (not the cancelled ones). Reactions
-    of the types in ignore do not count."""
+    of the types in ignore do not count. types, when given, gets each message's newest such reaction's type."""
     skip = {str(t).lower() for t in ignore if t}
+    newest: Dict[str, float] = {}
+
+    def keep(mid: str, when: float, kind: str) -> None:
+        out[mid] = max(out.get(mid, 0.0), when)
+        if types is not None and kind and (mid not in types or when >= newest.get(mid, -1.0)):
+            types[mid], newest[mid] = kind, when
     out: Dict[str, float] = {}
     uid = str(user_id or "")
     if not uid or not isinstance(d, dict):
@@ -430,14 +437,14 @@ def reacted_by(d: dict, user_id: str, only: Optional[Set[str]] = None, ignore: T
             if uid in users:
                 times = r.get("udpateTimes") or {}
                 t = _int(times.get(uid)) if isinstance(times, dict) else 0
-                out[mid] = max(out.get(mid, 0.0), _seconds(t) if t else _int(r.get("nanoUpdateTime")) / 1e9)
+                keep(mid, _seconds(t) if t else _int(r.get("nanoUpdateTime")) / 1e9, str(r.get("type") or ""))
     for st in d.get("selfReactionStatus") or []:
         if (not isinstance(st, dict) or st.get("isCancelled") or str(st.get("userId") or uid) != uid
                 or str(st.get("reactionType") or "").lower() in skip):
             continue
         mid = str(st.get("messageId") or "")
         if mid and (only is None or mid in only):
-            out[mid] = max(out.get(mid, 0.0), _int(st.get("nanoUpdateTime")) / 1e9)
+            keep(mid, _int(st.get("nanoUpdateTime")) / 1e9, str(st.get("reactionType") or ""))
     return out
 
 
@@ -2155,7 +2162,7 @@ class LarkXBackend(Backend):
                 out.unasked.update(part)  # a status alone: these stay unknown
                 continue
             answered = True
-            out.update(reacted_by(resp, me.id, set(part), ignore))
+            out.update(reacted_by(resp, me.id, set(part), ignore, out.types))
         if failed is not None and not answered:
             raise failed
         return out
@@ -5001,6 +5008,7 @@ class Reacted(dict):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.unasked: Set[str] = set()
+        self.types: Dict[str, str] = {}  # the type of each message's newest reaction of the account's
 
 
 def dlp_state(entity: dict):

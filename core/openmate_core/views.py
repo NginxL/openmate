@@ -91,9 +91,13 @@ def unanswered_run(rows: List[dict]) -> List[dict]:
 PRIVATE_PREVIEW = "（这个私聊设置为不交给收件箱 AI：内容不在这里，打开会话查看）"
 
 
+OWNER_REPLY_MOST = 1000  # the user's reply handed to the hub as evidence (owner_response), cut to this
+
+
 def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rules: str, can_reply: bool,
                 context_lines: int = 8, root: str = "", lead: Optional[dict] = None, mute: str = "",
-                triage: bool = False, private: bool = False) -> Optional[dict]:
+                triage: bool = False, private: bool = False,
+                reactions: Optional[Dict[str, str]] = None, evidence: bool = False) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
 
     root: the rows are one topic's of a group (inbox_things): the thing is that topic's ("<chat>:<root>"), its context,
@@ -104,7 +108,11 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     after the user's @ is not what it is about. triage: the user listed the group for AI triage (setting
     inbox_triage_chats): its messages without an @ go to the triage model too, muted or not. private: the user listed
     the direct chat as one not handed to the Inbox's AI (setting inbox_private_dms): its tier is the rule's and no
-    words of it are in the thing (preview, context): no model reads them."""
+    words of it are in the thing (preview, context): no model reads them. reactions: {message id: type} of the user's
+    own reactions (the done check's read): what the user did after the newest messages goes to the hub as evidence
+    (owner_response, larkx #1603): the user's reply itself on a replied thing, else the user's reaction on its newest
+    message; the hub decides what it means. Only with
+    evidence (Platform.owner_response)."""
     msgs = [r for r in rows if not is_system(r) and has_content(r)]
     if not msgs:
         return None
@@ -149,7 +157,8 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         if lead is not None and has_content(lead) and not is_system(lead):
             lines.append(log_line(lead, tz, me) + "（话题的根消息）")
         upto = msgs.index(latest) + 1 if latest in msgs else len(msgs)
-        lines += [log_line(r, tz, me) for r in msgs[:upto][-context_lines:]]
+        shown = msgs[:upto][-context_lines:]
+        lines += [log_line(r, tz, me) for r in shown]
     thing = {
         "thread": "%s:%s" % (chat_id, root) if root else chat_id,
         "kind": kind,
@@ -180,6 +189,19 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     elif done:
         thing["done"] = done
         thing["why"] = "我已经回复"
+    if done == "replied" and evidence:
+        # (only what the context shows: the evidence never carries more of a chat's words than the thing does)
+        mine = [r for r in msgs[mine_from:] if not hidden and r in shown]
+        reply = {"kind": "reply", "at": rfc3339(latest.get("at") or 0), "position": latest["id"],
+                 "text": "" if hidden else "\n".join(text_of(r) for r in mine if text_of(r))[:OWNER_REPLY_MOST]}
+        if latest.get("parent_id"):
+            reply["on"] = latest["parent_id"]
+        thing["owner_response"] = reply
+    elif not done and reactions and evidence and latest["id"] in reactions:
+        # (the done check reads the reactions on a thing's newest message only: an older one's would be stale)
+        kind_of = reactions[latest["id"]]
+        thing["owner_response"] = {"kind": "reaction", "reaction": kind_of, "on": latest["id"],
+                                   "position": "reaction:%s:%s" % (latest["id"], kind_of)}
     tags = [{"key": "chat", "value": chat_id, "name": name}]
     last_other = latest if not latest.get("mine") else considered[-1]  # (a muted group's @: its sender)
     if last_other.get("sender_id"):

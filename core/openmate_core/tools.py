@@ -12,8 +12,13 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cards, modelimages, views
-from .backend import BackendError
+import os
+
+import hashlib
+import threading
+
+from . import cards, images, modelimages, views
+from .backend import BackendError, SendRejected
 from . import markup
 from .textutil import clip, local_stamp, mention_spans, one_line
 from .wire import RPCError
@@ -145,11 +150,16 @@ def write_tools(app) -> List[dict]:
         what += "要提醒谁就把他放进 at。"
     if getattr(app.backend, "topic_groups", False):
         what += "话题群和开了话题模式的群里，不给 reply_to 会开一个新话题，给 reply_to 就回复到那条所在的话题。"
+    dm = {"user": {"type": "string", "description": "对方的用户 id（%s_search 给出）" % c},
+          "text": {"type": "string", "description": _text_words(app)}}
+    dm_what = "以我的身份私聊一个%s用户（没有私聊会话时先建一个）。每次都要我在确认卡片上确认全文和发给谁。" % p
+    if _tool_images(app):
+        send["image"] = dm["image"] = {"type": "string", "description": IMAGE_WORDS}
+        what += "要发图片就带上 image：文字先发，图片紧跟着单独发出。"
+        dm_what += "要发图片就带上 image：文字先发，图片紧跟着单独发出。"
     return [
         {"name": c + "_send", "description": what, "input_schema": _obj(send, ["chat", "text"])},
-        {"name": c + "_send_dm", "description": "以我的身份私聊一个%s用户（没有私聊会话时先建一个）。每次都要我在确认卡片上确认全文和发给谁。" % p,
-         "input_schema": _obj({"user": {"type": "string", "description": "对方的用户 id（%s_search 给出）" % c},
-                               "text": {"type": "string", "description": _text_words(app)}}, ["user", "text"])},
+        {"name": c + "_send_dm", "description": dm_what, "input_schema": _obj(dm, ["user", "text"])},
     ] + [schema for schema, _, _ in _platform_writes(app).values()]
 
 
@@ -220,7 +230,8 @@ def call_tool(app, params: dict) -> dict:
 def _status(app, a: dict) -> str:
     st = app.m_status({})
     p = app.platform.name
-    words = {"ok": "已连接", "not_signed_in": "没有登录", "not_configured": "还没设置好", "error": "有问题"}
+    words = {"ok": "已连接", "not_signed_in": "没有登录", "not_configured": "还没设置好", "error": "有问题",
+             "starting": "正在启动"}
     lines = ["%s：%s%s" % (app.manifest.get("name", p), words.get(st["state"], st["state"]),
                            "，账号 " + st["account"] if st.get("account") else "")]
     if st.get("error"):
@@ -621,15 +632,7 @@ def _send_card(app, a: dict) -> tuple:
             raise RPCError("reply_to 不是这个话题里的消息：要回复别的话题，chat 只填会话 id")
     mentions = _mentions(app, a, chat_id)
     names = [n for _, n in mentions]
-    rich = _rich(app, text, names)
-    spans: List[tuple] = []
-    if mentions:  # the text as it will read: one not written goes in front (the card, the send and its echo agree)
-        if rich:  # never an @ in code or in a link's words; those in front on a line of their own
-            text, spans = mention_spans(text, mentions, markup.no_mentions(markup.without_names(text, names)),
-                                        markup.FRONT_END)
-        else:
-            text, spans = mention_spans(text, mentions)
-        text = _check_text(text)
+    text, spans, rich = shaped(app, text, mentions)
     p = app.platform.name
     chat = app.store.get_chat(chat_id) if app.store is not None else None
     me = getattr(app, "account", None)
@@ -679,6 +682,23 @@ def _send_card(app, a: dict) -> tuple:
     return chat_id, text, reply_to, visible, "\n".join(lines), spans, rich
 
 
+def shaped(app, text: str, mentions: List[tuple]) -> tuple:
+    """(text, spans, rich) of a send as the user with these @s [(user id, name)]: whether it goes formatted (_rich),
+    the text as it will read (an @ not written goes in front; formatted: never in code or a link's words, those in
+    front on a line of their own) and each @'s (user id, name, offset) for send_as_user."""
+    names = [n for _, n in mentions]
+    rich = _rich(app, text, names)
+    spans: List[tuple] = []
+    if mentions:  # the text as it will read: one not written goes in front (the card, the send and its echo agree)
+        if rich:
+            text, spans = mention_spans(text, mentions, markup.no_mentions(markup.without_names(text, names)),
+                                        markup.FRONT_END)
+        else:
+            text, spans = mention_spans(text, mentions)
+        text = _check_text(text)
+    return text, spans, rich
+
+
 def _rich_line(app, text: str, ats=(), names=()) -> str:
     """The card's word on a formatted text: what shows formatted (the text below it is as written), and where code
     stays as written (a block with an @: markup.code_as_written). names: those @-ed, never markup."""
@@ -705,6 +725,79 @@ def _dm_card(app, a: dict) -> tuple:
     return user, text, name or user, summary, rich
 
 
+IMAGE_WORDS = ("可选：随消息一起发的一张图片的绝对路径（PNG 或 JPG，放在 /tmp 下，最多 10 MB）。确认卡上会写明图片的名字、大小和"
+               " SHA-256；确认后图片变了就不发")
+
+
+_CARD_LOCK = threading.Lock()
+CARD_KEEP = 25 * 3600.0  # a picture a card showed is remembered this long (a card is answered within 24 hours)
+
+
+def _tool_images(app) -> bool:
+    return bool(getattr(app.platform, "send_tool_images", False) and getattr(app.backend, "can_send_images", False))
+
+
+def _card_image(app, name: str, a: dict, confirmed: bool) -> Optional[tuple]:
+    """The send's picture (images.take: (the checked copy, its SHA-256, its file name)), None without one. On the card
+    (confirmed False) its SHA-256 is kept for the do; at the do it must be the very picture the card showed."""
+    path = str(a.get("image") or "").strip()
+    if not path or not getattr(app.platform, "send_tool_images", False):
+        return None  # (a platform whose tools take no picture ignores one, as before)
+    if not _tool_images(app):
+        raise RPCError("%s这里现在不能随消息发图片" % app.platform.name)
+    pic = images.take(path, app.data_dir)
+    # every picture a card of this account showed at this path in the last CARD_KEEP: kept in the store (a restart
+    # forgets none), all in one record pruned on each write, read and written under one lock (two cards at once)
+    me = getattr(app, "account", None)
+    key = hashlib.sha256(("%s\x00%s\x00%s" % (me.id if me is not None else "", name, os.path.normpath(path)))
+                         .encode("utf-8")).hexdigest()
+    now = time.time()
+    with _CARD_LOCK:
+        try:
+            table = json.loads(app.store.meta_get("card_images") or "{}")
+            table = {k: {str(s): float(at) for s, at in v.items() if float(at) >= now - CARD_KEEP}
+                     for k, v in table.items() if isinstance(v, dict)}
+        except (ValueError, AttributeError, TypeError):
+            table = {}
+        table = {k: v for k, v in table.items() if v}
+        shown = set(table.get(key, {}))
+        if not confirmed:
+            table.setdefault(key, {})[pic[1]] = now
+            app.store.meta_set("card_images", json.dumps(table, sort_keys=True))
+    if confirmed:
+        if not shown:
+            raise RPCError("没找到这张图片的确认记录（换过账号，或已超过 25 小时），没有发出：请重新发起")
+        if pic[1] not in shown:
+            raise RPCError("图片在确认之后变了（SHA-256 不一致），没有发出：请重新发起，在确认卡上看新的图片")
+        if len(shown) > 1:
+            # two cards showed two pictures at one path: which one this card showed is not known here
+            raise RPCError("这个路径上先后确认过不同的图片，分不清这次确认的是哪一张，没有发出：请换一个文件名重新发起")
+    return pic
+
+
+def _image_line(pic: tuple) -> str:
+    size = os.path.getsize(pic[0])
+    return "文字发出后紧跟着单独发一张图片：%s（%s，SHA-256 %s…）" % (
+        pic[2], "%.1f MB" % (size / 1048576.0) if size >= 1048576 else "%d KB" % max(1, size // 1024), pic[1][:16])
+
+
+def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: str = "", root: str = "") -> str:
+    """The send's picture after its text, as the account the text went as (as_asked) and where it went: what to add
+    to the answer (a failure says so; the text has gone)."""
+    if pic is None:
+        return ""
+    try:
+        as_asked()
+        app.send_image_as_user(chat_id, pic[0], reply_to=reply_to or "", root=root or "")
+        return "，图片也发出了"
+    except (SendRejected, RPCError) as e:
+        log.info("a send tool's picture did not go: %s", type(e).__name__)
+        return "；但图片没有发出（%s），文字已经发出" % (getattr(e, "message", "") or type(e).__name__)
+    except Exception as e:
+        log.info("a send tool's picture may or may not have gone: %s", type(e).__name__)
+        return "；图片的结果不确定（可能已经发出），请先在%s里看一下，不要直接重发" % app.platform.name
+
+
 def describe(app, params: dict) -> dict:
     name = str(params.get("name") or "")
     a = _args(params)
@@ -712,11 +805,17 @@ def describe(app, params: dict) -> dict:
     if name == c + "_send":
         epoch = app.account_epoch()
         chat_id, _, reply_to, visible, summary, _, _ = _send_card(app, a)
+        pic = _card_image(app, name, a, confirmed=False)
+        if pic is not None:
+            summary += "\n——\n" + _image_line(pic)
         if app.agent is not None:
             app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=True)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     if name == c + "_send_dm":
         _, _, visible, summary, _ = _dm_card(app, a)
+        pic = _card_image(app, name, a, confirmed=False)
+        if pic is not None:
+            summary += "\n——\n" + _image_line(pic)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     extra = _platform_writes(app).get(name)
     if extra is not None:
@@ -760,10 +859,15 @@ def do(app, params: dict) -> dict:
 
         def send():
             as_asked()
+            pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
             if app.agent is not None:
                 app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=False)
             mid = app.send_as_user(chat_id, text, reply_to or None, root, mentions=mentions or None, rich=rich)
-            return {"text": "已发送到%s" % visible, "message_ref": mid}
+            # the picture where the text went: a new message of a topic group opened a topic, the picture goes in it
+            new_topic = bool(pic is not None and mid and not reply_to and not root and _opens_topic(app, chat_id))
+            where = (str(mid), str(mid)) if new_topic else (reply_to or "", root or "")
+            return {"text": "已发送到%s%s" % (visible, _send_picture(app, chat_id, pic, as_asked, *where)),
+                    "message_ref": mid}
 
         return _result(app.send_once(key, name, send))
     if name == c + "_send_dm":
@@ -783,8 +887,9 @@ def do(app, params: dict) -> dict:
 
         def send():
             as_asked()  # again: opening the chat asked the service, and the account may have changed meanwhile
+            pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
             mid = app.send_as_user(chat_id, text, rich=rich)
-            return {"text": "已私聊 %s" % who, "message_ref": mid}
+            return {"text": "已私聊 %s%s" % (who, _send_picture(app, chat_id, pic, as_asked)), "message_ref": mid}
 
         return _result(app.send_once(key, name, send))
     extra = _platform_writes(app).get(name)

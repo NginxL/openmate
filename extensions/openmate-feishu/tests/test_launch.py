@@ -264,7 +264,7 @@ class LauncherTest(unittest.TestCase):
         deadline = time.monotonic() + 15
         while True:
             res = hub.request("connector.status", {"contribution": "matefeishu"})
-            if res["state"] != "error" or time.monotonic() > deadline:
+            if res["state"] not in ("error", "starting") or time.monotonic() > deadline:
                 return res
             time.sleep(0.05)
 
