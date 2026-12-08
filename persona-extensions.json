@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.90",
+        "version": "0.11.91",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -501,7 +501,7 @@
             "message_retention_days": {
               "type": "integer",
               "title": "本地消息保留天数",
-              "description": "本机缓存里的飞书消息保留多少天，1 到 3650；0 是一直保留（默认）。设了天数后每 6 小时清一次，和知识库归档互不影响：知识库还在读的时候，只删它已经读过的；知识库不读了，超过天数的都删。每个会话最新的一条留着，用来接着补收。删掉的只是本机缓存：收件箱、/agent 上下文、本机搜索和知识库补导入只能看到留下的消息，会话页往前翻仍会从飞书补拉。",
+              "description": "本机缓存里的飞书消息保留多少天，1 到 3650；0 是一直保留（默认）。设了天数后每 6 小时清一次，每个会话至少留最新 300 条，最近一天收到或补拉的也留着。知识库还在读的时候，只删它已经读过的；它的读取进度 7 天没动，或开启 7 天后它从没读过，超过天数的都删。删掉的只是本机缓存：收件箱、/agent 上下文和知识库补导入只能看到留下的消息；会话页和消息工具往前翻会从飞书补拉，被删的话题开头和被引用的消息会按需从飞书取。",
               "default": 0,
               "minimum": 0,
               "maximum": 3650
@@ -693,9 +693,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.90/openmate-feishu-0.11.90.tar.gz",
-          "sha256": "5ffdf0e715167a5fab6a278b9e7986747873bbb5bc5333682e06592fe1f767a2",
-          "size": 453655
+          "url": "packages/openmate-feishu/0.11.91/openmate-feishu-0.11.91.tar.gz",
+          "sha256": "76ebad9286d2adb287cb59db5f5cd23df7b3327ddef1c9cc55cb569612552f40",
+          "size": 456565
         }
       ]
     },
@@ -704,7 +704,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.86",
+        "version": "0.1.87",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1108,9 +1108,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.86/openmate-wechat-0.1.86.tar.gz",
-          "sha256": "9cc491ce0791d315fd66b5aac2368abd540a191d5d32ffee7cfe8f9ce9248f94",
-          "size": 352867
+          "url": "packages/openmate-wechat/0.1.87/openmate-wechat-0.1.87.tar.gz",
+          "sha256": "89a43195e16da7ab4ad45bf66db493a3203ee4798f299f61f03b08e8e89f11ea",
+          "size": 355560
         }
       ]
     }
