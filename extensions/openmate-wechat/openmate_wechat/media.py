@@ -54,6 +54,8 @@ RECORD_CHARS = 4000
 WORKERS = 2
 KINDS = ("image", "voice", "video", "file")
 MEDIA_CACHE = "cache/media"  # Persona excludes the top-level cache directory from upgrade backups
+RESTORED_MEDIA_PREFIX = "media-restored-"
+MEDIA_MERGE_PREFIX = ".media-merge-"
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS media (
@@ -216,6 +218,14 @@ def restore_media_directory(media_dir: str) -> None:
     fd = os.open(root.parent, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if root.is_symlink() and os.path.isabs(os.readlink(root)) and root.resolve() == root.parent.resolve() / MEDIA_CACHE:
+            _cache_media(root)
+            # Persona restores relative links only. Keep the original link usable until the replacement is ready.
+            with tempfile.TemporaryDirectory(prefix=".media-link-", dir=root.parent) as temp:
+                link = Path(temp) / root.name
+                os.symlink(MEDIA_CACHE, link)
+                os.replace(link, root)
+            return
         if (root.is_symlink() and os.readlink(root) != MEDIA_CACHE) or (not os.path.lexists(root) and staged.exists()):
             _restore_media_link(root, staged)
         if not root.is_symlink() or os.readlink(root) == MEDIA_CACHE:
@@ -231,8 +241,16 @@ def _media_bytes(path: Path) -> int:
     return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
 
-def _merge_media(root: Path, cached: Path, moved: List[Tuple[Path, Path]]) -> int:
-    """Move missing entries and leave conflicts in root. The caller can undo the moves before publishing the link."""
+def _same_media_bytes(source: Path, dest: Path) -> bool:
+    with source.open("rb") as original, dest.open("rb") as copy:
+        for chunk in iter(lambda: original.read(1 << 20), b""):
+            if chunk != copy.read(len(chunk)):
+                return False
+        return not copy.read(1)
+
+
+def _merge_media(root: Path, cached: Path, moved: List[Tuple[Path, Path]], redundant: List[Path]) -> int:
+    """Move missing entries and collect copies and directories to clean up after the link is published."""
     size = 0
     for entry in root.iterdir():
         dest = cached / entry.name
@@ -240,8 +258,14 @@ def _merge_media(root: Path, cached: Path, moved: List[Tuple[Path, Path]]) -> in
             size += _media_bytes(entry)
             os.rename(entry, dest)
             moved.append((entry, dest))
-        elif stat.S_ISDIR(entry.lstat().st_mode) and stat.S_ISDIR(dest.lstat().st_mode):
-            size += _merge_media(entry, dest, moved)
+        else:
+            source_info, dest_info = entry.lstat(), dest.lstat()
+            if stat.S_ISDIR(source_info.st_mode) and stat.S_ISDIR(dest_info.st_mode):
+                size += _merge_media(entry, dest, moved, redundant)
+                redundant.append(entry)  # remove the directory only if nothing remains in it
+            elif (stat.S_ISREG(source_info.st_mode) and stat.S_ISREG(dest_info.st_mode)
+                  and source_info.st_size == dest_info.st_size and _same_media_bytes(entry, dest)):
+                redundant.append(entry)
     return size
 
 
@@ -259,14 +283,14 @@ def _cache_media(root: Path) -> None:
     if not root.is_dir():
         raise OSError("WeChat media path is not a directory")
     moved: List[Tuple[Path, Path]] = []
+    redundant: List[Path] = []
     saved = cached
     try:
         if cached.exists():
             if not cached.is_dir():
                 raise OSError("WeChat media cache path is not a directory")
-            size = _merge_media(root, cached, moved)
-            # A rollback can restore different bytes at the same path. Keep the remaining files outside media/.
-            saved = Path(tempfile.mkdtemp(prefix="media-restored-", dir=cached.parent)) / root.name
+            size = _merge_media(root, cached, moved, redundant)
+            saved = Path(tempfile.mkdtemp(prefix=MEDIA_MERGE_PREFIX, dir=cached.parent)) / root.name
         else:
             size = _media_bytes(root)
         os.rename(root, saved)
@@ -279,8 +303,45 @@ def _cache_media(root: Path) -> None:
         for source, dest in reversed(moved):
             os.rename(dest, source)
         raise
+    finally:
+        if saved != cached and not os.path.lexists(saved):
+            saved.parent.rmdir()  # a failed move or link left just the temporary directory
+
+    kept = _finish_media_merge(root, saved, redundant) if saved != cached else None
     log.info("WeChat media moved to %s (%s)%s", MEDIA_CACHE, human_size(size),
-             "; remaining restored entries kept in cache/" + saved.parent.name if saved != cached else "")
+             "; remaining restored entries kept in cache/" + kept.name if kept else "")
+
+
+def _finish_media_merge(root: Path, saved: Path, redundant: List[Path]) -> Optional[Path]:
+    for entry in redundant:
+        old = saved / entry.relative_to(root)
+        if old.is_dir():
+            if not any(old.iterdir()):
+                old.rmdir()
+        else:
+            old.unlink()
+    if any(saved.iterdir()):
+        # Only publish a restored directory once it contains a conflict.
+        kept = saved.parent.with_name(RESTORED_MEDIA_PREFIX + saved.parent.name[len(MEDIA_MERGE_PREFIX):])
+        os.rename(saved.parent, kept)
+        return kept
+    saved.rmdir()
+    saved.parent.rmdir()
+    return None
+
+
+def _remove_restored_media(cache: Path, cutoff: Optional[float] = None) -> None:
+    if cache.is_symlink() or not cache.is_dir():
+        return
+    for directory in cache.iterdir():
+        if not directory.name.startswith((RESTORED_MEDIA_PREFIX, MEDIA_MERGE_PREFIX)):
+            continue
+        try:
+            info = directory.lstat()
+            if stat.S_ISDIR(info.st_mode) and (cutoff is None or info.st_mtime < cutoff):
+                shutil.rmtree(directory)
+        except FileNotFoundError:
+            pass  # another cleanup already removed it
 
 
 def _restore_media_link(root: Path, staged: Path) -> None:
@@ -390,14 +451,8 @@ def _verify_media_copy(source: Path, copied: Path) -> None:
                 continue
             if kind == stat.S_IFLNK and entry.readlink() == other.readlink():
                 continue
-            if kind == stat.S_IFREG:
-                with entry.open("rb") as original, other.open("rb") as copy:
-                    for chunk in iter(lambda: original.read(1 << 20), b""):
-                        if chunk != copy.read(len(chunk)):
-                            break
-                    else:
-                        if not copy.read(1):
-                            continue
+            if kind == stat.S_IFREG and _same_media_bytes(entry, other):
+                continue
         raise _MediaCopyMismatch("WeChat media copy does not match the original")
 
 
@@ -552,6 +607,23 @@ class Fetcher:
         with self._cv:
             self._epoch += 1
             self._queue.clear()
+
+    def clear_files(self) -> None:
+        """Clear the previous account's files while preserving the managed media link."""
+        root = Path(self.root)
+        cached = root.parent.resolve() / MEDIA_CACHE
+        with self._clean_mu:
+            if not root.is_symlink():
+                target = root
+            elif not cached.parent.is_symlink() and Path(os.path.realpath(root)) == cached:
+                target = cached
+            else:
+                target = None  # an unmanaged link can point to a shared directory
+            if target is not None:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                target.mkdir(mode=0o700, exist_ok=True)
+            _remove_restored_media(cached.parent)
 
     def _work(self) -> None:
         while True:
@@ -864,6 +936,10 @@ class Fetcher:
         cutoff = (now or time.time()) - MEDIA_KEEP_DAYS * 86400
         gone: List[str] = []
         with self._clean_mu:
+            try:
+                _remove_restored_media(Path(self.root).parent / "cache", cutoff)
+            except OSError as e:
+                log.warning("WeChat restored media cleanup deferred: %s", e)
             for mid, at in self._db("SELECT id, at FROM media WHERE state='done' AND at < ?", (cutoff,), True):
                 if self._remove_if_unchanged(mid, at) is not None:
                     gone.append(mid)

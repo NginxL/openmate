@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -419,6 +420,30 @@ class MediaTest(Base):
         time.sleep(0.2)
         self.assertNotEqual((f.state("p6") or {}).get("state"), "done", "no state written for the old account")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "data", "media", "p6.jpg")), "no file kept")
+
+    def test_another_account_clears_the_cache_and_keeps_the_media_link(self):
+        b, _, _ = self.run_events([media_msg("p5", "IMAGE", image())],
+                                  lambda g, k: any("本地文件" in t for t in self.texts(k, "p5")))
+        root = Path(b.fetcher.root)
+        cached = root.parent / "cache" / "media"
+        self.assertEqual(b.me, "wxid_me")
+        self.assertTrue((cached / "p5.jpg").is_file())
+        self.assertEqual(b.fetcher.state("p5")["state"], "done")
+        restored = cached.parent / "media-restored-older" / "media"
+        restored.mkdir(parents=True)
+        (restored / "p5.jpg").write_bytes(b"restored picture")
+        unrelated = cached.parent / "keep.txt"
+        unrelated.write_bytes(b"keep")
+
+        switched = b.restore({"state": {"k": "v2", "who": "wxid_other"}})
+
+        self.assertEqual(switched.id, "wxid_other")
+        self.assertEqual(os.readlink(root), "cache/media")
+        self.assertEqual(list(cached.iterdir()), [])
+        self.assertEqual(list(cached.parent.glob("media-restored-*")), [])
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+        self.assertEqual(b.history("1@chatroom"), [])
+        self.assertEqual(b.store.db("SELECT id FROM media", (), True), [])
 
     def test_a_fetch_again_that_fails_keeps_the_copy_from_before(self):
         b, _, kept = self.run_events([media_msg("p7", "IMAGE", image())],

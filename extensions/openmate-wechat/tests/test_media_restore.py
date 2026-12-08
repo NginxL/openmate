@@ -3,6 +3,7 @@
 import errno
 import os
 import shutil
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,21 +50,108 @@ class MediaCacheTest(Base):
         self.assertEqual(self.root.lstat().st_ino, inode)
         self.assertEqual((self.root / extra.name).read_bytes(), b"file newer than the restored data")
 
+    def test_absolute_link_to_the_cache_becomes_relative(self):
+        self.cached.mkdir(parents=True)
+        (self.cached / "picture.jpg").write_bytes(b"picture")
+        self.root.symlink_to(self.cached.resolve())
+
+        self.backend()
+
+        self.assert_link()
+        self.assertEqual((self.root / "picture.jpg").read_bytes(), b"picture")
+
+    def test_old_backup_with_only_identical_files_leaves_no_restored_directory(self):
+        for folder in (self.root, self.cached):
+            (folder / "message").mkdir(parents=True)
+            for i in range(3):
+                (folder / ("picture%d.jpg" % i)).write_bytes(b"picture")
+            (folder / "message" / "file.txt").write_bytes(b"attachment")
+
+        with self.assertLogs(wb.wm.log, "INFO") as logs:
+            self.backend()
+
+        self.assert_link()
+        self.assertEqual(list(self.cached.parent.iterdir()), [self.cached])
+        self.assertEqual(len(list(self.root.glob("picture*.jpg"))), 3)
+        self.assertEqual((self.root / "message" / "file.txt").read_bytes(), b"attachment")
+        self.assertNotIn("remaining restored entries kept", "\n".join(logs.output))
+
     def test_old_backup_merges_missing_files_and_keeps_both_versions_on_conflict(self):
         (self.root / "message").mkdir(parents=True)
         (self.root / "message" / "attachment.txt").write_bytes(b"restored attachment")
         (self.root / "message" / "shared.jpg").write_bytes(b"restored picture")
+        (self.root / "message" / "same.jpg").write_bytes(b"same bytes")
         (self.cached / "message").mkdir(parents=True)
-        (self.cached / "message" / "shared.jpg").write_bytes(b"cache picture")
+        (self.cached / "message" / "shared.jpg").write_bytes(b"current picture!")
+        (self.cached / "message" / "same.jpg").write_bytes(b"same bytes")
         (self.cached / "newer.jpg").write_bytes(b"cache only")
 
         self.backend()
         self.assert_link()
         self.assertEqual((self.root / "message" / "attachment.txt").read_bytes(), b"restored attachment")
-        self.assertEqual((self.root / "message" / "shared.jpg").read_bytes(), b"cache picture")
+        self.assertEqual((self.root / "message" / "shared.jpg").read_bytes(), b"current picture!")
         self.assertEqual((self.root / "newer.jpg").read_bytes(), b"cache only")
         saved, = self.cached.parent.glob("media-restored-*/media/message/shared.jpg")
         self.assertEqual(saved.read_bytes(), b"restored picture")
+        self.assertEqual(list(saved.parent.iterdir()), [saved])
+
+    def test_restored_conflicts_age_out_after_thirty_days(self):
+        self.root.mkdir(parents=True)
+        (self.root / "picture.jpg").write_bytes(b"restored")
+        self.cached.mkdir(parents=True)
+        (self.cached / "picture.jpg").write_bytes(b"current")
+        backend = self.backend()
+        saved, = self.cached.parent.glob("media-restored-*")
+        now = time.time()
+        lifetime = 30 * 86400
+        os.utime(saved, (now, now))
+
+        self.assertEqual(backend.fetcher.prune(now=now + lifetime - 1), [])
+        self.assertEqual((saved / "media" / "picture.jpg").read_bytes(), b"restored")
+        self.assertEqual(backend.fetcher.prune(now=now + lifetime + 1), [])
+        self.assertFalse(saved.exists())
+        self.assertEqual((self.root / "picture.jpg").read_bytes(), b"current")
+
+    def test_cache_symlink_is_left_untouched(self):
+        self.root.mkdir(parents=True)
+        (self.root / "picture.jpg").write_bytes(b"picture")
+        elsewhere = Path(self.dir) / "elsewhere"
+        elsewhere.mkdir()
+        self.cached.parent.symlink_to(elsewhere)
+
+        with self.assertLogs(wb.log, "WARNING") as logs:
+            self.backend()
+
+        self.assertIn("cache path is a symlink", logs.output[0])
+        self.assertFalse(self.root.is_symlink())
+        self.assertEqual((self.root / "picture.jpg").read_bytes(), b"picture")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_regular_file_at_media_defers_migration(self):
+        self.data.mkdir()
+        self.root.write_bytes(b"keep")
+
+        with self.assertLogs(wb.log, "WARNING") as logs:
+            self.backend()
+
+        self.assertIn("media path is not a directory", logs.output[0])
+        self.assertEqual(self.root.read_bytes(), b"keep")
+        self.assertFalse(self.cached.exists())
+
+    def test_fetcher_directory_creation_failure_is_not_fatal(self):
+        makedirs = os.makedirs
+
+        def fail_for_media(path, *args, **kwargs):
+            if Path(path) == self.root:
+                raise OSError(errno.EACCES, "Cannot create media directory")
+            return makedirs(path, *args, **kwargs)
+
+        with patch("os.symlink", side_effect=OSError(errno.EACCES, "Cannot create link")), \
+                patch("os.makedirs", side_effect=fail_for_media), self.assertLogs(wb.log, "WARNING"):
+            backend = self.backend()
+
+        self.assertEqual(backend.fetcher.root, str(self.root))
+        self.assertFalse(os.path.lexists(self.root))
 
     def test_rename_failure_keeps_the_real_directory_and_startup_continues(self):
         self.root.mkdir(parents=True)
@@ -84,13 +172,35 @@ class MediaCacheTest(Base):
         old_path = self.root / "restored.jpg"
         old_path.write_bytes(b"restored picture")
         self.cached.mkdir(parents=True)
+        for folder in (self.root, self.cached):
+            (folder / "shared.jpg").write_bytes(b"identical picture")
         with patch("os.symlink", side_effect=OSError(errno.ENOSPC, "Cannot create the media link")), \
                 self.assertLogs(wb.log, "WARNING") as logs:
             self.backend()
         self.assertEqual(len(logs.records), 1)
         self.assertFalse(self.root.is_symlink())
         self.assertEqual(old_path.read_bytes(), b"restored picture")
-        self.assertEqual(list(self.cached.iterdir()), [])
+        self.assertEqual((self.root / "shared.jpg").read_bytes(), b"identical picture")
+        self.assertEqual(list(self.cached.iterdir()), [self.cached / "shared.jpg"])
+        self.assertEqual(list(self.cached.parent.iterdir()), [self.cached])
+
+    def test_failed_final_rename_leaves_no_empty_restored_directory(self):
+        self.root.mkdir(parents=True)
+        (self.root / "conflict.jpg").write_bytes(b"restored")
+        self.cached.mkdir(parents=True)
+        (self.cached / "conflict.jpg").write_bytes(b"cached")
+        rename = os.rename
+
+        def fail_root(source, dest):
+            if source == self.root:
+                raise OSError(errno.EACCES, "Cannot move the media directory")
+            return rename(source, dest)
+
+        with patch("os.rename", side_effect=fail_root), self.assertLogs(wb.log, "WARNING"):
+            self.backend()
+
+        self.assertEqual(list(self.cached.parent.iterdir()), [self.cached])
+        self.assertEqual((self.root / "conflict.jpg").read_bytes(), b"restored")
 
     def test_restart_publishes_the_link_after_an_interrupted_move(self):
         self.root.mkdir(parents=True)

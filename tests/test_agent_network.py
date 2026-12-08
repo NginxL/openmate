@@ -332,19 +332,14 @@ class StartNetworkTest(unittest.TestCase):
         h.tool("agent_reply", request=run["ref"], text="重开的回答")
         self.assertEqual(len(replies(h)), 1)
 
-    def test_second_doubt_cannot_reopen(self):
+    def run_second_doubt(self, *, last_lookup_delay=0.0, last_probe_delay=0.0):
         app = ConnectorApp(openmate_feishu.platform(), timing=timing(
-            agent_hub_wait=4, agent_hub_probe=1, agent_doubt_age=2, agent_doubt_stable=2, agent_doubt_lookup=1))
+            agent_hub_wait=5, agent_hub_probe=1, agent_doubt_age=1, agent_doubt_stable=2, agent_doubt_lookup=1))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         app.store = Store(os.path.join(temp.name, "openmate.db"))
         self.addCleanup(app.store.close)
         start = Mock(side_effect=[HubError(502, "lost receipt", "assistant_in_doubt") for _ in range(2)])
-        app.hub = SimpleNamespace(health=Mock(), start_conversation=start, assistant_probe=Mock(),
-                                  reporters=Mock(return_value=[]), start_candidates=Mock(return_value={"sessions": []}))
-
-        # A slow lookup or a missed probe can erase a clear result at the deadline. Advance time only on waits,
-        # so both reconciliation passes have a continuous sequence of healthy probes and empty snapshots.
         elapsed = 0.0
         created = time.time()
         clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: created + elapsed)
@@ -354,6 +349,19 @@ class StartNetworkTest(unittest.TestCase):
             elapsed += seconds
             return False
 
+        # The second pass starts at t=2 and has enough clear probes by t=4. Delay its last lookup
+        # past one probe interval, or make its last healthy probe arrive >2 intervals after the previous one.
+        def probe(timeout):
+            if start.call_count == 2 and timeout == 2:
+                advance(last_probe_delay)
+
+        def candidates(timeout):
+            if start.call_count == 2 and timeout == 1:
+                advance(last_lookup_delay)
+            return {"sessions": []}
+
+        app.hub = SimpleNamespace(health=Mock(), start_conversation=start, assistant_probe=probe,
+                                  reporters=Mock(return_value=[]), start_candidates=candidates)
         runner = AgentRunner(app)
         run = dict(id="run", chat_id="chat", request_id="msg", thread_key="msg", kind="agent", state="starting",
                    created=created, start_machine="", start_prompt='request 填 "run"')
@@ -364,12 +372,25 @@ class StartNetworkTest(unittest.TestCase):
 
         run = app.store.run_get("run")
         self.assertEqual(run["state"], "failed")
-        self.assertIn("没找到", run["error"])
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[2], run["error"])
         self.assertEqual(start.call_count, 2)
         self.assertNotEqual(start.call_args_list[0].kwargs["op_id"], start.call_args_list[1].kwargs["op_id"])
+        self.assertEqual(start.call_args_list[1].args[0], 'request 填 "run.2"')
         self.assertEqual(run["start_doubt"]["reopens"], 1)
+        self.assertEqual(run["start_doubt"]["op_sent_at"], created + 2)
+        return run["error"]
+
+    def test_second_doubt_cannot_reopen(self):
+        self.assertIn("没找到", self.run_second_doubt())
+
+    def test_second_doubt_with_a_slow_last_lookup_is_uncertain(self):
+        self.assertEqual(self.run_second_doubt(last_lookup_delay=1.25),
+                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
+
+    def test_second_doubt_with_a_late_probe_is_uncertain(self):
+        self.assertEqual(self.run_second_doubt(last_probe_delay=1.5),
+                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
 
     def test_only_marked_start_401_is_retried(self):
         h = agent(self, timing=timing())

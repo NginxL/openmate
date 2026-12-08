@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import threading
 import time
@@ -672,8 +671,7 @@ class WeChatBackend(Backend):
             if me and self.store.get("account") not in ("", me):
                 self.fetcher.reset()  # its fetches queued or running keep nothing
                 self.store.wipe()  # another account: none of the previous one's messages or names
-                shutil.rmtree(self.fetcher.root, ignore_errors=True)  # nor its pictures and files
-                os.makedirs(self.fetcher.root, mode=0o700, exist_ok=True)
+                self.fetcher.clear_files()
             if me:
                 self.store.put("account", me)
             self.me, self.me_name = me, str(account.get("name") or me)
