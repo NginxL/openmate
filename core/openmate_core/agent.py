@@ -220,14 +220,87 @@ def _usable_prefix(s: str) -> bool:
     return len(s) >= 2 and s.startswith("/") and not any(c.isspace() for c in s) and s.lower() not in STOP_WORDS
 
 
-def valid_prefix(v) -> str:
-    """The configured prefix if it is usable: starts with "/", no spaces, not a stop word; else /agent."""
+def _usable_trigger(s: str) -> bool:
+    """A trigger prefix that may go without its "/" (agent_prefix, agent_prefix_aliases where the platform has the
+    aliases: Feishu): 2-32 characters, no spaces or control characters, not an @ (the leading @s are cut before the
+    prefix is looked for), not a stop word."""
+    return (2 <= len(s) <= 32 and not any(c.isspace() for c in s) and not _CONTROL.search(s) and not s.startswith("@")
+            and s.lower() not in STOP_WORDS)
+
+
+def valid_prefix(v, slashless: bool = False) -> str:
+    """The configured prefix if it is usable: starts with "/", no spaces, not a stop word; else /agent. slashless (a
+    platform with agent_prefix_aliases: Feishu): it may go without the "/" (_usable_trigger)."""
     s = str(v or "").strip()
-    if not _usable_prefix(s):
+    if not (_usable_trigger(s) if slashless else _usable_prefix(s)):
         if s and s != DEFAULT_PREFIX:
-            log.warning("agent_prefix is not usable (it must start with /, have no spaces and not be a stop word): using /agent")
+            log.warning("agent_prefix is not usable (%s, no spaces, not a stop word): using /agent",
+                        "2-32 characters, not an @" if slashless else "it must start with /")
         return DEFAULT_PREFIX
     return s
+
+
+def parse_aliases(v, taken) -> List[str]:
+    """agent_prefix_aliases: more prefixes for /agent, each one _usable_trigger, none the main prefix, an engine's or a
+    route's (taken: lowercased), nor listed twice; one that is not usable is left out, with a warning."""
+    out: List[str] = []
+    seen = set(taken)
+    for item in (v if isinstance(v, (list, tuple)) else []):
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if not _usable_trigger(s) or s.lower() in seen:
+            log.warning("agent_prefix_aliases: an alias is not usable or already in use and is left out: %r", s[:40])
+            continue
+        seen.add(s.lower())
+        out.append(s)
+    return out
+
+
+_MODEL_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+_MODEL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,119}")
+
+
+def parse_models(v) -> Dict[str, dict]:
+    """agent_models: each line "<alias>=<model id> [effort] [launcher=<id>]" as {alias (lowercased): {"alias",
+    "model", "effort", "launcher"}}. A line that is not usable (no "=", an alias of other characters, no model, a word
+    it does not know, an alias listed before) is left out, with a warning."""
+    out: Dict[str, dict] = {}
+    for line in (v if isinstance(v, (list, tuple)) else []):
+        text = str(line or "").strip()
+        if not text:
+            continue
+        alias, eq, rest = text.partition("=")
+        alias = alias.strip()
+        words = rest.split()
+        spec = {"alias": alias, "model": "", "effort": "", "launcher": ""}
+        ok = bool(eq) and bool(_MODEL_ALIAS.fullmatch(alias)) and alias.lower() not in out and bool(words)
+        for i, w in enumerate(words if ok else ()):
+            key, is_kv, value = w.partition("=")
+            if i == 0 and not is_kv and _MODEL_WORD.fullmatch(w):
+                spec["model"] = w
+            elif is_kv and key == "launcher" and value and not spec["launcher"]:
+                spec["launcher"] = value
+            elif i > 0 and not is_kv and not spec["effort"] and re.fullmatch(r"[A-Za-z]{1,16}", w):
+                spec["effort"] = w.lower()
+            else:
+                ok = False
+        if ok and spec["model"]:
+            out[alias.lower()] = spec
+        else:
+            log.warning("agent_models: a line is not usable and is left out: %r", text[:80])
+    return out
+
+
+def model_alias(req: str, models: Dict[str, dict]) -> Tuple[Optional[dict], str]:
+    """(the agent_models entry the request starts with as a word, the request after it), or (None, req)."""
+    if not models or not req:
+        return None, req
+    first = re.match(r"(\S+)(\s+|$)", req)
+    spec = models.get(first.group(1).lower()) if first else None
+    if spec is None:
+        return None, req
+    return spec, req[first.end():]
 
 
 def parse_suffix(v) -> str:
@@ -389,7 +462,10 @@ class AgentRunner:
         self.app = app
         cfg = app.config
         self.enabled = bool(cfg.get("agent"))
-        self.prefix = valid_prefix(cfg.get("agent_prefix"))
+        props = ((getattr(app, "manifest", None) or {}).get("configuration") or {}).get("properties") or {}
+        # agent_prefix_aliases (Feishu): the prefix may go without its "/", and has aliases (parse_aliases, below)
+        self._slashless = "agent_prefix_aliases" in props
+        self.prefix = valid_prefix(cfg.get("agent_prefix"), slashless=self._slashless)
         # 「@自己 …」: the user's own message that @-mentions the user is a request too (where the platform offers it)
         self.self_mention = bool(getattr(app.platform, "self_mention", False)) and bool(cfg.get("agent_self_mention", True))
         self.machine = str(cfg.get("agent_machine") or "").strip()
@@ -400,6 +476,10 @@ class AgentRunner:
         # opened on it, not quoted in the main stream (larkx #1500); a request in a thread is answered there either way
         self.in_thread = bool(cfg.get("agent_reply_in_thread", False))
         declared = getattr(app, "_declared", None) or cfg.get  # only where the manifest has the setting (Feishu)
+        # agent_quoted_reply_target (Feishu, "request" by default: as before): a main-stream request that quotes another
+        # message is answered under that quoted message ("quoted"), in a thread opened on it with agent_reply_in_thread,
+        # else quoting it in the main stream (larkx #1644); a request in a thread, a direct chat or a topic group never
+        self.quoted_target = str(declared("agent_quoted_reply_target") or "").strip().lower() == "quoted"
         # agent_trusted_senders / agent_trusted_chats (empty by default): someone else's prefixed request is taken
         # like the user's own when its sender, or its chat, is listed (_take_trusted)
         self.trusted_senders = _ids(declared("agent_trusted_senders"))
@@ -461,6 +541,11 @@ class AgentRunner:
         if any(r["prefix"].lower() in taken for r in self.routes):
             log.warning("agent_routes: a line whose prefix an engine uses is left out")
             self.routes = [r for r in self.routes if r["prefix"].lower() not in taken]
+        # agent_prefix_aliases (empty by default): more prefixes for /agent, never one an engine or a route has
+        self.aliases = parse_aliases(declared("agent_prefix_aliases"), taken | {r["prefix"].lower() for r in self.routes})
+        self.engines["agent"]["aliases"] = list(self.aliases)
+        # agent_models (empty by default): "/agent <alias> …" starts its conversation on that model (model_alias)
+        self.models = parse_models(declared("agent_models"))
         self._mu = threading.Lock()
         self._starting_now: set = set()  # runs a start loop is working on here: one loop per run (_start)
         self._bound_starting: set = set()  # one submit worker per bound Persona session
@@ -876,8 +961,12 @@ class AgentRunner:
         cut = row.get("text_after_mentions") if mine_at and row.get("edited") is False else None
         if req is not None:
             if cut is not None:  # "@自己 /agent …": its words as the cut reads them (with its code blocks)
-                again = after_prefix(cut, route["prefix"] if route else self.engines[engine]["prefix"])
-                req = again if again is not None else req
+                spec = self.engines[engine]
+                for prefix in [route["prefix"]] if route else [spec["prefix"]] + list(spec.get("aliases") or ()):
+                    again = after_prefix(cut, prefix)
+                    if again is not None:
+                        req = again
+                        break
         else:
             if not mine_at:
                 return "agent", None, False, None
@@ -907,10 +996,19 @@ class AgentRunner:
             if req is not None:
                 return "agent", req, route
         for engine, spec in self.engines.items():
-            req = match(words, spec["prefix"])
-            if req is not None:
-                return engine, req, None
+            for prefix in [spec["prefix"]] + list(spec.get("aliases") or ()):  # /agent's aliases after it
+                req = match(words, prefix)
+                if req is not None:
+                    return engine, req, None
         return "agent", None, None
+
+    def trigger_body(self, text: str) -> Optional[str]:
+        """What follows /agent's prefix or one of its aliases at the start of text (match_prefix), or None."""
+        for prefix in [self.prefix] + list(self.aliases):
+            req = match_prefix(text, prefix)
+            if req is not None:
+                return req
+        return None
 
     def _trusted(self, row: dict) -> bool:
         return bool(row.get("sender_id") and row["sender_id"] in self.trusted_senders
@@ -947,10 +1045,18 @@ class AgentRunner:
             if self._recalled(row["chat_id"], row["id"]) or not self.store.seen_add(
                     "agent:%s:%s" % (row["chat_id"], row["id"])):
                 return
+            alias = None
+            if engine == "agent" and binding is None:  # (a bound session keeps its own model)
+                alias, req = model_alias(req, self.models)
             run = self._new_run(row, req, now)
             run["engine"] = engine
             if engine != "agent":
                 run["exec"] = dict(self.engines[engine])
+            if alias is not None:  # agent_models: a new conversation of its own runs on that model (_start_op)
+                run["model_alias"] = alias["alias"].lower()
+                run["alias_model"], run["alias_effort"] = alias["model"], alias["effort"]
+                if alias["launcher"]:
+                    run["alias_launcher"] = alias["launcher"]
             if route is not None:  # agent_routes: its own launcher and computer, no balancing (_start_go, _start_op)
                 run["route"] = route["prefix"]
                 run["route_launcher"] = route["launcher"]
@@ -958,6 +1064,11 @@ class AgentRunner:
             if asker is not None:
                 run["asker"] = asker  # a trusted sender's request: not the user's own (_instructions)
             run["placement"] = row.get("placement") or ""  # where it was asked: the replies go back there (_where)
+            parent = str(row.get("parent_id") or "")
+            if self.quoted_target and run["placement"] == "chat" and parent and parent != row["id"]:
+                run["quoted_target"] = parent  # agent_quoted_reply_target "quoted": the replies go under it (_where)
+                if self.in_thread and binding is None:
+                    run["thread_key"] = parent  # into the thread opened on it: a follow-up there goes on with this one
             if binding is not None:
                 run["binding"] = {k: binding[k] for k in ("id", "owner", "machine_id", "session_id", "kind")}
                 run["binding_cursor"] = (row.get("at") or row.get("received") or now, row.get("seq") or 0)
@@ -1388,6 +1499,7 @@ class AgentRunner:
                     and not self._is_bound(r)
                     and (r.get("kind") in QUIET_KINDS) == quiet
                     and (r.get("route") or "") == (run.get("route") or "")
+                    and (not run.get("model_alias") or r.get("model_alias") == run["model_alias"])
                     and (not quiet or bool(r.get("guest", True)) == self._guest(run))):
                 # Older automatic replies were all guests; a change of mode needs a different conversation.
                 return r
@@ -1894,7 +2006,7 @@ class AgentRunner:
         chat = self.store.get_chat(chat_id)
         placement = run.get("placement") or ""
         # agent_reply_in_thread: a main-stream request is answered in a thread opened on it (_where), said so here too
-        where = (_where_words(placement, self.in_thread) if placement in _WHERE_WORDS
+        where = (_where_words(placement, self.in_thread, bool(self._quoted_target(run))) if placement in _WHERE_WORDS
                  else "发到这个话题里" if run["root_id"] else "引用这条请求发到群里")
         parts = ["这是我在飞书群发出的请求，已转到这个 Persona 会话。做完请用 %s_agent_reply，"
                  '传入 request="%s" 和给群里的回复。回复会以我的身份%s，整个群都能看到。'
@@ -1906,6 +2018,7 @@ class AgentRunner:
                      "，话题根消息 id=" + run["root_id"] if run["root_id"] else ""))]
 
         def line(message: dict, size: int) -> str:
+            self.app.mark_senders([message])  # sender_kinds: a program's line says so
             label = "[参考材料] " if not message.get("mine") else "[群聊记录] "
             text = clip(views.log_line(message, self.app.tz), size)
             text = text.replace("[参考材料]", "［参考材料］").replace("[群聊记录]", "［群聊记录］")
@@ -2596,10 +2709,13 @@ class AgentRunner:
                 cur["start_prompt"] = prompt
                 cur["start_machine"] = str(run.get("start_machine", self.machine) or "")
                 cur["start_remote"] = str(run.get("start_remote") or "")
-                cur["start_launcher"] = str(run.get("route_launcher") or cur.get("route_launcher") or spec["launcher"])
+                cur["start_launcher"] = str(run.get("alias_launcher") or cur.get("alias_launcher")
+                                            or run.get("route_launcher") or cur.get("route_launcher") or spec["launcher"])
                 cur["start_purpose"] = spec["purpose"]
                 if cur.get("exec"):
                     cur["start_model"], cur["start_effort"] = spec["model"], spec["effort"]
+                elif cur.get("alias_model"):  # agent_models: the model (and effort) its alias names
+                    cur["start_model"], cur["start_effort"] = cur["alias_model"], cur.get("alias_effort") or ""
                 if run.get("kind") in QUIET_KINDS:
                     cur["guest"] = self._guest(run)
                 self.store.run_put(cur)
@@ -2752,6 +2868,7 @@ class AgentRunner:
         ]
         quoted = store.message(chat_id, row["parent_id"]) if row.get("parent_id") else None
         if quoted is not None:
+            app.mark_senders([quoted])
             lines.append("- 引用的消息（id=%s）：%s" % (quoted["id"], clip(views.log_line(quoted, app.tz, app.me_name()), 2000)))
         lines.append('- 这条追问的编号是 "%s"。' % self._ref(run))
         lines.append("- 做完后照常汇报，Persona 会把结果发回这个话题；不要自己往%s里发消息。" % p)
@@ -3114,7 +3231,7 @@ class AgentRunner:
             ("我在%s里发了一条 %s 请求，请你替我处理。" % (p, prefix)) if not run.get("asker") else
             ("%s（我设成可信的人，不是我本人）在%s里发了一条 %s 请求，请你替我处理。"
              "提问的人不是我：涉及我的隐私、要我拍板或替我答应的事，不要做，留给我。" % (run["asker"].get("name") or "对方", p, prefix)),
-            "- 这次请求的 id 是 %s。处理完调用工具 %s_agent_reply 回复：request 填 \"%s\"，text 填要发的内容。回复会以我的身份%s，并自动加上 AI 代答标记，你不用自己加。" % (self._ref(run), c, self._ref(run), _where_words(run.get("placement") or "", self.in_thread)),
+            "- 这次请求的 id 是 %s。处理完调用工具 %s_agent_reply 回复：request 填 \"%s\"，text 填要发的内容。回复会以我的身份%s，并自动加上 AI 代答标记，你不用自己加。" % (self._ref(run), c, self._ref(run), _where_words(run.get("placement") or "", self.in_thread, bool(self._quoted_target(run)))),
             "- 回复以我的名义发出：只写已经做完的事和查到的事实；还没做的写成建议，不要替我答应任何事。",
             "- 命令被拦下、等我审批时（工具结果说 The owner has not answered this approval yet … End this turn now），不要调用 "
             "%s_agent_reply，进度也不要发，直接结束这一轮；审批有结果后会有一条消息告诉你，到时再回复。" % c,
@@ -3259,14 +3376,15 @@ class AgentRunner:
                 title = "上次请求之后的消息"
         rows = [r for r in rows if views.has_content(r) and r["position"] <= int(row["position"]) or r["id"] == row["id"]]
         hint = self._hint_tool(run)
-        lines = [clip(views.log_line(r, tz, me, mark if r["id"] == row["id"] else "", hint(r)), 2000) for r in rows]
         parent_id, root_id = row.get("parent_id"), run["root_id"]
         quoted = self._message_context(chat_id, parent_id, epoch) if parent_id else None
         root = None
         if root_id and root_id != parent_id and store.message(chat_id, root_id) is None:
             root = self._message_context(chat_id, root_id, epoch)
-            if root is not None:
-                blocks.append(_block("context", "话题根消息", clip(views.log_line(root, tz, me, media_tool=hint(root)), 2000)))
+        app.mark_senders(rows + [quoted, root], epoch)  # sender_kinds: a program's line says so
+        if root is not None:
+            blocks.append(_block("context", "话题根消息", clip(views.log_line(root, tz, me, media_tool=hint(root)), 2000)))
+        lines = [clip(views.log_line(r, tz, me, mark if r["id"] == row["id"] else "", hint(r)), 2000) for r in rows]
         tail: List[str] = []
         if quoted is not None:
             tail.append(_block("context", "引用的消息",
@@ -4194,7 +4312,20 @@ class AgentRunner:
         """Where a message about the run goes: back where its request was asked (_where); a run whose placement is
         unknown, as before: its request's thread, else a thread opened on the request."""
         return _where(run["request_id"], run.get("root_id") or "", run.get("placement") or "", run["request_id"],
-                      in_thread=self.in_thread)
+                      in_thread=self.in_thread, quoted=self._quoted_target(run))
+
+    def _quoted_target(self, run: dict) -> str:
+        """The message a main-stream request quoted, when agent_quoted_reply_target sends its replies under it: only
+        while it is still here and not recalled (else under the request, as by default)."""
+        quoted = run.get("quoted_target") or ""
+        if not quoted or (run.get("placement") or "") != "chat":
+            return ""
+        try:
+            if self._recalled(run["chat_id"], quoted) or self.store.message(run["chat_id"], quoted) is None:
+                return ""
+        except Exception:
+            return ""
+        return quoted
 
     def _reject_recalled(self, chat_id: str, message_id: str) -> None:
         if self._recalled(chat_id, message_id):
@@ -4894,18 +5025,25 @@ class AgentRunner:
 _WHERE_WORDS = {"chat": "引用这条请求发到群里", "thread": "发到这个话题里", "thread_chat": "发到这个话题里，同时也发到群里"}
 
 
-def _where_words(placement: str, in_thread: bool = False) -> str:
+def _where_words(placement: str, in_thread: bool = False, quoted: bool = False) -> str:
+    if placement == "chat" and quoted:
+        return "在它引用的那条消息下开一个话题发出去" if in_thread else "引用它引用的那条消息发到群里"
     if placement == "chat" and in_thread:
         return "在这条请求下开一个话题发出去"
     return _WHERE_WORDS.get(placement, "发到这个话题里")
 
 
-def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thread: bool = False) -> dict:
+def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thread: bool = False,
+           quoted: str = "") -> dict:
     """The send arguments (reply_to, root, to_chat) of a reply to request_id, back where it was asked: in the main
     stream quoting it ("chat"), in its thread ("thread"), in its thread and also in the main stream quoting it
     ("thread_chat"). A request whose placement is unknown ("": a direct chat, a thread-first group, a run from before
     placements were read) keeps the old way: its thread, else old_root. in_thread (agent_reply_in_thread): a request in
-    the main stream is answered in a thread opened on it instead."""
+    the main stream is answered in a thread opened on it instead. quoted (agent_quoted_reply_target "quoted"): the
+    message a main-stream request quoted, under which its replies go instead (in a thread opened on it, or quoting it
+    in the main stream); never a request's in a thread, a direct chat or a topic group, which go back there."""
+    if placement == "chat" and quoted:
+        return {"reply_to": quoted, "root": quoted if in_thread else "", "to_chat": False}
     if placement == "chat" and in_thread:
         return {"reply_to": request_id, "root": request_id, "to_chat": False}
     if placement == "chat":

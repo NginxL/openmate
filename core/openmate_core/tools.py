@@ -314,6 +314,7 @@ def _messages_read(app, a: dict, epoch: int) -> str:
     else:
         rows, _ = app.read_history_page(chat_id, before_pos, limit, epoch)
     me = app.me_name()
+    app.mark_senders(rows)  # sender_kinds: a program's line says so
     head = "%s（%s，chat=%s）" % (views.chat_name(chat, chat_id), "私聊" if chat.get("kind") == "dm" else "群", chat_id)
     if filtered:
         head += "，" + _filter_words(app, since, until, a.get("query"))

@@ -92,10 +92,11 @@ class ManifestTest(unittest.TestCase):
                    for suffix in ("", "_prefix", "_launcher", "_model", "_effort", "_machine",
                                   "_hourly_most", "_daily_most", "_running_most")]
         self.assertEqual(list(props), ["larkx_python", "larkx_commit", "region", "http_proxy", "agent", "agent_prefix",
-                                       "agent_self_mention",
-                                       "agent_machine", "agent_balance", "agent_launcher", *engines,
+                                       "agent_prefix_aliases", "agent_self_mention",
+                                       "agent_machine", "agent_balance", "agent_launcher", "agent_models", *engines,
                                        "agent_forward", "agent_trusted_senders", "agent_trusted_chats", "agent_routes",
-                                       "agent_reply_in_thread", "channel_chat", "agent_reply_header", "agent_mark_position",
+                                       "agent_reply_in_thread", "agent_quoted_reply_target", "channel_chat",
+                                       "agent_reply_header", "agent_mark_position",
                                        "agent_mark_effort",
                                        "agent_ack_reaction",
                                        "agent_done_reaction", "agent_fail_reaction",
@@ -103,6 +104,7 @@ class ManifestTest(unittest.TestCase):
                                        "auto_reply_header", "auto_reply_at_asker", "auto_reply_full",
                                        "agent_reply_suffix",
                                        "message_retention_days", "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
+                                       "inbox_reply_text_ats", "inbox_read_reply", "sender_kinds",
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
@@ -137,6 +139,17 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((props["history_chats"]["minimum"], props["history_chats"]["maximum"], d["history_chats"]), (0, 50, 20))
         self.assertLessEqual(props["triage_rules"]["maxLength"], 4000)
         self.assertEqual((d["inbox_triage_chats"], d["inbox_private_dms"]), ([], []), "off unless the user lists some")
+        # the 2026-12-08 alignment: every new one off, or as before, unless the user sets it
+        self.assertEqual((d["agent_prefix"], d["agent_prefix_aliases"], d["agent_models"]), ("/agent", [], []))
+        self.assertEqual(d["agent_quoted_reply_target"], "request")
+        self.assertEqual([c["const"] for c in props["agent_quoted_reply_target"]["oneOf"]], ["request", "quoted"])
+        for key in ("inbox_reply_text_ats", "inbox_read_reply", "sender_kinds"):
+            self.assertIs(d[key], False, key)
+        pattern = re.compile(props["agent_prefix"]["pattern"])
+        for ok in ("/agent", "助手", "/a", "ai:"):
+            self.assertTrue(pattern.fullmatch(ok), ok)
+        for bad in ("/", "a", "@me", "有 空格", "x" * 33):
+            self.assertFalse(pattern.fullmatch(bad), bad)
         self.assertIn("http://", props["http_proxy"]["description"])
         self.assertNotIn("socks5://", props["http_proxy"]["description"])
         self.assertEqual(MANIFEST["configuration"]["type"], "object")

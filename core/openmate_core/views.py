@@ -3,7 +3,7 @@ models. Pure functions of rows; the app supplies the store and its settings."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .textutil import display_text, local_stamp, one_line, rfc3339
 
@@ -44,6 +44,8 @@ def log_line(row: dict, tz, me: str = "我", mark: str = "", media_tool: str = "
     a picture or file that can be fetched says how to see it ("[图片]（看图：matefeishu_media message=…）": the tool's
     own argument)."""
     who = "我" if row.get("mine") else sender_of(row, me)
+    if row.get("sender_kind") == "bot":  # sender_kinds: a program's line says so
+        who += "（机器人）"
     text = text_of(row).replace("\r", "")
     line = "%s %s: %s" % (local_stamp(row.get("at") or 0, tz), who, text)
     return line + media_hint(row, media_tool) + mark
@@ -91,13 +93,16 @@ def unanswered_run(rows: List[dict]) -> List[dict]:
 PRIVATE_PREVIEW = "（这个私聊设置为不交给收件箱 AI：内容不在这里，打开会话查看）"
 
 
+SENDER_KINDS = {"self": "本人", "other": "他人", "bot": "机器人"}  # sender_kinds: row["sender_kind"] (app.mark_senders)
 OWNER_REPLY_MOST = 1000  # the user's reply handed to the hub as evidence (owner_response), cut to this
 
 
 def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rules: str, can_reply: bool,
                 context_lines: int = 8, root: str = "", lead: Optional[dict] = None, mute: str = "",
                 triage: bool = False, private: bool = False,
-                reactions: Optional[Dict[str, str]] = None, evidence: bool = False) -> Optional[dict]:
+                reactions: Optional[Dict[str, str]] = None, evidence: bool = False,
+                reads: Optional[set] = None, mine_in_chat: Sequence[dict] = (),
+                wants: Optional[List[Tuple[str, str]]] = None) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
 
     root: the rows are one topic's of a group (inbox_things): the thing is that topic's ("<chat>:<root>"), its context,
@@ -112,7 +117,11 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     own reactions (the done check's read): what the user did after the newest messages goes to the hub as evidence
     (owner_response, larkx #1603): the user's reply itself on a replied thing, else the user's reaction on its newest
     message; the hub decides what it means. Only with
-    evidence (Platform.owner_response)."""
+    evidence (Platform.owner_response). reads (inbox_read_reply; None: off): the messages of the chat the service said
+    the user has read; mine_in_chat: the user's own rows of the whole chat (its other topics and main stream too). A
+    direct chat's or an @'s thing whose newest line, someone else's, the user has read and then spoke after in the
+    same chat elsewhere hands that as the user's reply (owner_response, no done: the hub decides); one not known read
+    yet goes into wants ((chat id, message id): the service is asked, Backend.my_reads)."""
     msgs = [r for r in rows if not is_system(r) and has_content(r)]
     if not msgs:
         return None
@@ -189,6 +198,18 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     elif done:
         thing["done"] = done
         thing["why"] = "我已经回复"
+    later: List[dict] = []
+    if not done and evidence and reads is not None and kind in ("dm", "mention") and not hidden \
+            and not latest.get("mine"):
+        # inbox_read_reply: the user's own lines in the same chat after the newest line (elsewhere in it: here they
+        # would have made it replied), that line read as the service says
+        after = float(latest.get("at") or 0)
+        later = sorted((r for r in mine_in_chat if float(r.get("at") or 0) > after and r not in msgs
+                        and not is_system(r) and has_content(r)), key=_place)
+        if later and latest["id"] not in reads:
+            if wants is not None:
+                wants.append((chat_id, latest["id"]))
+            later = []
     if done == "replied" and evidence:
         # (only what the context shows: the evidence never carries more of a chat's words than the thing does)
         mine = [r for r in msgs[mine_from:] if not hidden and r in shown]
@@ -197,6 +218,10 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         if latest.get("parent_id"):
             reply["on"] = latest["parent_id"]
         thing["owner_response"] = reply
+    elif later:
+        thing["owner_response"] = {"kind": "reply", "at": rfc3339(later[-1].get("at") or 0), "position": later[-1]["id"],
+                                   "text": "\n".join(text_of(r) for r in later if text_of(r))[:OWNER_REPLY_MOST],
+                                   "on": latest["id"]}
     elif not done and reactions and evidence and latest["id"] in reactions:
         # (the done check reads the reactions on a thing's newest message only: an older one's would be stale)
         kind_of = reactions[latest["id"]]
@@ -206,6 +231,9 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     last_other = latest if not latest.get("mine") else considered[-1]  # (a muted group's @: its sender)
     if last_other.get("sender_id"):
         tags.append({"key": "sender", "value": last_other["sender_id"], "name": sender_of(last_other, me)})
+    if last_other.get("sender_kind") in SENDER_KINDS:  # sender_kinds: who wrote it (a tag rules may name)
+        tags.append({"key": "sender_kind", "value": last_other["sender_kind"],
+                     "name": SENDER_KINDS[last_other["sender_kind"]]})
     thing["tags"] = tags
     if rules:
         thing["rules"] = rules[:4000]
@@ -230,6 +258,8 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
     than since is left out. until: when topics became items of their own; a topic group's lines said before it were
     its one item, which is handed over done (with those lines only, so it stays that one item).
     topic_times, when provided, records the cutoff timestamp for each topic item returned."""
+    if kw.get("reads") is not None:  # inbox_read_reply: the user's own lines anywhere in the chat
+        kw["mine_in_chat"] = [r for r in rows if r.get("mine")]
     if not topics or chat_kind(chat) == "dm":
         thing = inbox_thing(chat, rows, **kw)
         return [thing] if thing is not None else []
@@ -303,6 +333,8 @@ def thread_message(row: dict, me: str, parent: Optional[dict], markdown: str = "
         out["sender"]["id"] = row["sender_id"]
     if row.get("mine"):
         out["mine"] = True
+    if row.get("sender_kind") and not event:  # sender_kinds: "self", "other" or "bot"
+        out["sender_kind"] = row["sender_kind"]
     if event:
         out["event"] = True
     text = row.get("text") or ""
@@ -341,6 +373,8 @@ def archive_message(row: dict, me: str, handle_kind: str) -> dict:
         out["sender_name"] = name
     if row.get("mine"):
         out["mine"] = True
+    if row.get("sender_kind"):  # sender_kinds: "self", "other" or "bot"
+        out["sender_kind"] = row["sender_kind"]
     if row.get("at_me"):
         out["mentioned"] = True
     if row.get("at_all"):

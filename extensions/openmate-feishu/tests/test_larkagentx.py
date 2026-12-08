@@ -428,6 +428,22 @@ class MappingTest(Base):
         self.assertEqual((topic_root.root_id, topic_root.thread_id), ("", "101"))
         self.assertEqual(self.m(root_id="0", parent_id="0", content_data=t).root_id, "")
 
+    def test_a_reply_inside_a_direct_chat_s_topic_is_that_topic_s(self):
+        # larkx #1719: LarkAgentX gives a direct chat's messages no anchor; a reply in one of its topics carries a
+        # negative position (or a thread reply's marks), a quote in the main stream a positive one
+        from larkx._fake import text_data
+
+        t = text_data("/agent 接着看")
+        dm = dict(chat_type=1, root_id="90", parent_id="90", anchor="", scope="chat", content_data=t)
+        reply = self.m(msg_id="140", position=-3, **dm)
+        self.assertEqual((reply.root_id, reply.thread_id, reply.parent_id, reply.placement), ("90", "90", "90", ""))
+        marked = self.m(msg_id="141", position=0, _placement={"thread_type": 2, "thread_known": True}, **dm)
+        self.assertEqual(marked.root_id, "90", "a thread reply's marks say so too")
+        quote = self.m(msg_id="142", position=7, **dm)
+        self.assertEqual((quote.root_id, quote.thread_id, quote.parent_id), ("", "", "90"), "a quote in the main stream")
+        own_root = self.m(msg_id="90", position=-3, **dict(dm, root_id="90"))
+        self.assertEqual(own_root.root_id, "", "a message is never its own topic's reply")
+
     def test_where_a_message_shows(self):
         from larkx._fake import text_data
 
@@ -864,6 +880,27 @@ class SendTest(Base):
         b.send("502", "话题群", reply_to="60", root="60")
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("60", False), "a topic group's own way")
         self.assertEqual(self.last()["text"], "话题群")
+
+    def test_into_a_direct_chat_s_topic_under_its_root(self):
+        # larkx #1719: a reply to a request inside a direct chat's topic goes under the topic's root (the shape Feishu
+        # took for the topic opened there), never a topic whose root is the request itself
+        b = self.b
+        b.send("501", "话题里的回答", reply_to="71", root="70")
+        self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("70", True))
+        b.send("501", "主界面的回答", reply_to="72", root="72")
+        self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("72", False), "a quote, as before")
+        b.send("501", "只引用", reply_to="73")
+        self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("73", False))
+
+    def test_an_answer_without_a_message_id_is_said_in_the_log(self):
+        b = self.b
+        for answer, words in ((b"empty", "without a message id"), (b"garbage", "unreadable")):
+            S.post_answers = [answer]
+            with self.assertLogs("openmate.larkx", level="WARNING") as logs, self.assertRaises(BackendError) as e:
+                b.send("501", "x", reply_to="71", root="70")
+            self.assertEqual(e.exception.kind, "unknown")
+            self.assertTrue(any(words in x and "chat 501 (under 70)" in x for x in logs.output), logs.output)
+            self.assertFalse(any("x" == x.rsplit(":", 1)[-1].strip() for x in logs.output), "never its words")
 
     def test_only_as_the_account_asked_for(self):
         b = self.b
@@ -2328,6 +2365,33 @@ class ReadTest(Base):
         S.api_answers["reactions.PullReactionsRequest"] = {"status": 503}
         with self.assertRaises(BackendError):
             self.b.my_reactions(["201"])
+
+    def test_my_reads_by_the_read_positions(self):
+        # inbox_read_reply: a main-stream line by its chat's readPosition, a thread reply by its thread's
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {
+            "301": {"id": "301", "chatId": "500", "position": 40, "threadMessageType": 0},
+            "302": {"id": "302", "chatId": "500", "position": 45},
+            "303": {"id": "303", "chatId": "500", "position": -3, "threadId": "t9", "threadPosition": 4,
+                    "threadMessageType": 2},
+            "304": {"id": "304", "chatId": "500", "position": -3, "threadId": "t9", "threadPosition": 7,
+                    "threadMessageType": "THREAD_REPLY_MESSAGE"},
+            "305": {"id": "305", "chatId": "600", "position": 9},
+            "306": {"id": "306", "chatId": "500", "position": -3, "threadId": "t8", "threadMessageType": 2}}}
+        S.api_answers["chats.PullChatsByIdsRequest"] = {"chats": {
+            "500": {"id": "500", "readPosition": 42}, "600": {"id": "600"}}}
+        S.api_answers["thread.PullThreadsByIDsRequest"] = {"threads": {"t9": {"id": "t9", "readPosition": 5}}}
+        got = self.b.my_reads(["301", "302", "303", "304", "305", "306", "307", "301", ""])
+        self.assertEqual(got, {"301": True, "302": False, "303": True, "304": False},
+                         "a chat or thread that says no read position, a thread reply with no place, one not answered: "
+                         "not known")
+        asked = dict(S.api_calls[-3:])
+        self.assertEqual(asked["messages.PullMessagesByIdsRequest"],
+                         {"messageIds": ["301", "302", "303", "304", "305", "306", "307"]})
+        self.assertEqual(asked["chats.PullChatsByIdsRequest"], {"chatIds": ["500", "600"]})
+        self.assertEqual(asked["thread.PullThreadsByIDsRequest"], {"threadIds": ["t9"]})
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"status": 503}
+        with self.assertRaises(BackendError):
+            self.b.my_reads(["301"])
 
     def test_chat_members_people_and_bots_kept_for_a_while(self):
         S.api_answers["chats.PullChatChattersRequest"] = {

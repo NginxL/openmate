@@ -66,6 +66,9 @@ class FixtureWorld:
         self.reactions_unasked = False  # my_reactions answers, its batches all failed (every id unknown)
         self.reacted_listener: Optional[Callable] = None
         self.reactions_asks: List[List[str]] = []
+        self.read_by_me: Dict[str, bool] = {}  # message id → whether the account has read it (my_reads; missing: not known)
+        self.reads_asks: List[List[str]] = []
+        self.reads_fail = False  # my_reads raises
         self.react_fail = False
         self.edits: List[Tuple[str, str, str]] = []  # (chat, message, new text) by edit
         self.edit_fail = False
@@ -411,6 +414,14 @@ class FixtureBackend(Backend):
                             if m in w.my_reacted and w.my_reacted[m][1] not in ignore})
             out.types = {m: w.my_reacted[m][1] for m in out}
             return out
+
+    def my_reads(self, message_ids: List[str]) -> Dict[str, bool]:
+        w = self.world
+        with w.lock:
+            w.reads_asks.append(list(message_ids))
+            if w.reads_fail:
+                raise BackendError("连不上（读取已读状态时）", "unreachable")
+            return {m: w.read_by_me[m] for m in message_ids if m in w.read_by_me}
 
     def doc_text(self, doc_url: str, most: int) -> str:
         with self.world.lock:

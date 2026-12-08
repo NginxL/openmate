@@ -106,6 +106,7 @@ _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9_.:#/@%+=-]+$")  # an identifier, a key, a colour or a path: not words
 CHAT_P2P = 1
 THREAD_REPLY = 2  # entities.Message.ThreadMessageType THREAD_REPLY_MESSAGE: a reply in a thread
+READS_ASK_MOST = 50  # messages one my_reads asks about at most
 SYNC_TARGET, SYNC_SOURCE = 1, 2  # entities.Message.SyncToChatMessageType: a thread reply's copy in the main stream, the reply
 SYNCED_KEEP = 500  # how many messages' "also in the main stream" marks are remembered (a reply copies the request's)
 AT_TAG = 5
@@ -2167,6 +2168,61 @@ class LarkXBackend(Backend):
             raise failed
         return out
 
+    def my_reads(self, message_ids: List[str]) -> Dict[str, bool]:
+        """Backend.my_reads (inbox_read_reply): whether the account has read each message, by where its own read
+        position is now: a line in the main stream (a direct chat's too) by its chat's readPosition (entities.Chat), a
+        reply in a thread by its thread's readPosition against its threadPosition (entities.Thread, entities.Message).
+        Through the three reads this backend already makes (messages.PullMessagesByIdsRequest,
+        chats.PullChatsByIdsRequest, thread.PullThreadsByIDsRequest). A message whose place or read position the
+        answers leave out is not known (left out): never read on a guess."""
+        client, _ = self._signed_in()
+        ids = list(dict.fromkeys(_id(m) for m in message_ids if _id(m)))[:READS_ASK_MOST]
+        if not ids:
+            return {}
+        what = "读取已读状态"
+        try:
+            ans = self._answer(client.api("messages.PullMessagesByIdsRequest", {"messageIds": ids}) or {}, what)
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what)
+        places: Dict[str, Tuple[str, str, int]] = {}  # message id → ("chat" | "thread", its chat or thread, position)
+        for key, v in (ans.get("messages") or {}).items():
+            mid = (_id(v.get("id")) or _id(key)) if isinstance(v, dict) else ""
+            if mid not in ids:
+                continue
+            thread, chat = _id(v.get("threadId")), _id(v.get("chatId")) or _id(v.get("channelId"))
+            reply = _int(v.get("threadMessageType")) == THREAD_REPLY or str(v.get("threadMessageType")) == \
+                "THREAD_REPLY_MESSAGE"
+            if reply and thread and "threadPosition" in v:
+                places[mid] = ("thread", thread, _int(v.get("threadPosition"), -1))
+            elif not reply and chat and _int(v.get("position"), -1) > 0:
+                places[mid] = ("chat", chat, _int(v.get("position")))
+        read_at: Dict[Tuple[str, str], int] = {}
+        chats = sorted({where for kind, where, _ in places.values() if kind == "chat"})
+        threads = sorted({where for kind, where, _ in places.values() if kind == "thread"})
+        try:
+            if chats:
+                got = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": chats}) or {}, what)
+                for cid, c in (got.get("chats") or {}).items():
+                    if isinstance(c, dict) and "readPosition" in c:
+                        read_at[("chat", _id(c.get("id")) or _id(cid))] = _int(c.get("readPosition"), -1)
+            if threads:
+                got = self._answer(client.api("thread.PullThreadsByIDsRequest", {"threadIds": threads}) or {}, what)
+                for tid, t in (got.get("threads") or {}).items():
+                    if isinstance(t, dict) and "readPosition" in t:
+                        read_at[("thread", _id(t.get("id")) or _id(tid))] = _int(t.get("readPosition"), -1)
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what)
+        out: Dict[str, bool] = {}
+        for mid, (kind, where, position) in places.items():
+            upto = read_at.get((kind, where))
+            if upto is not None and upto >= 0 and position >= 0:
+                out[mid] = position <= upto
+        return out
+
     def _pushed_reactions(self, payload: bytes, me: Account) -> None:
         """A message's reactions changed (reactions.PushReactions): the ones with the account's go to the core."""
         try:
@@ -2326,8 +2382,15 @@ class LarkXBackend(Backend):
                 and (marks.get("thread_known") or not _thread_reply_synced(marks))
                 and (marks.get("plain_group") or self._plain_group(client, chat_id, d.get("chat_type"), me_id))):
             in_thread = False
+        # A direct chat has topics too, but LarkAgentX gives its messages no anchor ("chat" scope): a reply inside one
+        # carries a negative position (a quote in the main stream a positive one) or the marks of a thread reply. It
+        # is that topic's, so an /agent written there is answered under the topic's root, never in a topic opened on
+        # the request itself, which Feishu refuses (larkx #1719, nwverse/persona-extensions b1bd2c5)
+        if (not in_thread and _int(d.get("chat_type")) == CHAT_P2P and root and root != msg_id
+                and (_int(d.get("position")) < 0 or (marks or {}).get("thread_type") == THREAD_REPLY)):
+            in_thread = True
         topic_root = not root and d.get("scope") == "topic" and anchor == msg_id  # a thread-first group's root
-        thread_id = anchor if in_thread else (msg_id if topic_root else "")
+        thread_id = (anchor or root) if in_thread else (msg_id if topic_root else "")
         sender = _id(d.get("from_id"))
         placement = self._placement(d, chat_id, msg_id, in_thread, topic_root, bool(me_id) and sender == me_id, client)
         marks = marks or {}
@@ -3841,6 +3904,11 @@ class LarkXBackend(Backend):
                     pkt = also_to_chat(pkt, reply_to or root, mark or "sync")
             elif in_thread:  # (root given: a direct chat) never a plain quote in place of the thread asked for
                 raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
+            elif root and reply_to and root != reply_to:
+                # (root given: a direct chat) a reply to a message inside one of its topics: into that topic under
+                # its root, the way Feishu took a topic opened on a request there; never a quote whose root is the
+                # request itself, a topic inside a topic that Feishu refuses (larkx #1719)
+                pkt = build(root, False)
             elif root or reply_to:
                 group = not self._known_dm(chat_id)  # (known, no request: a quote never waited for a chat's read)
                 if group and self.topic_mode(chat_id):
@@ -3889,13 +3957,7 @@ class LarkXBackend(Backend):
                 content = client._gateway_post(pkt)
             except Exception as e2:
                 raise self._send_error(e2)
-        try:
-            msg_id = _id(b.decode_put_message_response(content))
-        except Exception:
-            raise BackendError("%s收下了这条消息，但回答看不懂，不确定是否发出" % self.region.label, "unknown")
-        if not msg_id:
-            raise BackendError("%s的回答里没有消息 id，不确定是否发出" % self.region.label, "unknown")
-        return msg_id
+        return self._sent_id(b, content, chat_id, root or reply_to)
 
     def _new_topic_again(self, client, chat_id: str, build) -> str:
         """A new message a group in topic mode refused (surely not sent), once more as a newer client (a new request
@@ -3916,11 +3978,21 @@ class LarkXBackend(Backend):
             if isinstance(err, SendRejected) and self._topic_refusal(e):
                 raise SendRejected(TOPIC_TOO_OLD, 400)
             raise err
+        return self._sent_id(self.lx.builders, content, chat_id, "")
+
+    def _sent_id(self, builders, content, chat_id: str, under: str) -> str:
+        """The new message's id from a send's answer. An answer without one (unreadable, or no id in it) is an unknown
+        outcome, said in the log as well (larkx #1719: a send that came back without an id was silent there), with
+        where it was to go, never its words."""
         try:
-            msg_id = _id(self.lx.builders.decode_put_message_response(content))
+            msg_id = _id(builders.decode_put_message_response(content))
         except Exception:
+            log.warning("a send to chat %s%s came back unreadable: not known whether it went out", chat_id,
+                        " (under %s)" % under if under else "")
             raise BackendError("%s收下了这条消息，但回答看不懂，不确定是否发出" % self.region.label, "unknown")
         if not msg_id:
+            log.warning("a send to chat %s%s came back without a message id: not known whether it went out", chat_id,
+                        " (under %s)" % under if under else "")
             raise BackendError("%s的回答里没有消息 id，不确定是否发出" % self.region.label, "unknown")
         return msg_id
 

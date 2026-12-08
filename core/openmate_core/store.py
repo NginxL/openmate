@@ -124,6 +124,9 @@ _SCHEMA = [
     # the account's own reactions on messages that need the user, as the done check last read them (owner_response)
     "CREATE TABLE IF NOT EXISTS owner_reactions (chat_id TEXT NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL, "
     "PRIMARY KEY (chat_id, id))",
+    # messages the service says the account has read (inbox_read_reply: Backend.my_reads), those of the Inbox's items
+    # that the user spoke after in the same chat; read stays read, so only those found read are kept
+    "CREATE TABLE IF NOT EXISTS owner_reads (chat_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat_id, id))",
     "CREATE TABLE IF NOT EXISTS mutes (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked REAL NOT NULL, "
     "owner TEXT NOT NULL DEFAULT '')",
     # one row per automatic reply started (自动代答, 文档代答): the hourly and daily most count these, not the pruned runs
@@ -542,6 +545,25 @@ class Store:
                            "ON CONFLICT(chat_id, id) DO UPDATE SET type = excluded.type", put)
             db.executemany("DELETE FROM owner_reactions WHERE chat_id = ? AND id = ?", gone)
         self._tx(go, chat_ids=chats)
+
+    def owner_reads(self, chat_ids: Iterable[str]) -> Dict[str, set]:
+        """{chat id: {message ids the account has read, as the service said (inbox_read_reply)}} of these chats."""
+        ids = sorted({str(i) for i in chat_ids if i})
+        out: Dict[str, set] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in self._all("SELECT chat_id, id FROM owner_reads WHERE chat_id IN (%s)" % ",".join("?" * len(part)),
+                               part):
+                out.setdefault(r["chat_id"], set()).add(r["id"])
+        return out
+
+    def set_owner_reads(self, read: List[Tuple[str, str]]) -> None:
+        """Messages found read (chat id, message id): kept, and their chats read again by the Inbox when new."""
+        known = self.owner_reads({c for c, _ in read})
+        put = sorted({(str(c), str(m)) for c, m in read if c and m and str(m) not in known.get(str(c), set())})
+        if put:
+            self._tx(lambda db: db.executemany("INSERT OR IGNORE INTO owner_reads (chat_id, id) VALUES (?, ?)", put),
+                     chat_ids={c for c, _ in put})
 
     def set_mute(self, chat_id: str, state: str, owner: str = "", now: Optional[float] = None) -> None:
         """A group's mute state as the service says it now: "muted", "normal" or "unknown", for the account owner."""
@@ -1649,7 +1671,7 @@ class Store:
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
-                          "owner_reactions"):
+                          "owner_reactions", "owner_reads"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)

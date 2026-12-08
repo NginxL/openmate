@@ -435,7 +435,9 @@ class Outbound:
         if agent is not None:
             # sent as the user, its echo reads as the user's own line: one /agent or /stop would act on
             body = strip_leading_mentions(text).strip()
-            if body.lower() in STOP_WORDS or match_prefix(body, getattr(agent, "prefix", "") or "/agent") is not None:
+            trigger = getattr(agent, "trigger_body", None)  # the prefix or one of its aliases
+            if body.lower() in STOP_WORDS or (trigger(body) if trigger is not None else match_prefix(
+                    body, getattr(agent, "prefix", "") or "/agent")) is not None:
                 raise Refused("这条消息以 OpenMate 的命令开头（%s），以你的身份发出会被当成你自己下的命令，没有这样发"
                               % body.split()[0][:20])
         return text

@@ -47,7 +47,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from . import images, views
-from .agent import STOP_WORDS, _where, match_prefix
+from .agent import STOP_WORDS, _where
 from .backend import BackendError
 from .hub import HubError
 from .textutil import rfc3339
@@ -435,9 +435,9 @@ class ChannelBridge:
         said = (row.get("text") or "").strip()  # as the user said it (an @ in it is theirs to keep)
         if agent._other_ai(said) or self._ours(chat, row):
             return True  # an AI's line, or what this program sent there itself (a tool's, an inbox reply): not theirs
-        req = match_prefix(said, agent.prefix)
+        req = agent.trigger_body(said)  # the prefix or one of its aliases (agent_prefix_aliases)
         if req is None:
-            req = match_prefix(body or "", agent.prefix)  # after the @s it starts with: "@x /agent …"
+            req = agent.trigger_body(body or "")  # after the @s it starts with: "@x /agent …"
         text = said if req is None else req
         unsupported = ""
         if (row.get("type") or "TEXT").upper() not in TEXT_TYPES:

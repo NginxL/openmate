@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import tools as toolmod
@@ -24,7 +25,7 @@ from . import views
 from .agent import AgentRunner
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
-from .backend import Account, BackendError, Chat, CredentialsExpired, Message, SendRejected
+from .backend import Account, Backend, BackendError, Chat, CredentialsExpired, Message, SendRejected
 from .events import Changed
 from .hub import HubAPI
 from .outbound import CAPABILITY as OUTBOUND, Outbound
@@ -37,6 +38,9 @@ from .wire import Peer, RPCError
 log = logging.getLogger("openmate")
 
 
+READS_ASK_MOST = 50  # messages one read-state ask covers at most (inbox_read_reply)
+
+
 class _InboxCollection(NamedTuple):
     key: tuple
     at: float
@@ -44,6 +48,7 @@ class _InboxCollection(NamedTuple):
     result: dict
     mutes: Dict[str, Tuple[str, float]]
     avatars: Dict[str, Tuple[str, float]]
+    wants: Tuple[Tuple[str, str], ...] = ()  # (chat id, message id) to ask whether the user read it (inbox_read_reply)
 
 _RUN = re.compile(r"[A-Za-z0-9+/=_.-]{16,}")
 # words a long run may be and still be logged: an error code (event_cursor_expired) or an exception's name
@@ -1382,6 +1387,25 @@ class ConnectorApp:
         account = self.account
         return account.name if account is not None and account.name else "我"
 
+    def mark_senders(self, rows: Iterable[Optional[dict]], epoch: Optional[int] = None) -> None:
+        """sender_kinds (Feishu, off by default): each row's sender as "self", "bot" (a program, as the service told
+        it: People) or "other" (anyone else, a sender not known to be a program yet too), in row["sender_kind"], for
+        what hands it over (views: the archive, a thread's page, the Inbox's tags, the context lines). Off: nothing."""
+        rows = [r for r in rows if isinstance(r, dict)]
+        if not rows or not self._declared("sender_kinds"):
+            return
+        others = {str(r.get("sender_id") or "") for r in rows if not r.get("mine")} - {""}
+        bots: set = set()
+        if others and self.people is not None:
+            try:
+                bots = self.people.bots(others, epoch)
+            except Exception:
+                log.exception("the senders' kinds were not read")
+        for r in rows:
+            if views.is_system(r):
+                continue
+            r["sender_kind"] = "self" if r.get("mine") else "bot" if str(r.get("sender_id") or "") in bots else "other"
+
     # ------------------------------------------------------------------ status
 
     def m_status(self, params: dict) -> dict:
@@ -1837,8 +1861,11 @@ class ConnectorApp:
             has_mute = getattr(self.backend, "has_mute", False)
             has_avatars = getattr(self.backend, "has_avatars", False)
             # Effective Inbox settings, including presentation and sign-in state.
+            # inbox_read_reply (Feishu, off by default): the read-then-replied evidence, where the backend can tell
+            read_reply = bool(self._declared("inbox_read_reply")) and bool(self.platform.owner_response) and \
+                type(self.backend).my_reads is not Backend.my_reads
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
-                        self.platform.name, self.platform.inbox_topics)
+                        self.platform.name, self.platform.inbox_topics, read_reply)
             key = (store, store.snapshot_scope, epoch, store.changes, settings,
                    t.inbox_most, t.inbox_window, int(now // 60))
             cached = self._inbox_cache
@@ -1853,6 +1880,8 @@ class ConnectorApp:
             self._ask_mutes([cid for cid, (_, at) in cached.mutes.items() if at < now - t.mute_ttl], epoch=epoch)
         if cached.avatars:
             self._ask_avatars([cid for cid, (_, at) in cached.avatars.items() if at < now - t.avatar_ttl], epoch=epoch)
+        if cached.wants:
+            self._ask_reads(list(cached.wants), epoch=epoch)
         # Cached inbox.collect results share their dictionaries across calls. Treat them as read-only.
         result = cached.result
         if self.platform.inbox_extra is not None:
@@ -1868,7 +1897,7 @@ class ConnectorApp:
 
     def _collect_chat_inbox(self, store: Store, key: tuple, now: float, since: float,
                             settings: tuple) -> _InboxCollection:
-        rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics = settings
+        rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics, read_reply = settings
         chats = store.chats_since(since, self.timing.inbox_most)
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = self._inbox_mutes(store, groups) if has_mute else {}
@@ -1895,15 +1924,18 @@ class ConnectorApp:
             chat_key = (scope, versions[cid], chat, topics, topics_from, mute, cid in triage, private)
             hit = self._inbox_chats.get(cid)
             if hit is not None and hit[0] == chat_key:
-                entries[cid] = hit
+                entries[cid] = hit  # (its wants, the third: asked about again, at most once per read_retry)
             else:
                 missing[TOPIC_ROWS if topics else 60][cid] = chat_key
+        wants: List[Tuple[str, str]] = []  # one chat's at a time (views.inbox_thing fills it)
         for limit, pending in missing.items():
             if not pending:
                 continue
             reacted = store.owner_reactions(pending)
+            reads = store.owner_reads(pending) if read_reply else {}
             for cid, rows in store.inbox_rows_many(pending, limit).items():
                 chat_key = pending[cid]
+                self.mark_senders(rows)  # sender_kinds: the context's lines and the item's tags say who wrote
                 _, _, chat, topics, _, mute, sort_by_model, _ = chat_key
                 # A setting may name a chat by id or, in a DM, by the other person.
                 hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
@@ -1912,8 +1944,11 @@ class ConnectorApp:
                 items = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                            topic_times=topic_times, platform=platform, tz=tz, me=me, rules=rules,
                                            can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden,
-                                           reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response)
-                entries[cid] = chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items]
+                                           reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response,
+                                           reads=reads.get(cid, set()) if read_reply else None, wants=wants)
+                entries[cid] = (chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items],
+                                tuple(wants))
+                wants.clear()
         self._inbox_chats = entries
 
         oldest = min((chat["last_at"] for chat in chats), default=float("inf"))
@@ -1929,7 +1964,8 @@ class ConnectorApp:
         for cid, items in visible.items():
             avatar = avatars.get(cid, ("", 0.0))[0]
             things.extend(dict(item, avatar=avatar) if avatar else item for item in items)
-        return _InboxCollection(key, now, oldest, {"things": things}, mutes, avatars)
+        wanted = tuple(w for cid in visible for w in (entries[cid][2] if len(entries[cid]) > 2 else ()))
+        return _InboxCollection(key, now, oldest, {"things": things}, mutes, avatars, wanted)
 
     @staticmethod
     def _inbox_mutes(store: Store, groups: Iterable[str]) -> Dict[str, Tuple[str, float]]:
@@ -2000,6 +2036,52 @@ class ConnectorApp:
             with self.lock:
                 self._mutes_by = None
             if changed and self.changed is not None:
+                self.changed.mark("inbox")
+
+    def _ask_reads(self, wants: List[Tuple[str, str]], *, epoch: int) -> None:
+        """Ask the service, in the background, whether the user has read these messages (inbox_read_reply: the newest
+        lines of Inbox items the user spoke after in the same chat), each at most once per read_retry; one found read
+        is kept, and its chat read again by the Inbox (connector.changed)."""
+        now = time.monotonic()
+        retry = self.timing.read_retry
+        with self.lock:
+            tried = self.__dict__.setdefault("_reads_tried", {})
+            if (not wants or epoch != self.account_epoch() or self.__dict__.get("_reads_by") is not None
+                    or not self.signed_in or self.link != "up"):
+                return
+            due = [w for w in dict.fromkeys(wants) if tried.get(w, -1e18) <= now - retry][:READS_ASK_MOST]
+            if not due:
+                return
+            for w in due:
+                tried[w] = now
+            if len(tried) > 4 * self.timing.inbox_most:  # the ones asked about longest ago go first
+                for w, _ in sorted(tried.items(), key=lambda kv: kv[1])[:len(tried) // 2]:
+                    del tried[w]
+            self._reads_by = threading.Thread(target=self._reads_round, args=(due, epoch), name="openmate-reads",
+                                              daemon=True)
+            self._reads_by.start()
+
+    def _reads_round(self, due: List[Tuple[str, str]], epoch: int) -> None:
+        found: List[Tuple[str, str]] = []
+        try:
+            if self.closing.is_set() or not self.owns(epoch):
+                return
+            try:
+                read = self.backend.my_reads([m for _, m in due]) or {}
+            except BackendError as e:
+                log.info("whether messages were read was not asked: %s", e.kind)
+                return
+            except Exception:
+                log.exception("my_reads failed")
+                return
+            found = [(c, m) for c, m in due if read.get(m) is True]
+            with self.owned(epoch) as ok:  # another account's sign-in meanwhile: its store is not written
+                if ok and found:
+                    self.store.set_owner_reads(found)
+        finally:
+            with self.lock:
+                self._reads_by = None
+            if found and self.changed is not None:
                 self.changed.mark("inbox")
 
     def _ask_avatars(self, chat_ids: List[str], *, epoch: Optional[int] = None) -> None:
@@ -2133,7 +2215,15 @@ class ConnectorApp:
             for uid, name in people:  # the suggestion's name is the one this id has: else it might @ someone else
                 if named.get(uid) and named[uid] != name:
                     raise RPCError("要 @ 的人对不上：%s 是「%s」，不是「%s」，这条回复没有发出" % (uid, name, named[uid]))
+        plain = text
+        typed = (not ids and getattr(self.backend, "can_mention", False) and "@" in text and chat.get("kind") != "dm"
+                 and bool(self._declared("inbox_reply_text_ats")))
+        if typed:  # inbox_reply_text_ats: an "@name" only typed in the words, a real @ where one member has that name
+            people = self._typed_ats(chat_id, text)
         text, spans, rich = toolmod.shaped(self, text, people)
+        if typed and people and text != plain:  # one could not be where it was typed: none, the words as written
+            log.info("an Inbox reply's typed @s were not all where they were written: sent as words")
+            text, spans, rich = toolmod.shaped(self, plain, [])
 
         def send():
             if not self.owns(epoch):  # another account signed in since it was asked: not said as that one
@@ -2143,6 +2233,51 @@ class ConnectorApp:
 
         self.send_once(key, "inbox", send)
         return {}
+
+    def _typed_ats(self, chat_id: str, text: str) -> List[Tuple[str, str]]:
+        """[(user id, name)] of the "@name"s typed in an Inbox reply's words (inbox_reply_text_ats) that name exactly
+        one member of the group: their shown name or their own, written whole (an end, a space or a punctuation mark
+        after it; the longest name there; no letter right before the @), never the user. Any other @ stays words, and so does every one when the
+        list cannot be read or is not whole (a big group): an @ is never a guess."""
+        lister = getattr(self.backend, "chat_members", None)
+        if not callable(lister):
+            return []
+        try:
+            members = list(lister(chat_id) or [])
+        except BackendError as e:
+            log.info("an Inbox reply's typed @s stay words: the members were not read (%s)", e.kind)
+            return []
+        except Exception:
+            log.exception("chat_members failed (an Inbox reply's typed @s)")
+            return []
+        if not members or any(m.get("partial") for m in members if isinstance(m, dict)):
+            return []
+        me = getattr(getattr(self, "account", None), "id", "") or ""
+        by_name: Dict[str, set] = {}
+        for m in members:
+            uid = str((m or {}).get("id") or "") if isinstance(m, dict) else ""
+            for n in {str(m.get("name") or "").strip(), str(m.get("real_name") or "").strip()} if uid else ():
+                if n:
+                    by_name.setdefault(n, set()).add(uid)
+        out: List[Tuple[str, str]] = []
+        i = text.find("@")
+        while i >= 0:
+            if i and text[i - 1].isalnum():  # "a@b": an address, not an @
+                i = text.find("@", i + 1)
+                continue
+            best = ""
+            for n in by_name:
+                if len(n) > len(best) and text.startswith(n, i + 1):
+                    after = text[i + 1 + len(n):i + 2 + len(n)]
+                    if not after or after.isspace() or unicodedata.category(after)[0] in "PSZ":
+                        best = n
+            uids = by_name.get(best) or set()
+            if best and len(uids) == 1:
+                uid = next(iter(uids))
+                if uid != me and (uid, best) not in out:
+                    out.append((uid, best))
+            i = text.find("@", i + 1)
+        return out
 
     # ------------------------------------------------------------------ threads
 
@@ -2276,6 +2411,7 @@ class ConnectorApp:
         me = self.me_name()
         messages = []
         md = self.store.markdowns(chat_id, [r["id"] for r in rows])
+        self.mark_senders(rows)
         for r in rows:
             parent = self.store.message(chat_id, r["parent_id"]) if r.get("parent_id") else None
             messages.append(views.thread_message(r, me, parent, md.get(r["id"], "")))
@@ -2317,6 +2453,7 @@ class ConnectorApp:
         me = self.me_name()
         messages = []
         md = self.store.markdowns(chat_id, [r["id"] for r in page_rows])
+        self.mark_senders(page_rows)
         for r in page_rows:
             parent = self.store.message(chat_id, r["parent_id"]) if r.get("parent_id") else None
             messages.append(views.thread_message(r, me, parent, md.get(r["id"], "")))
@@ -2447,6 +2584,7 @@ class ConnectorApp:
             info = views.archive_chat(chat, chat_id)
             if chat_id in mutes:
                 info["muted"] = mutes[chat_id]
+            self.mark_senders(msgs)
             out.append({"chat": info,
                         "messages": [views.archive_message(r, me, self.platform.handle_kind) for r in msgs]})
         next_cursor = str(scanned)
@@ -2641,8 +2779,9 @@ class ConnectorApp:
                 page["older"] = _cursor(low)
             if self._history_take(chat_id, 1, newer_than=high):
                 page["newer"] = _cursor(high)
-            page["messages"] = [views.archive_message(dict(r, at=r["_key"][0]), me, self.platform.handle_kind)
-                                for r in rows]
+            shown = [dict(r, at=r["_key"][0]) for r in rows]
+            self.mark_senders(shown)
+            page["messages"] = [views.archive_message(r, me, self.platform.handle_kind) for r in shown]
         if epoch != self._account_epoch:
             return {"pace": {"retry_after_ms": 2000}}  # another account signed in meanwhile: read this place again
         return page

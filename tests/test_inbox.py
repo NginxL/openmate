@@ -369,6 +369,68 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(self.h.sent(), [])
 
 
+class TypedAtsTest(unittest.TestCase):
+    """inbox_reply_text_ats (off by default): an "@name" only typed in an Inbox reply's words is a real @ where it
+    names exactly one member of the group; any other stays words, and the reply goes as written."""
+
+    def setUp(self, **cfg):
+        self.h = Harness(self, config=dict({"inbox_reply_text_ats": True}, **cfg))
+        self.h.world.members["chat_example_team"] = [
+            {"id": "user_example_a", "name": "示例同事甲", "real_name": "示例同事甲", "kind": "user"},
+            {"id": "user_example_b", "name": "乙在群里", "real_name": "示例同事乙", "kind": "user"},
+            {"id": "user_example_c", "name": "同名", "real_name": "示例同事丙", "kind": "user"},
+            {"id": "user_example_d", "name": "同名", "real_name": "示例同事丁", "kind": "user"},
+            {"id": self.h.world.me.id, "name": "示例用户", "real_name": "示例用户", "kind": "user"}]
+        self.h.sign_in()
+        wait_until(lambda: len(things(self.h)) >= 4, what="the seeded chats")
+        self.t = things(self.h)["chat_example_team"]
+
+    def reply(self, text, thread=None):
+        self.h.c("inbox.reply", thread=thread or self.t["thread"], last=self.t["last"], text=text)
+        s = self.h.sent()[-1]
+        return s["text"], [(u, s["text"][at:at + len(n) + 1]) for u, n, at in s["mentions"] or ()]
+
+    def test_one_member_by_that_name_is_a_real_at(self):
+        self.assertEqual(self.reply("@示例同事甲 今天给你"), ("@示例同事甲 今天给你", [("user_example_a", "@示例同事甲")]))
+        self.assertEqual(self.reply("好的 @乙在群里，明天"), ("好的 @乙在群里，明天", [("user_example_b", "@乙在群里")]),
+                         "the name shown in the group")
+        self.assertEqual(self.reply("@示例同事乙 收到"), ("@示例同事乙 收到", [("user_example_b", "@示例同事乙")]),
+                         "their own name")
+        self.assertEqual(self.reply("@示例同事甲 和 @示例同事丙 一起看")[1],
+                         [("user_example_a", "@示例同事甲"), ("user_example_c", "@示例同事丙")])
+
+    def test_no_one_or_more_than_one_stays_words(self):
+        for text in ("@同名 看一下", "@不在群里的人 看一下", "@示例同事甲丙 看一下", "@示例用户 我自己", "邮件 a@示例同事甲"):
+            self.assertEqual(self.reply(text), (text, []), text)
+
+    def test_a_list_not_whole_or_not_read_stays_words(self):
+        self.h.world.members["chat_example_team"][0]["partial"] = True
+        self.assertEqual(self.reply("@示例同事甲 一"), ("@示例同事甲 一", []), "a big group: not every name is known")
+        del self.h.world.members["chat_example_team"]
+        self.assertEqual(self.reply("@示例同事甲 二"), ("@示例同事甲 二", []), "the list not read: words, still sent")
+
+    def test_a_direct_chat_and_the_suggestion_s_own_ats_are_left_alone(self):
+        dm = things(self.h)["chat_example_dm_a"]
+        self.h.c("inbox.reply", thread=dm["thread"], last=dm["last"], text="@示例同事甲 好")
+        self.assertFalse(self.h.sent()[-1]["mentions"])
+        self.h.c("inbox.reply", thread=self.t["thread"], last=self.t["last"], text="@示例同事甲 和 @乙在群里",
+                 mentions=[{"id": "user_example_b", "name": "乙在群里"}])
+        self.assertEqual([u for u, _, _ in self.h.sent()[-1]["mentions"]], ["user_example_b"],
+                         "the suggestion's @s only: a name it left out stays words")
+
+
+class TypedAtsOffTest(unittest.TestCase):
+    def test_off_by_default_an_at_is_only_words(self):
+        h = Harness(self)
+        h.world.members["chat_example_team"] = [
+            {"id": "user_example_a", "name": "示例同事甲", "real_name": "示例同事甲", "kind": "user"}]
+        h.sign_in()
+        t = wait_until(lambda: things(h).get("chat_example_team"), what="the team's item")
+        h.c("inbox.reply", thread=t["thread"], last=t["last"], text="@示例同事甲 好")
+        self.assertFalse(h.sent()[-1]["mentions"])
+        self.assertEqual(h.world.members_asked, [], "no list read for it")
+
+
 class WechatReplyTest(unittest.TestCase):
     def test_wechat_s_reply_ignores_mentions_and_formats_nothing(self):
         from test_wechat_platform import wechat

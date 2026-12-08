@@ -373,6 +373,12 @@ class Backend(abc.ABC):
         response (owner_response)."""
         return {}
 
+    def my_reads(self, message_ids: List[str]) -> Dict[str, bool]:
+        """Whether the account has read each of these messages, as the service says now: {message_id: True | False},
+        one it cannot tell about left out. BackendError when it could ask about none. Only a backend that overrides it
+        (the core asks for the Inbox's read-then-replied evidence, inbox_read_reply, only then)."""
+        return {}
+
     def doc_text(self, doc_url: str, most: int) -> str:
         """A document's text (read as the user), at most `most` characters; "" when it can't be read. For a guest
         conversation answering its comment, which can't read anything itself."""
