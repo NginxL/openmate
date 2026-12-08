@@ -28,11 +28,11 @@ LAUNCHER = os.path.join(EXT_DIR, "bin", "openmate-feishu")
 PYTHON = os.environ.get("OPENMATE_LARKX_PYTHON", "")
 
 INSIDE = r'''
-import asyncio, json, os, queue, sys, tempfile, time
+import asyncio, json, os, queue, sys, time
 sys.path[:0] = [sys.argv[1], sys.argv[2]]
 from openmate_feishu import larkagentx, pin
 out = {"commit": pin.verify(larkagentx.DEFAULT_COMMIT)}
-data = tempfile.mkdtemp()
+data = sys.argv[3]
 b = larkagentx.create({"larkx_python": sys.executable, "region": "feishu"}, data)
 out["backend"] = type(b).__name__
 out["regions"] = [larkagentx.LarkXBackend(b.lx, r).region.label for r in ("feishu", "lark")]
@@ -427,8 +427,9 @@ sys.stdout.write(json.dumps(out, ensure_ascii=False))
 @unittest.skipUnless(PYTHON, "set OPENMATE_LARKX_PYTHON to the Python LarkAgentX is installed in")
 class RealLarkAgentXTest(unittest.TestCase):
     def test_backend_under_the_real_package(self):
-        res = subprocess.run([PYTHON, "-I", "-B", "-c", INSIDE, os.path.join(ROOT, "core"), EXT_DIR],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, cwd=tempfile.gettempdir())
+        with tempfile.TemporaryDirectory(prefix="openmate-smoke-") as data:
+            res = subprocess.run([PYTHON, "-I", "-B", "-c", INSIDE, os.path.join(ROOT, "core"), EXT_DIR, data],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, cwd=tempfile.gettempdir())
         self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace")[-2000:])
         out = json.loads(res.stdout)
         self.assertEqual(out["commit"], "97ad48e69e34bd8c78ee30f795b7c3759dd81659")

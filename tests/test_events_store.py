@@ -148,6 +148,7 @@ class PlanTest(unittest.TestCase):
         from openmate_core.store import Store
 
         d = tempfile.mkdtemp(prefix="openmate-plan-")
+        self.addCleanup(shutil.rmtree, d, True)
         st = Store(os.path.join(d, "t.db"))
         self.addCleanup(st.close)
 

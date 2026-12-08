@@ -329,16 +329,17 @@ class StoreTest(unittest.TestCase):
 
         from openmate_core.store import Store
 
-        d = tempfile.mkdtemp()
-        path = os.path.join(d, "openmate.db")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "openmate.db")
         db = sqlite3.connect(path)
         db.execute("CREATE TABLE mutes (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked REAL NOT NULL)")
         db.commit()
         db.close()
         st = Store(path)
+        self.addCleanup(st.close)
         st.set_mute("c1", "muted", "a1")
         self.assertEqual(st.mutes(["c1"], "a1")["c1"][0], "muted")
-        st.close()
 
 
 if __name__ == "__main__":

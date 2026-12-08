@@ -3360,6 +3360,8 @@ class AgentRunner:
                         # under way, though the one before may have ended in this same read) is the one that answers
                         del cur["card_owed"]
                         cur.pop("last_notice", None)
+                        if alternate and not cur.get("card_hold"):
+                            cur["early_card_outcome_at"] = time.time()
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
                     if role == "assistant":
@@ -3481,19 +3483,23 @@ class AgentRunner:
         if row is None:
             return None
         row_error = str(row.get("turn_error") or "")
-        prior_error = run.get("prior_turn_error")
-        if run.get("continued") and (prior_error is None or prior_error == self._digest(row_error)):
-            row_error = ""  # only a known new error can shorten a follow-up's grace period
         error = one_line(row_error, 200)
-        past_grace = now - float(run.get("submitted") or run["created"]) >= 8 * self.app.timing.agent_settle
+        prior_error = run.get("prior_turn_error")
+        # Only a known new error can shorten a follow-up's grace period.
+        new_error = error and (not run.get("continued") or (prior_error is not None and prior_error != self._digest(row_error)))
+        settle = self.app.timing.agent_settle
+        past_grace = now - float(run.get("submitted") or run["created"]) >= 8 * settle
+        outcome_at = run.get("early_card_outcome_at")
+        # After an early card outcome, the row can still describe the turn that waited on the card.
+        card_grace = outcome_at and now - outcome_at < 3 * settle
         ended = (row.get("status") in ("done", "idle") and row.get("state") != "needs_you"
-                 and not row.get("pending_interactions") and (error or past_grace))
+                 and not row.get("pending_interactions") and (new_error or past_grace))
         seq = int(run.get("last_seq") or 0)
         with self._mu:
             first_seq = self._ended_seen.pop(rid, None)
             if not ended:
                 return None
-            if first_seq != seq:
+            if first_seq != seq or card_grace:
                 self._ended_seen[rid] = seq
                 return None
         # An empty reason means neither the row nor the transcript gave an error.

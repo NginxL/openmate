@@ -6,6 +6,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
 import os
+import shutil
 import tempfile
 import time
 import types
@@ -42,6 +43,7 @@ class Asking(Backend):
 class PeopleTest(unittest.TestCase):
     def make(self, backend, signed_in=True):
         d = tempfile.mkdtemp(prefix="openmate-people-")
+        self.addCleanup(shutil.rmtree, d, True)
         store = Store(os.path.join(d, "t.db"))
         self.addCleanup(store.close)
         self.changed = []

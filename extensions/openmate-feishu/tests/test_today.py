@@ -7,6 +7,7 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import datetime as dt
 import os
 import re
+import shutil
 import sys
 import tempfile
 import types
@@ -92,7 +93,10 @@ def make(answers=None, needs=None, runner=None, clock=None, groups=None):
     cfg = {"lark_cli": "/bin/sh", "lark_cli_profile": "persona"}
     hub = Hub(answers if answers is not None else PERSONA)
     d = tempfile.mkdtemp(prefix="openmate-today-")
-    app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=Store(os.path.join(d, "t.db")), me_name=lambda: "我")
+    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
+    store = Store(os.path.join(d, "t.db"))
+    unittest.addModuleCleanup(store.close)
+    app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=store, me_name=lambda: "我")
     shared = agenda.Agenda(app, clock=clock, cli=agenda.LarkCLI(cfg, run=runner or Runner()), spawn=INPLACE)
     persona = today.PersonaToday(app, clock=clock, spawn=INPLACE)
     chats = Chats(CHAT_NEEDS if needs is None else needs, GROUPS if groups is None else groups)

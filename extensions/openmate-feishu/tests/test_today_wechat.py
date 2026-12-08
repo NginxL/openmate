@@ -6,6 +6,7 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
     pass
 import json
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -62,8 +63,11 @@ def make(wx=WX, needs=None, answers=None, persona=PERSONA):
     hub = WxHub(hub_answers)
     cfg = {"lark_cli": "/bin/sh", "lark_cli_profile": "persona"}
     d = tempfile.mkdtemp(prefix="openmate-today-wx-")
+    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
+    store = Store(os.path.join(d, "t.db"))
+    unittest.addModuleCleanup(store.close)
     notes = []
-    app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=Store(os.path.join(d, "t.db")), me_name=lambda: "我",
+    app = types.SimpleNamespace(config=cfg, tz=TZ, hub=hub, store=store, me_name=lambda: "我",
                                 peer=types.SimpleNamespace(notify=lambda e, p: notes.append((e, p))))
     clock = lambda: NOW  # noqa: E731
     shared = agenda.Agenda(app, clock=clock, cli=agenda.LarkCLI(cfg, run=Runner()), spawn=INPLACE)

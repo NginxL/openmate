@@ -286,8 +286,9 @@ class ForwardTest(unittest.TestCase):
         h, first, run1, sid = dispatched(self)
         h.world.images_ok = h.world.image_threads = True
         b, run_b = forwarded(self, h, first, sid, "/agent 画个图")
-        d = os.path.realpath(tempfile.mkdtemp(prefix="openmate-forward-pic-"))
-        pic = os.path.join(d, "flow.png")
+        tmp = tempfile.TemporaryDirectory(prefix="openmate-forward-pic-")
+        self.addCleanup(tmp.cleanup)
+        pic = os.path.join(os.path.realpath(tmp.name), "flow.png")
         with open(pic, "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
         for _ in range(2):  # the same reply asked again (the Agent's retry)

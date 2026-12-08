@@ -8,6 +8,7 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,7 @@ def INPLACE(fn):
 
 def pages(config=None, runner=None, clock=None):
     tmp = tempfile.mkdtemp(prefix="openmate-agenda-")
+    unittest.addModuleCleanup(shutil.rmtree, tmp, ignore_errors=True)
     fake = os.path.join(tmp, "lark-cli")
     with open(fake, "w") as f:
         f.write("#!/bin/sh\nexit 0\n")

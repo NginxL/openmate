@@ -6,14 +6,19 @@ except ImportError:
     pass
 
 import json
+import os
+import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from harness import HubSideError, fast, openmate_feishu, wait_until
 from openmate_core.agent import AgentRunner, DEFAULT_HEADER, model_label
 from openmate_core.app import ConnectorApp
+from openmate_core.hub import HubError
+from openmate_core.store import Store
 from test_agent import agent, ask, run_of, running, started
 import test_agent_approval
 from test_agent_bindings import MID, SID, bind, state
@@ -611,6 +616,124 @@ class EngineFailureTest(unittest.TestCase):
         state(h, msg, "done")
         wait_until(lambda: h.sent(), what="agy fallback")
         self.assertEqual(h.sent()[0]["text"], "这是本轮答案\n\n> 🤖 AI 回复 · Gemini 4 Neon XHigh")
+
+
+class EngineEndConfirmationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(os.path.join(tmp.name, "openmate.db"))
+        self.addCleanup(self.store.close)
+        self.hub = Mock()
+        self.items = []
+        self.hub.items.side_effect = lambda mid, sid, after_seq, **kw: {
+            "items": [item for item in self.items if item["seq"] > after_seq]}
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.timing = fast(agent_settle=8, agent_timeout=600)
+        clock = patch("openmate_core.agent.time", wraps=time)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.submitted = 1000
+        self.clock.time.return_value = self.submitted
+        self.agent = AgentRunner(SimpleNamespace(config={"agent_reply_header": ""}, platform=SimpleNamespace(), backend=None,
+                                                 hub=self.hub, store=self.store, timing=self.timing))
+        self.posts = Mock(return_value="outbound-message")
+        post = patch.object(self.agent, "_post_once", self.posts)
+        post.start()
+        self.addCleanup(post.stop)
+
+    def make_run(self, run_id="run", **fields):
+        run = dict(id=run_id, request_id=run_id, chat_id="chat", thread_key="thread", machine_id=MID, session_id=SID,
+                   engine="cdx", state="running", created=self.submitted, submitted=self.submitted, ours_seen=True,
+                   replies=0, reply_inflight=0, last_seq=0)
+        self.store.run_put(dict(run, **fields))
+
+    def poll(self, elapsed_settles, run_id="run"):
+        self.clock.time.return_value = self.submitted + elapsed_settles * self.timing.agent_settle
+        self.agent._poll(self.store.run_get(run_id))
+        return self.store.run_get(run_id)
+
+    def assert_failed_with(self, run, reason):
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(run["error"], reason)
+        self.assertEqual(self.posts.call_args.args[2], reason)
+
+    def test_same_followup_error_is_reported_after_grace(self):
+        raw = "  Codex process exited\nPlease retry. "
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest(raw), last_notice="Waiting to retry")
+        self.hub.session_row.return_value["turn_error"] = raw
+        for elapsed in (0, 1, 7, 8):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：Codex process exited Please retry.")
+
+    def test_new_followup_error_is_reported_before_grace(self):
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest("Previous error"))
+        self.hub.session_row.return_value["turn_error"] = "Codex process exited"
+        self.assertEqual(self.poll(0)["state"], "running")
+        self.assert_failed_with(self.poll(1), "这一轮结束了，但没有产生回复：Codex process exited")
+
+    def test_followup_without_a_baseline_waits_for_grace(self):
+        self.make_run(engine="agy", continued="previous", prior_turn_error=None)
+        self.hub.session_row.return_value["turn_error"] = "Model unavailable"
+        for elapsed in (0, 1, 7, 8):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：Model unavailable")
+
+    def test_unfinished_status_read_restarts_confirmation(self):
+        self.make_run()
+        done = self.hub.session_row.return_value
+        self.hub.session_row.side_effect = [done, {"status": "working"}, done, done]
+        for elapsed in (8, 9, 10):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(11), "这一轮结束了，但没有产生回复。")
+
+    def test_failed_status_read_restarts_confirmation(self):
+        self.make_run()
+        done = self.hub.session_row.return_value
+        self.hub.session_row.side_effect = [done, HubError(503, "list unavailable"), done, done]
+        for elapsed in (8, 9, 10):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(11), "这一轮结束了，但没有产生回复。")
+
+    def test_transcript_progress_restarts_confirmation(self):
+        self.make_run()
+        self.assertEqual(self.poll(8)["state"], "running")
+        self.items.append({"seq": 1, "role": "system", "kind": "notice", "text": "Still cleaning up"})
+        self.assertEqual(self.poll(9)["state"], "running")
+        self.assert_failed_with(self.poll(10), "这一轮结束了，但没有产生回复：Still cleaning up")
+
+    def test_early_card_approval_has_a_bounded_status_grace(self):
+        for lag in (1.5, 2.5, 4):
+            with self.subTest(lag=lag):
+                run_id = "approval-%s" % lag
+                self.make_run(run_id)
+                self.posts.reset_mock()
+                self.items[:] = [
+                    {"seq": 1, "role": "user", "kind": "tool_result", "text": test_agent_approval.WAITING},
+                    {"seq": 2, "role": "assistant", "kind": "text", "text": "等待批准"},
+                    {"seq": 3, "role": "system", "kind": "turn_duration"},
+                    {"seq": 4, "role": "user", "kind": "text", "injected": {"kind": "system", "state": "approval_approved"}},
+                ]
+                # The original turn is past its grace. Only the card's outcome appears before the status catches up.
+                for elapsed in (0, 1, 2, 3):
+                    self.hub.session_row.return_value = ({"status": "done", "state": "unread"} if elapsed < lag
+                                                         else {"status": "working"})
+                    current = self.poll(9 + elapsed, run_id)
+                    if lag == 4 and elapsed == 3:
+                        self.assert_failed_with(current, "这一轮结束了，但没有产生回复。")
+                    else:
+                        self.assertEqual(current["state"], "running", current.get("error"))
+                        self.posts.assert_not_called()
+                if lag < 4:
+                    self.items += [
+                        {"seq": 5, "role": "assistant", "kind": "text", "text": "批准后做完了。"},
+                        {"seq": 6, "role": "system", "kind": "turn_duration"},
+                    ]
+                    self.assertEqual(self.poll(13, run_id)["state"], "done")
+                    self.posts.assert_called_once()
+                    self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
 
 
 class EngineSettingsTest(unittest.TestCase):
