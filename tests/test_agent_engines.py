@@ -11,12 +11,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from harness import HubSideError, fast, wait_until
-from openmate_core.agent import DEFAULT_HEADER, model_label
+from harness import HubSideError, fast, openmate_feishu, wait_until
+from openmate_core.agent import AgentRunner, DEFAULT_HEADER, model_label
+from openmate_core.app import ConnectorApp
 from test_agent import agent, ask, run_of, running, started
 import test_agent_approval
 from test_agent_bindings import MID, SID, bind, state
 from test_channel import SOLO, TEAM, channel, manifest, received, say
+from test_wechat_platform import openmate_wechat
 
 
 def engines(test, timing=None, **cfg):
@@ -30,6 +32,22 @@ def finish(h, message, run, answer=""):
         h.http.add(run["session_id"], "assistant", "text", answer)
     h.http.end_turn(run["session_id"])
     state(h, message, "done")
+
+
+class EngineConfigTest(unittest.TestCase):
+    def test_omitted_machine_settings_route_like_empty_settings(self):
+        for platform in (openmate_feishu.platform, openmate_wechat.platform):
+            app = ConnectorApp(platform(), env={})
+            with self.subTest(extension=app.manifest["id"]):
+                config = {"agent": True, "agent_cdx": True, "agent_agy": True}
+                app._initialize({"protocol": 1, "config": config})
+                unset = AgentRunner(app)
+                with patch.dict(app.config, agent_cdx_machine="", agent_agy_machine=""):
+                    empty = AgentRunner(app)
+                for engine in ("cdx", "agy"):
+                    self.assertNotIn(f"agent_{engine}_machine", app.config)
+                    self.assertEqual(unset.engines[engine]["machine"], empty.engines[engine]["machine"])
+                    self.assertEqual(unset._place({"engine": engine, "exec": unset.engines[engine]}), "")
 
 
 class EngineRoutingTest(unittest.TestCase):

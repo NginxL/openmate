@@ -172,8 +172,7 @@
         "type": "string",
         "format": "machine",
         "title": "/cdx 在哪台电脑上跑",
-        "description": "留空时用助手所在的电脑。",
-        "default": ""
+        "description": "留空时用助手所在的电脑。"
       },
       "agent_cdx_hourly_most": {
         "type": "integer",
@@ -226,8 +225,7 @@
         "type": "string",
         "format": "machine",
         "title": "/agy 在哪台电脑上跑",
-        "description": "留空时用助手所在的电脑。",
-        "default": ""
+        "description": "留空时用助手所在的电脑。"
       },
       "agent_agy_hourly_most": {
         "type": "integer",
