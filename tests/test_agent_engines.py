@@ -668,7 +668,7 @@ class EngineEndConfirmationTest(unittest.TestCase):
             {"seq": 6, "role": "system", "kind": "turn_duration"},
         ]
 
-    def resume_held_card(self, engine="agent", **fields):
+    def resume_held_card(self, engine="agent", *, approval_at=10, **fields):
         self.make_run(engine=engine, **fields)
         self.approval_items()
         self.hub.session_row.return_value["pending_interactions"] = 1
@@ -676,9 +676,9 @@ class EngineEndConfirmationTest(unittest.TestCase):
 
         self.approve()
         del self.hub.session_row.return_value["pending_interactions"]
-        resumed = self.poll(10)
+        resumed = self.poll(approval_at)
         self.assertFalse(resumed["card_hold"])
-        self.assertEqual(resumed["card_resumed"], self.submitted + 10 * self.timing.agent_settle)
+        self.assertEqual(resumed["card_resumed"], self.submitted + approval_at * self.timing.agent_settle)
 
     def make_run(self, run_id="run", **fields):
         run = dict(id=run_id, request_id=run_id, chat_id="chat", thread_key="thread", machine_id=MID, session_id=SID,
@@ -967,11 +967,12 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(8)["state"], "running")
         self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复。")
 
-    def test_overall_timeout_ignores_timestamps_in_the_future_after_rollback(self):
+    def test_overall_timeout_starts_at_the_first_poll_after_rollback(self):
         self.agent.app.platform.agent_session_bindings = True
         self.hub.session_row.return_value = {"status": "working"}
-        deadline = self.timing.agent_timeout / self.timing.agent_settle
-        future = self.submitted + self.timing.agent_timeout + 8 * self.timing.agent_settle
+        window = self.timing.agent_timeout / self.timing.agent_settle
+        rollback_at = window + 1
+        future = self.submitted + (rollback_at + 8) * self.timing.agent_settle
         for field, fields in (
             ("card_resumed", {"card_resumed": future}),
             ("reconciled_at", {"reconciled_at": future}),
@@ -980,10 +981,44 @@ class EngineEndConfirmationTest(unittest.TestCase):
         ):
             with self.subTest(field=field):
                 self.make_run(run_id=field, **fields)
-                if field != "created":
-                    self.assertEqual(self.poll(deadline + 8, field)["state"], "running")
-                self.assertEqual(self.poll(deadline, field)["state"], "running")
-                self.assertEqual(self.poll(deadline + 1, field)["state"], "timeout")
+                self.assertEqual(self.poll(rollback_at, field)["state"], "running")
+                self.assertEqual(self.poll(rollback_at + window, field)["state"], "running")
+                self.assertEqual(self.poll(rollback_at + window + 1, field)["state"], "timeout")
+
+    def test_overall_timeout_uses_submitted_only_for_bound_runs(self):
+        self.agent.app.platform.agent_session_bindings = True
+        self.hub.session_row.return_value = {"status": "working"}
+        window = self.timing.agent_timeout / self.timing.agent_settle
+        submitted = self.submitted + 2 * self.timing.agent_settle
+        self.make_run("unbound", submitted=submitted)
+        self.make_run("bound", submitted=submitted, binding={"id": "binding"})
+
+        self.assertEqual(self.poll(window + 1, "unbound")["state"], "timeout")
+        self.assertEqual(self.poll(window + 1, "bound")["state"], "running")
+        self.assertEqual(self.poll(window + 3, "bound")["state"], "timeout")
+
+    def test_long_card_hold_can_answer_after_clock_rollback(self):
+        self.hub.session_row.return_value = {"status": "working"}
+        self.resume_held_card(approval_at=100)  # Longer than the 75-settle overall limit.
+        for elapsed in (99.5, 100.5, 101, 120):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+
+        self.answer_after_approval()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.assertEqual(self.poll(121)["state"], "done")
+        self.posts.assert_called_once()
+        self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_short_card_hold_gets_a_full_timeout_window_after_clock_rollback(self):
+        self.hub.session_row.return_value = {"status": "working"}
+        self.resume_held_card(approval_at=50)
+        rollback_at = 49.5
+        deadline = rollback_at + self.timing.agent_timeout / self.timing.agent_settle
+        for elapsed in (rollback_at, 50.5, 76, deadline):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+        self.assertEqual(self.poll(deadline + 1 / self.timing.agent_settle)["state"], "timeout")
 
     def test_overall_timeout_starts_once_when_all_timestamps_are_in_the_future(self):
         self.hub.session_row.return_value = {"status": "working"}
@@ -993,6 +1028,18 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(0)["state"], "running")
         self.restart_at(4)
         # The saved start still applies after the restart and after the clock catches up.
+        self.assertEqual(self.poll(deadline)["state"], "running")
+        self.assertEqual(self.poll(deadline + 1)["state"], "timeout")
+
+    def test_overall_timeout_keeps_the_second_rollback_start_across_restart(self):
+        self.hub.session_row.return_value = {"status": "working"}
+        future = self.submitted + 20 * self.timing.agent_settle
+        self.make_run(created=future)
+        self.assertEqual(self.poll(10)["state"], "running")
+        self.assertEqual(self.poll(8)["state"], "running")
+        self.restart_at(21)
+
+        deadline = 8 + self.timing.agent_timeout / self.timing.agent_settle
         self.assertEqual(self.poll(deadline)["state"], "running")
         self.assertEqual(self.poll(deadline + 1)["state"], "timeout")
 

@@ -3552,20 +3552,18 @@ class AgentRunner:
         elif not send_until:
             rollback_start = run.get("timeout_started_at")
             if rollback_start is None:
-                starts = (float(run.get("reconciled_at") or 0),
-                          float(run.get("submitted") or 0) if bound else 0,
-                          float(run["created"]))
-                started = next((at for at in starts if 0 < at <= now), 0.0)
-                resumed = float(run.get("card_resumed") or 0)
-                if 0 < resumed <= now:
-                    started = max(started, resumed)  # the turn after a card's outcome has its own agent_timeout
-                clock_back = resumed > now or any(at > now for at in starts)
+                started = max(
+                    float(run.get("reconciled_at") or (run.get("submitted") if bound else 0) or run["created"]),
+                    float(run.get("card_resumed") or 0),  # the resumed turn has its own agent_timeout
+                )
+                clock_back = started > now
+                if clock_back:
+                    started = now
             else:
                 clock_back = rollback_start > now
                 started = min(rollback_start, now)
             if clock_back:
-                # Keep the corrected start even after the clock catches up to the discarded timestamps.
-                started = started or now
+                # Keep the corrected start across restarts and after the clock catches up.
                 with self._lock(run["id"]):
                     cur = self.store.run_get(run["id"])
                     if cur is None or cur["state"] != "running":
