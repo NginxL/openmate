@@ -722,6 +722,14 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(8)["state"], "running")
         self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：" + notice)
 
+    def test_followup_row_error_containing_the_notice_reports_it_once(self):
+        notice = "stream disconnected before completion"
+        error = "API Error: " + notice + " (retry later)"
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest(error), last_notice=notice)
+        self.hub.session_row.return_value["turn_error"] = error
+        self.assertEqual(self.poll(8)["state"], "running")
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：" + error)
+
     def test_long_followup_notice_leaves_room_for_the_start_of_the_row_error(self):
         error = "stream disconnected before completion: " + "details " * 30
         notice = "API Error: quota exhausted, resets 15:00. " + "details " * 30
@@ -773,29 +781,33 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(9)["state"], "running")
         self.assert_failed_with(self.poll(10), "这一轮结束了，但没有产生回复：Still cleaning up")
 
-    def test_early_card_approval_has_a_bounded_status_grace(self):
-        for lag in (1.5, 2.5, 4):
-            with self.subTest(lag=lag):
-                run_id = "approval-%s" % lag
-                self.make_run(run_id)
-                self.posts.reset_mock()
-                self.approval_items()
-                self.approve()
-                # The original turn is past its grace. Only the card's outcome appears before the status catches up.
-                for elapsed in (0, 1, 2, 3):
-                    self.hub.session_row.return_value = ({"status": "done", "state": "unread"} if elapsed < lag
-                                                         else {"status": "working"})
-                    current = self.poll(9 + elapsed, run_id)
-                    if lag == 4 and elapsed == 3:
-                        self.assert_failed_with(current, "这一轮结束了，但没有产生回复。")
-                    else:
-                        self.assertEqual(current["state"], "running", current.get("error"))
-                        self.posts.assert_not_called()
-                if lag < 4:
-                    self.answer_after_approval()
-                    self.assertEqual(self.poll(13, run_id)["state"], "done")
-                    self.posts.assert_called_once()
-                    self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+    def test_early_card_approval_posts_the_answer_after_five_settles_of_row_lag(self):
+        self.make_run(engine="agy")
+        self.approval_items()
+        self.approve()
+        # The original turn is past its grace, and its row stays visible for five settles after approval.
+        for elapsed in range(9, 14):
+            current = self.poll(elapsed)
+            self.assertEqual(current["state"], "running", current.get("error"))
+        self.hub.session_row.return_value = {"status": "working"}
+        self.assertEqual(self.poll(14)["state"], "running")
+        self.posts.assert_not_called()
+
+        self.answer_after_approval()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.assertEqual(self.poll(15)["state"], "done")
+        self.posts.assert_called_once()
+        self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_early_card_without_a_failure_signal_waits_for_grace_then_two_reads(self):
+        self.make_run(last_notice="Notice from before approval")
+        self.approval_items()
+        self.approve()
+        for elapsed in range(9, 18):
+            with self.subTest(elapsed_since_approval=elapsed - 9):
+                self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+        self.assert_failed_with(self.poll(18), "这一轮结束了，但没有产生回复。")
 
     def test_early_card_grace_expires_when_the_clock_goes_back(self):
         self.make_run()
@@ -834,6 +846,16 @@ class EngineEndConfirmationTest(unittest.TestCase):
         for elapsed in (10, 11):
             self.assertEqual(self.poll(elapsed)["state"], "running")
         self.assert_failed_with(self.poll(12), "这一轮结束了，但没有产生回复：Codex process exited")
+
+    def test_early_card_with_a_resumed_turn_notice_fails_on_the_short_grace(self):
+        self.make_run()
+        self.approval_items()
+        self.approve()
+        notice = "API Error: 529 overloaded"
+        self.items.append({"seq": 5, "role": "system", "kind": "notice", "text": notice})
+        for elapsed in (9, 10, 11):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(12), "这一轮结束了，但没有产生回复：" + notice)
 
     def test_approved_held_card_fails_when_resumed_turn_ends_silently(self):
         self.make_run()
@@ -876,6 +898,32 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(current["state"], "done", current.get("error"))
         self.posts.assert_called_once()
         self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_unbound_agent_second_early_card_posts_the_answer_after_two_stale_reads(self):
+        self.resume_held_card()
+        self.items += [
+            {"seq": 5, "role": "assistant", "kind": "text", "text": "第一张批了，继续做"},
+            {"seq": 6, "role": "user", "kind": "tool_result", "text": test_agent_approval.WAITING},
+            {"seq": 7, "role": "assistant", "kind": "text", "text": "又要等批准"},
+            {"seq": 8, "role": "system", "kind": "turn_duration"},
+            {"seq": 9, "role": "user", "kind": "text", "injected": {"kind": "system", "state": "approval_approved"}},
+        ]
+        for elapsed in (30, 31):
+            current = self.poll(elapsed)
+            self.assertEqual(current["state"], "running", current.get("error"))
+        self.hub.session_row.return_value = {"status": "working"}
+        self.assertEqual(self.poll(32)["state"], "running")
+        self.posts.assert_not_called()
+
+        answer = "两张卡都批了，做完了。"
+        self.items += [
+            {"seq": 10, "role": "assistant", "kind": "text", "text": answer},
+            {"seq": 11, "role": "system", "kind": "turn_duration"},
+        ]
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        self.assertEqual(self.poll(37)["state"], "done")
+        self.posts.assert_called_once()
+        self.assertEqual(self.posts.call_args.args[2], answer)
 
     def test_unbound_agent_held_card_accepts_a_late_tool_reply(self):
         self.resume_held_card()

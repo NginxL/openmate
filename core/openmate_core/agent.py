@@ -3363,7 +3363,7 @@ class AgentRunner:
                         if cur.get("card_hold"):
                             cur["card_hold"], cur["card_resumed"] = 0, time.time()
                             cur.pop("early_card_outcome_at", None)
-                        elif alternate:
+                        elif alternate or cur.get("card_resumed"):
                             cur["early_card_outcome_at"] = time.time()
                         last_text, answered, ended = None, False, False
                         log.info("/agent %s: the outcome of the card it waited on came", cur["id"])
@@ -3493,13 +3493,12 @@ class AgentRunner:
         new_error = error and (not run.get("continued") or (prior_error is not None and prior_error != self._digest(row_error)))
         settle = self.app.timing.agent_settle
         early_outcome_at = run.get("early_card_outcome_at")
-        resumed_at = run.get("card_resumed")
+        outcome_at = early_outcome_at or run.get("card_resumed")
         grace_start = float(run.get("submitted") or run["created"])
-        if resumed_at and not (early_outcome_at or error or notice):
-            # With no failure signal, give the turn started by a held card's outcome the full grace.
-            grace_start = resumed_at
+        if outcome_at and not (error or notice) and not (early_outcome_at and early_outcome_at > now):
+            # Give the card's next turn the full grace. A clock rollback expires the early approval's grace.
+            grace_start = outcome_at
         past_grace = now - grace_start >= 8 * settle
-        outcome_at = early_outcome_at or resumed_at
         # An outcome starts a new turn while the row can still describe the turn that waited on the card.
         card_grace = outcome_at and 0 <= now - outcome_at < 3 * settle
         ended = (row.get("status") in ("done", "idle") and row.get("state") != "needs_you"
@@ -3516,6 +3515,8 @@ class AgentRunner:
             return error
         if not error or error in notice:
             return notice
+        if notice in error:
+            return error
         # Keep the full error when it fits alongside at least half the space for the notice.
         notice = one_line(notice, max(100, 200 - 1 - len(error)))
         return one_line(notice + "；" + error, 200)
