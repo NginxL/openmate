@@ -27,6 +27,7 @@ from openmate_core.backend import BackendError  # noqa: E402
 from openmate_core.wire import RPCError  # noqa: E402
 from openmate_wechat import media as wm  # noqa: E402
 from openmate_wechat import media_tools  # noqa: E402
+from openmate_wechat.native import NativeError  # noqa: E402
 
 KEY = "0123456789abcdef0123456789abcdef"
 SILK = b"\x02#!SILK_V3" + b"\x01\x00\x09"
@@ -169,6 +170,36 @@ class MediaTest(Base):
         files, = b.store.db("SELECT files FROM media WHERE id=?", ("voice",), True)[0]
         self.assertEqual(json.loads(files), {"transcript": transcript})
 
+    def test_redownloaded_voice_with_a_stored_transcript_shows_its_words(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        b.store.add_message(media_msg("voice", "AUDIO", {"kind": "voice", "length": 900, "ms": 3000}))
+        wav = b.fetcher.path("voice", ".wav")
+        transcript = "今晚八点开团"
+        b.fetcher._set("voice", "done", {"audio": wav, "transcript": transcript}, "")
+
+        _, state, text = b.fetch_media("voice")
+
+        self.assertEqual([r["server_id"] for r in self.requests("voice")], ["voice"])
+        self.assertTrue(os.path.isfile(wav))
+        self.assertEqual(state["files"], {"audio": wav, "transcript": transcript})
+        self.assertEqual(text, "[语音 3 秒] 音频：%s；转文字：%s" % (wav, transcript))
+
+    def test_voice_transcript_survives_an_unexpected_fetch_error(self):
+        b = self.backend()
+        b.store.add_message(media_msg("voice", "AUDIO", {"kind": "voice", "ms": 3000}))
+        transcript = "今晚八点开团"
+        wav = b.fetcher.path("voice", ".wav")
+        b.fetcher._set("voice", "done", {"audio": wav, "transcript": transcript}, "")
+
+        with patch.object(b.fetcher, "fetch", side_effect=RuntimeError), self.assertLogs(wm.log, "ERROR"):
+            _, state, text = b.fetch_media("voice")
+
+        self.assertEqual(state["state"], "failed")
+        self.assertEqual(state["files"], {"transcript": transcript})
+        self.assertIn("转文字：" + transcript, text)
+        self.assertIn("下载出错：RuntimeError", text)
+
     def test_a_video_gives_its_cover_and_the_video_within_the_limit(self):
         small = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}
         big = dict(small, size=wm.MOST + 1)
@@ -286,34 +317,63 @@ class MediaTest(Base):
 
     def test_failed_video_refetch_preserves_the_cover_and_reason_then_retries(self):
         b = self.backend()
+        b.restore({"state": {"k": "v1"}})
         video = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH"}
-        b.store.add_message(media_msg("video", "VIDEO", video))
-        path = b.fetcher.path("video", ".mp4")
-        cover = b.fetcher.path("video", "-cover.jpg")
+        call = b._native.call
+        for error in ("network", "timeout"):
+            with self.subTest(error=error):
+                path, cover = self.keep_video_cover(b, error, video)
+                why = "微信服务暂不可用"
+
+                def fail(op, **params):
+                    if op == "media" and params.get("quality") == "video":
+                        raise NativeError(error, why)
+                    return call(op, **params)
+
+                with patch.object(b._native, "call", side_effect=fail):
+                    with self.assertRaisesRegex(BackendError, why):
+                        b.media("wx:" + error, 1 << 20)
+                state = b.fetcher.state(error)
+                self.assertEqual(state["files"], {"cover": cover})
+                self.assertIn("视频没下载到：" + why, state["note"])
+
+                self.assertEqual(b.media("wx:" + error, 1 << 20)[0], "video/mp4")
+                self.assertEqual(b.fetcher.state(error)["files"], {"video": path, "cover": cover})
+
+    def keep_video_cover(self, b, mid, video):
+        b.store.add_message(media_msg(mid, "VIDEO", video))
+        path = b.fetcher.path(mid, ".mp4")
+        cover = b.fetcher.path(mid, "-cover.jpg")
         with open(cover, "wb") as f:
             f.write(b"\xff\xd8\xff")
-        b.fetcher._set("video", "done", {"video": path, "cover": cover}, "")
+        b.fetcher._set(mid, "done", {"video": path, "cover": cover}, "")
+        return path, cover
 
-        note = "视频没下载到：网络暂不可用"
-        with patch.object(b.fetcher, "fetch", return_value=({}, note)) as fetch:
-            with self.assertRaisesRegex(BackendError, note):
-                b.media("wx:video", 1 << 20)
-            fetch.assert_called_once()
-        state = b.fetcher.state("video")
-        text = b.history("1@chatroom")[0].text
-        self.assertEqual(state["files"], {"cover": cover})
-        self.assertIn("封面：" + cover, text)
-        self.assertIn(note, text)
-
-        def retry(mid, media):
-            with open(path, "wb") as f:
-                f.write(b"video")
-            return {"video": path}, ""
-
-        with patch.object(b.fetcher, "fetch", side_effect=retry) as fetch:
-            self.assertEqual(b.media("wx:video", 1 << 20), ("video/mp4", b"video"))
-            fetch.assert_called_once()
-        self.assertEqual(b.fetcher.state("video")["files"], {"video": path, "cover": cover})
+    def test_permanent_video_refetch_failures_keep_the_cover_and_wait_for_again(self):
+        b = self.backend()
+        b.restore({"state": {"k": "v1"}})
+        video = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH"}
+        for mid, updates, reason, requests_per_fetch in (
+            ("expired", {"url": "EXPIRED", "thumb": "EXPIRED"}, "视频没下载到：文件已过期", 2),
+            ("no-url", {"url": ""}, "没有视频的下载信息", 1),
+            ("over-limit", {"size": wm.MOST + 1}, "超过 25 MB 上限", 1),
+        ):
+            with self.subTest(reason=reason):
+                _, cover = self.keep_video_cover(b, mid, dict(video, **updates))
+                before = len(self.requests("media"))
+                counts = []
+                for _ in range(3):
+                    with self.assertRaisesRegex(BackendError, reason):
+                        b.media("wx:" + mid, 1 << 20)
+                    counts.append(len(self.requests("media")) - before)
+                self.assertEqual(counts, [requests_per_fetch] * 3)
+                self.assertEqual(b.media("wx:" + mid + ":cover", 1 << 20)[0], "image/jpeg")
+                self.assertEqual(len(self.requests("media")) - before, requests_per_fetch)
+                _, state, text = b.fetch_media(mid, again=True)
+                self.assertEqual(len(self.requests("media")) - before, requests_per_fetch * 2)
+                self.assertEqual(state["files"], {"cover": cover})
+                self.assertIn("封面：" + cover, text)
+                self.assertIn(reason, text)
 
     def test_age_pruning_still_marks_a_missing_copy_as_gone(self):
         b = self.backend()
@@ -360,7 +420,7 @@ class MediaTest(Base):
                                      lambda g, k: any("本地文件" in t for t in self.texts(k, "p7")))
         f = b.fetcher
         before = f.state("p7")["files"]
-        f.fetch = lambda mid, media: ({}, "没能下载：网络")
+        f.fetch = lambda mid, media: wm.FetchResult({}, "没能下载：网络")
         f.want("p7", image(), force=True)
         f.wait("p7", 5)
         st = f.state("p7")
@@ -383,7 +443,7 @@ class MediaTest(Base):
                                   lambda g, k: any("视频：" in t for t in self.texts(k, "v2")))
         f = b.fetcher
         old = f.state("v2")["files"]
-        f.fetch = lambda mid, media: ({"cover": old["cover"]}, "视频没能下载：网络")
+        f.fetch = lambda mid, media: wm.FetchResult({"cover": old["cover"]}, "视频没能下载：网络")
         f.want("v2", small, force=True)
         f.wait("v2", 5)
         self.assertEqual(f.state("v2")["files"].get("video"), old["video"], "the video from before stays")

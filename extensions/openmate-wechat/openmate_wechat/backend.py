@@ -1325,7 +1325,14 @@ class WeChatBackend(Backend):
         return out
 
     def _media_call(self, op: str, timeout: float, **params: Any) -> dict:
-        return self._call(self._link(wait=5.0), op, timeout, **params)
+        n = self._link(wait=5.0)
+        try:
+            return n.call(op, timeout=timeout, **params)
+        except NativeError as e:
+            # Keep the download error kind for Fetcher. In hub mode, "expired" refers to the media.
+            if e.kind == "expired" and not self.hub_url:
+                raise CredentialsExpired(EXPIRED) from e
+            raise
 
     def _media_fetched(self, mid: str) -> None:
         """A message's media was fetched (or could not be): the core gets its new text, as history."""

@@ -33,7 +33,7 @@ import stat
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from .native import clean_env
 
@@ -45,6 +45,7 @@ MEDIA_TOTAL_MOST = 2 << 30  # the local copies together: beyond it the oldest go
 ROOM_EVERY = 60.0  # how often the total is measured
 MEDIA_WAIT = 900.0  # one CDN transfer may take this long (25 MB on a slow line; it waits for a free slot too)
 VOICE_TEXT_WAIT = 120.0
+NO_VOICE_COMMAND = "没有转文字：设置里没有配语音转文字命令"
 FRAME_WAIT = 30.0
 RECORD_LINES = 60
 RECORD_CHARS = 4000
@@ -185,6 +186,8 @@ def render(ev: dict, row: Optional[dict]) -> str:
             parts.append("音频：%s" % files["audio"])
         if files.get("transcript"):
             parts.append("转文字：%s" % files["transcript"])
+            if note == NO_VOICE_COMMAND:
+                note = ""
     elif kind == "video":
         if files.get("cover"):
             parts.append("封面：%s" % files["cover"])
@@ -248,7 +251,9 @@ def _restore_media_link(root: Path, staged: Path) -> None:
         try:
             _verify_media_copy(target, staged)
         except (_MediaCopyMismatch, FileNotFoundError):
-            shutil.rmtree(staged)  # the source is still there, so rebuild from it
+            if _has_staged_only_entries(target, staged):
+                raise OSError("WeChat media restore staging contains entries absent from the source; both copies kept")
+            shutil.rmtree(staged)
 
     moved = False
     if not staged.is_dir():
@@ -298,6 +303,19 @@ class _MediaCopyMismatch(OSError):
     pass
 
 
+def _has_staged_only_entries(source: Path, staged: Path) -> bool:
+    for entry in staged.iterdir():
+        original = source / entry.name
+        kind = stat.S_IFMT(entry.lstat().st_mode)
+        try:
+            original_kind = stat.S_IFMT(original.lstat().st_mode)
+        except FileNotFoundError:
+            return True
+        if kind != original_kind or (kind == stat.S_IFDIR and _has_staged_only_entries(original, entry)):
+            return True
+    return False
+
+
 def _verify_media_copy(source: Path, copied: Path) -> None:
     entries = list(source.iterdir())
     if {entry.name for entry in entries} != {entry.name for entry in copied.iterdir()}:
@@ -320,6 +338,12 @@ def _verify_media_copy(source: Path, copied: Path) -> None:
                         if not copy.read(1):
                             continue
         raise _MediaCopyMismatch("WeChat media copy does not match the original")
+
+
+class FetchResult(NamedTuple):
+    files: dict
+    note: str
+    retry_video: bool = False
 
 
 class Fetcher:
@@ -487,7 +511,7 @@ class Fetcher:
                 before = (self._stored_state(mid) or {}).get("files") or {}
                 for gone in self.make_room():
                     self._tell(gone)
-                files, note = self.fetch(mid, media)
+                files, note, retry_video = self.fetch(mid, media)
                 # the check and the write under one lock: reset() (before the wipe of another account) waits for it
                 with self._cv:
                     stale = epoch != self._epoch or mid in self._recalled
@@ -500,7 +524,7 @@ class Fetcher:
                             merged["transcript"] = before["transcript"]
                         merged.update(files)
                         if files or kept:
-                            if "video" in before and "video" not in merged:
+                            if retry_video and "video" in before and "video" not in merged:
                                 merged["video"] = before["video"]  # state() hides it and prompts another re-fetch
                             self._set(mid, "done", merged, note)
                         else:
@@ -546,10 +570,10 @@ class Fetcher:
     # ---- one message
 
     def _cdn(self, quality: str, file_id: Any, key: Any, out: str, size: Any = None,
-             md5: Any = None) -> Tuple[bool, str]:
-        """One CDN object into out: (ok, why not). A file's size and MD5 (from the message) are checked."""
+             md5: Any = None) -> Tuple[bool, str, bool]:
+        """One CDN object into out: (ok, reason, retryable). Check size and MD5 when supplied."""
         if not file_id or not key:
-            return False, "消息里没有下载信息"
+            return False, "消息里没有下载信息", False
         params: Dict[str, Any] = {"quality": quality, "file_id": file_id, "aes_key": key, "path": out, "most": MOST}
         if size:
             params["size"] = int(size)
@@ -557,22 +581,24 @@ class Fetcher:
             params["md5"] = md5
         try:
             self._call("media", MEDIA_WAIT, **params)
-            return True, ""
+            return True, "", False
         except Exception as e:  # noqa: BLE001
-            return False, reason(e)
+            retryable = (getattr(e, "kind", "") in ("network", "timeout", "gone", "unreachable")
+                         or isinstance(e, (TimeoutError, ConnectionError)))
+            return False, reason(e), retryable
 
-    def fetch(self, mid: str, media: dict) -> Tuple[dict, str]:
-        """({what: local path}, a note) for one message; no files means nothing could be fetched (the note says why)."""
+    def fetch(self, mid: str, media: dict) -> FetchResult:
+        """The files and note for one message, including whether a missing video can be retried."""
         kind = media.get("kind")
         if kind == "image":
-            return self._image(mid, media)
+            return FetchResult(*self._image(mid, media))
         if kind == "voice":
-            return self._voice(mid, media)
+            return FetchResult(*self._voice(mid, media))
         if kind == "video":
             return self._video(mid, media)
         if kind == "file":
-            return self._file(mid, media)
-        return {}, ""
+            return FetchResult(*self._file(mid, media))
+        return FetchResult({}, "")
 
     def _picture(self, raw_path: str, mid: str, suffix: str) -> Tuple[str, str]:
         """Name a fetched picture by what it is: (path, why not a picture)."""
@@ -599,7 +625,7 @@ class Fetcher:
             if not fid:
                 continue
             raw = self.path(mid, ".download")
-            ok, w = self._cdn(quality, fid, k, raw)
+            ok, w, _ = self._cdn(quality, fid, k, raw)
             if ok:
                 pic, w = self._picture(raw, mid, "" if quality != "thumbnail" else "-thumb")
                 if pic:
@@ -642,7 +668,7 @@ class Fetcher:
             return {}, "没能下载：" + (why or "消息里没有下载信息")
         files: Dict[str, Any] = {"audio": out}
         if not self.voice_cmd:
-            return files, "没有转文字：设置里没有配语音转文字命令"
+            return files, NO_VOICE_COMMAND
         text, why = self.transcribe(out)
         if text:
             files["transcript"] = text
@@ -666,13 +692,14 @@ class Fetcher:
             return "", "命令没有给出文字（退出码 %d）" % r.returncode
         return text[:4000], ""
 
-    def _video(self, mid: str, m: dict) -> Tuple[dict, str]:
+    def _video(self, mid: str, m: dict) -> FetchResult:
         files: Dict[str, Any] = {}
         notes: List[str] = []
+        retry_video = False
         key = m.get("aes_key")
         if m.get("thumb"):
             raw = self.path(mid, ".download")
-            ok, w = self._cdn("thumbnail", m.get("thumb"), m.get("thumb_aes_key") or key, raw)
+            ok, w, _ = self._cdn("thumbnail", m.get("thumb"), m.get("thumb_aes_key") or key, raw)
             if ok:
                 pic, w = self._picture(raw, mid, "-cover")
                 if pic:
@@ -684,7 +711,7 @@ class Fetcher:
             notes.append("视频 %s，超过 %d MB 上限，没有下载" % (human_size(size), MOST >> 20))
         elif m.get("url"):
             out = self.path(mid, ".mp4")
-            ok, w = self._cdn("video", m.get("url"), key, out, size or None)
+            ok, w, retry_video = self._cdn("video", m.get("url"), key, out, size or None)
             if ok:
                 files["video"] = out
                 frames, fw = self.frames(mid, out, int(m.get("seconds") or 0))
@@ -696,7 +723,7 @@ class Fetcher:
                 notes.append("视频没下载到：" + w)
         else:
             notes.append("消息里没有视频的下载信息")
-        return files, "；".join(notes)
+        return FetchResult(files, "；".join(notes), retry_video)
 
     def frames(self, mid: str, video: str, seconds: int) -> Tuple[List[str], str]:
         """Up to three stills from the video (at 10 %, 50 %, 90 %) with ffmpeg, when it is installed."""
@@ -726,7 +753,7 @@ class Fetcher:
         folder = self.path(mid, "")
         os.makedirs(folder, exist_ok=True)
         out = os.path.join(folder, name)
-        ok, w = self._cdn("file", m.get("url"), m.get("aes_key"), out, size or None, m.get("md5"))
+        ok, w, _ = self._cdn("file", m.get("url"), m.get("aes_key"), out, size or None, m.get("md5"))
         if not ok:
             try:
                 os.rmdir(folder)

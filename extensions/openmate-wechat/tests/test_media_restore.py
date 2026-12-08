@@ -158,14 +158,15 @@ class MediaRestoreTest(Base):
         self.assert_restored()
         self.assertEqual((self.root / "new.jpg").read_bytes(), b"new after interruption")
 
-    def test_staged_files_removed_from_the_source_are_not_restored(self):
-        stale = self.target / "stale.jpg"
-        stale.write_bytes(b"old")
+    def test_stage_with_a_file_missing_from_the_source_is_preserved(self):
         shutil.copytree(self.target, self.staged)
-        stale.unlink()
-        self.backend()
-        self.assert_restored()
-        self.assertFalse((self.root / stale.name).exists())
+        (self.target / "message" / "file.txt").unlink()
+        (self.target / "new.jpg").write_bytes(b"new after interruption")
+        self.assert_repair_deferred("staging contains entries absent from the source")
+        self.assertEqual(self.root.readlink(), self.target)
+        self.assertEqual((self.target / "new.jpg").read_bytes(), b"new after interruption")
+        self.assertEqual((self.staged / "message" / "file.txt").read_bytes(), b"attachment")
+        self.assertFalse(self.copying.exists())
 
     def test_leftover_partial_copy_is_removed_before_retrying(self):
         self.copying.mkdir()
@@ -187,6 +188,27 @@ class MediaRestoreTest(Base):
         self.assertEqual((shared / "keep.txt").read_bytes(), b"another app's files")
         self.assertEqual(shared.stat().st_mode, mode)
         self.assertFalse(self.staged.exists())
+
+    def test_links_outside_the_legacy_layout_are_untouched(self):
+        wrong_name = self.target.with_name("attachments")
+        wrong_cache = self.target.parents[2] / "other-cache" / self.target.parent.name / "media"
+        redirected = self.target.with_name("redirected")
+        for directory in (wrong_name, wrong_cache, redirected):
+            directory.mkdir(parents=True)
+            (directory / "keep.txt").write_bytes(b"keep")
+        shutil.rmtree(self.target)
+        self.target.symlink_to(redirected, target_is_directory=True)
+
+        for name, link in (("wrong-name", wrong_name), ("wrong-cache", wrong_cache), ("redirect", self.target)):
+            with self.subTest(name=name):
+                data = self.data / name
+                data.mkdir()
+                root = data / "media"
+                root.symlink_to(link, target_is_directory=True)
+                wb.wm.restore_media_directory(str(root))
+                self.assertEqual(root.readlink(), link)
+                self.assertEqual((link / "keep.txt").read_bytes(), b"keep")
+                self.assertFalse((data / ".media-restoring").exists())
 
     def test_link_to_an_ancestor_is_left_intact(self):
         data = self.target / "nested-data"

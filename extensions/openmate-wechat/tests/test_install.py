@@ -231,6 +231,7 @@ class InstallerTest(unittest.TestCase):
 
 
 class RunningVersionsTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "the native helper runs only on macOS")
     @unittest.skipUnless(os.path.isfile(install.LSOF), "lsof is not installed")
     def test_real_process_with_cwd_in_an_old_version(self):
         with tempfile.TemporaryDirectory(prefix="om-native-") as tmp:
