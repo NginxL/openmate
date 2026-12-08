@@ -64,11 +64,12 @@ class StoreRetentionTest(unittest.TestCase):
         self.assertEqual(len(self.store.messages_before("quiet", None, 400)), 300)
         self.assertEqual(len(self.store.messages_before("short", None, 400)), 299)
 
-    def test_cursor_or_sixty_day_fallback_and_matching_markdown(self):
-        self.put(CHAT, [1], age=61 * DAY, markdown="old")
+    def test_cursor_limits_prune_and_keeps_matching_markdown(self):
+        oldest = self.put(CHAT, [1], age=61 * DAY, markdown="old")[0]
         self.put(CHAT, [2], age=60 * DAY, markdown="at the age limit")
         self.put(CHAT, range(3, 306), markdown="retained")
         self.put("other", [1], markdown="same id in another chat")
+        self.store.acknowledge_message_archive(oldest["seq"], now=self.now)
         self.assertEqual(self.store.prune_messages(14, self.now), 1)
         self.assertEqual(self.store.markdowns(CHAT, ["1", "2"]), {"2": "at the age limit"})
         self.assertEqual(self.store.markdowns("other", ["1"]), {"1": "same id in another chat"})
@@ -93,8 +94,9 @@ class StoreRetentionTest(unittest.TestCase):
 
         def observe(*args, **kw):
             out = tx(*args, **kw)
-            # Read each intermediate committed state from a different connection.
-            observed.append(self.store.message_count())
+            # Read each committed message batch from a different connection.
+            if kw.get("chat_ids"):
+                observed.append(self.store.message_count())
             return out
 
         with patch.object(self.store, "_tx", side_effect=observe):
@@ -105,6 +107,7 @@ class StoreRetentionTest(unittest.TestCase):
         self.assertEqual(new_versions, {CHAT: versions[CHAT] + 3, "untouched": versions["untouched"]})
 
     def test_stale_archive_cursor_falls_back_until_it_advances(self):
+        self.assertEqual(self.store.prune_messages(14, self.now - 10 * DAY), 0)
         self.put(CHAT, [1, 2], age=61 * DAY)
         self.put(CHAT, range(3, 405))
         self.put("within-14d", [1], age=61 * DAY)
@@ -144,12 +147,36 @@ class StoreRetentionTest(unittest.TestCase):
         self.assertEqual(self.store.meta_get("message_archive_ack"), str(rows[2]["seq"]))
         self.assertEqual(self.store.meta_get("message_archive_replay"), "0")
         self.assertEqual(self.store.prune_messages(14, self.now), 0)
+        self.store.acknowledge_message_archive(rows[4]["seq"], now=self.now)
+        self.assertEqual(self.store.prune_messages(14, self.now), 2)
+
+    def test_never_seen_cursor_waits_a_week_across_restarts(self):
+        self.assertEqual(self.store.prune_messages(14, self.now), 0)
+        self.put(CHAT, [1], age=70 * DAY)
+        self.put(CHAT, range(2, 306))
+        self.store.close()
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+        self.assertEqual(self.store.prune_messages(14, self.now + 6.9 * DAY), 0)
+        self.assertEqual(self.store.prune_messages(14, self.now + 7.1 * DAY), 5)
+        self.assertIsNone(self.store.message(CHAT, "5"))
+        self.assertIsNotNone(self.store.message(CHAT, "6"))
 
     def test_without_a_cursor_the_configured_window_can_exceed_sixty_days(self):
+        self.assertEqual(self.store.prune_messages(90, self.now - 7.1 * DAY), 0)
         self.put(CHAT, [1], age=91 * DAY)
-        self.put(CHAT, range(2, 306), age=61 * DAY)
+        self.put(CHAT, [2], age=90 * DAY)
+        self.put(CHAT, range(3, 306), age=61 * DAY)
         self.assertEqual(self.store.prune_messages(90, self.now), 1)
         self.assertIsNotNone(self.store.message(CHAT, "2"))
+        self.assertIsNotNone(self.store.message(CHAT, "3"))
+
+    def test_store_refuses_zero_days_even_with_archive_progress(self):
+        rows = self.put(CHAT, range(1, 306), age=91 * DAY)
+        self.store.acknowledge_message_archive(rows[-1]["seq"], now=self.now)
+        self.assertEqual(self.store.prune_messages(0, self.now), 0)
+        self.assertEqual(self.store.message_count(), len(rows))
+        self.assertEqual(self.store._one("PRAGMA auto_vacuum")[0], 0)
 
     def test_stop_between_prune_batches_skips_the_rest_and_vacuum(self):
         self.put(CHAT, range(1, 10304))
@@ -629,6 +656,10 @@ class StartupRetentionTest(unittest.TestCase):
                 app.config["message_retention_days"] = days
                 app.data_dir = tmp
                 ready, release = [], threading.Event()
+                if service is openmate_feishu and not days:
+                    prior = Store(os.path.join(tmp, "openmate.db"))
+                    prior.meta_set("message_retention_started_at", str(time.time() - 8 * DAY))
+                    prior.close()
 
                 def prune(retention_days, *, now, stopping):
                     ready.append((app.ready.is_set(), retention_days))
@@ -642,6 +673,7 @@ class StartupRetentionTest(unittest.TestCase):
                             patch.object(app, "mark_changed") as changed:
                         app._startup()
                         self.assertTrue(app.ready.is_set())
+                        self.assertEqual(bool(app.store.meta_get("message_retention_started_at")), expected)
                         if expected:
                             wait_until(lambda: len(ready) == 1, what="first scheduled prune")
                             self.assertEqual(ready, [(True, 14)])

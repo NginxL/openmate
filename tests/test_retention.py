@@ -51,8 +51,9 @@ class RetentionTest(unittest.TestCase):
     def test_old_messages_go_and_each_chat_keeps_its_newest_300(self):
         app = self.app(message_retention_days=30)
         now = time.time()
-        seed(app, "old-a", now, 70 * DAY)
-        seed(app, "old-b", now, 70 * DAY, 310)
+        self.assertEqual(app.prune_messages(now=now - 7 * DAY), 0)
+        seed(app, "old-a", now, 31 * DAY)
+        seed(app, "old-b", now, 31 * DAY, 310)
         seed(app, "small", now, 70 * DAY, 299)
         before = counts(app)
         self.assertEqual(app.prune_messages(now=now), 15)
@@ -69,10 +70,10 @@ class RetentionTest(unittest.TestCase):
         self.assertEqual(app.prune_messages(now=now), 0)
         self.assertEqual(counts(app), before)
 
-    def test_without_archive_progress_the_first_prune_keeps_at_least_sixty_days(self):
+    def test_without_archive_progress_the_first_prune_keeps_even_very_old_messages(self):
         app = self.app(message_retention_days=30)
         now = time.time()
-        seed(app, "old", now, 59 * DAY)
+        seed(app, "old", now, 70 * DAY)
         before = counts(app)
         self.assertEqual(app.prune_messages(now=now), 0)
         self.assertEqual(counts(app), before)

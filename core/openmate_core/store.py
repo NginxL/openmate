@@ -24,13 +24,13 @@ SNAPSHOT_MAX_BYTES = 1024 * 1024
 _DAY = 24 * 3600
 RETAIN_PER_CHAT = 300
 GRACE_RECEIVED = _DAY
-NO_CURSOR_DAYS = 60
 ARCHIVE_STALE_DAYS = 7
 BATCH = 5000
 _ARCHIVE_ACK = "message_archive_ack"
 _ARCHIVE_REPLAY = "message_archive_replay"
 _ARCHIVE_ACK_AT = "message_archive_ack_at"
 _LEGACY_ARCHIVE_READ = "archive_read"
+_RETENTION_STARTED_AT = "message_retention_started_at"
 _PRUNED_POSITION = "message_pruned_position:"
 
 _SCHEMA = [
@@ -1001,6 +1001,23 @@ class Store:
 
     # ---- message retention ----
 
+    def observe_message_retention(self, now: Optional[float] = None) -> float:
+        """Remember when retention was enabled, even if archiving never starts."""
+        started = self.meta_get(_RETENTION_STARTED_AT)
+        if started:
+            return float(started)
+        now = time.time() if now is None else now
+
+        def start(db):
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (_RETENTION_STARTED_AT, str(now)))
+            return float(db.execute("SELECT value FROM meta WHERE key = ?", (_RETENTION_STARTED_AT,)).fetchone()[0])
+
+        return self._tx(start, count=False)
+
+    def reset_message_retention(self) -> None:
+        if self.meta_get(_RETENTION_STARTED_AT):
+            self.meta_delete(_RETENTION_STARTED_AT)
+
     @staticmethod
     def _archive_progress(db) -> tuple:
         meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)",
@@ -1062,7 +1079,7 @@ class Store:
         now = time.time() if now is None else now
         cutoff = now - retention_days * _DAY
         grace = now - GRACE_RECEIVED
-        no_cursor_cutoff = now - max(retention_days, NO_CURSOR_DAYS) * _DAY
+        started_at = self.observe_message_retention(now)
         if self._one("SELECT 1 FROM meta WHERE key = ? AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ?)",
                      (_ARCHIVE_ACK, _ARCHIVE_ACK_AT)):
             # An older store has an acknowledgement but no timestamp. Start observing it today.
@@ -1078,15 +1095,17 @@ class Store:
                                  "ORDER BY position DESC, seq DESC LIMIT 1 OFFSET ?", (cid, RETAIN_PER_CHAT - 1)).fetchone()
                 if nth is None:
                     return 0
+                ack, replay, changed_at = self._archive_progress(db)
+                active = (started_at if changed_at is None else changed_at) > active_since
+                if active and ack is None:
+                    return 0
                 recent = db.execute(f"SELECT MIN(position) FROM messages WHERE chat_id = ? AND {_WHEN} >= ?",
                                     (cid, cutoff)).fetchone()[0]
                 cut = nth[0] if recent is None else min(recent, nth[0])
-                ack, replay, changed_at = self._archive_progress(db)
-                active = ack is not None and changed_at is not None and changed_at > active_since
                 if active:
                     rule, bound = "seq <= ?", ack if replay is None else replay
                 else:
-                    rule, bound = f"{_WHEN} < ?", no_cursor_cutoff if ack is None else cutoff
+                    rule, bound = f"{_WHEN} < ?", cutoff
                 rows = db.execute("SELECT seq, id, position FROM messages WHERE chat_id = ? AND position < ? "
                                   f"AND received < ? AND {rule} ORDER BY position, seq LIMIT ?",
                                   (cid, cut, grace, bound, BATCH)).fetchall()

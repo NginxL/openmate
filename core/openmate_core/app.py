@@ -390,7 +390,10 @@ class ConnectorApp:
             if getattr(self.backend, "done_marks", False):
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
             if self._retention_days():
+                self.store.observe_message_retention()
                 threading.Thread(target=self._prune_loop, name="openmate-prune", daemon=True).start()
+            elif self.platform.message_retention:
+                self.store.reset_message_retention()
             self._ui().update_badge()  # the hub forgets an extension's badges when it restarts
             if self.timing.warm_pages:
                 self._ui().warm()
