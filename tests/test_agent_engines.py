@@ -967,6 +967,42 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.assertEqual(self.poll(8)["state"], "running")
         self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复。")
 
+    def test_overall_timeout_ignores_timestamps_in_the_future_after_rollback(self):
+        self.agent.app.platform.agent_session_bindings = True
+        self.hub.session_row.return_value = {"status": "working"}
+        deadline = self.timing.agent_timeout / self.timing.agent_settle
+        future = self.submitted + self.timing.agent_timeout + 8 * self.timing.agent_settle
+        for field, fields in (
+            ("card_resumed", {"card_resumed": future}),
+            ("reconciled_at", {"reconciled_at": future}),
+            ("submitted", {"submitted": future, "binding": {"id": "binding"}}),
+            ("created", {"created": future, "card_resumed": self.submitted}),
+        ):
+            with self.subTest(field=field):
+                self.make_run(run_id=field, **fields)
+                if field != "created":
+                    self.assertEqual(self.poll(deadline + 8, field)["state"], "running")
+                self.assertEqual(self.poll(deadline, field)["state"], "running")
+                self.assertEqual(self.poll(deadline + 1, field)["state"], "timeout")
+
+    def test_overall_timeout_starts_once_when_all_timestamps_are_in_the_future(self):
+        self.hub.session_row.return_value = {"status": "working"}
+        deadline = self.timing.agent_timeout / self.timing.agent_settle
+        future = self.submitted + 8 * self.timing.agent_settle
+        self.make_run(created=future, card_resumed=future)
+        self.assertEqual(self.poll(0)["state"], "running")
+        self.restart_at(4)
+        # The saved start still applies after the restart and after the clock catches up.
+        self.assertEqual(self.poll(deadline)["state"], "running")
+        self.assertEqual(self.poll(deadline + 1)["state"], "timeout")
+
+    def test_a_new_card_resume_restarts_the_overall_timeout_after_rollback(self):
+        self.resume_held_card(created=self.submitted + 20 * self.timing.agent_settle)
+        self.hub.session_row.return_value = {"status": "working"}
+        deadline = 10 + self.timing.agent_timeout / self.timing.agent_settle
+        self.assertEqual(self.poll(deadline)["state"], "running")
+        self.assertEqual(self.poll(deadline + 1)["state"], "timeout")
+
     def test_held_card_with_a_resumed_turn_notice_fails_on_the_short_grace(self):
         self.resume_held_card()
         notice = "API Error: 529 overloaded"

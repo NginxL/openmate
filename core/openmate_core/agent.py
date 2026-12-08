@@ -3549,11 +3549,34 @@ class AgentRunner:
                 self._held_read[run["id"]] = now
                 for k in [k for k, at in self._held_read.items() if now - at > 3600]:
                     del self._held_read[k]
-        elif not send_until and now - max(float(run.get("reconciled_at") or (run.get("submitted") if bound else 0)
-                                                or run["created"]),
-                                          float(run.get("card_resumed") or 0)) > t.agent_timeout:
-            self._timeout(run["id"])  # (the turn after a card's outcome has its own agent_timeout)
-            return
+        elif not send_until:
+            rollback_start = run.get("timeout_started_at")
+            if rollback_start is None:
+                starts = (float(run.get("reconciled_at") or 0),
+                          float(run.get("submitted") or 0) if bound else 0,
+                          float(run["created"]))
+                started = next((at for at in starts if 0 < at <= now), 0.0)
+                resumed = float(run.get("card_resumed") or 0)
+                if 0 < resumed <= now:
+                    started = max(started, resumed)  # the turn after a card's outcome has its own agent_timeout
+                clock_back = resumed > now or any(at > now for at in starts)
+            else:
+                clock_back = rollback_start > now
+                started = min(rollback_start, now)
+            if clock_back:
+                # Keep the corrected start even after the clock catches up to the discarded timestamps.
+                started = started or now
+                with self._lock(run["id"]):
+                    cur = self.store.run_get(run["id"])
+                    if cur is None or cur["state"] != "running":
+                        return
+                    cur["timeout_started_at"] = started
+                    if not self.store.run_put(cur):
+                        return
+                    run = cur
+            if now - started > t.agent_timeout:
+                self._timeout(run["id"])
+                return
         mid, sid = run["machine_id"], run["session_id"]
         try:
             deadline = time.monotonic() + max(0.1, send_until - time.time()) if send_until else None
@@ -3643,6 +3666,8 @@ class AgentRunner:
                 cur["answered"] = answered
                 cur["quiet_since"] = time.time()
                 cur["last_seq"] = after
+                if "timeout_started_at" in cur and cur.get("card_resumed") != run.get("card_resumed"):
+                    cur["timeout_started_at"] = cur["card_resumed"]
                 self.store.run_put(cur)
                 run = cur
         if send_until and not run.get("ours_seen") and time.time() >= send_until:

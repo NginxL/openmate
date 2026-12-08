@@ -192,9 +192,10 @@ class OneReplyTest(unittest.TestCase):
         h.app.store.autoreply_set(TEAM, True)
         msg = h.world.push(TEAM, "user_example_b", "@示例用户 什么时候好？", at_me=True)
         run = running(h, msg)
-        cur = h.app.store.run_get(run["id"])
-        cur["fallback"] = "failed"  # the turn ended first: a quiet run posts nothing
-        h.app.store.run_put(cur)
+        with h.app.agent._lock(run["id"]):
+            cur = h.app.store.run_get(run["id"])
+            cur["fallback"] = "failed"  # the turn ended first: a quiet run posts nothing
+            h.app.store.run_put(cur)
         n = len(h.sent())
         h.tool("agent_reply", request=run["id"], text="周五。")
         self.assertEqual(len(h.sent()), n + 1, "the late first reply still goes out")
@@ -512,10 +513,11 @@ class ReviewElevenTest(unittest.TestCase):
         h = wechat(self, agent_reply_header="> 🤖 AI 回复 · {model} · {effort}")
         msg = ask(h, "/agent 状态")
         run = running(h, msg)
-        cur = h.app.store.run_get(run["id"])
-        cur.pop("model", None)
-        cur.pop("effort", None)  # the model is only known once the reply renders
-        h.app.store.run_put(cur)
+        with h.app.agent._lock(run["id"]):
+            cur = h.app.store.run_get(run["id"])
+            cur.pop("model", None)
+            cur.pop("effort", None)  # the model is only known once the reply renders
+            h.app.store.run_put(cur)
         h.app.agent._model_of = lambda r, header="": ("claude-opus-5-5", "xhigh")
         with self.assertRaises(Exception) as c:
             h.tool("agent_reply", request=run["id"], text="> 🤖 AI 回复 · Claude Opus 5.5 · xhigh")

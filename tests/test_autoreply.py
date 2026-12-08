@@ -513,9 +513,10 @@ class AutoReplyAtTest(unittest.TestCase):
         h = make(self)
         h.app.store.autoreply_set(TEAM, True)
         run = running(h, at_me(h))
-        cur = h.app.store.run_get(run["id"])
-        cur["reply_inflight"], cur["at_key"] = 1, "agent:%s:%s" % (run["id"], "0" * 32)
-        h.app.store.run_put(cur)
+        with h.app.agent._lock(run["id"]):
+            cur = h.app.store.run_get(run["id"])
+            cur["reply_inflight"], cur["at_key"] = 1, "agent:%s:%s" % (run["id"], "0" * 32)
+            h.app.store.run_put(cur)
         h.tool("agent_reply", request=run["id"], text="接口周五前上线。")
         self.assertEqual(h.sent()[-1]["mentions"], [("user_example_b", "示例同事乙", 0)])
 
