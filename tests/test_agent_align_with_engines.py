@@ -10,9 +10,11 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import time
 import unittest
 
-from test_agent import ask, run_of, running, started
-from test_agent_bindings import MID, SID, bound
+from harness import wait_until
+from test_agent import agent, ask, run_of, running, started
+from test_agent_bindings import MID, SID, bind, bound, state
 from test_agent_engines import engines
+from test_channel import channel, say
 
 TEAM = "chat_example_team"
 
@@ -73,6 +75,40 @@ class BoundGroupTest(unittest.TestCase):
         m = ask(h, "/agent 看一下", placement="chat")
         running(h, m)
         self.assertIn("引用这条请求发到群里", h.http.messages_to(MID, SID)[0]["body"]["text"])
+
+    def test_a_colon_route_is_not_agent_s(self):
+        h = bound(self, agent_routes=["/agent:ci launcher=example-coder"])
+        m = ask(h, "/agent:ci 检查")
+        self.assertEqual(started(h)["body"]["launcher"], "example-coder")
+        self.assertEqual(run_of(h, m)["request_text"], "检查")
+        self.assertEqual(h.http.messages_to(MID, SID), [], "not /agent's \"ci 检查\" to the bound session")
+
+    def test_someone_trusted_never_goes_on_with_the_session_bound_since(self):
+        h = agent(self, agent_trusted_senders=["user_example_a"])
+        first = ask(h, "/agent 先问")
+        run = running(h, first)
+        h.tool("agent_reply", request=run["id"], text="答")
+        bind(h, sid=run["session_id"])  # the group bound to that very session afterwards
+        h.world.push(TEAM, "user_example_a", "/agent 接着做", root_id=first.id, thread_id=first.id)
+        started(h, 2)  # a conversation of its own, not a follow-up past the bound session's queue and cap
+
+    def test_a_bound_request_s_stop_note_goes_where_reply_in_thread_says(self):
+        h = bound(self, agent_reply_in_thread=True)
+        m = ask(h, "/agent 看一下", placement="chat")
+        running(h, m)
+        stop = ask(h, "/stop", parent_id=m.id, placement="chat")
+        state(h, m, "stopped")
+        note = wait_until(lambda: next((x for x in h.sent() if "不再发回群里" in x["text"]), None), what="stop note")
+        self.assertEqual((note["reply_to"], note["root"]), (stop.id, stop.id), "a thread on the /stop, as unbound")
+
+
+class ChannelTest(unittest.TestCase):
+    def test_a_route_in_the_channel_chat_starts_its_route(self):
+        h = channel(self, agent_routes=["/c launcher=example-coder"])
+        say(h, "/c 检查")
+        self.assertEqual(started(h)["body"]["launcher"], "example-coder")
+        time.sleep(0.3)
+        self.assertEqual(h.hub.received, [], "not handed to the channel")
 
 
 if __name__ == "__main__":

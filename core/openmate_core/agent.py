@@ -827,7 +827,7 @@ class AgentRunner:
             if target and self._engine(target) != "agent" and target["state"] in ACTIVE:
                 stop_target = target
                 engine_stop = True
-        before_channel = alternate or use_binding or stop_target
+        before_channel = alternate or use_binding or stop_target or route is not None
         if channel is not None and not before_channel and channel.take(row, body, epoch):
             # the 「Persona 渠道会话」's: handed to Persona's channel flow (channel.py), whether /agent is on or not; its
             # echoes are told by the channel's own record of what was sent there, not /agent's text cache
@@ -895,18 +895,18 @@ class AgentRunner:
         return engine, req, False, route
 
     def _prefixed(self, words: str, *, preserve_indent: bool = False) -> Tuple[str, Optional[str], Optional[dict]]:
-        """(engine, the request after its prefix, the route): the engines' prefixes first, then agent_routes' (the
-        longest first; a route's request is /agent's, with its own launcher and computer); ("agent", None, None)
+        """(engine, the request after its prefix, the route): agent_routes' prefixes first (the longest first; a
+        route's request is /agent's, with its own launcher and computer), then the engines'; ("agent", None, None)
         when words start with none of them as a word."""
         match = after_prefix if preserve_indent else match_prefix
+        for route in self.routes:  # first: "/agent:ci" is that route's, not /agent's "ci" (a colon ends a prefix)
+            req = match(words, route["prefix"])
+            if req is not None:
+                return "agent", req, route
         for engine, spec in self.engines.items():
             req = match(words, spec["prefix"])
             if req is not None:
                 return engine, req, None
-        for route in self.routes:
-            req = match(words, route["prefix"])
-            if req is not None:
-                return "agent", req, route
         return "agent", None, None
 
     def _trusted(self, row: dict) -> bool:
@@ -1366,7 +1366,13 @@ class AgentRunner:
         engine = self._engine(run)
         if engine != "agent" and self.app.platform.name != "飞书":
             return None
+        # a route's or a trusted sender's request is never bound (_claim): nor does it go on with the session the chat
+        # is bound to now, through a run of that session from before the binding (its queue and hourly cap)
+        binding = self._binding(run["chat_id"]) if run.get("route") or run.get("asker") else None
+        held = binding["session_id"] if binding else None
         for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):
+            if held and r.get("session_id") == held:
+                continue
             if (r["id"] != run["id"] and r.get("session_id") and r["state"] != "failed" and time.time() - r["created"] <= keep
                     and self._engine(r) == engine and (engine == "agent" or r["created"] < run["created"])
                     and not self._is_bound(r)
@@ -4772,7 +4778,8 @@ class AgentRunner:
                         else "结果不再发回群里；要停下会话请到 Persona 里停")
                 self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]),
                                 text,
-                                **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", ""))
+                                **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
+                                         in_thread=self.in_thread))
             return
         if stop_reason == USER_REPLY_STOP:
             log.info("自动代答 %s: stopped because the user replied in the group (message %s)", cur["id"], row["id"])
