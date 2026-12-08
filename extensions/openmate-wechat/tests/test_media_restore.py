@@ -1,4 +1,4 @@
-"""Backend startup repairs the old media symlink while preserving paths stored in the database."""
+"""Backend startup moves media into Persona's backup-excluded cache and preserves the old paths."""
 
 import errno
 import os
@@ -7,6 +7,100 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_backend import Base, wb
+
+
+class MediaCacheTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.data = Path(self.dir) / "data"
+        self.root = self.data / "media"
+        self.cached = self.data / "cache" / "media"
+
+    def assert_link(self):
+        self.assertEqual(os.readlink(self.root), "cache/media")
+        self.assertEqual(self.root.resolve(), self.cached.resolve())
+
+    def test_real_directory_moves_by_rename_and_keeps_old_absolute_paths(self):
+        self.root.mkdir(parents=True)
+        old_path = self.root / "picture.jpg"
+        old_path.write_bytes(b"picture")
+        inode = self.root.stat().st_ino
+        with self.assertLogs(wb.wm.log, "INFO") as logs:
+            backend = self.backend()
+        self.assert_link()
+        self.assertEqual(self.cached.stat().st_ino, inode)
+        self.assertEqual(backend.fetcher.root, str(self.root))
+        self.assertEqual(old_path.read_bytes(), b"picture")
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(wb.wm.human_size(7), logs.output[0])
+
+    def test_restart_with_cache_carried_over_by_persona_is_a_no_op(self):
+        self.cached.mkdir(parents=True)
+        extra = self.cached / "unreferenced.jpg"
+        extra.write_bytes(b"file newer than the restored data")
+        os.utime(extra, (1, 1))
+        self.root.symlink_to("cache/media")
+        inode = self.root.lstat().st_ino
+        with patch("os.rename") as rename, patch("os.symlink") as symlink:
+            self.backend()
+        rename.assert_not_called()
+        symlink.assert_not_called()
+        self.assert_link()
+        self.assertEqual(self.root.lstat().st_ino, inode)
+        self.assertEqual((self.root / extra.name).read_bytes(), b"file newer than the restored data")
+
+    def test_old_backup_merges_missing_files_and_keeps_both_versions_on_conflict(self):
+        (self.root / "message").mkdir(parents=True)
+        (self.root / "message" / "attachment.txt").write_bytes(b"restored attachment")
+        (self.root / "message" / "shared.jpg").write_bytes(b"restored picture")
+        (self.cached / "message").mkdir(parents=True)
+        (self.cached / "message" / "shared.jpg").write_bytes(b"cache picture")
+        (self.cached / "newer.jpg").write_bytes(b"cache only")
+
+        self.backend()
+        self.assert_link()
+        self.assertEqual((self.root / "message" / "attachment.txt").read_bytes(), b"restored attachment")
+        self.assertEqual((self.root / "message" / "shared.jpg").read_bytes(), b"cache picture")
+        self.assertEqual((self.root / "newer.jpg").read_bytes(), b"cache only")
+        saved, = self.cached.parent.glob("media-restored-*/media/message/shared.jpg")
+        self.assertEqual(saved.read_bytes(), b"restored picture")
+
+    def test_rename_failure_keeps_the_real_directory_and_startup_continues(self):
+        self.root.mkdir(parents=True)
+        old_path = self.root / "picture.jpg"
+        old_path.write_bytes(b"picture")
+        with patch("os.rename", side_effect=OSError(errno.EXDEV, "Cross-device link")) as rename, \
+                self.assertLogs(wb.log, "WARNING") as logs:
+            backend = self.backend()
+        rename.assert_called_once_with(self.root, self.cached)
+        self.assertEqual(len(logs.records), 1)
+        self.assertFalse(self.root.is_symlink())
+        self.assertFalse(self.cached.exists())
+        self.assertEqual(old_path.read_bytes(), b"picture")
+        self.assertEqual(backend.fetcher.root, str(self.root))
+
+    def test_failed_link_after_merge_puts_moved_files_back(self):
+        self.root.mkdir(parents=True)
+        old_path = self.root / "restored.jpg"
+        old_path.write_bytes(b"restored picture")
+        self.cached.mkdir(parents=True)
+        with patch("os.symlink", side_effect=OSError(errno.ENOSPC, "Cannot create the media link")), \
+                self.assertLogs(wb.log, "WARNING") as logs:
+            self.backend()
+        self.assertEqual(len(logs.records), 1)
+        self.assertFalse(self.root.is_symlink())
+        self.assertEqual(old_path.read_bytes(), b"restored picture")
+        self.assertEqual(list(self.cached.iterdir()), [])
+
+    def test_restart_publishes_the_link_after_an_interrupted_move(self):
+        self.root.mkdir(parents=True)
+        (self.root / "picture.jpg").write_bytes(b"picture")
+        with patch("os.symlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.backend()
+        self.assertFalse(os.path.lexists(self.root))
+        self.backend()
+        self.assert_link()
+        self.assertEqual((self.root / "picture.jpg").read_bytes(), b"picture")
 
 
 class MediaRestoreTest(Base):
@@ -28,7 +122,7 @@ class MediaRestoreTest(Base):
         self.copying = self.data / ".media-restore-copying"
 
     def assert_restored(self):
-        self.assertFalse(self.root.is_symlink())
+        self.assertEqual(os.readlink(self.root), "cache/media")
         self.assertFalse(self.target.exists())
         self.assertEqual((self.root / "pic-inline.jpg").read_bytes(), b"inline thumbnail")
         self.assertEqual((self.root / "message" / "file.txt").read_bytes(), b"attachment")
@@ -51,7 +145,7 @@ class MediaRestoreTest(Base):
         self.assertEqual(self.root.stat().st_ino, inode)
         self.assertEqual(backend.fetcher.root, str(self.root))
         self.assertEqual(len(logs.records), 1)
-        self.backend()  # later starts leave the real directory in place
+        self.backend()  # later starts leave the link and target in place
         self.assert_restored()
         self.assertEqual(self.root.stat().st_ino, inode)
 
@@ -238,9 +332,9 @@ class MediaRestoreTest(Base):
                 self.backend()
         self.assert_restored()
 
-    def test_dangling_link_becomes_an_empty_local_directory(self):
+    def test_dangling_legacy_link_gets_an_empty_cache(self):
         shutil.rmtree(self.target)
         self.backend()
-        self.assertFalse(self.root.is_symlink())
+        self.assertEqual(os.readlink(self.root), "cache/media")
         self.assertEqual(list(self.root.iterdir()), [])
         self.assertFalse(self.target.exists())

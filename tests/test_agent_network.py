@@ -1,14 +1,19 @@
 """Lost replies and disconnects around /agent writes, through the scoped HTTP client."""
 
+import os
+import tempfile
 import threading
 import time
 import unittest
 from dataclasses import fields
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from harness import HubSideError, fast, wait_until
+from harness import HubSideError, fast, openmate_feishu, wait_until
+from openmate_core.agent import AgentRunner
+from openmate_core.app import ConnectorApp
 from openmate_core.hub import HubError
+from openmate_core.store import Store
 from test_agent import agent, ask, replies, run_of, running, started
 from test_agent_forward import FORWARDED, dispatched, follow_up, forwarded
 
@@ -328,12 +333,42 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(replies(h)), 1)
 
     def test_second_doubt_cannot_reopen(self):
-        h = agent(self, timing=timing())
-        h.http.start_doubts = [("assistant_in_doubt", False), ("assistant_in_doubt", False)]
-        msg = ask(h, "/agent 重开之后又断")
-        run = settle(h, msg, "failed")
+        app = ConnectorApp(openmate_feishu.platform(), timing=timing(
+            agent_hub_wait=4, agent_hub_probe=1, agent_doubt_age=2, agent_doubt_stable=2, agent_doubt_lookup=1))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        app.store = Store(os.path.join(temp.name, "openmate.db"))
+        self.addCleanup(app.store.close)
+        start = Mock(side_effect=[HubError(502, "lost receipt", "assistant_in_doubt") for _ in range(2)])
+        app.hub = SimpleNamespace(health=Mock(), start_conversation=start, assistant_probe=Mock(),
+                                  reporters=Mock(return_value=[]), start_candidates=Mock(return_value={"sessions": []}))
+
+        # A slow lookup or a missed probe can erase a clear result at the deadline. Advance time only on waits,
+        # so both reconciliation passes have a continuous sequence of healthy probes and empty snapshots.
+        elapsed = 0.0
+        created = time.time()
+        clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: created + elapsed)
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            return False
+
+        runner = AgentRunner(app)
+        run = dict(id="run", chat_id="chat", request_id="msg", thread_key="msg", kind="agent", state="starting",
+                   created=created, start_machine="", start_prompt='request 填 "run"')
+        app.store.run_put(run)
+        with patch("openmate_core.agent.time", clock), patch.object(runner._stop, "wait", side_effect=advance), \
+                patch.object(runner, "_watch_old_start"), patch.object(runner, "_post_once") as notice:
+            runner._start_go(run, None, None)
+
+        run = app.store.run_get("run")
+        self.assertEqual(run["state"], "failed")
         self.assertIn("没找到", run["error"])
-        self.assertEqual(len(h.http.starts()), 2)
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[2], run["error"])
+        self.assertEqual(start.call_count, 2)
+        self.assertNotEqual(start.call_args_list[0].kwargs["op_id"], start.call_args_list[1].kwargs["op_id"])
         self.assertEqual(run["start_doubt"]["reopens"], 1)
 
     def test_only_marked_start_401_is_retried(self):

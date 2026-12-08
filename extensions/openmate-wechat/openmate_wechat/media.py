@@ -7,7 +7,8 @@ How it goes:
   "inline". The event, with "media", is kept only in this backend's own database (wechat.db, 0600): the keys open
   only these files, and never go to the hub, a log or a message text. "inline" is written to a file and dropped.
 - Right after a message is kept (live or caught up), a worker fetches its media through the program ("media" for a
-  CDN object, "voice" for a voice note as WAV) into data/media/, and the message's text becomes what is there:
+  CDN object, "voice" for a voice note as WAV) into data/media/ (a link to data/cache/media/), and the message's text
+  becomes what is there:
   "[图片] 本地文件：/…/123.jpg". The core gets the new text as history (it renews a stored message's text), so
   matewechat_messages and /agent's context show it.
 - A forwarded chat record (聊天记录) needs no fetch: its lines are in the message, shown as text.
@@ -31,6 +32,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -51,6 +53,7 @@ RECORD_LINES = 60
 RECORD_CHARS = 4000
 WORKERS = 2
 KINDS = ("image", "voice", "video", "file")
+MEDIA_CACHE = "cache/media"  # Persona excludes the top-level cache directory from upgrade backups
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS media (
@@ -207,18 +210,77 @@ def render(ev: dict, row: Optional[dict]) -> str:
 
 
 def restore_media_directory(media_dir: str) -> None:
-    """Put media back under data/ if startup finds a link from the old cache layout."""
+    """Keep data/media paths valid across upgrades, rollbacks and the old external cache layout."""
     root = Path(media_dir)
     staged = root.with_name(".media-restoring")
-    if not root.is_symlink() and not staged.exists():
-        return
     fd = os.open(root.parent, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if root.is_symlink() or (not root.exists() and staged.exists()):
+        if (root.is_symlink() and os.readlink(root) != MEDIA_CACHE) or (not os.path.lexists(root) and staged.exists()):
             _restore_media_link(root, staged)
+        if not root.is_symlink() or os.readlink(root) == MEDIA_CACHE:
+            _cache_media(root)
     finally:
         os.close(fd)
+
+
+def _media_bytes(path: Path) -> int:
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return sum(_media_bytes(entry) for entry in path.iterdir())
+    return info.st_size if stat.S_ISREG(info.st_mode) else 0
+
+
+def _merge_media(root: Path, cached: Path, moved: List[Tuple[Path, Path]]) -> int:
+    """Move missing entries and leave conflicts in root. The caller can undo the moves before publishing the link."""
+    size = 0
+    for entry in root.iterdir():
+        dest = cached / entry.name
+        if not os.path.lexists(dest):
+            size += _media_bytes(entry)
+            os.rename(entry, dest)
+            moved.append((entry, dest))
+        elif stat.S_ISDIR(entry.lstat().st_mode) and stat.S_ISDIR(dest.lstat().st_mode):
+            size += _merge_media(entry, dest, moved)
+    return size
+
+
+def _cache_media(root: Path) -> None:
+    cached = root.parent / MEDIA_CACHE
+    if cached.parent.is_symlink() or cached.is_symlink():
+        raise OSError("WeChat media cache path is a symlink")
+    cached.parent.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or not root.exists():
+        cached.mkdir(mode=0o700, exist_ok=True)
+        if not root.is_symlink():  # a new install or a move interrupted before the link was published
+            os.symlink(MEDIA_CACHE, root)
+        return
+
+    if not root.is_dir():
+        raise OSError("WeChat media path is not a directory")
+    moved: List[Tuple[Path, Path]] = []
+    saved = cached
+    try:
+        if cached.exists():
+            if not cached.is_dir():
+                raise OSError("WeChat media cache path is not a directory")
+            size = _merge_media(root, cached, moved)
+            # A rollback can restore different bytes at the same path. Keep the remaining files outside media/.
+            saved = Path(tempfile.mkdtemp(prefix="media-restored-", dir=cached.parent)) / root.name
+        else:
+            size = _media_bytes(root)
+        os.rename(root, saved)
+        try:
+            os.symlink(MEDIA_CACHE, root)
+        except OSError:
+            os.rename(saved, root)
+            raise
+    except OSError:
+        for source, dest in reversed(moved):
+            os.rename(dest, source)
+        raise
+    log.info("WeChat media moved to %s (%s)%s", MEDIA_CACHE, human_size(size),
+             "; remaining restored entries kept in cache/" + saved.parent.name if saved != cached else "")
 
 
 def _restore_media_link(root: Path, staged: Path) -> None:
@@ -296,7 +358,6 @@ def _restore_media_link(root: Path, staged: Path) -> None:
         except OSError as e:
             log.warning("WeChat media restored to data/media, but the old cache could not be removed: %s", e)
             return
-    log.info("WeChat media symlink replaced with a local directory")
 
 
 class _MediaCopyMismatch(OSError):
@@ -368,11 +429,11 @@ class Fetcher:
         self._room_at = 0.0
         self._clean_mu = threading.Lock()  # one clean-up at a time (by age, by room): measured and done together
         if not os.path.islink(root):
-            os.makedirs(root, exist_ok=True)
             try:
+                os.makedirs(root, exist_ok=True)
                 os.chmod(root, 0o700)
             except OSError:
-                pass
+                pass  # startup already reported the migration failure
 
     # ---- state
 

@@ -275,11 +275,15 @@ class MediaTest(Base):
         root = b.fetcher.root
         path = os.path.join(root, "wiped.jpg")
         b.close()
-        shutil.rmtree(root)
+        cache = os.path.join(self.dir, "data", "cache")
+        self.assertEqual(os.readlink(root), "cache/media")
+        shutil.rmtree(cache)
+        os.mkdir(cache)  # the restored link outlived the old cache
         self.assertFalse(os.path.exists(root))
 
         b = self.backend()
-        self.assertFalse(os.path.islink(root))
+        self.assertEqual(os.readlink(root), "cache/media")
+        self.assertTrue(os.path.isdir(os.path.join(cache, "media")))
         self.assertEqual(os.listdir(root), [])
         self.assertEqual(b.history("1@chatroom")[0].text, "[图片]")
         b.restore({"state": {"k": "v1"}})
@@ -289,6 +293,7 @@ class MediaTest(Base):
         self.assertTrue(data.startswith(b"\xff\xd8\xff"))
         self.assertEqual(len(self.requests("media")), n + 1)
         self.assertEqual(b.fetcher.state("wiped")["files"]["image"], path)
+        self.assertTrue(os.path.isfile(os.path.join(cache, "media", "wiped.jpg")))
 
     def test_a_missing_video_is_fetched_even_when_its_cover_remains(self):
         video = {"kind": "video", "aes_key": KEY, "url": "VID", "thumb": "TH", "size": 2048, "seconds": 9}
