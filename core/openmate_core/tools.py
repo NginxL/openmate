@@ -312,10 +312,7 @@ def _messages_read(app, a: dict, epoch: int) -> str:
     elif thread:
         rows = app.store.thread_messages(chat_id, thread, limit)
     else:
-        rows = app.store.messages_before(chat_id, before_pos, limit)
-        if len(rows) < limit:
-            app.fill_older(chat_id, rows[0]["position"] if rows else before_pos, limit - len(rows), epoch)
-            rows = app.store.messages_before(chat_id, before_pos, limit)
+        rows, _ = app.read_history_page(chat_id, before_pos, limit, epoch)
     me = app.me_name()
     head = "%s（%s，chat=%s）" % (views.chat_name(chat, chat_id), "私聊" if chat.get("kind") == "dm" else "群", chat_id)
     if filtered:
@@ -406,15 +403,10 @@ def _scan(app, chat_id: str, thread: str, before_pos: Optional[int], since: Opti
         more = "更早的符合消息：before=%s" % hits[-limit]["position"] if len(hits) > limit else ""
         return hits[-limit:], more, len(rows)
     hits: List[dict] = []  # newest first
-    scanned, pos, can_fill, done = 0, before_pos, True, False
+    scanned, pos, done = 0, before_pos, False
     last: Optional[dict] = None
     while scanned < SCAN_MOST and not done:
-        page = app.store.messages_before(chat_id, pos, SCAN_PAGE)
-        if len(page) < SCAN_PAGE and can_fill:
-            had = len(page)
-            none_older = app.fill_older(chat_id, page[0]["position"] if page else pos, SCAN_PAGE - had, epoch)
-            page = app.store.messages_before(chat_id, pos, SCAN_PAGE)
-            can_fill = not none_older and len(page) > had  # nothing came: not signed in, failed, or the start
+        page, at_start = app.read_history_page(chat_id, pos, SCAN_PAGE, epoch)
         if not page:
             done = True
             break
@@ -431,8 +423,8 @@ def _scan(app, chat_id: str, thread: str, before_pos: Optional[int], since: Opti
         if len(hits) >= limit:
             break
         pos = page[0]["position"]
-        if len(page) < SCAN_PAGE and not can_fill:
-            done = True  # the chat's first message
+        if len(page) < SCAN_PAGE and at_start is not False:
+            done = True  # reached the start or could not read farther
     hits.reverse()
     if len(hits) >= limit and not done:
         return hits, "更早的符合消息：before=%s" % hits[0]["position"], scanned

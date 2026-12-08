@@ -21,6 +21,18 @@ SCHEMA_VERSION = 2  # 2: messages.blocked
 
 SNAPSHOT_MAX_BYTES = 1024 * 1024
 
+_DAY = 24 * 3600
+RETAIN_PER_CHAT = 300
+GRACE_RECEIVED = _DAY
+NO_CURSOR_DAYS = 60
+ARCHIVE_STALE_DAYS = 7
+BATCH = 5000
+_ARCHIVE_ACK = "message_archive_ack"
+_ARCHIVE_REPLAY = "message_archive_replay"
+_ARCHIVE_ACK_AT = "message_archive_ack_at"
+_LEGACY_ARCHIVE_READ = "archive_read"
+_PRUNED_POSITION = "message_pruned_position:"
+
 _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -274,6 +286,7 @@ class Store:
         self._chat_generation = 0
         self._chat_versions: Dict[str, int] = {}
         self.changes = 0
+        self._retention_checkpoint = False
         self.snapshot_scope = (0, "")
         # the /agent runs an account switch wiped (ids are never reused): a thread of the account before that still
         # holds one never writes it back into the next account's store (run_put)
@@ -732,21 +745,34 @@ class Store:
 
     # ---- messages ----
 
-    def add_messages(self, msgs: List[Message], from_history: bool, now: Optional[float] = None) -> List[dict]:
+    def add_messages(self, msgs: List[Message], from_history: bool, now: Optional[float] = None, *,
+                     catchup: bool = False, thread_history: bool = False) -> List[dict]:
         """Store messages not stored yet (by chat and id). A later copy only renews the text and type when it reads
         otherwise (an edit, or a better reading by a newer version). Answers the new rows, and, for a live copy of a
         message a history read stored first, that row once (its first live delivery, claimed here: from_history
         turns 0), so a command or an @me read in by a catch-up before its push still reaches /agent. An answered row
         also has the message's placement and same_as when the backend read them, and, with a placement, the thread and
-        quote of that same live reading (none of it stored: /agent keeps what it needs with its run)."""
+        quote of that same live reading (none of it stored: /agent keeps what it needs with its run).
+        Catch-up respects each chat's pruned boundary. Thread history can carry replies without main-stream positions."""
         now = now or time.time()
         changed = set()
 
         def run(db):
             new = []
+            pruned = {}
             for m in msgs:
                 if not m.id or not m.chat_id:
                     continue
+                position = int(m.position)
+                if catchup:
+                    if m.chat_id not in pruned:
+                        pruned[m.chat_id] = self._pruned_position(db, m.chat_id)
+                    floor = pruned[m.chat_id]
+                    if floor is not None and position <= floor and not db.execute(
+                            "SELECT 1 FROM messages WHERE chat_id = ? AND id = ?", (m.chat_id, m.id)).fetchone():
+                        continue  # background reads stop at pruned history; explicit paging may fetch it
+                if thread_history and position <= 0:
+                    position = self._thread_history_position(db, m)
                 before = db.total_changes
                 if m.text and not m.text.strip():
                     m.text = ""  # spaces alone are no text: it stays one to read again
@@ -754,7 +780,7 @@ class Store:
                     "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        m.chat_id, m.id, int(m.position), m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
+                        m.chat_id, m.id, position, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
                         (m.type or "TEXT").upper(), m.text or "", float(m.at or 0), m.root_id or "", m.thread_id or "",
                         m.parent_id or "", int(bool(m.at_me)), int(bool(m.at_all)),
                         json.dumps([x.to_dict() for x in (m.media or [])], ensure_ascii=False), int(bool(from_history)), now,
@@ -825,6 +851,18 @@ class Store:
 
         return self._tx(run, chat_ids=changed)
 
+    @staticmethod
+    def _thread_history_position(db, m: Message) -> int:
+        """Place a reply with no main-stream position beside the main-stream messages of its time."""
+        match = db.execute(f"SELECT position FROM messages WHERE chat_id = ? AND root_id = '' AND {_WHEN} <= ? "
+                           f"ORDER BY {_WHEN} DESC, seq DESC LIMIT 1", (m.chat_id, m.at)).fetchone()
+        if match is not None:
+            return match[0]
+        first = db.execute("SELECT MIN(position) FROM messages WHERE chat_id = ? AND root_id = ''",
+                           (m.chat_id,)).fetchone()[0]
+        # Share the first local position so main-stream paging can still fetch everything before it.
+        return first if first is not None else 0
+
     def message(self, chat_id: str, msg_id: str) -> Optional[dict]:
         r = self._one("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ?", (chat_id, msg_id))
         return _message_row(r) if r else None
@@ -882,13 +920,13 @@ class Store:
         for offset in range(0, len(ids), 200):  # below SQLite's compound SELECT and bind limits
             batch = ids[offset:offset + 200]
             recent = ("SELECT * FROM (SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? "
-                      "ORDER BY position DESC, seq DESC LIMIT ?)")
+                      "ORDER BY position DESC, at DESC, seq DESC LIMIT ?)")
             for r in self._all(" UNION ALL ".join([recent] * len(batch)), [v for cid in batch for v in (cid, limit)]):
                 out[r["chat_id"]].append(_message_row(r))
             recover = {}
             for cid in batch:
                 rows = out[cid]
-                rows.sort(key=lambda r: (r["position"], r["seq"]))
+                rows.sort(key=order)
                 if rows and len(rows) == limit and not any(r["mine"] and r["type"] != "SYSTEM" for r in rows):
                     recover[cid] = min(map(order, rows))
             if not recover:
@@ -898,11 +936,11 @@ class Store:
                 "WITH wanted(id) AS (VALUES " + ",".join(["(?)"] * len(recover)) + ") "
                 "SELECT m.chat_id, m.position, m.at, m.seq FROM wanted JOIN messages m ON m.seq = ("
                 "SELECT seq FROM messages INDEXED BY messages_chat_mine WHERE chat_id = wanted.id "
-                "AND mine = 1 AND type != 'SYSTEM' ORDER BY position DESC, seq DESC LIMIT 1)", recover)
+                "AND mine = 1 AND type != 'SYSTEM' ORDER BY position DESC, at DESC, seq DESC LIMIT 1)", recover)
             lows = {r["chat_id"]: order(r) for r in bounds}
             mentions = ("SELECT * FROM (SELECT " + _MESSAGE_COLUMNS + " FROM messages INDEXED BY messages_chat_at_me "
                         "WHERE chat_id = ? AND at_me = 1 AND mine = 0 AND position <= ? AND position >= ? "
-                        "ORDER BY position DESC, seq DESC LIMIT 20)")
+                        "ORDER BY position DESC, at DESC, seq DESC LIMIT 20)")
             args = []
             for cid, first in recover.items():
                 args.extend((cid, first[0], max(lows.get(cid, (-1,))[0], 0)))
@@ -960,6 +998,127 @@ class Store:
     def message_count(self) -> int:
         r = self._one("SELECT COUNT(*) AS n FROM messages")
         return int(r["n"]) if r else 0
+
+    # ---- message retention ----
+
+    @staticmethod
+    def _archive_progress(db) -> tuple:
+        meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)",
+                               (_ARCHIVE_ACK, _ARCHIVE_REPLAY, _ARCHIVE_ACK_AT, _LEGACY_ARCHIVE_READ)).fetchall())
+        if _ARCHIVE_ACK not in meta and _LEGACY_ARCHIVE_READ in meta:
+            # The earlier retention setting stored the most recent incoming cursor and poll time together.
+            seq, _, at = meta[_LEGACY_ARCHIVE_READ].partition(":")
+            try:
+                return int(seq), None, float(at)
+            except ValueError:
+                pass
+        return (int(meta[_ARCHIVE_ACK]) if _ARCHIVE_ACK in meta else None,
+                int(meta[_ARCHIVE_REPLAY]) if _ARCHIVE_REPLAY in meta else None,
+                float(meta[_ARCHIVE_ACK_AT]) if _ARCHIVE_ACK_AT in meta else None)
+
+    def acknowledge_message_archive(self, after: int, now: Optional[float] = None) -> None:
+        """The incoming cursor confirms delivery. The next cursor offered in an answer does not."""
+        now = time.time() if now is None else now
+
+        def acknowledge(db):
+            ack, replay, changed_at = self._archive_progress(db)
+            if after == (ack if replay is None else replay) and changed_at is not None:
+                return  # a poll with the same message cursor does not keep it active
+            values = [(_ARCHIVE_ACK_AT, str(now)), (_ARCHIVE_ACK, str(after if ack is None else max(ack, after)))]
+            if ack is not None and after < ack:
+                # Keep the high-water mark, but protect the rows the hub has yet to read again.
+                values.append((_ARCHIVE_REPLAY, str(after)))
+            elif replay is not None:
+                db.execute("DELETE FROM meta WHERE key = ?", (_ARCHIVE_REPLAY,))
+            db.executemany("INSERT INTO meta (key, value) VALUES (?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value = excluded.value", values)
+
+        self._tx(acknowledge, count=False)
+
+    @staticmethod
+    def _pruned_position(db, chat_id: str) -> Optional[int]:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (_PRUNED_POSITION + chat_id,)).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def pruned_position(self, chat_id: str) -> Optional[int]:
+        """The newest position removed from this chat, inclusive."""
+        with self._read_lock:
+            return self._pruned_position(self._reader, chat_id)
+
+    def position_after_prune(self, chat_id: str, position: int) -> Optional[tuple]:
+        """For an old bare history cursor, find the first retained position after it."""
+        with self._read_lock:
+            floor = self._pruned_position(self._reader, chat_id)
+            if floor is None or position > floor:
+                return None
+            row = self._reader.execute(f"SELECT {_WHEN} AS _when, seq FROM messages WHERE chat_id = ? AND position > ? "
+                                       "ORDER BY position, _when, seq LIMIT 1", (chat_id, position)).fetchone()
+            return (row[0], row[1] - 1) if row is not None else None
+
+    def prune_messages(self, retention_days: int, now: Optional[float] = None, stopping=lambda: False) -> int:
+        """Prune old rows below each chat's cut in batches, using recent archive progress if available."""
+        if retention_days <= 0 or stopping():
+            return 0
+        now = time.time() if now is None else now
+        cutoff = now - retention_days * _DAY
+        grace = now - GRACE_RECEIVED
+        no_cursor_cutoff = now - max(retention_days, NO_CURSOR_DAYS) * _DAY
+        if self._one("SELECT 1 FROM meta WHERE key = ? AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ?)",
+                     (_ARCHIVE_ACK, _ARCHIVE_ACK_AT)):
+            # An older store has an acknowledgement but no timestamp. Start observing it today.
+            self._tx(lambda db: db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                                           (_ARCHIVE_ACK_AT, str(now))), count=False)
+        active_since = now - ARCHIVE_STALE_DAYS * _DAY
+        total = 0
+        for chat in self._all("SELECT DISTINCT chat_id FROM messages"):
+            cid = chat[0]
+
+            def batch(db):
+                nth = db.execute("SELECT position FROM messages WHERE chat_id = ? "
+                                 "ORDER BY position DESC, seq DESC LIMIT 1 OFFSET ?", (cid, RETAIN_PER_CHAT - 1)).fetchone()
+                if nth is None:
+                    return 0
+                recent = db.execute(f"SELECT MIN(position) FROM messages WHERE chat_id = ? AND {_WHEN} >= ?",
+                                    (cid, cutoff)).fetchone()[0]
+                cut = nth[0] if recent is None else min(recent, nth[0])
+                ack, replay, changed_at = self._archive_progress(db)
+                active = ack is not None and changed_at is not None and changed_at > active_since
+                if active:
+                    rule, bound = "seq <= ?", ack if replay is None else replay
+                else:
+                    rule, bound = f"{_WHEN} < ?", no_cursor_cutoff if ack is None else cutoff
+                rows = db.execute("SELECT seq, id, position FROM messages WHERE chat_id = ? AND position < ? "
+                                  f"AND received < ? AND {rule} ORDER BY position, seq LIMIT ?",
+                                  (cid, cut, grace, bound, BATCH)).fetchall()
+                if not rows:
+                    return 0
+                db.executemany("DELETE FROM markdown WHERE chat_id = ? AND id = ?", ((cid, r["id"]) for r in rows))
+                db.executemany("DELETE FROM messages WHERE seq = ?", ((r["seq"],) for r in rows))
+                db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
+                           "value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+                           (_PRUNED_POSITION + cid, str(rows[-1]["position"])))
+                return len(rows)
+
+            while not stopping():
+                deleted = self._tx(batch, chat_ids=(cid,))
+                total += deleted
+                if deleted < BATCH:
+                    break
+            if stopping():
+                return total
+
+        with self._lock:
+            if not stopping():
+                if self._db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                    self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    self._db.execute("VACUUM")
+                    self._retention_checkpoint = True
+                else:
+                    self._db.execute("PRAGMA incremental_vacuum").fetchall()
+                if self._retention_checkpoint:
+                    busy, _, _ = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    self._retention_checkpoint = bool(busy)
+        return total
 
     # ---- names ----
 
@@ -1042,23 +1201,6 @@ class Store:
             except ValueError:
                 continue
         return out
-
-    def messages_prune(self, before: float, upto_seq: Optional[int] = None) -> int:
-        """Delete the messages from before `before` (their time, or when they came when it is not known), only those
-        up to upto_seq when given (what the knowledge base has read); each chat's newest message stays, so a catch-up
-        still reads back only to it. Their Markdown goes with them. How many went (message_retention_days)."""
-        bound = "" if upto_seq is None else " AND seq <= %d" % int(upto_seq)
-
-        def go(db) -> int:
-            n = db.execute(
-                "DELETE FROM messages WHERE (CASE WHEN at > 0 THEN at ELSE received END) < ?" + bound +
-                " AND EXISTS (SELECT 1 FROM messages n WHERE n.chat_id = messages.chat_id"
-                " AND n.position > messages.position)", (before,)).rowcount
-            if n:
-                db.execute("DELETE FROM markdown WHERE NOT EXISTS "
-                           "(SELECT 1 FROM messages m WHERE m.chat_id = markdown.chat_id AND m.id = markdown.id)")
-            return n
-        return self._tx(go)
 
     def sends_prune(self, before: float) -> None:
         # an outbound send's key (outbound.py, "outbound:<request_key>") is the hub's and may come again any time: it
@@ -1494,6 +1636,7 @@ class Store:
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'render_version', "
                        "'account_name')")
+            db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))
             return runs

@@ -77,6 +77,8 @@ class Platform:
     #: the archive cursor stops before that message (a later read goes on from there), and one left undecided for
     #: ARCHIVE_UNDECIDED_HOURS is left out.
     archive_chat: Optional[Callable[[str, Optional[dict], Dict], Optional[bool]]] = None
+    #: Local message history can be pruned and fetched from the service on demand.
+    message_retention: bool = False
     #: the texts this platform's backend gave a blocked message (Message.blocked) before stores kept that mark: when a
     #: store gains the mark, its rows with one of these texts are marked blocked, once (later rows carry their own)
     legacy_blocked_texts: Tuple[str, ...] = ()
@@ -148,7 +150,6 @@ class Timing:
     rerender_messages: int = 50  # …their latest messages
     prune_first: float = 600.0  # message_retention_days: the first look this long after the start…
     prune_every: float = 6 * 3600.0  # …then this often
-    archive_idle: float = 6 * 3600.0  # the knowledge base read archive.changes this recently: only what it read goes
     agent_poll: float = 4.0  # how often a running /agent's chat is read
     agent_timeout: float = 4 * 3600.0
     agent_fresh: float = 600.0  # a request older than this is not taken

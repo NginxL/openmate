@@ -145,7 +145,7 @@ class Outbound:
             mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
             if text:
                 self._placed(text, mentions)
-            place = self._place(chat_id, chat, params, deadline)
+            place = self._place(chat_id, chat, params, deadline, epoch)
             option["detail"] = _cut(self._detail(me, chat, chat_id, mentions), DETAIL_MOST)
             if place["hint"]:
                 option["hint"] = _cut(place["hint"], REASON_MOST)
@@ -224,7 +224,7 @@ class Outbound:
             raise Refused("确认时的会话和现在认出的会话对不上，没有发送")
         text = self._text(str(params.get("text") or ""))
         mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
-        place = self._place(chat_id, chat, params, deadline)
+        place = self._place(chat_id, chat, params, deadline, epoch)
         spans = self._placed(text, mentions)
         return self._once(key, me.id, epoch, chat_id, text, place, spans)
 
@@ -575,7 +575,7 @@ class Outbound:
             raise Refused("以你的身份 @ 你自己会被当成 @自己 的请求，没有这样发")
         return out
 
-    def _place(self, chat_id: str, chat: dict, params: dict, deadline: float) -> dict:
+    def _place(self, chat_id: str, chat: dict, params: dict, deadline: float, epoch: int) -> dict:
         """Where in the chat it goes: {reply_to, root, in_thread, hint}, by the protocol's same-chat rule."""
         app = self.app
         p = app.platform.name
@@ -584,6 +584,13 @@ class Outbound:
         quoted = app.store.find_message(reply_to) if reply_to else None
         if quoted is not None and str(quoted.get("chat_id") or "") != chat_id:
             raise Refused("要回复的消息不在这个会话里，没有这样发")
+        if quoted is None and reply_to and app.platform.message_retention and (in_thread or NATIVE_ID.fullmatch(reply_to)):
+            try:
+                message = self._read(lambda: app.read_quoted_message(chat_id, reply_to, epoch), deadline)
+            except (_Late, BackendError):
+                raise Refused("暂时没能确认要回复的消息，请稍后再试", "unavailable")
+            if message is not None:
+                quoted = {"id": message.id, "root_id": message.root_id}
         if quoted is None and NATIVE_ID.fullmatch(reply_to):
             # the platform's own message this store has not kept: which chat it is in cannot be checked here
             raise Refused("OpenMate 没法确认要回复的那条消息在这个会话里，没有这样发")

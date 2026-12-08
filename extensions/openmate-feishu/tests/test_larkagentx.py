@@ -3308,6 +3308,14 @@ class ThreadHistoryTest(Base):
                       S.api_calls)
         self.assertTrue(q)
 
+    def test_thread_history_preserves_missing_chat_positions(self):
+        self.b._last_pos["500"] = 900
+        S.api_answers["thread.PullThreadsByIDsRequest"] = {
+            "threadMessages": {"90": {"lastMessages": [_entity("311"), _entity("312", position=70)]}}}
+        got = self.b.thread_history("500", "90")
+        self.assertEqual([(m.id, m.position) for m in got], [("311", 0), ("312", 70)])
+        self.assertEqual(self.b._last_pos["500"], 900)
+
     def test_a_root_of_another_chat_or_none_reads_nothing(self):
         S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {}}
         self.assertEqual(self.b.thread_history("500", "90"), [])

@@ -788,14 +788,17 @@ class AgentRunner:
         never finds one of the account before half taken; once that sign-in came, nothing is claimed or started."""
         if row.get("from_history") or views.is_system(row) or row.get("same_as"):
             return  # a copy (Feishu: a thread reply's copy in the main stream): its original is the one taken
+        now = time.time()
+        at = row.get("at") or 0
+        if (row.get("edited") is True and self.app.platform.message_retention
+                and (not at or now - at > self.app.timing.agent_fresh)):
+            return  # an old edit may be the first delivery here after pruning
         if not row.get("mine"):
             if (self.trusted_senders or self.trusted_chats) and self._take_trusted(row, epoch):
                 return
             self._maybe_auto(row, epoch)
             return
         text = row.get("text") or ""
-        now = time.time()
-        at = row.get("at") or 0
         if at and abs(now - at) > self.app.timing.agent_fresh:
             return
         channel = getattr(self.app, "channel", None)
@@ -1098,8 +1101,8 @@ class AgentRunner:
         # a person's answer to ours is the user's (known as a person here, or once the service says so in _auto_start);
         # a bot's is weighed by its own rules
         sender = row.get("sender_id") or ""
-        if self._answers_ours(row) and (not getattr(self.app.platform, "auto_reply_bots", False)
-                                        or self.store.people_kinds([sender]).get(sender) == "user"):
+        if self._answers_ours(row, fetch=False) and (not getattr(self.app.platform, "auto_reply_bots", False)
+                                                     or self.store.people_kinds([sender]).get(sender) == "user"):
             log.info("自动代答: not answered (it answers an AI's message of ours); left for the user")
             return
         with self.app.owned(epoch) as ok:
@@ -1144,18 +1147,20 @@ class AgentRunner:
             cur = up
         return cur
 
-    def _answers_ours(self, row: dict) -> bool:
+    def _answers_ours(self, row: dict, epoch: Optional[int] = None, *, fetch: bool = True) -> Optional[bool]:
         """Whether the message replies to (quotes) an AI's message of ours: one an /agent or a 自动代答 of ours sent,
         or the user's own message with an AI mark. Whoever answers that, a person or someone else's bot whose mark we
         cannot read, 自动代答 leaves it to the user, so two automatic answerers never go back and forth (the user,
-        2026-11-25)."""
+        2026-11-25). None means the worker could not verify a missing Feishu quote."""
         parent = row.get("parent_id") or ""
         if not parent or parent == row.get("root_id") and row.get("placement") == "thread":
             return False  # a line in a thread names its root without quoting it (as channel.py reads it)
         chat_id = row["chat_id"]
         if self.store.sent_by_a_run(chat_id, parent):
             return True
-        quoted = self.store.message(chat_id, parent)
+        quoted = self._message_context(chat_id, parent, epoch) if fetch else self.store.message(chat_id, parent)
+        if quoted is None and fetch and self.app.platform.message_retention:
+            return None
         return bool(quoted and quoted.get("mine") and self._mark_line_in(quoted.get("text") or ""))
 
     def _mark_line_in(self, text: str) -> bool:
@@ -1186,9 +1191,14 @@ class AgentRunner:
         elif kind != "user":
             log.info("自动代答: not answered (the sender is %s)", kind or "unknown")
             return
-        elif self._answers_ours(row):
-            log.info("自动代答: not answered (it answers an AI's message of ours); left for the user")
-            return
+        else:
+            answers_ours = self._answers_ours(row, epoch)
+            if answers_ours is None:
+                log.info("自动代答: not answered (the quoted message could not be verified); left for the user")
+                return
+            if answers_ours:
+                log.info("自动代答: not answered (it answers an AI's message of ours); left for the user")
+                return
         # the name the @ shows, asked outside the lock (it may take the network a while) and before the run exists (so
         # nothing it waits for can undo a /stop): only for an answer that @s (_may_at) and that the group's quota
         # still lets start (checked again with the reservation); their name in this chat (a cached one may be another
@@ -1917,15 +1927,7 @@ class AgentRunner:
             if lines:
                 parts.append(_block("context", "上次请求之后的群消息", "\n".join(lines)))
         if quote_id:
-            quote = self.store.message(chat_id, quote_id)
-            if quote is None and self.app.owns(epoch):
-                try:
-                    message = self.app.backend.quoted_message(chat_id, quote_id)
-                    if message is not None:
-                        self.app.ingest([message], live=False, epoch=epoch)
-                        quote = self.store.message(chat_id, quote_id)
-                except BackendError as e:
-                    log.info("bound /agent quote could not be read (%s)", e.kind)
+            quote = self._message_context(chat_id, quote_id, epoch)
             parts.append(_block("context", "引用的消息（参考材料）",
                                 line(quote, 4000) if quote else "未能读取引用内容（消息 id=%s）" % quote_id))
         parts.append(run["request_text"] or self.prefix)
@@ -3196,6 +3198,8 @@ class AgentRunner:
         pictures = self._pictures_shown()
 
         def hint(r: dict) -> str:
+            if "seq" not in r:  # the media tool can only resolve a message from the store
+                return ""
             if not tool or not remote:
                 return tool
             media = [m for m in (r.get("media") or []) if isinstance(m, dict)]
@@ -3206,6 +3210,20 @@ class AgentRunner:
     def _pictures_shown(self) -> bool:
         """The media tool hands a picture to the model itself (the hub takes pictures in a tool's answer)."""
         return modelimages.CAPABILITY in getattr(self.app, "hub_capabilities", ())
+
+    def _message_context(self, chat_id: str, message_id: str, epoch: Optional[int]) -> Optional[dict]:
+        row = self.store.message(chat_id, message_id)
+        if row is not None:
+            return row
+        try:
+            message = self.app.read_quoted_message(chat_id, message_id, epoch)
+        except BackendError as e:
+            log.info("a referenced message could not be read (%s)", e.kind)
+            return None
+        if message is None:
+            return None
+        return dict(vars(message), media=[m.to_dict() for m in message.media],
+                    sender_name=message.sender_name or self.store.name(message.sender_id, chat_id))
 
     def build_prompt(self, run: dict, row: dict, prev: Optional[dict], epoch: Optional[int] = None) -> str:
         app = self.app
@@ -3242,13 +3260,19 @@ class AgentRunner:
         rows = [r for r in rows if views.has_content(r) and r["position"] <= int(row["position"]) or r["id"] == row["id"]]
         hint = self._hint_tool(run)
         lines = [clip(views.log_line(r, tz, me, mark if r["id"] == row["id"] else "", hint(r)), 2000) for r in rows]
-        quoted = store.message(chat_id, row["parent_id"]) if row.get("parent_id") else None
+        parent_id, root_id = row.get("parent_id"), run["root_id"]
+        quoted = self._message_context(chat_id, parent_id, epoch) if parent_id else None
+        root = None
+        if root_id and root_id != parent_id and store.message(chat_id, root_id) is None:
+            root = self._message_context(chat_id, root_id, epoch)
+            if root is not None:
+                blocks.append(_block("context", "话题根消息", clip(views.log_line(root, tz, me, media_tool=hint(root)), 2000)))
         tail: List[str] = []
         if quoted is not None:
             tail.append(_block("context", "引用的消息",
                                clip(views.log_line(quoted, tz, me, media_tool=hint(quoted)), 4000) + "（id=%s）" % quoted["id"]))
         if not self._guest(run):
-            sources = [row.get("text") or ""] + ([quoted.get("text") or ""] if quoted else []) + [r.get("text") or "" for r in rows[-10:]]
+            sources = [r.get("text") or "" for r in [row, quoted or {}, root or {}] + rows[-10:]]
             tail.extend(self._lookup_context(chat_id, sources, prev is None))
         sentence = run["request_text"] or ("（对方只 @ 了我）" if run.get("kind") == "auto" else self._prefix_of(run))
         fixed = sum(len(b) + 1 for b in blocks + tail) + len(sentence) + 200

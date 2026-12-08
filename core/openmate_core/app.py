@@ -187,8 +187,6 @@ class ConnectorApp:
         self.done_rounds = 0  # finished rounds (tests wait on it)
         self.ready = threading.Event()
         self.closing = threading.Event()
-        self._started_at = time.time()
-        self._archive_seen: Optional[Tuple[int, float]] = None  # (cursor, when) of the last archive.changes in this run
         self._inflight: set = set()
         self._names: Dict[str, str] = {}
         self.changed: Optional[Changed] = None
@@ -389,7 +387,7 @@ class ConnectorApp:
                     self._start_link(restore=True)  # off: no link, nothing received or sent in the user's name
             self.agent.start()
             self.channel.start()
-            if self.backend is not None and getattr(self.backend, "done_marks", False):
+            if getattr(self.backend, "done_marks", False):
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
             if self._retention_days():
                 threading.Thread(target=self._prune_loop, name="openmate-prune", daemon=True).start()
@@ -708,53 +706,28 @@ class ConnectorApp:
         return _int(self._declared("message_retention_days"), 0, 0, RETENTION_DAYS_MOST)
 
     def _prune_loop(self) -> None:
+        self.ready.wait()
         wait = self.timing.prune_first
         while not self.closing.wait(wait):
             wait = self.timing.prune_every
             try:
                 self.prune_messages()
             except Exception:
-                log.exception("pruning the local messages failed")
+                if not self.closing.is_set():
+                    log.exception("pruning the local messages failed")
 
-    def prune_messages(self, before: Optional[float] = None) -> int:
-        """Delete the local messages older than message_retention_days (larkx #1606): apart from the knowledge base,
-        whose archive reads them from here; while it reads (archive.changes within archive_idle) only what it has read
-        goes, once it stopped every old one does. Each chat keeps its newest message (Store.messages_prune)."""
+    def prune_messages(self, now: Optional[float] = None) -> int:
+        """Prune the local Feishu cache using its configured age and the knowledge base's progress."""
         days = self._retention_days()
         if not days or self.store is None:
             return 0
-        now = time.time()
-        seq, seen = self._archive_mark()
-        if self._archive_seen:  # read in this run: the very time (the kept one is at most an hour behind)
-            seq, seen, slack = self._archive_seen[0], self._archive_seen[1], 0.0
-        else:
-            slack = 3600.0
-        if not seen and now - self._started_at < self.timing.archive_idle:
-            return 0  # turned on just now: whether the knowledge base reads is not known yet (it may, any minute)
-        upto = seq if now - seen < self.timing.archive_idle + slack else None
-        gone = self.store.messages_prune(now - days * 86400.0 if before is None else before, upto)
+        with self._done_mu:  # finish before the account's store is wiped or closed
+            if self.closing.is_set():
+                return 0
+            gone = self.store.prune_messages(days, now=now, stopping=self.closing.is_set)
         if gone:
             log.info("%d local message(s) older than %d day(s) deleted", gone, days)
         return gone
-
-    def _archive_mark(self) -> Tuple[int, float]:
-        """(the archive cursor, when it was read) as kept in the store; (0, 0.0) when never."""
-        seq, _, at = (self.store.meta_get("archive_read") or "").partition(":")
-        try:
-            return int(seq or 0), float(at or 0)
-        except ValueError:
-            return 0, 0.0
-
-    def _archive_read(self, after: int) -> None:
-        """What archive.changes was asked from: the knowledge base has every message up to it (prune_messages). Known
-        at once in this run; kept in the store when it moves, or once an hour (each write is a store change)."""
-        if self.store is None or not self._retention_days():
-            return
-        now = time.time()
-        self._archive_seen = (after, now)
-        seq, at = self._archive_mark()
-        if after != seq or now - at > 3600:
-            self.store.meta_set("archive_read", "%d:%r" % (after, now))
 
     def _done_loop(self) -> None:
         """The service's done mark as 处理完: the chats the live link heard about, at once; every chat that needs the
@@ -1172,7 +1145,7 @@ class ConnectorApp:
                             got = self.backend.history(chat_id, None, t.rerender_messages)
                             if gen != self._gen:
                                 return
-                            self.ingest(got, live=False, epoch=epoch)
+                            self.ingest(got, live=False, epoch=epoch, catchup=True)
                 empty = tuple(getattr(self.backend, "rerender_empty", ()) or ())
                 again = False
                 if empty:  # a new reading: every one of the window
@@ -1190,7 +1163,7 @@ class ConnectorApp:
                                 got = self.backend.history(chat_id, before, t.rerender_messages)
                                 if gen != self._gen:
                                     return
-                                self.ingest(got, live=False, epoch=epoch)
+                                self.ingest(got, live=False, epoch=epoch, catchup=True)
                                 if not got:
                                     break
                                 before = min(m.position for m in got)
@@ -1264,7 +1237,7 @@ class ConnectorApp:
                 continue
             if gen != self._gen:
                 break
-            self.ingest(got, live=False, epoch=epoch)
+            self.ingest(got, live=False, epoch=epoch, catchup=True)
             filled = filled or any((m.text or "").strip() for m in got)
         if filled:
             self.mark_changed("inbox", "chats")
@@ -1298,9 +1271,9 @@ class ConnectorApp:
             if gen and gen != self._gen:
                 return True  # read for an account signed out meanwhile: not into the store
             if known is None and not initial:
-                self.ingest([m for m in got if m.at >= since], live=False, epoch=epoch)
+                self.ingest([m for m in got if m.at >= since], live=False, epoch=epoch, catchup=True)
             else:
-                self.ingest(got, live=False, epoch=epoch)
+                self.ingest(got, live=False, epoch=epoch, catchup=True)
             if len(got) < limit:
                 return limit == want  # the chat's start (or the budget's end)
             oldest = min(got, key=lambda m: m.position)
@@ -1315,7 +1288,8 @@ class ConnectorApp:
 
     # ------------------------------------------------------------------ storing messages
 
-    def ingest(self, msgs: List[Message], live: bool, account: str = "", epoch: Optional[int] = None) -> List[dict]:
+    def ingest(self, msgs: List[Message], live: bool, account: str = "", epoch: Optional[int] = None, *,
+               catchup: bool = False, thread_history: bool = False) -> List[dict]:
         """account: whose the messages are, when the adapter says (another account's are never kept). epoch: the
         account generation (account_epoch) when they were asked for or heard (None: now); none of them, nor anything
         they bring (the chat, the names, a chat back from gone, an /agent request), is kept once another account's
@@ -1388,7 +1362,9 @@ class ConnectorApp:
                 return stale()
             if latest:
                 self.store.chats_back(latest)
-            new = self.store.add_messages(msgs, from_history=not live)
+            new = self.store.add_messages(msgs, from_history=not live,
+                                          catchup=catchup and self.platform.message_retention,
+                                          thread_history=thread_history and self.platform.message_retention)
         if new:
             self.mark_changed("inbox", "chats")
             if live and self.agent is not None:
@@ -2167,20 +2143,53 @@ class ConnectorApp:
 
     # ------------------------------------------------------------------ threads
 
-    def fill_older(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None) -> bool:
-        """Read older messages of chat from the service into the store; True when it has none older. epoch: the
-        account generation the caller reads for (None: now): kept for that account only."""
+    def read_quoted_message(self, chat_id: str, message_id: str, epoch: Optional[int] = None) -> Optional[Message]:
+        """Read one message for immediate use without putting an isolated old row back into history."""
+        if epoch is None:
+            epoch = self.account_epoch()
+        if not self.platform.message_retention or self.backend is None or not self.owns(epoch):
+            return None
+        message = self.backend.quoted_message(chat_id, message_id)
+        if message is not None and message.chat_id == chat_id and message.id == message_id:
+            with self.owned(epoch) as ok:
+                if ok and not self.store.seen_has("recalled:%s:%s" % (chat_id, message_id)):
+                    return message
+        return None
+
+    def fill_older(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None) -> Optional[bool]:
+        """Read older messages into the store. True at the start of history, None when the read is unavailable."""
         if not self.signed_in or self.link == "expired":
-            return False
+            return None
         try:
             if epoch is None:
                 epoch = self.account_epoch()
             got = self.backend.history(chat_id, before, max(want, 1))
         except BackendError as e:
             log.info("history for a thread page failed: %s", e.kind)
-            return False
+            return None
         self.ingest(got, live=False, epoch=epoch)
         return len(got) < want
+
+    def read_history_page(self, chat_id: str, before: Optional[int], limit: int, epoch: Optional[int],
+                          *, content_only: bool = False) -> Tuple[List[dict], Optional[bool]]:
+        """Load a main-stream page, filling any pruned range before using older cached rows."""
+        page = self.store.messages_before(chat_id, before, limit)
+        rows = [r for r in page if views.has_content(r)] if content_only else page
+        floor = self.store.pruned_position(chat_id) if self.platform.message_retention else None
+        if floor is not None and (len(page) < limit or page[0]["position"] <= floor):
+            # history() reads backwards from an exclusive bound. Start with the newest deleted position,
+            # or the caller's bound if it is already inside the pruned range.
+            bound = floor + 1 if before is None else min(before, floor + 1)
+            want = limit - sum(r["position"] > floor for r in rows)
+            at_start = self.fill_older(chat_id, bound, want, epoch)
+            if at_start is None:
+                raise RPCError("暂时无法读取已清理的%s历史消息，请稍后再试" % self.platform.name)
+        elif len(rows) < limit:
+            at_start = self.fill_older(chat_id, rows[0]["position"] if rows else before, limit - len(rows), epoch)
+        else:
+            return rows, False
+        page = self.store.messages_before(chat_id, before, limit)
+        return ([r for r in page if views.has_content(r)] if content_only else page), at_start
 
     def fill_thread(self, chat_id: str, root_id: str, epoch: Optional[int] = None) -> int:
         """Read a thread's newest messages from the service into the store (a reply no push brought): at most once
@@ -2206,7 +2215,7 @@ class ConnectorApp:
             return 0
         if not got:
             return 0
-        new = self.ingest([m for m in got if m.chat_id == chat_id], live=False, epoch=epoch)
+        new = self.ingest([m for m in got if m.chat_id == chat_id], live=False, epoch=epoch, thread_history=True)
         if new:
             log.info("a thread read back: %d message(s) new here", len(new))
         return len(new)
@@ -2259,12 +2268,7 @@ class ConnectorApp:
             raise RPCError("本地没有这个%s会话" % self.platform.name)
         if topic:
             return self._topic_page(chat, chat_id, topic, thread, limit, str(before), epoch)
-        rows = [r for r in self.store.messages_before(chat_id, before_pos, limit) if views.has_content(r)]
-        at_start = False
-        if len(rows) < limit:
-            oldest = rows[0]["position"] if rows else before_pos
-            at_start = self.fill_older(chat_id, oldest, limit - len(rows), epoch)
-            rows = [r for r in self.store.messages_before(chat_id, before_pos, limit) if views.has_content(r)]
+        rows, at_start = self.read_history_page(chat_id, before_pos, limit, epoch, content_only=True)
         rows.sort(key=lambda r: (r.get("at") or 0, r["position"]))
         me = self.me_name()
         messages = []
@@ -2362,7 +2366,11 @@ class ConnectorApp:
         if self.store is None:
             return {"batches": [], "next": cursor, "more": False}
         epoch = self.account_epoch()  # the rows and the mute states are one account's, or nothing goes
-        self._archive_read(after)
+        if self.platform.message_retention:
+            with self.owned(epoch) as ok:
+                if not ok:
+                    return {"batches": [], "next": cursor, "more": False}
+                self.store.acknowledge_message_archive(after)
         rows = self.store.archive_rows(after, ARCHIVE_ROWS_MOST)
         batches: Dict[str, List[dict]] = {}
         scanned = after
@@ -2578,6 +2586,10 @@ class ConnectorApp:
         # a line between them); a position holding none of those still names a place
         shown = [r for r in rows if not views.is_system(r) and views.has_content(r) and not r.get("blocked")] or rows
         if not shown:
+            if self.platform.message_retention:
+                key = self.store.position_after_prune(chat_id, p)
+                if key is not None:
+                    return key
             raise RPCError("这个会话里没有位置 %s 的消息" % raw[:40])
         return shown[0]["_key"] if mark == "before" else shown[-1]["_key"]
 

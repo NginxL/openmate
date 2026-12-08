@@ -2301,7 +2301,7 @@ class LarkXBackend(Backend):
 
     # ------------------------------------------------------------ messages
 
-    def _message(self, d: dict, me_id: str, client) -> Optional[Message]:
+    def _message(self, d: dict, me_id: str, client, *, thread_history: bool = False) -> Optional[Message]:
         """One LarkAgentX message dict (decode_push_messages, pull_history) as the core's Message."""
         dec = self.lx.decoders
         msg_id, chat_id = _id(d.get("msg_id")), _id(d.get("chat_id"))
@@ -2393,8 +2393,12 @@ class LarkXBackend(Backend):
         # the service's own at-me mark counts for someone else's message only: an own message @-mentions the account
         # only by a real @ of it in the text (@自己 asks the Agent, so a reply or quote of an own message never does)
         at_me = bool(me_id) and (me_id in mentions or (bool(d.get("at_me")) and not at_all and sender != me_id))
+        position = _int(d.get("position"))
+        # A reply fetched later with no position is placed by time against the local history.
+        if position > 0 or not thread_history:
+            position = self._position(chat_id, position, client)
         return Message(
-            id=msg_id, chat_id=chat_id, position=self._position(chat_id, d.get("position"), client),
+            id=msg_id, chat_id=chat_id, position=position,
             sender_id=sender, mine=bool(me_id) and sender == me_id, type=CORE_TYPES.get(name, name),
             text=text, at=_seconds(d.get("create_time")),
             root_id=root if in_thread else "", thread_id=thread_id, parent_id=parent, at_me=at_me, at_all=at_all,
@@ -3108,7 +3112,7 @@ class LarkXBackend(Backend):
                 continue  # not of this thread
             try:
                 d = self._entity_dict(v, chat_id=str(chat_id))
-                m = self._message(d, me.id, client) if d is not None and d.get("from_id") else None
+                m = self._message(d, me.id, client, thread_history=True) if d is not None and d.get("from_id") else None
             except Exception as e:
                 log.info("a thread's message %s could not be read (%s)", mid, type(e).__name__)
                 continue

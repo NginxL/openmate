@@ -56,6 +56,7 @@ def platform(manifest_path: str = "") -> Platform:
         ui_pages=_agenda_pages,
         start_services=_start_services,
         archive_feeds={"meetings": _archive_meetings, "mail": _archive_mail},
+        message_retention=True,
         items_list=_meeting_items,
         items_doc_title=_meeting_doc_title,
         usage_query=_starkmesh_usage,  # the sidebar's usage bars: the StarkMesh pool, from the 中转站 page's read
