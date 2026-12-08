@@ -416,10 +416,132 @@ s6, d6 = dec.decode_message_content(14, per.SerializeToString())
 pcard = b._message({"msg_id": "403", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s6, "content_data": d6,
                     "position": 32, "create_time": 1764660002, "_placement": {"card": pex}}, "7001", None)
 out["per_language"] = [sorted(pex), [f.split(":")[0] for f in pex["fields"]], pcard.text, pcard.at_me]
-files = [f for _, _, fs in os.walk(data) for f in fs]
-out["files"] = files
-from loguru import logger
+out["files"] = sorted(os.listdir(data))
+cache = os.path.join(data, "cache")
+cache_entries = os.listdir(cache)
+assert (len(cache_entries) == 1 and cache_entries[0].endswith(".pb")
+        and os.path.isfile(os.path.join(cache, cache_entries[0]))), cache_entries
 out["home"] = os.environ.get("LARKX_HOME") == os.path.join(data, "larkx")
+
+# Both explicit response types above are already roots via the command map. Check the whole existing smoke path.
+assert "DESCRIPTOR" not in vars(sys.modules[LA.__name__]), "full lark_all_pb2 loaded during smoke"
+assert "sqlalchemy" not in sys.modules, "sqlalchemy loaded during smoke"
+
+from pathlib import Path
+from google.protobuf import descriptor_pb2, json_format, message_factory
+from protobuf_to_dict import protobuf_to_dict
+from openmate_feishu import larkproto
+import larkx.proto
+
+assert larkproto.status() == {"installed": True, "fallback": False, "reason": None}
+subset_file = LA.messages.PutMessageRequest.DESCRIPTOR.file
+command_map = json.loads(Path(larkx.proto.__file__).with_name("cmd_map.json").read_bytes())["by_req"]
+roots = (*larkproto.DIRECT_TYPES, *larkproto.API_REQUESTS, *(command_map[name]["resp"] for name in larkproto.API_REQUESTS))
+for name in larkproto.API_REQUESTS:
+    _, req_cls, resp_cls = gateway.resolve_cmd(name)
+    assert req_cls.DESCRIPTOR.file is subset_file, name
+    assert resp_cls.DESCRIPTOR.file is subset_file, name
+assert not larkproto.status()["fallback"]
+
+old_namespace = LA.messages
+assert gateway.resolve_type("abbreviation.AbbreviationEntity").DESCRIPTOR.full_name == "lark.abbreviation.AbbreviationEntity"
+full = sys.modules[LA.__name__]
+full_file = full.DESCRIPTOR
+assert larkproto.status() == {"installed": False, "fallback": True, "reason": "abbreviation"}
+assert larkx.proto.lark_all_pb2 is full
+assert old_namespace.PutMessageRequest is LA.messages.PutMessageRequest is full.messages.PutMessageRequest
+try:
+    gateway.resolve_type("messages.NonexistentSmokeType")
+except ValueError as exc:
+    assert "messages.NonexistentSmokeType" in str(exc)
+else:
+    raise AssertionError("missing type should raise ValueError")
+
+def same_enum(enum):
+    mine, original = descriptor_pb2.EnumDescriptorProto(), descriptor_pb2.EnumDescriptorProto()
+    enum.CopyToProto(mine)
+    full_file.pool.FindEnumTypeByName(enum.full_name).CopyToProto(original)
+    assert mine == original, enum.full_name
+    return 1
+
+def same_message(message, namespace=False):
+    mine, original = descriptor_pb2.DescriptorProto(), descriptor_pb2.DescriptorProto()
+    message.CopyToProto(mine)
+    full_file.pool.FindMessageTypeByName(message.full_name).CopyToProto(original)
+    if namespace:
+        # A top-level namespace keeps its own metadata and only the selected children.
+        for index in reversed(range(len(original.nested_type))):
+            if original.nested_type[index].name not in message.nested_types_by_name:
+                del original.nested_type[index]
+        for index in reversed(range(len(original.enum_type))):
+            if original.enum_type[index].name not in message.enum_types_by_name:
+                del original.enum_type[index]
+    assert mine == original, message.full_name
+    messages, enums = 1, sum(same_enum(enum) for enum in message.enum_types)
+    for child in message.nested_types:
+        child_messages, child_enums = same_message(child)
+        messages += child_messages
+        enums += child_enums
+    return messages, enums
+
+counts = [same_message(message, namespace=True) for message in subset_file.message_types_by_name.values()]
+out["protocol_types"] = [sum(messages for messages, _ in counts),
+                         sum(enums for _, enums in counts) + sum(same_enum(e) for e in subset_file.enum_types_by_name.values()),
+                         len(set(roots))]
+
+def scalar(field):
+    if field.type == field.TYPE_STRING:
+        return "测试-" + field.name
+    if field.type == field.TYPE_BYTES:
+        return b"\x00\xff" + field.name.encode()
+    if field.type == field.TYPE_BOOL:
+        return True
+    if field.type in (field.TYPE_DOUBLE, field.TYPE_FLOAT):
+        return 1.5
+    if field.type == field.TYPE_ENUM:
+        return field.enum_type.values[-1].number
+    return 7
+
+def fill(message, depth=0):
+    if depth == 3:
+        return
+    for field in message.DESCRIPTOR.fields:
+        child = field.message_type
+        if child is not None and child.GetOptions().map_entry:
+            items = getattr(message, field.name)
+            key = scalar(child.fields_by_name["key"])
+            value = child.fields_by_name["value"]
+            if value.message_type is None:
+                items[key] = scalar(value)
+            else:
+                fill(items[key], depth + 1)
+        elif field.label == field.LABEL_REPEATED:
+            items = getattr(message, field.name)
+            if child is None:
+                items.append(scalar(field))
+            else:
+                fill(items.add(), depth + 1)
+        elif child is not None:
+            fill(getattr(message, field.name), depth + 1)
+        else:
+            setattr(message, field.name, scalar(field))
+
+for name in dict.fromkeys(roots):
+    desc = subset_file.pool.FindMessageTypeByName("lark." + name)
+    subset_cls = message_factory.GetMessageClass(desc)
+    full_cls = gateway.resolve_type(name)
+    assert subset_cls is not full_cls, name
+    sample = full_cls()
+    fill(sample)
+    payload = sample.SerializeToString(deterministic=True)
+    original = full_cls.FromString(payload)
+    mine = subset_cls.FromString(payload)
+    for preserve in (False, True):
+        assert json_format.MessageToDict(mine, preserving_proto_field_name=preserve) == json_format.MessageToDict(
+            original, preserving_proto_field_name=preserve), name
+    assert protobuf_to_dict(mine) == protobuf_to_dict(original), name
+    assert mine.SerializeToString(deterministic=True) == original.SerializeToString(deterministic=True) == payload, name
+assert "sqlalchemy" not in sys.modules, "full protobuf fallback should not initialize the package"
 sys.stdout.write(json.dumps(out, ensure_ascii=False))
 '''
 
@@ -535,9 +657,11 @@ class RealLarkAgentXTest(unittest.TestCase):
                          "a 16-bit picture drawn again keeps its levels (not all white): %r" % (out["deeper"][0],))
         self.assertEqual(out["deeper"][1:], [True, True], "a PNG without its end is not sent as it is; a bomb is"
                                                           " not handed on")
-        self.assertEqual(out["files"], [], "nothing written to the data directory")
+        self.assertEqual(out["files"], ["cache"], "only the protocol cache is written to the data directory")
+        self.assertEqual(out["protocol_types"], [622, 214, 46])
         self.assertTrue(out["home"])
-        self.assertEqual(res.stderr, b"", "LarkAgentX's logging is off")
+        self.assertEqual(res.stderr, b"Loaded full LarkAgentX protobuf definitions for abbreviation\n",
+                         "only OpenMate's deliberate protobuf fallback is logged")
 
     def test_the_launcher_becomes_the_larkx_python(self):
         sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -560,7 +684,7 @@ class RealLarkAgentXTest(unittest.TestCase):
                 deadline = time.monotonic() + 60
                 while True:
                     st = hub.request("connector.status", {"contribution": "matefeishu"}, timeout=60)
-                    if st["state"] != "error" or time.monotonic() > deadline:
+                    if st["state"] not in ("error", "starting") or time.monotonic() > deadline:  # both pass on their own
                         break
                     time.sleep(0.1)
                 self.assertEqual(st["state"], state, st)

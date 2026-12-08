@@ -26,12 +26,14 @@ import base64
 import contextlib
 import dataclasses
 import html
+import importlib
 import json
 import logging
 import os
 import queue
 import re
 import secrets
+import sys
 import threading
 import time
 import types
@@ -43,7 +45,7 @@ from openmate_core.backend import (Account, Backend, BackendError, Chat, Credent
 from openmate_core import markup
 from openmate_core.textutil import mention_spans, span_pieces
 
-from . import DLP_BLOCKED_TEXT, launch, pin  # DLP_BLOCKED_TEXT: a blocked message's note (Message.blocked)
+from . import DLP_BLOCKED_TEXT, larkproto, launch, pin  # DLP_BLOCKED_TEXT: a blocked message's note (Message.blocked)
 from .richmd import rich_markdown  # a rich text as safe Markdown for the thread page (it reads helpers here lazily)
 
 log = logging.getLogger("openmate.larkx")
@@ -294,9 +296,24 @@ def load_larkx(data_dir: str, region: str) -> types.SimpleNamespace:
         import websockets
         import websockets.exceptions
 
-        from larkx import auth, client, media, region as region_mod
-        from larkx.proto import builders, decoders, ids
-        from larkx.proto import proto_pb2
+        try:
+            larkproto.stub_package("larkx")
+            auth = importlib.import_module("larkx.auth")
+            client = importlib.import_module("larkx.client")
+            media = importlib.import_module("larkx.media")
+            region_mod = importlib.import_module("larkx.region")
+            builders = importlib.import_module("larkx.proto.builders")
+            decoders = importlib.import_module("larkx.proto.decoders")
+            ids = importlib.import_module("larkx.proto.ids")
+            proto_pb2 = importlib.import_module("larkx.proto.proto_pb2")
+        except Exception:
+            # Discard the stub and partially loaded children so the retry runs the normal initializer from scratch.
+            for name in tuple(sys.modules):
+                if name == "larkx" or name.startswith("larkx."):
+                    sys.modules.pop(name, None)
+            from larkx import auth, client, media, region as region_mod
+            from larkx.proto import builders, decoders, ids
+            from larkx.proto import proto_pb2
     except ImportError as e:
         raise BackendError("在 LarkAgentX 的 Python 里导入 LarkAgentX 失败（缺少 %s）：请确认它装在这个 Python 里" % (e.name or "某个模块"), "config")
     except Exception as e:
@@ -308,6 +325,7 @@ def load_larkx(data_dir: str, region: str) -> types.SimpleNamespace:
     except ImportError:
         pass
     _headered(client)
+    larkproto.install(data_dir)
     return types.SimpleNamespace(auth=auth, client=client, media=media, region=region_mod, builders=builders,
                                  decoders=decoders, ids=ids, P=proto_pb2, requests=requests, websockets=websockets)
 

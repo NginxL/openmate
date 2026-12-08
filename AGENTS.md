@@ -37,7 +37,9 @@ OpenMate 是 Persona 的扩展（飞书、微信）。这个仓库的任务**做
   - 唯一例外（用户 2026-11-24 同意）：`larkagentx.py` 的 `_HeaderedRequests` / `newer_post`。在开了话题模式的群里发新消息被飞书以 5801 拒绝时，只在那一次重发里把请求头 `x-command-version` 换成 `NEWER_COMMAND_VERSION`。
   - 同一机制的第二处（用户 2026-12-03 同意）：`newer_api`。按消息 id 拉卡片（`entities.BatchPullUniversalCardsByBizRequest`）被网关以 HTTP 错误拒绝时，只在那一次重试里换这个请求头。这是只读请求，不发消息。
   - 第三处（用户 2026-12-03 同意）：读不出正文的卡片，按消息 id 把这条消息以新版本号重读一次（`messages.PullMessagesByIdsRequest`，`_reread_cards`）。只读，不发消息。
-  - 除这三处以外不要扩大它的范围，也不要去掉它。
+  - 第四处（用户 2026-12-08 同意）：省内存。`larkproto.py` 用只含 OpenMate 用到的类型的精简描述符（名字、字段号与原版相同，放在私有 DescriptorPool）顶替 `larkx.proto.lark_all_pb2`；遇到清单外的名字自动加载完整模块，任何一步失败都退回完整导入。
+  - 第五处（用户 2026-12-08 同意）：省内存。加载 LarkAgentX 时不执行 `larkx/__init__.py`，只放一个不执行的包占位；占位前用 ast 检查它只含 docstring、相对 import 和双下划线常量，检查不过或导入出错都退回普通导入；运行期读到占位上没有的名字时，当场补跑真正的初始化。
+  - 前三处的换请求头机制只用于上述三个场景，也不要去掉它。除这五处以外不新增例外，要加先问用户。
 - 不打印、不提交任何密钥和凭据。
 - 微信扩展和原生组件（`extensions/openmate-wechat/`、`native/`）也按上面的流程一路做完，不用等别人审。改了 `native/` 的 Rust 代码，本机跑 `cargo test --locked`（在 `native/matewechat-native` 里），CI 的 Rust 测试也要通过。
 - 实测时以用户身份发消息：飞书只在「OpenMate 测试」群里发；微信还没有测试群，要发微信消息先停下来问用户。
