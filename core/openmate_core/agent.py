@@ -3487,12 +3487,19 @@ class AgentRunner:
             return None
         row_error = str(row.get("turn_error") or "")
         error = one_line(row_error, 200)
+        notice = run.get("last_notice") or ""
         prior_error = run.get("prior_turn_error")
         # Only a known new error can shorten a follow-up's grace period.
         new_error = error and (not run.get("continued") or (prior_error is not None and prior_error != self._digest(row_error)))
         settle = self.app.timing.agent_settle
-        past_grace = now - float(run.get("submitted") or run["created"]) >= 8 * settle
-        outcome_at = run.get("early_card_outcome_at") or run.get("card_resumed")
+        early_outcome_at = run.get("early_card_outcome_at")
+        resumed_at = run.get("card_resumed")
+        grace_start = float(run.get("submitted") or run["created"])
+        if resumed_at and not (early_outcome_at or error or notice):
+            # With no failure signal, give the turn started by a held card's outcome the full grace.
+            grace_start = resumed_at
+        past_grace = now - grace_start >= 8 * settle
+        outcome_at = early_outcome_at or resumed_at
         # An outcome starts a new turn while the row can still describe the turn that waited on the card.
         card_grace = outcome_at and 0 <= now - outcome_at < 3 * settle
         ended = (row.get("status") in ("done", "idle") and row.get("state") != "needs_you"
@@ -3505,10 +3512,13 @@ class AgentRunner:
             if first_seq != seq or card_grace:
                 self._ended_seen[rid] = seq
                 return None
-        notice = run.get("last_notice") or ""
-        if new_error or notice == error:
+        if new_error or not notice:
             return error
-        return one_line("；".join(filter(None, (notice, error))), 200)
+        if not error or error in notice:
+            return notice
+        # Keep the full error when it fits alongside at least half the space for the notice.
+        notice = one_line(notice, max(100, 200 - 1 - len(error)))
+        return one_line(notice + "；" + error, 200)
 
     def _settle_row(self, run: dict, now: float) -> Optional[dict]:
         """Read the status at most once per settle interval. None means no read, or a failed read."""

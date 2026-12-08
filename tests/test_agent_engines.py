@@ -641,7 +641,8 @@ class EngineEndConfirmationTest(unittest.TestCase):
     def open_runner(self):
         self.store = Store(self.store_path)
         self.addCleanup(self.store.close)
-        self.agent = AgentRunner(SimpleNamespace(config={"agent_reply_header": ""}, platform=SimpleNamespace(), backend=None,
+        self.agent = AgentRunner(SimpleNamespace(config={"agent": True, "agent_reply_header": ""},
+                                                 platform=SimpleNamespace(name="飞书"), backend=None,
                                                  hub=self.hub, store=self.store, timing=self.timing))
         self.agent._post_once = self.posts
 
@@ -666,6 +667,18 @@ class EngineEndConfirmationTest(unittest.TestCase):
             {"seq": 5, "role": "assistant", "kind": "text", "text": "批准后做完了。"},
             {"seq": 6, "role": "system", "kind": "turn_duration"},
         ]
+
+    def resume_held_card(self, engine="agent", **fields):
+        self.make_run(engine=engine, **fields)
+        self.approval_items()
+        self.hub.session_row.return_value["pending_interactions"] = 1
+        self.assertTrue(self.poll(9)["card_hold"])
+
+        self.approve()
+        del self.hub.session_row.return_value["pending_interactions"]
+        resumed = self.poll(10)
+        self.assertFalse(resumed["card_hold"])
+        self.assertEqual(resumed["card_resumed"], self.submitted + 10 * self.timing.agent_settle)
 
     def make_run(self, run_id="run", **fields):
         run = dict(id=run_id, request_id=run_id, chat_id="chat", thread_key="thread", machine_id=MID, session_id=SID,
@@ -700,6 +713,28 @@ class EngineEndConfirmationTest(unittest.TestCase):
         for elapsed in (0, 1, 7, 8):
             self.assertEqual(self.poll(elapsed)["state"], "running")
         self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：API Error: quota exhausted, resets 15:00；" + stale)
+
+    def test_followup_notice_containing_the_row_error_reports_it_once(self):
+        error = "stream disconnected before completion"
+        notice = "API Error: " + error + " (retry later)"
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest(error), last_notice=notice)
+        self.hub.session_row.return_value["turn_error"] = error
+        self.assertEqual(self.poll(8)["state"], "running")
+        self.assert_failed_with(self.poll(9), "这一轮结束了，但没有产生回复：" + notice)
+
+    def test_long_followup_notice_leaves_room_for_the_start_of_the_row_error(self):
+        error = "stream disconnected before completion: " + "details " * 30
+        notice = "API Error: quota exhausted, resets 15:00. " + "details " * 30
+        self.make_run(continued="previous", prior_turn_error=self.agent._digest(error))
+        self.hub.session_row.return_value["turn_error"] = error
+        self.items.append({"seq": 1, "role": "system", "kind": "notice", "text": notice})
+        self.assertEqual(self.poll(8)["state"], "running")
+        current = self.poll(9)
+        prefix = "这一轮结束了，但没有产生回复："
+        self.assertTrue(current["error"].startswith(prefix + "API Error: quota exhausted"))
+        self.assertIn("；stream disconnected before completion", current["error"])
+        self.assertLessEqual(len(current["error"]), len(prefix) + 200)
+        self.assert_failed_with(current, current["error"])
 
     def test_new_followup_error_is_reported_before_grace(self):
         self.make_run(continued="previous", prior_turn_error=self.agent._digest("Previous error"), last_notice="Reconnecting")
@@ -828,6 +863,53 @@ class EngineEndConfirmationTest(unittest.TestCase):
         self.restart_at(13)
         self.assertEqual(self.poll(13)["state"], "running")
         self.assert_failed_with(self.poll(14), "这一轮结束了，但没有产生回复：Agent process exited")
+
+    def test_unbound_agent_held_card_posts_the_answer_after_five_settles_of_row_lag(self):
+        self.resume_held_card()
+        for elapsed in range(11, 15):
+            self.poll(elapsed)
+        self.hub.session_row.return_value = {"status": "working"}
+        self.poll(15)
+        self.answer_after_approval()
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        current = self.poll(16)
+        self.assertEqual(current["state"], "done", current.get("error"))
+        self.posts.assert_called_once()
+        self.assertEqual(self.posts.call_args.args[2], "批准后做完了。")
+
+    def test_unbound_agent_held_card_accepts_a_late_tool_reply(self):
+        self.resume_held_card()
+        for elapsed in range(11, 15):
+            self.poll(elapsed)
+        self.hub.session_row.return_value = {"status": "working"}
+        self.poll(15)
+        self.poll(16)
+        answer = "批准后做完了（工具）。"
+        with patch.object(self.agent, "_send", return_value={"message_ref": "outbound-message"}) as send:
+            self.assertIn("已回复到飞书", self.agent.reply_tool("run", answer))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[2], answer)
+        self.items.append({"seq": 5, "role": "system", "kind": "turn_duration"})
+        self.hub.session_row.return_value = {"status": "done", "state": "unread"}
+        current = self.poll(17)
+        self.assertEqual((current["state"], current["replies"]), ("done", 1))
+        self.posts.assert_not_called()
+
+    def test_held_card_without_a_failure_signal_waits_for_grace_then_two_reads(self):
+        self.resume_held_card(engine="cdx", last_notice="Notice from before approval")
+        for elapsed in range(11, 19):
+            with self.subTest(elapsed_since_approval=elapsed - 10):
+                self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.posts.assert_not_called()
+        self.assert_failed_with(self.poll(19), "这一轮结束了，但没有产生回复。")
+
+    def test_held_card_with_a_resumed_turn_notice_fails_on_the_short_grace(self):
+        self.resume_held_card()
+        notice = "API Error: 529 overloaded"
+        self.items.append({"seq": 5, "role": "system", "kind": "notice", "text": notice})
+        for elapsed in (11, 12):
+            self.assertEqual(self.poll(elapsed)["state"], "running")
+        self.assert_failed_with(self.poll(13), "这一轮结束了，但没有产生回复：" + notice)
 
     def test_pending_card_still_waits_and_the_approved_turn_can_answer_after_restart(self):
         self.make_run()
