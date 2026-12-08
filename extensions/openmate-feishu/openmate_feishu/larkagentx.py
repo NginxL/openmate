@@ -187,6 +187,7 @@ HISTORY_ROUNDS = 4  # gaps (recalled messages) are filled by asking for older po
 CHAT_TTL = 600.0
 NAME_TTL = 6 * 3600.0
 NAME_MISS_TTL = 600.0
+CACHE_PRUNE_INTERVAL = 60.0
 QR_LIFE = 300.0
 QR_KEEP = 4
 WS_MAX = 32 << 20
@@ -1131,6 +1132,7 @@ class LarkXBackend(Backend):
         self._names: Dict[Tuple[str, str], Tuple[float, str]] = {}
         self._person_avatars: Dict[str, Tuple[float, str]] = {}  # person → (good till, their picture's key or "")
         self._members: Dict[str, Tuple[float, List[dict], int]] = {}  # chat → (good till, its people and bots): a session's
+        self._cache_prune_at = float("-inf")
         self._peers: Dict[str, str] = {}  # dm chat id → the other person (the dms we opened)
         self._own: Optional[Tuple[str, str, float]] = None  # (account id, its chat with itself or "", ask again after)
         self._last_pos: Dict[str, int] = {}  # chat id → the newest position seen
@@ -2934,10 +2936,13 @@ class LarkXBackend(Backend):
                 me = backend._me
                 if me is not None and uid == me.id == me_id and me.name:
                     return me.name
-                now = time.monotonic()
                 with backend._lock:
-                    hit = backend._names.get((uid, chat_id)) or backend._names.get((uid, ""))
-                return hit[1] if hit is not None and hit[0] > now and hit[1] else default
+                    now = time.monotonic()
+                    for scope in (chat_id, ""):
+                        hit = backend._names.get((uid, scope))
+                        if hit is not None and hit[0] > now and hit[1]:
+                            return hit[1]
+                return default
 
         return Names()
 
@@ -3332,6 +3337,16 @@ class LarkXBackend(Backend):
                     members=members if kind == "group" else 0, avatar=avatar,
                     open_id=open_id if OPEN_CHAT_ID.fullmatch(open_id) else "")
 
+    def _prune_expired_caches_locked(self, now: float) -> None:
+        # Member, avatar and name lookups treat expired entries as misses. Some chat reads, like _topic_group,
+        # still use expired chat records.
+        if now < self._cache_prune_at:
+            return
+        self._cache_prune_at = now + CACHE_PRUNE_INTERVAL
+        for cache in (self._members, self._person_avatars, self._names):
+            for key in [key for key, entry in cache.items() if entry[0] <= now]:
+                del cache[key]
+
     def _person_avatar(self, user_id: str, ask: bool = True, of: Optional[Account] = None) -> Optional[str]:
         """The key of a person's picture ("" when they have none), None when the service could not be asked (or,
         without ask, when it is not known already; or, with of, when that account is not the one signed in: the
@@ -3342,8 +3357,8 @@ class LarkXBackend(Backend):
             return None
         if of is not None and (me is None or me.id != of.id):
             return None
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()  # under the lock, as the sweep's clock: what it removed is expired for us too
             hit = self._person_avatars.get(user_id)
         if hit is not None and hit[0] > now:
             return hit[1]
@@ -3367,6 +3382,7 @@ class LarkXBackend(Backend):
         with self._lock:
             if self._still(me):
                 self._person_avatars[user_id] = (now + NAME_TTL, key)
+                self._prune_expired_caches_locked(time.monotonic())
         return key
 
     def _own_chat(self) -> str:
@@ -3559,7 +3575,9 @@ class LarkXBackend(Backend):
         with self._lock:
             if self._session_no != no or not self._still(me):  # another sign-in meanwhile: not that account's list
                 raise BackendError("刚换了%s账号，请重新读群成员" % self.region.label, "unknown")
-            self._members[chat_id] = (time.monotonic() + MEMBERS_TTL, members, no)
+            now = time.monotonic()
+            self._members[chat_id] = (now + MEMBERS_TTL, members, no)
+            self._prune_expired_caches_locked(now)
         return [dict(m) for m in members]
 
     def chat_mute(self, chat_id: str) -> Optional[bool]:
@@ -3590,8 +3608,8 @@ class LarkXBackend(Backend):
         if me is not None and user_id == me.id and me.name:
             return me.name
         key = (user_id, chat_id or "")
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             hit = self._names.get(key)
         if hit is not None and hit[0] > now:
             return hit[1]
@@ -3608,6 +3626,7 @@ class LarkXBackend(Backend):
         with self._lock:
             if self._still(me):
                 self._names[key] = (now + (NAME_TTL if name else NAME_MISS_TTL), name)
+                self._prune_expired_caches_locked(time.monotonic())
         return name
 
     def react(self, chat_id: str, message_id: str, reaction: str) -> None:

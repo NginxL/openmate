@@ -818,6 +818,175 @@ class SwitchTest(Base):
         self.assertEqual(b._session()[1].id, other.id, "a late restore took the other account's place")
 
 
+class CacheExpiryTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        S.api_answers["chats.PullChatChattersRequest"] = {"chatters": {"7003": {"name": "示例同事丙"}}}
+        S.api_answers["chatters.PullChattersByIdsRequest"] = {"chatters": {
+            "7003": {"id": "7003", "name": "示例同事丙", "avatar": {"key": "v3_p"}},
+            "7004": {"id": "7004", "name": "示例同事丁"},
+            "7005": {"id": "7005", "avatar": {"key": "v3_q"}},
+        }}
+
+    def test_member_writes_prune_expired_lists_at_intervals(self):
+        b = self.b
+        request = "chats.PullChatChattersRequest"
+        members = S.api_answers[request]
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            b.chat_members("500")
+            expiry = clock.return_value + larkagentx.MEMBERS_TTL
+            clock.return_value = expiry - 1
+            kept = b.chat_members("501")
+            clock.return_value = expiry
+            S.api_answers[request] = R.ConnectionError("down")
+            with self.assertRaises(BackendError):
+                b.chat_members("500")
+            S.api_answers[request] = members
+            b.chat_members("502")
+            self.assertIn("500", b._members)
+
+            clock.return_value = expiry + larkagentx.CACHE_PRUNE_INTERVAL
+            b.chat_members("503")
+            self.assertNotIn("500", b._members)
+            S.api_answers[request] = R.ConnectionError("down")
+            self.assertEqual(b.chat_members("501"), kept)
+            with self.assertRaises(BackendError):
+                b.chat_members("500")
+
+    def test_avatar_writes_prune_expired_keys_and_keep_fresh_empty_keys(self):
+        b = self.b
+        request = "chatters.PullChattersByIdsRequest"
+        chatters = S.api_answers[request]
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertEqual(b._person_avatar("7003"), "v3_p")
+            expiry = clock.return_value + larkagentx.NAME_TTL
+            clock.return_value = expiry - larkagentx.CACHE_PRUNE_INTERVAL
+            self.assertEqual(b._person_avatar("7004"), "")
+            clock.return_value = expiry
+            self.assertIsNone(b._person_avatar("7003", ask=False))
+            S.api_answers[request] = R.ConnectionError("down")
+            self.assertIsNone(b._person_avatar("7003"))
+            self.assertIn("7003", b._person_avatars)
+
+            S.api_answers[request] = chatters
+            self.assertEqual(b._person_avatar("7005"), "v3_q")
+            self.assertNotIn("7003", b._person_avatars)
+            self.assertIsNone(b._person_avatar("7003", ask=False))
+            self.assertEqual(b._person_avatar("7004", ask=False), "")
+
+    def test_expired_group_name_falls_back_to_global_name(self):
+        b = self.b
+        names = b._known_names("500", ME)
+        S.user_names[("7003", "500")] = "群昵称"
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertEqual(b.user_name("7003", "500"), "群昵称")
+            expiry = clock.return_value + larkagentx.NAME_TTL
+            clock.return_value += larkagentx.CACHE_PRUNE_INTERVAL
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+
+            clock.return_value = expiry
+            self.assertEqual(names.get("7003", "7003"), "示例同事丙")
+            clock.return_value += larkagentx.CACHE_PRUNE_INTERVAL
+            self.assertEqual(names.get("7003", "7003"), "7003")
+
+    def test_empty_group_name_falls_back_to_global_name(self):
+        b = self.b
+        with patch.object(time, "monotonic", return_value=10000.0):
+            self.assertEqual(b.user_name("7006", "500"), "")
+            S.api_answers["chatters.PullChattersByIdsRequest"]["chatters"]["7006"] = {"name": "全局名字"}
+            self.assertEqual(b.user_name("7006"), "全局名字")
+
+            asked = len(S.api_calls)
+            self.assertEqual(b._known_names("500", ME).get("7006", "7006"), "全局名字")
+            self.assertEqual(b.user_name("7006", "500"), "")
+            self.assertEqual(len(S.api_calls), asked)
+
+    def test_fresh_group_name_takes_precedence_over_global_name(self):
+        b = self.b
+        S.user_names[("7003", "500")] = "群昵称"
+        with patch.object(time, "monotonic", return_value=10000.0):
+            self.assertEqual(b.user_name("7003", "500"), "群昵称")
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+            self.assertEqual(b._known_names("500", ME).get("7003"), "群昵称")
+
+    def test_name_writes_prune_expired_names(self):
+        b = self.b
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+            clock.return_value += larkagentx.NAME_TTL
+            self.assertIn(("7003", ""), b._names)
+
+            self.assertEqual(b.user_name("7004"), "示例同事丁")
+            self.assertNotIn(("7003", ""), b._names)
+            self.assertIn(("7004", ""), b._names)
+
+    def test_user_name_asks_service_again_at_expiry(self):
+        b = self.b
+        request = "chatters.PullChattersByIdsRequest"
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+            expiry = clock.return_value + larkagentx.NAME_TTL
+            S.api_answers[request]["chatters"]["7003"]["name"] = "改名后的同事"
+            asked = len(S.api_calls)
+
+            clock.return_value = expiry - 1
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+            self.assertEqual(len(S.api_calls), asked)
+
+            clock.return_value = expiry
+            self.assertEqual(b.user_name("7003"), "改名后的同事")
+            self.assertEqual(S.api_calls[asked:], [(request, {"chatterIds": ["7003"]})])
+
+    def test_member_writes_prune_expired_names_and_keep_fresh_entries(self):
+        b = self.b
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertEqual(b.user_name("7003"), "示例同事丙")
+            expiry = clock.return_value + larkagentx.NAME_TTL
+            clock.return_value = expiry - larkagentx.NAME_MISS_TTL
+            self.assertEqual(b.user_name("7006", "500"), "")
+            clock.return_value = expiry - larkagentx.CACHE_PRUNE_INTERVAL
+            self.assertEqual(b.user_name("7004"), "示例同事丁")
+            self.assertEqual(b.user_name("7007", "500"), "")
+
+            clock.return_value = expiry
+            b.chat_members("501")
+            self.assertNotIn(("7003", ""), b._names)
+            self.assertNotIn(("7006", "500"), b._names)
+            self.assertIn(("7004", ""), b._names)
+            self.assertIn(("7007", "500"), b._names)
+
+    def test_expired_chats_still_affect_reads_after_a_sweep(self):
+        b = self.b
+        S.chats["500"] = {"id": "500", "type": 2, "chatMode": 3, "name": "话题群"}
+        with patch.object(time, "monotonic", return_value=10000.0) as clock:
+            self.assertTrue(b.chat_info("500").topic)
+            clock.return_value += larkagentx.CHAT_TTL
+            b.chat_members("501")
+
+            self.assertTrue(b._topic_group(b._client, "500", ask=False))
+            S.chats["500"] = R.ConnectionError("down")
+            with self.assertRaises(BackendError):
+                b.chat_info("500")
+
+    def test_switching_accounts_clears_fresh_cached_values(self):
+        b = self.b
+        with patch.object(time, "monotonic", return_value=10000.0):
+            self.assertTrue(b.chat_members("500"))
+            self.assertEqual(b._person_avatar("7003"), "v3_p")
+            S.user_names[("7003", "500")] = "群昵称"
+            self.assertEqual(b.user_name("7003", "500"), "群昵称")
+            S.chats["500"] = {"id": "500", "type": 2, "name": "群"}
+            self.assertEqual(b.chat_info("500").name, "群")
+
+            qr = b.login_start()
+            S.user_id = "7999"
+            S.qr_script = [(True, {}, 0)]
+            self.assertEqual(b.login_poll(qr.state), "confirmed")
+            self.assertEqual(b.login_finish(qr.state).account.id, "7999")
+            self.assertFalse(b._members or b._person_avatars or b._names or b._chats)
+
+
 # ---------------------------------------------------------------- thread-first chats and @s
 
 
