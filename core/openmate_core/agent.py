@@ -2265,7 +2265,8 @@ class AgentRunner:
     def _restart_gone(self, run: dict, epoch: Optional[int]) -> Optional[dict]:
         """The run made ready to start a new conversation in place of the one it was to go on in, which the user
         deleted in Persona (_conversation_gone; Platform.agent_restart_gone): what it kept for the follow-up (the send
-        to retry, that conversation's computer) dropped, so the start places it and builds its request with the
+        to retry, that conversation's computer, the earlier start it waited for) dropped, so a resume after a restart
+        starts it again (_resume_how), and the start places it and builds its request with the
         thread's context as for a first request; marked gone_restart, so a failure of that start is said without the
         hub's words (GONE_RESTART_FAILED). None when the run is no longer starting here (stopped, started meanwhile,
         or another account's sign-in took the store)."""
@@ -2275,6 +2276,7 @@ class AgentRunner:
                 return None
             cur.pop("send_pending", None)
             cur.pop("remote", None)
+            cur.pop("waiting_start", None)  # the earlier start it waited for was confirmed: it reached its conversation
             cur["gone_restart"] = True
             if not self.store.run_put(cur):
                 return None
