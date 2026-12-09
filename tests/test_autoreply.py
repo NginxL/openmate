@@ -161,6 +161,24 @@ class AutoReplyPresenceTest(unittest.TestCase):
                     self.assertNotIn(self.app.cid + "_send", prompt)
         self.assertIn("要给别人发消息，照常走确认卡片", "\n".join(self.agent._lookup_instructions("")))
 
+    def test_auto_prompt_disallows_bare_acknowledgments_except_in_guest_mode(self):
+        row = self.record("user_example_b", "@示例用户 这个 @示例同事甲 @示例同事乙 确认下吧", at_me=True)
+        run = self.agent._new_run(row, row["text"], self.now)
+        run["kind"] = "auto"
+        no_bare_ack = "不要只回「收到」「好的」「了解」「我看下」"
+        for full in (True, False):
+            with self.subTest(full=full):
+                self.agent.auto_full = full
+                prompt = self.agent._instructions(run)
+                if full:
+                    self.assertIn(no_bare_ack, prompt)
+                    self.assertIn("能查清就直接回答查到的结果", prompt)
+                    self.assertIn("需要我拍板，或回复等于替我答应以后做事，就按上面的规则起草", prompt)
+                    self.assertIn("查不清，也没有需要我决定的事，就不回复", prompt)
+                else:
+                    self.assertNotIn(no_bare_ack, prompt)
+                    self.assertIn("只回一句「收到」", prompt)
+
 
 class AutoReplyTest(unittest.TestCase):
     def test_switch_on_then_an_at_me_is_answered_as_me(self):
