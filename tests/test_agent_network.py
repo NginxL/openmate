@@ -162,6 +162,39 @@ class RestartWriteTest(unittest.TestCase):
         self.assertFalse(done.get("error"))
         self.assertEqual(len(h.http.starts()), 1)
 
+    def test_restart_after_the_conversation_was_found_deleted_starts_a_new_one(self):
+        # (Feishu's agent_restart_gone) cut off between dropping the deleted conversation's send and asking for the new
+        # one: nothing was delivered anywhere, so the resume starts the new conversation, never "cannot confirm"
+        h = agent(self, timing=timing())
+        first = ask(h, "/agent 开会话")
+        resolve(h, first)
+        h.http.send_refused["sess-1"] = (410, "conversation_deleted", "none")
+        runner = h.app.agent
+        cut = threading.Event()
+
+        def interrupted(*args, **kwargs):
+            runner._stop.set()
+            cut.set()
+            raise SystemExit
+
+        interceptor = patch.object(runner, "_start_op", side_effect=interrupted)
+        interceptor.start()
+        self.addCleanup(interceptor.stop)
+        msg = follow_up(h, first, "/agent 会话删了以后重启")
+        self.assertTrue(cut.wait(2))
+        kept = run_of(h, msg)
+        self.assertTrue(kept.get("gone_restart"))
+        self.assertFalse(kept.get("send_pending") or kept.get("start_op"))
+        self.assertEqual(len(h.http.starts()), 1)
+
+        h2 = h.restart()
+        h2.wait_ok()
+        resumed = running(h2, msg)
+        self.assertNotEqual(resumed["session_id"], "sess-1")
+        self.assertEqual(len(h.http.starts()), 2)
+        self.assertEqual(len(h.http.messages_to("mac-example", "sess-1")), 1, "the deleted one is not asked again")
+        self.assertFalse(any("扩展重启了" in m["text"] for m in h2.sent()))
+
     def test_restart_before_forward_post_sends_once_to_the_task_agent(self):
         h, first, original, sid = dispatched(self, timing=timing())
         cut, call, _ = self.cut_off(h, "send_message")

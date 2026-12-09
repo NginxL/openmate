@@ -691,6 +691,10 @@ class AgentRunner:
             return "op"
         if run.get("engine_slot") and age < self.app.timing.agent_fresh:
             return "again"  # admission was saved before a prompt or write was attempted
+        if run.get("gone_restart") and age < self.app.timing.agent_fresh:
+            # its conversation was deleted (nothing delivered) and the new one's start not yet asked for (no start_op):
+            # it starts again, as a new conversation
+            return "again"
         return ""
 
     def stop(self) -> None:
@@ -1726,7 +1730,8 @@ class AgentRunner:
         waited = not alternate and self._wait_handed(run)  # a follow-up before it being handed on first
         if waited and self._state(run["id"]) != "starting":
             return  # stopped (or wiped) while it waited
-        prev = None if run.get("start_op") else self._previous(run)  # one with an operation: a new conversation
+        # one with an operation, or one whose conversation was deleted (_restart_gone): a new conversation
+        prev = None if run.get("start_op") or run.get("gone_restart") else self._previous(run)
         if prev is None and run.get("waiting_start"):
             self._fail(run["id"], "这条追问没有发出，上一条 %s 的会话还没有确认。" % self._prefix_of(run))
             return
