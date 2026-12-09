@@ -174,6 +174,7 @@ TOPIC_MODE_TTL = 3600.0  # …this long (a group may be switched back; a refusal
 _READS_ONLY = threading.local()  # LarkXBackend.reads_only: this thread's reads ask nothing that changes things
 OPEN_CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]{1,120}")  # a chat's open-platform id as the service's records say it
 TOPIC_REFUSAL = 5801  # the error code of Feishu's refusal of a new message to a group in topic mode
+ERROR_WORDS_MOST = 120  # characters of Feishu's own error message said with a refused send (_clean_words)
 TOPIC_TOO_OLD = "这个群的消息以话题形式展示，飞书要求更新的客户端才能在里面开新话题，这次没有发出；回复群里已有的话题可以发"
 # A group in topic mode takes a new message (as a topic of its own) only from a client whose x-command-version is
 # newer than the one LarkAgentX names (5.7.0: refused with TOPIC_REFUSAL, "update to the latest version"); the same
@@ -628,6 +629,127 @@ def image_token(body: bytes) -> str:
     resp = lark_all_pb2.pan.PutImageResponse()
     resp.ParseFromString(bytes(body or b""))
     return str(resp.cryptoToken or "").strip()
+
+
+def as_new_topic(pkt):
+    """LarkAgentX's packet of a new message (build_send_message_packet without a root; already a picture, a POST or
+    with its @s, as it goes), marked as a new topic of a thread-first group (PutMessageRequest.isThreadGroupTopic,
+    field 10): such a group takes a new message with @s or formatting only so (larkx #1755, nwverse/persona-extensions
+    97d47f4). Never on a reply: one in a topic carries its root instead."""
+    from larkx.proto import lark_all_pb2
+
+    req = lark_all_pb2.messages.PutMessageRequest()
+    req.ParseFromString(pkt.payload)
+    req.isThreadGroupTopic = True
+    pkt.payload = req.SerializeToString()
+    return pkt
+
+
+def wire_values(data: bytes) -> Optional[Dict[int, list]]:
+    """The top-level fields of a protobuf message, {field number: [values]}: a varint as an int, a length-delimited
+    field as its bytes (fixed-size fields are skipped); None when it does not read to its end (cut off, or not a
+    message)."""
+    out: Dict[int, list] = {}
+    data = bytes(data or b"")
+    i, n = 0, len(data)
+
+    def varint() -> int:
+        nonlocal i
+        v, shift = 0, 0
+        while i < n and shift < 64:
+            c = data[i]
+            i += 1
+            v |= (c & 0x7F) << shift
+            if not c & 0x80:
+                if v >> 64:
+                    raise ValueError("over 64 bits")
+                return v
+            shift += 7
+        raise ValueError("cut off or too long")
+
+    try:
+        while i < n:
+            key = varint()
+            field, kind = key >> 3, key & 7
+            if field < 1:
+                return None
+            if kind == 0:
+                out.setdefault(field, []).append(varint())
+            elif kind == 2:
+                size = varint()  # (read before i moves on: "i += varint()" would add to the old i)
+                if i + size > n:
+                    return None
+                out.setdefault(field, []).append(data[i:i + size])
+                i += size
+            elif kind == 1:
+                i += 8
+            elif kind == 5:
+                i += 4
+            else:
+                return None
+    except ValueError:
+        return None
+    return out if i == n else None
+
+
+def _clean_words(value, most: int = ERROR_WORDS_MOST) -> str:
+    """A service's error message as one short printable line (control characters out, spaces collapsed, at most most
+    characters), for an error said to people; never a message's own words."""
+    if not isinstance(value, str):
+        return ""
+    s = "".join(" " if ord(ch) < 32 or 127 <= ord(ch) < 160 or ch in "  " else ch for ch in value)
+    return " ".join(s.split())[:most]
+
+
+def lark_error(data: bytes) -> Tuple[int, str]:
+    """(code, words) of Feishu's error answer: a LarkError (message 1, code 2, userErrMessage 4) or JSON
+    {"code", "msg" | "message"}; the words cleaned (_clean_words). (0, "") when it says neither. Nothing else of the
+    answer is read."""
+    raw = bytes(data or b"")
+    if raw.lstrip().startswith(b"{"):
+        try:
+            d = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return 0, ""
+        if not isinstance(d, dict):
+            return 0, ""
+        code = d.get("code")
+        code = code if isinstance(code, int) and not isinstance(code, bool) else 0
+        words = d.get("msg") or d.get("message") or ""
+        return code, _clean_words(words) if isinstance(words, str) else ""
+    fields = wire_values(raw)
+    if not fields:
+        return 0, ""
+    codes = [v for v in fields.get(2, ()) if isinstance(v, int)]
+    code = codes[-1] if codes else 0
+    if code >= 1 << 63:  # an int32 below zero goes as ten bytes
+        code -= 1 << 64
+    words = ""
+    for f in (1, 4):  # message, else userErrMessage
+        texts = [v for v in fields.get(f, ()) if isinstance(v, bytes)]
+        if texts:
+            try:
+                words = _clean_words(texts[-1].decode("utf-8"))
+            except UnicodeDecodeError:
+                words = ""
+        if words:
+            break
+    return code, words
+
+
+def put_refusal(content: bytes) -> Optional[Tuple[int, int, str]]:
+    """(packet status, code, words) when a send's answer is a gateway packet whose status is not 0: Feishu refused it
+    (its payload a LarkError, lark_error), nothing went out. None otherwise: an answer to read for the new message's
+    id (decode_put_message_response), which is read only after this."""
+    fields = wire_values(content)
+    if not fields:
+        return None
+    status = [v for v in fields.get(4, ()) if isinstance(v, int)]
+    if not status or not status[-1]:
+        return None
+    payload = [v for v in fields.get(5, ()) if isinstance(v, bytes)]
+    code, words = lark_error(payload[-1]) if payload else (0, "")
+    return status[-1], code, words
 
 
 def wire_varints(data: bytes) -> Optional[Dict[int, List[int]]]:
@@ -3913,6 +4035,7 @@ class LarkXBackend(Backend):
         if _client is not None and client is not _client:
             raise SendRejected("刚换了%s账号，这张图片没有发出" % self.region.label)
         b = self.lx.builders
+        new_topic = False  # a new message to a thread-first group: a topic of its own, marked so (as_new_topic)
 
         def build(root_id: str = "", thread_chat: bool = False):
             rid = self.lx.ids.generate_long_request_id()
@@ -3921,12 +4044,17 @@ class LarkXBackend(Backend):
             else:
                 pkt = b.build_send_message_packet(text, chat_id, rid)
             if _image:
-                return as_image(pkt, _image)
-            if tree is not None:
-                return as_post(pkt, tree)
-            return with_mentions(pkt, text, people) if people else pkt
+                pkt = as_image(pkt, _image)
+            elif tree is not None:
+                pkt = as_post(pkt, tree)
+            elif people:
+                pkt = with_mentions(pkt, text, people)
+            if new_topic and not root_id:  # every kind of new message there: text, @s, a POST, a picture
+                pkt = as_new_topic(pkt)
+            return pkt
 
         new_in_group = False  # a new message to a group (one in topic mode takes it from a newer client only)
+        asked = False  # whether the group was asked about (a read) after the session was taken: checked again
         into_topic = ""  # a quote in a group: the message whose topic it goes into when the group shows topics
         try:
             if root and (fresh_topic is not None or not self._is_dm(client, chat_id)):  # (in_thread: read just now)
@@ -3956,15 +4084,22 @@ class LarkXBackend(Backend):
                     pkt = build(reply_to or root, True)
                     into_topic = (reply_to or root) if group else ""
             else:
-                pkt = build()
                 new_in_group = not self._known_dm(chat_id)  # (known, no request; only a group refuses so anyway)
+                if new_in_group:
+                    # a thread-first group takes it as a topic of its own (larkx #1755): from the chats read, else
+                    # LarkAgentX's own check (a read, once per chat: it keeps the answer); not known, as before
+                    with self._lock:
+                        asked = chat_id not in self._chats
+                    new_topic = self._topic_group(client, chat_id, True)
+                pkt = build()
         except Exception as e:
             raise SendRejected("没能组成这条%s消息（%s）" % (self.region.label, type(e).__name__))
-        if _client is not None:
+        if _client is not None or asked:
             with self._lock:
-                same = self._client is client  # right before it goes: the uploading session is still the one
+                same = self._client is client  # right before it goes: the session that took it is still the one
             if not same:
-                raise SendRejected("刚换了%s账号，这张图片没有发出" % self.region.label)
+                raise SendRejected(("刚换了%s账号，这张图片没有发出" if _client is not None else "刚换了%s账号，这条没有发出")
+                                   % self.region.label)
         try:
             content = client._gateway_post(pkt)
         except Exception as e:
@@ -4018,20 +4153,38 @@ class LarkXBackend(Backend):
         return self._sent_id(self.lx.builders, content, chat_id, "")
 
     def _sent_id(self, builders, content, chat_id: str, under: str) -> str:
-        """The new message's id from a send's answer. An answer without one (unreadable, or no id in it) is an unknown
-        outcome, said in the log as well (larkx #1719: a send that came back without an id was silent there), with
-        where it was to go, never its words."""
+        """The new message's id from a send's answer. Feishu's refusal (larkx #1755), read before anything else of
+        it: a gateway packet whose status is not 0 (put_refusal), or a negative id: SendRejected, nothing went out,
+        said with Feishu's code and cleaned words (_refused). An answer without an id (unreadable, or no id in it) is an
+        unknown outcome. Both said in the log as well (larkx #1719: a send that came back without an id was silent
+        there), with where it was to go and the status and code, never its words or Feishu's."""
+        where = " (under %s)" % under if under else ""
+        refusal = put_refusal(content)
+        if refusal is not None:
+            status, code, words = refusal
+            log.warning("a send to chat %s%s was refused (packet status %d, code %d): nothing went out", chat_id,
+                        where, status, code)
+            raise SendRejected(self._refused("状态 %d" % status, code, words))
         try:
             msg_id = _id(builders.decode_put_message_response(content))
         except Exception:
-            log.warning("a send to chat %s%s came back unreadable: not known whether it went out", chat_id,
-                        " (under %s)" % under if under else "")
+            log.warning("a send to chat %s%s came back unreadable: not known whether it went out", chat_id, where)
             raise BackendError("%s收下了这条消息，但回答看不懂，不确定是否发出" % self.region.label, "unknown")
         if not msg_id:
             log.warning("a send to chat %s%s came back without a message id: not known whether it went out", chat_id,
-                        " (under %s)" % under if under else "")
+                        where)
             raise BackendError("%s的回答里没有消息 id，不确定是否发出" % self.region.label, "unknown")
+        if msg_id.startswith("-"):  # a refused message comes back with an id such as -1, and is not in the chat
+            log.warning("a send to chat %s%s came back with a negative message id: refused, nothing went out", chat_id,
+                        where)
+            raise SendRejected(self._refused("消息 id 是负数", 0, ""))
         return msg_id
+
+    def _refused(self, what: str, code: int, words: str) -> str:
+        """A refused send in words: what Feishu said (an HTTP status, a packet status), its error code and its own
+        cleaned message when it gave them; never the message's words or anything of the session."""
+        said = what + ("，错误码 %d" % code if code else "") + ("：%s" % words if words else "")
+        return "%s拒绝了这条消息（%s）" % (self.region.label, said)
 
     def _mention_list(self, text: str, mentions, rich: bool = False) -> Tuple[str, List[Tuple[str, str, int]]]:
         """send's text and mentions checked: [(user id, name, offset)] where the text writes "@name" at offset (the
@@ -4095,8 +4248,10 @@ class LarkXBackend(Backend):
             return _for_now(SendRejected("连不上%s，消息没有发出" % label))
         if isinstance(e, R.HTTPError):
             status = _int(getattr(getattr(e, "response", None), "status_code", 0))
-            if 400 <= status < 500:
-                return SendRejected("%s拒绝了这条消息（HTTP %d）" % (label, status), status)
+            if 400 <= status < 500:  # refused: with Feishu's code and cleaned words when its answer says them
+                body = getattr(getattr(e, "response", None), "content", b"")
+                code, words = lark_error(body) if isinstance(body, (bytes, bytearray)) else (0, "")
+                return SendRejected(self._refused("HTTP %d" % status, code, words), status)
             return BackendError("%s出错了（HTTP %d），不确定消息是否发出" % (label, status), "unknown")
         return BackendError("发送时和%s的连接出错，不确定消息是否发出" % label, "unreachable")
 

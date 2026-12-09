@@ -287,6 +287,37 @@ pkt = larkagentx.as_image(b.lx.builders.build_send_message_packet("[图片]", "9
 lr = LA.messages.PutMessageRequest(); lr.ParseFromString(pkt.payload)
 out["as_image"] = [lr.type, lr.content.cryptoToken, lr.content.HasField("richText"), lr.chatId, lr.rootId,
                    lr.parentId, lr.isReplyInThread, pkt.cmd]
+tc_pkt = b.lx.builders.build_send_message_packet("@张三 新话题", "902", "rid")
+tc_pkt = larkagentx.as_new_topic(larkagentx.with_mentions(tc_pkt, "@张三 新话题", [("7001", "张三", 0)]))
+lr = LA.messages.PutMessageRequest(); lr.ParseFromString(tc_pkt.payload)
+pi_pkt = larkagentx.as_new_topic(larkagentx.as_image(b.lx.builders.build_send_message_packet("[图片]", "902", "rid"),
+                                                     "tok_example"))
+li = LA.messages.PutMessageRequest(); li.ParseFromString(pi_pkt.payload)
+out["as_new_topic"] = [lr.isThreadGroupTopic, lr.chatId, lr.rootId, lr.isReplyInThread, lr.type,
+                       list(lr.content.richText.atIds) != [], list(lr.atUserIdList), tc_pkt.cmd,
+                       li.isThreadGroupTopic, li.type, li.content.cryptoToken]
+def varint(n):
+    out = b""
+    while True:
+        low, n = n & 0x7F, n >> 7
+        if not n:
+            return out + bytes([low])
+        out += bytes([low | 0x80])
+def lark_error(code, words, field=1):  # errors.LarkError by hand: its class would load the full definitions
+    w = words.encode("utf-8")
+    return bytes([field << 3 | 2]) + varint(len(w)) + w + b"\x10" + varint(code & ((1 << 64) - 1))
+refused = b.lx.P.Packet(); refused.cmd = 5; refused.status = 3
+refused.payload = lark_error(230002, "Bot/User can NOT be out of the chat.\n")
+neg = b.lx.P.PutMessageResponse(); neg.message.id = "-1"
+negp = b.lx.P.Packet(); negp.cmd = 5; negp.payload = neg.SerializeToString()
+okr = b.lx.P.PutMessageResponse(); okr.message.id = "7400000000000000001"
+okp = b.lx.P.Packet(); okp.cmd = 5; okp.payload = okr.SerializeToString()
+
+out["refusals"] = [list(larkagentx.put_refusal(refused.SerializeToString())), larkagentx.put_refusal(negp.SerializeToString()),
+                   b.lx.builders.decode_put_message_response(negp.SerializeToString()),
+                   larkagentx.put_refusal(okp.SerializeToString()),
+                   b.lx.builders.decode_put_message_response(okp.SerializeToString()),
+                   list(larkagentx.lark_error(lark_error(-7, "没有权限", field=4)))]
 token_answer = LA.pan.PutImageResponse(); token_answer.cryptoToken = "t" * 300  # a length of two bytes
 out["image_token"] = [larkagentx.image_token(token_answer.SerializeToString()) == "t" * 300,
                       larkagentx.image_token(b"")]
@@ -645,6 +676,14 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["as_image"], [5, "tok_example", False, "900", "80", "80", True, 5],
                          "a picture in the thread a text would go to: type IMAGE, only the upload's token")
         self.assertEqual(out["image_token"], [True, ""], "the upload's answer read by its class (a long token too)")
+        self.assertEqual(out["as_new_topic"], [True, "902", "", False, 4, True, [7001], 5, True, 5, "tok_example"],
+                         "larkx #1755: a new topic of a thread-first group marked so (field 10), its @s and its"
+                         " picture kept, no root and no reply-in-thread mark")
+        self.assertEqual(out["refusals"], [[3, 230002, "Bot/User can NOT be out of the chat."], None, "-1", None,
+                                           "7400000000000000001", [-7, "没有权限"]],
+                         "larkx #1755: a packet whose status is not 0 read as a refusal with LarkError's code and"
+                         " cleaned words; a negative id is in a packet of status 0 (send() refuses it); an answer"
+                         " with an id is no refusal; a code below zero and the user-facing message read too")
         self.assertEqual(out["avatars"], [
             "https://internal-api-lark-file.feishu.cn/static-resource/v1/v3_example_group~?image_size=240x240"
             "&cut_type=&quality=&format=image&sticker_format=.webp", "", None, ""],

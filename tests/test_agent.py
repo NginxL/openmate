@@ -522,6 +522,62 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual(h.app.store.run_get(run1["id"])["request_id"], first.id)
 
 
+class DeletedConversationTest(unittest.TestCase):
+    """A follow-up whose conversation the user deleted in Persona (Platform.agent_restart_gone, Feishu): a new
+    conversation takes the request, with the thread's context; never the hub's refusal in the chat."""
+
+    def first_turn(self, h):
+        first = ask(h, "/agent 第一个问题")
+        started(h)
+        sid = running(h, first)["session_id"]
+        h.http.add(sid, "assistant", "text", "第一个回答")
+        h.http.end_turn(sid)
+        wait_until(lambda: replies(h), what="first answer")
+        return first, sid
+
+    def test_a_new_conversation_takes_the_follow_up(self):
+        for gone in ((410, "conversation_deleted", "none"), (404, "not_found", "")):
+            with self.subTest(gone=gone):
+                h = agent(self)
+                first, sid = self.first_turn(h)
+                h.http.send_refused[sid] = gone  # deleted in Persona, or the hub has no such session
+                second = ask(h, "/agent 接着问", root_id=first.id)
+                start = started(h, 2)
+                run2 = running(h, second)
+                self.assertNotEqual(run2["session_id"], sid, "a conversation of its own")
+                self.assertEqual(len(h.http.posts("/api/v1/sessions/mac-example/%s/messages" % sid)), 1,
+                                 "the deleted one was asked once, never again")
+                self.assertIn("接着问", start["body"]["prompt"])
+                self.assertIn("第一个问题", start["body"]["prompt"], "the thread's context, as for a first request")
+                self.assertTrue(run2.get("gone_restart"))
+                self.assertNotIn("continued", run2)
+                h.http.add(run2["session_id"], "assistant", "text", "第二个回答")
+                h.http.end_turn(run2["session_id"])
+                wait_until(lambda: len(replies(h)) == 2, what="second answer")
+                s = replies(h)[-1]
+                self.assertEqual((s["text"], s["reply_to"], s["root"]), ("第二个回答\n\n" + SUFFIX, second.id, first.id))
+                self.assertFalse(any("没能" in m["text"] or "refused" in m["text"] for m in h.sent()),
+                                 "nothing of the refusal in the chat")
+                third = ask(h, "/agent 再问", root_id=first.id)
+                wait_until(lambda: h.http.posts("/api/v1/sessions/mac-example/%s/messages" % run2["session_id"]),
+                           what="the next follow-up in the new conversation")
+                self.assertEqual(len(h.http.starts()), 2)
+                running(h, third)
+
+    def test_a_start_that_fails_too_is_said_without_the_hub_s_words(self):
+        h = agent(self)
+        first, sid = self.first_turn(h)
+        h.http.send_refused[sid] = (410, "conversation_deleted", "none")
+        h.http.start_fail = 400  # {"error": "refused"}: the hub's words never reach the chat
+        second = ask(h, "/agent 接着问", root_id=first.id)
+        failed = wait_until(lambda: (lambda r: r if r["state"] == "failed" else None)(run_of(h, second)), what="failed")
+        neutral = "这条请求没能开始处理，请稍后重新发送。"
+        self.assertEqual(failed["error"], neutral)
+        said = wait_until(lambda: [m for m in h.sent() if neutral in m["text"]], what="said")
+        self.assertEqual(said[0]["reply_to"], second.id)
+        self.assertFalse(any("refused" in m["text"] or "没能启动" in m["text"] for m in h.sent()))
+
+
 class SupersedeTest(unittest.TestCase):
     def test_a_second_request_while_the_first_runs_gets_the_single_answer(self):
         h = agent(self)

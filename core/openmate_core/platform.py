@@ -127,6 +127,11 @@ class Platform:
     #: archive.changes says each group's mute state (larkx #1626): a group not surely normal goes as muted, one whose
     #: state cannot be read now waits (the cursor stops before it). Feishu: yes. WeChat: no (as before)
     archive_mutes: bool = False
+    #: an /agent follow-up whose conversation the user deleted in Persona (the hub refuses the send: 410
+    #: conversation_deleted, or 404 for a session it no longer has; nothing was delivered) starts a new conversation
+    #: for the request instead of failing, and a failure of that start is said without the hub's words. Feishu: yes.
+    #: WeChat: no (the request fails with the hub's reason, as before)
+    agent_restart_gone: bool = False
 
 
 @dataclass

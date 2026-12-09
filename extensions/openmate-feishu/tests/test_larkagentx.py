@@ -24,7 +24,7 @@ for p in (os.path.join(ROOT, "core"), EXT_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from openmate_core.backend import BackendError, CredentialsExpired, SendRejected  # noqa: E402
+from openmate_core.backend import BackendError, Chat, CredentialsExpired, SendRejected  # noqa: E402
 from openmate_feishu import larkagentx, launch  # noqa: E402
 
 FAKES = os.path.join(HERE, "fakelarkx")
@@ -102,6 +102,26 @@ class Base(unittest.TestCase):
         c.update(creds)
         b.restore(c)
         return b
+
+
+def _varint(n: int) -> bytes:
+    out = b""
+    while True:
+        low, n = n & 0x7F, n >> 7
+        if not n:
+            return out + bytes([low])
+        out += bytes([low | 0x80])
+
+
+def lark_error_bytes(code: int = 0, words: bytes = b"") -> bytes:
+    """A LarkError as Feishu answers a refusal with one: its message (field 1), then its code (field 2)."""
+    return ((b"\x0a" + _varint(len(words)) + words) if words else b"") + \
+        ((b"\x10" + _varint(code & ((1 << 64) - 1))) if code else b"")
+
+
+def gateway_packet(status: int, payload: bytes = b"") -> bytes:
+    """The gateway's answer packet: command 5, its status (field 4), its payload (field 5)."""
+    return b"\x18\x05" + b"\x20" + _varint(status) + b"\x2a" + _varint(len(payload)) + payload
 
 
 # ---------------------------------------------------------------- mapping
@@ -1032,6 +1052,9 @@ class SendTest(Base):
         S.chats.update({"500": {"id": "500", "type": 2, "name": "示例项目群"}, "501": {"id": "501", "type": 1},
                         "502": {"id": "502", "type": 2, "chatMode": 2}})
         S.thread_chats.add("502")
+        # as_new_topic on the fake packet (a dict; the real one: the smoke test)
+        self.addCleanup(setattr, larkagentx, "as_new_topic", larkagentx.as_new_topic)
+        larkagentx.as_new_topic = lambda pkt: dict(pkt, new_topic=True)
 
     def last(self):
         return S.posts[-1]
@@ -1158,6 +1181,7 @@ class SendTest(Base):
         self.assertEqual((first["newer"], again["newer"]), ({}, {"x-command-version": larkagentx.NEWER_COMMAND_VERSION}))
         self.assertEqual((again["root"], again["reply_in_thread"], again["mentions"]), ("", False, [("7001", "张三", 0)]))
         self.assertNotEqual(first["request"], again["request"], "a new request id")
+        self.assertFalse("new_topic" in first or "new_topic" in again, "its record says no thread mode: as before")
         self.assertTrue(b.topic_mode("507"))
         self.assertEqual(getattr(larkagentx._extra_headers, "value", None), None, "the header is gone after the post")
         n = len(S.posts)
@@ -1223,6 +1247,8 @@ class SendTest(Base):
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("86", False), "a quote again")
 
     def test_a_quote_or_a_new_message_never_waits_for_a_chat_read(self):
+        # (a new message to a group not in the chats read asks only whether it is thread-first, LarkAgentX's
+        # is_thread_chat, which keeps the answer; the session is checked again right before the post: the test after)
         b = self.b
         n = len(S.chat_info_calls)
         b.send("512", "引用", reply_to="85")
@@ -1287,6 +1313,94 @@ class SendTest(Base):
         self.assertEqual((S.posts[-1]["root"], S.posts[-1]["reply_in_thread"]), ("", False))
         b.send("502", "回复", reply_to="60", root="60")
         self.assertEqual((self.last()["root"], self.last()["reply_in_thread"]), ("60", False))
+
+    def test_a_new_topic_in_a_thread_first_group_is_marked_so(self):
+        # larkx #1755: a new message to a thread-first group opens a topic of its own (isThreadGroupTopic), whatever
+        # it carries; a reply, a quote, an ordinary group or a direct chat never carries the mark
+        b = self.b
+        self.patch_packets()
+        self.addCleanup(setattr, larkagentx, "as_post", larkagentx.as_post)
+        larkagentx.as_post = lambda pkt, tree: dict(pkt, post=True)
+        b.send("502", "新话题")
+        self.assertEqual((self.last()["root"], self.last().get("new_topic")), ("", True), "plain text")
+        b.send("502", "@张三 新话题", mentions=[("7001", "张三", 0)])
+        self.assertEqual((self.last()["mentions"], self.last().get("new_topic")), ([("7001", "张三", 0)], True), "an @")
+        b.send("502", "**要点**：新话题", rich=True)
+        self.assertEqual((self.last().get("post"), self.last().get("new_topic")), (True, True), "formatted (a POST)")
+        with b._lock:  # known from the chats read: no need to ask
+            b._chats["504"] = (time.monotonic() + 600, Chat(id="504", kind="group", name="话题群", topic=True))
+        b.send("504", "新话题")
+        self.assertTrue(self.last().get("new_topic"), "a thread-first group the chats read knows")
+        for args, kw in ((("502", "回复"), {"reply_to": "60", "root": "60"}), (("502", "引用"), {"reply_to": "61"}),
+                         (("500", "普通群"), {}), (("501", "私聊"), {})):
+            b.send(*args, **kw)
+            self.assertNotIn("new_topic", self.last(), repr(args))
+
+    def test_a_new_topic_s_question_then_the_session_checked_again(self):
+        b = self.b
+        S.chats["503"] = {"id": "503", "type": 2, "chatMode": 2}
+        S.thread_chats.add("503")
+        client = b._client
+        asked = client.is_thread_chat
+
+        def signed_out_meanwhile(chat_id):
+            with b._lock:
+                b._client = None
+            return asked(chat_id)
+
+        client.is_thread_chat = signed_out_meanwhile
+        n = len(S.posts)
+        with self.assertRaises(SendRejected) as e:
+            b.send("503", "新话题")
+        self.assertIn("刚换了", e.exception.message)
+        self.assertEqual(len(S.posts), n, "nothing sent with the old session")
+
+    def test_feishu_s_refusal_is_said_with_its_code_and_nothing_else(self):
+        # larkx #1755: a refusal is surely not sent (the core frees the request for another try): a packet whose
+        # status is not 0 (read before the answer is), a negative id, a 4xx; said with Feishu's code and its cleaned
+        # words only, never the message's words; the log has the status and code, never words
+        b = self.b
+        words = "Bot/User can NOT be out of the chat.\n\x00\u2028" + "x" * 300
+        S.post_answers = [gateway_packet(3, lark_error_bytes(230002, words.encode("utf-8")))]
+        with self.assertLogs("openmate.larkx", "WARNING") as logs, self.assertRaises(SendRejected) as e:
+            b.send("500", "消息正文")
+        said = e.exception.message
+        self.assertTrue(said.startswith("飞书拒绝了这条消息（状态 3，错误码 230002：Bot/User can NOT be out of the chat. x"), said)
+        self.assertNotIn("\n", said)
+        self.assertNotIn("\x00", said)
+        self.assertNotIn("消息正文", said)
+        self.assertLessEqual(len(said), len("飞书拒绝了这条消息（状态 3，错误码 230002：）") + larkagentx.ERROR_WORDS_MOST)
+        self.assertTrue(any("packet status 3, code 230002" in x and "chat 500" in x for x in logs.output), logs.output)
+        self.assertFalse(any("Bot/User" in x or "消息正文" in x for x in logs.output), "no words in the log")
+        for answer, expected in ((gateway_packet(1), "飞书拒绝了这条消息（状态 1）"),
+                                 (b"id:-1", "飞书拒绝了这条消息（消息 id 是负数）"),
+                                 (R.HTTPError("400", response=R.Response(400, lark_error_bytes(
+                                     5810, b"no permission\r\n  to send"))),
+                                  "飞书拒绝了这条消息（HTTP 400，错误码 5810：no permission to send）"),
+                                 (R.HTTPError("403", response=R.Response(403, json.dumps(
+                                     {"code": 99991663, "msg": "token invalid", "token": "t-example-secret",
+                                      "data": {"cookie": "c-example"}}).encode())),
+                                  "飞书拒绝了这条消息（HTTP 403，错误码 99991663：token invalid）"),
+                                 (R.HTTPError("403", response=R.Response(403)), "飞书拒绝了这条消息（HTTP 403）")):
+            n = len(S.posts)
+            S.post_answers = [answer]
+            with self.assertRaises(SendRejected, msg=expected) as e:
+                b.send("500", "x")
+            self.assertEqual(e.exception.message, expected)
+            self.assertEqual(len(S.posts), n + 1, "never sent again")
+        # refused on the retry of what a group in topic mode refused: surely not sent either
+        S.chats["514"] = {"id": "514", "type": 2, "chatMode": 1}
+        S.post_answers = [self.refusal(), gateway_packet(2, lark_error_bytes(5801, b"update"))]
+        with self.assertRaises(SendRejected) as e:
+            b.send("514", "新话题")
+        self.assertIn("错误码 5801", e.exception.message)
+        # an outcome Feishu did not say stays unknown: never taken for a refusal
+        for answer in (R.HTTPError("502", response=R.Response(502, lark_error_bytes(1, b"busy"))), b"empty", b"garbage",
+                       gateway_packet(0), R.ReadTimeout("r")):
+            S.post_answers = [answer]
+            with self.assertRaises(BackendError, msg=repr(answer)) as e:
+                b.send("500", "x")
+            self.assertNotIsInstance(e.exception, SendRejected, repr(answer))
 
     def test_real_mentions(self):
         b = self.b
@@ -3192,6 +3306,7 @@ class PictureTest(Base):
         requests.post = post
         self.addCleanup(delattr, requests, "post")
         for name, fake in (("as_image", lambda pkt, token: dict(pkt, image=token)),  # real ones: the smoke test
+                           ("as_new_topic", lambda pkt: dict(pkt, new_topic=True)),
                            ("image_token", lambda body: {b"answer": "tok_example"}.get(body, ""))):
             self.addCleanup(setattr, larkagentx, name, getattr(larkagentx, name))
             setattr(larkagentx, name, fake)
@@ -3218,6 +3333,12 @@ class PictureTest(Base):
                          ("tok_example", "90", True), "into the thread, as a text would")
         b.send_image("502", self.png, reply_to="60", root="60")
         self.assertEqual((S.posts[-1]["root"], S.posts[-1]["reply_in_thread"]), ("60", False), "a topic group's way")
+        self.assertNotIn("new_topic", S.posts[-1], "a reply in a topic: no new topic")
+        b.send_image("502", self.png)
+        self.assertEqual((S.posts[-1]["image"], S.posts[-1]["root"], S.posts[-1].get("new_topic")), ("tok_example", "", True),
+                         "a new topic of its own (larkx #1755)")
+        b.send_image("500", self.png)
+        self.assertNotIn("new_topic", S.posts[-1], "an ordinary group: as before")
 
     def test_nothing_is_sent_when_the_upload_is_not_taken(self):
         b = self.b

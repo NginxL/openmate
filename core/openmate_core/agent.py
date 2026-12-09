@@ -207,6 +207,9 @@ BOUND_REQUESTS_PER_HOUR = 20
 BOUND_QUEUE_NOTICE_AFTER = 180
 BOUND_QUEUE_MAX_AGE = 30 * 60
 BOUND_SESSION_GONE = "绑定的 Persona 会话已失效，请在飞书页重新绑定。"
+# a new conversation in place of a deleted one could not start (Platform.agent_restart_gone): said without the hub's
+# words, which may name sessions, computers or launchers in a chat others read
+GONE_RESTART_FAILED = "这条请求没能开始处理，请稍后重新发送。"
 BOUND_BINDING_GONE = "这个群的会话绑定已变更，请重新发送请求。"
 BOUND_NEEDS_YOU = "会话正在等你确认，请先到 Persona 里处理"
 BOUND_QUEUE_TIMEOUT = "Persona 会话排队超时，请重新发送请求。"
@@ -2174,6 +2177,12 @@ class AgentRunner:
                     if sending and e.send_uncertain:
                         self._watch_send(run, fields, attempt, e.code or "unknown")
                         return
+                    if sending and self.app.platform.agent_restart_gone and _conversation_gone(e):
+                        # the conversation was deleted in Persona (nothing delivered): a new one takes the request
+                        fresh = self._restart_gone(run, epoch)
+                        if fresh is not None:
+                            self._start_go(fresh, row, None, epoch)
+                        return
                     if op and (e.code in ("unknown", "assistant_in_doubt", "op_id_reused") or e.delivered == "unknown"):
                         break
                     if op and e.delivered == "none" and e.retryable is True:
@@ -2187,7 +2196,8 @@ class AgentRunner:
                                 e.status >= 500 or run["start_doubt"]["op_sent_at"] < attempt):
                             break
                         self._clear_submit(run, sending)
-                        self._fail(run["id"], "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
+                        self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart")
+                                   else "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
                         return
                     self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
                     continue
@@ -2198,7 +2208,8 @@ class AgentRunner:
             if pending and last_error is None:
                 self._watch_send(run, fields, pending["at"], "resume without receipt")
             elif last_error is not None:
-                self._fail(run["id"], "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
+                self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart")
+                           else "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
                            % (_hub_words(last_error), _span(t.agent_hub_wait)))
             elif reopened:
                 self._fail(run["id"], "已核对 Persona，没找到这个请求开的会话，已过重新启动的时间。")
@@ -2245,6 +2256,25 @@ class AgentRunner:
                     doubt["first_sent"] = 0.0
                 cur["start_doubt"] = run["start_doubt"] = doubt
             self.store.run_put(cur)
+
+    def _restart_gone(self, run: dict, epoch: Optional[int]) -> Optional[dict]:
+        """The run made ready to start a new conversation in place of the one it was to go on in, which the user
+        deleted in Persona (_conversation_gone; Platform.agent_restart_gone): what it kept for the follow-up (the send
+        to retry, that conversation's computer) dropped, so the start places it and builds its request with the
+        thread's context as for a first request; marked gone_restart, so a failure of that start is said without the
+        hub's words (GONE_RESTART_FAILED). None when the run is no longer starting here (stopped, started meanwhile,
+        or another account's sign-in took the store)."""
+        with self._lock(run["id"]), self.app.owned(epoch) as ok:
+            cur = self.store.run_get(run["id"]) if ok else None
+            if cur is None or cur["state"] != "starting":
+                return None
+            cur.pop("send_pending", None)
+            cur.pop("remote", None)
+            cur["gone_restart"] = True
+            if not self.store.run_put(cur):
+                return None
+        log.info("/agent %s: the conversation it was to go on in is no longer in Persona; a new one takes it", run["id"])
+        return cur
 
     @staticmethod
     def _start_fields(run: dict, sess: dict, guest: bool = False) -> dict:
@@ -5078,6 +5108,15 @@ def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thre
     if placement == "thread_chat" and root_id:
         return {"reply_to": request_id, "root": root_id, "to_chat": True}
     return {"reply_to": request_id, "root": root_id or old_root, "to_chat": False}
+
+
+def _conversation_gone(e: HubError) -> bool:
+    """Whether the hub refused a send because its conversation is no longer there: deleted in Persona (410
+    conversation_deleted) or not on the hub any more (404). Either way nothing was delivered."""
+    if e.delivered == "unknown":
+        return False
+    return e.status == 410 or e.code == "conversation_deleted" or (
+        e.status == 404 and e.code in ("", "not_found", "session_not_found"))
 
 
 def _hub_words(e: HubError) -> str:

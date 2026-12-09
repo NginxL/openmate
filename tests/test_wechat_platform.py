@@ -84,6 +84,24 @@ class WeChatPlatformTest(unittest.TestCase):
         self.assertNotIn("progress", reply["input_schema"]["properties"], "WeChat cannot edit: no progress")
         self.assertIn("只回复一次最终结果", reply["description"])
 
+    def test_a_follow_up_whose_conversation_was_deleted_fails_as_before(self):
+        # Platform.agent_restart_gone is Feishu's: on WeChat the follow-up fails with the hub's reason and nothing new
+        # is started, as before
+        self.assertFalse(openmate_wechat.platform().agent_restart_gone)
+        h = wechat(self)
+        first = ask(h, "/agent 第一个问题")
+        run1 = running(h, first)
+        sid = run1["session_id"]
+        h.tool("agent_reply", request=run1["id"], text="第一个回答")
+        h.http.end_turn(sid)
+        h.http.send_refused[sid] = (410, "conversation_deleted", "none")
+        second = ask(h, "/agent 接着问", root_id=first.id)
+        failed = wait_until(lambda: (lambda r: r if r and r["state"] == "failed" else None)(run_of(h, second)),
+                            what="failed")
+        self.assertEqual(failed["error"], "没能启动 Agent：refused")
+        self.assertEqual(len(h.http.posts("/api/v1/sessions/mac-example/%s/messages" % sid)), 1, "asked as before")
+        self.assertEqual(len(h.http.starts()), 1, "no new conversation")
+
     def test_agent_sends_no_progress_and_one_answer(self):
         h = wechat(self)
         msg = ask(h, "/agent 总结一下刚才的讨论")
