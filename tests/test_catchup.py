@@ -6,10 +6,15 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import os
+import sqlite3
+import sys
+import time
 import unittest
+from unittest.mock import patch
 
-from harness import Harness, wait_until
-from openmate_core.backend import BackendError, Chat
+from harness import ROOT, FixtureWorld, Harness, fast, wait_until
+from openmate_core.backend import BackendError, Chat, RecentChatsPage
 
 
 def stored(h, chat_id):
@@ -20,20 +25,931 @@ def caught_up(h):
     wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
 
 
-def away(h, while_down):
+class RetryTimer:
+    """Run the timer callback when the test has checked the preceding attempt."""
+
+    def __init__(self, delay, callback):
+        self.delay = delay
+        self.callback = callback
+        self.cancelled = False
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self, h):
+        assert not self.cancelled
+        self.callback()
+        caught_up(h)
+
+
+def away(h, while_down, wait_for_up=True):
     """Drop the link, run while_down (the world changes), bring it back and wait for its catch-up."""
     caught_up(h)
+    down(h)
+    while_down()
+    h.world.listen_error = None
+    if wait_for_up:
+        h.wait_ok()
+    caught_up(h)
+
+
+def down(h):
     h.world.listen_error = BackendError("网络不通", "unreachable")
     h.world.drop()
     wait_until(lambda: h.status()["state"] == "error", what="down")
     h.app._catchup_done.clear()
-    while_down()
-    h.world.listen_error = None
-    h.wait_ok()
-    caught_up(h)
+
+
+def debt(h):
+    return {cid: row for cid, row in h.app.store.catchup_progress().items() if row[2] is not None}
+
+
+def reads_of(h, chat):
+    return [entry for entry in h.world.history_calls if entry[0] == chat]
+
+
+def active_groups(count, old=1):
+    world = FixtureWorld(seed=False)
+    for i in range(count):
+        chat = "group-%03d" % i
+        world.add_chat(Chat(chat, "group", "Group %d" % i))
+        for j in range(old):
+            world.make(chat, "user_example_a", "old", ago=86400 - i - j)
+    return world
 
 
 class CatchUpTest(unittest.TestCase):
+    def test_lid_closed_messages_arrive_before_disconnect_is_detected(self):
+        world = active_groups(60)
+        h = Harness(self, world=world, config={"history_chats": 50}, timing=fast(catchup_retries=0))
+        h.sign_in()
+        h.app.store.meta_set("caught_up_at", str(time.time() - 65 * 60))
+        missed = [world.make("group-%03d" % (20 + (i * 17) % 40), "user_example_a", "while asleep",
+                             ago=60 * (60 - i)) for i in range(40)]
+        away(h, lambda: None)
+        self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in missed))
+
+    def test_message_delivered_at_wake_keeps_the_cutoff_at_send_time(self):
+        world = active_groups(60)
+        h = Harness(self, world=world, config={"history_chats": 50}, timing=fast(catchup_retries=0))
+        h.sign_in()
+        caught_up(h)
+        h.app.store.meta_set("caught_up_at", str(time.time() - 2 * 3600))
+        missed = [world.make("group-%03d" % (20 + (i * 17) % 40), "user_example_a", "while asleep",
+                             ago=60 * (60 - 59 * i / 39)) for i in range(40)]
+        woke = time.time()
+        late = world.push("group-000", "user_example_a", "sent before sleep, delivered at wake", ago=64 * 60)
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, lambda: None)
+        self.assertEqual(sum(h.app.store.message(m.chat_id, m.id) is not None for m in missed), 40)
+        self.assertEqual(float(h.app.store.meta_get("last_live_at")), late.at)
+        self.assertGreaterEqual(h.app.last_event, woke)
+        lookback = h.app._catchup_work.started - late.at + h.timing.catchup_margin
+        self.assertTrue(any("lookback=%.0f list_end=end" % lookback in line for line in logs.output))
+
+    def test_new_chat_keeps_messages_sent_before_wake(self):
+        h = Harness(self)
+        h.sign_in()
+        h.app.store.meta_set("caught_up_at", str(time.time() - 50 * 60))
+        chat = h.world.add_chat(Chat("sleep-dm", "dm", "Sleep DM"))
+        missed = [h.world.make(chat.id, "user_example_a", "while asleep", ago=minutes * 60)
+                  for minutes in (40, 30, 5)]
+        away(h, lambda: None)
+        self.assertEqual(stored(h, chat.id), [m.id for m in missed])
+
+    def test_restart_uses_the_throttled_last_live_receipt(self):
+        world = active_groups(24)
+        h = Harness(self, world=world, config={"history_chats": 50})
+        h.sign_in()
+        caught_up(h)
+        h.app.store.meta_set("caught_up_at", str(time.time() - 2 * 3600))
+        first = world.push("group-019", "user_example_a", "first push", ago=3600)
+        at = float(h.app.store.meta_get("last_live_at") or 0)
+        self.assertEqual(at, first.at)
+        for i in range(20):
+            world.push("group-%03d" % i, "user_example_a", "delivered within the checkpoint interval", ago=3570)
+        for i in range(20, 24):
+            world.make("group-%03d" % i, "user_example_a", "outside the live lookback", ago=5400)
+        self.assertEqual(float(h.app.store.meta_get("last_live_at")), at)
+        world.history_calls.clear()
+        h = h.restart()
+        h.wait_ok()
+        caught_up(h)
+        self.assertEqual(float(h.app.store.meta_get("last_live_at")), at)
+        self.assertEqual(len(world.history_calls), 20, "only the local list, whose 20 chats are an hour old")
+
+    def test_debt_preserves_an_unknown_chats_cutoff_across_restart(self):
+        h = Harness(self, timing=fast(catchup_retries=0))
+        h.sign_in()
+        h.app.store.meta_set("caught_up_at", str(time.time() - 3600))
+        chat = h.world.add_chat(Chat("owed-dm", "dm", "Deferred DM"))
+        missed = [h.world.make(chat.id, "user_example_a", "while asleep", ago=minutes * 60)
+                  for minutes in (40, 30, 5)]
+        h.world.history_fail_chats.add(chat.id)
+        away(h, lambda: None)
+        self.assertIn(chat.id, debt(h))
+        self.assertLess(debt(h)[chat.id][1], missed[0].at)
+        self.assertEqual(stored(h, chat.id), [])
+        h.world.history_fail_chats.clear()
+        h = h.restart()
+        h.wait_ok()
+        caught_up(h)
+        self.assertEqual(stored(h, chat.id), [m.id for m in missed])
+        self.assertEqual(debt(h), {})
+
+    def test_start_records_the_boundary_before_restore_connects(self):
+        h = Harness(self)
+        h.sign_in()
+        caught_up(h)
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        h.close()
+        with patch("openmate_core.app.ConnectorApp._link_loop") as listen:
+            h = h.restart()
+            wait_until(lambda: listen.called, what="listener started")
+            self.assertGreater(float(h.app.store.meta_get("catchup_before") or 0), 0)
+            self.assertEqual(h.app.link, "connecting")
+
+    def test_store_write_failure_during_disconnect_keeps_the_listener_running(self):
+        h = Harness(self)
+        h.sign_in()
+        connections = h.world.connections
+        begin = h.app.store.begin_catch_up
+        missed = []
+        inject = True
+
+        def begin_once(at, last_event):
+            nonlocal inject
+            if inject:
+                inject = False
+                raise sqlite3.OperationalError("database is locked")
+            return begin(at, last_event)
+
+        with patch.object(h.app.store, "begin_catch_up", begin_once), self.assertLogs("openmate", "WARNING") as logs:
+            away(h, lambda: missed.append(h.world.make("chat_example_team", "user_example_a", "missed")))
+        self.assertFalse(inject)
+        self.assertGreater(h.world.connections, connections)
+        self.assertTrue(h.app.store.message(missed[0].chat_id, missed[0].id))
+        self.assertTrue(any("could not record the outage boundary (database is locked)" in line for line in logs.output))
+
+    def test_feed_retry_only_reads_chats_missing_from_the_counted_fallback(self):
+        world = active_groups(60)
+        h = Harness(self, world=world, config={"history_chats": 50})
+        h.sign_in()
+        caught_up(h)
+        feed = h.app.backend.recent_chats_page
+        calls, missed = [], []
+
+        def fail_once(limit, cursor):
+            calls.append(cursor)
+            if len(calls) == 1:
+                raise BackendError("暂时无法读取", "unreachable")
+            return feed(limit, cursor)
+
+        def miss():
+            world.history_calls.clear()
+            missed.extend(world.make(cid, "user_example_a", "missed") for cid in world.chats)
+
+        with patch.object(h.app.backend, "recent_chats_page", fail_once), patch(
+                "openmate_core.app.Timer", RetryTimer):
+            away(h, miss)
+            self.assertEqual(calls, [None])
+            first = {chat for chat, _, _ in world.history_calls}
+            self.assertTrue(first)
+            self.assertIsNotNone(h.app._catchup_timer)
+            self.assertEqual(h.app._catchup_timer.delay, 30)
+            world.history_calls.clear()
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(calls, [None, None, "20", "40"])
+        self.assertEqual({chat for chat, _, _ in world.history_calls}, set(world.chats) - first)
+        self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in missed))
+        self.assertEqual(h.app._catchup_work.mode, "time")
+
+    def test_four_hundred_chats_finish_at_the_cap_and_debts_precede_other_groups(self):
+        world = active_groups(400, old=31)
+        h = Harness(self, world=world, config={"history_chats": 50})
+        h.sign_in()
+        cut = h.app.store.meta_get("caught_up_at")
+        missed = []
+
+        def miss():
+            world.history_calls.clear()
+            missed.extend(world.make(cid, "user_example_a", "missed") for cid in world.chats)
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "WARNING") as logs:
+            away(h, miss)
+            for _ in range(5):
+                h.app._catchup_timer.fire(h)
+        self.assertEqual(len(world.history_calls), 300)
+        self.assertGreater(float(h.app.store.meta_get("caught_up_at")), float(cut))
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        self.assertEqual(len(debt(h)), 50)
+        deferred = set(debt(h))
+        self.assertTrue(any("(350 feed chats listed)" in line for line in logs.output))
+        first = {cid for cid, _, _ in world.history_calls}
+        new = world.make(missed[0].chat_id, "user_example_a", "new activity after the cap")
+        with patch("openmate_core.app.Timer", RetryTimer):
+            away(h, world.history_calls.clear)
+            self.assertEqual({cid for cid, _, _ in world.history_calls}, deferred)
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(debt(h), {})
+        self.assertEqual(sum(h.app.store.message(m.chat_id, m.id) is not None for m in missed), 351)
+        self.assertTrue(h.app.store.message(new.chat_id, new.id))
+        self.assertLessEqual(len({cid for cid, _, _ in world.history_calls} & first), 20, "only the local list overlaps")
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_direct_chats_and_mentions_precede_debt_then_other_groups(self):
+        h = Harness(self, world=FixtureWorld(seed=False), timing=fast(catchup_retries=0))
+        h.sign_in()
+        caught_up(h)
+        owed = h.world.add_chat(Chat("owed", "group", "Owed"))
+        h.world.history_fail_chats.add(owed.id)
+        away(h, lambda: h.world.make(owed.id, "user_example_a", "owed"))
+        self.assertIn(owed.id, debt(h))
+
+        def missed():
+            h.world.history_calls.clear()
+            for cid, kind in (("direct", "dm"), ("mention", "group"), ("other", "group")):
+                h.world.add_chat(Chat(cid, kind, cid))
+                h.world.make(cid, "user_example_a", "missed", at_me=cid == "mention")
+
+        away(h, missed)
+        order = [cid for cid, _, _ in h.world.history_calls]
+        self.assertEqual(set(order[:2]), {"direct", "mention"})
+        self.assertEqual(order[2:], ["owed", "other"])
+
+    def test_persistent_later_feed_failure_does_not_pin_the_outage(self):
+        h = Harness(self, world=active_groups(60), timing=fast(catchup_retries=1))
+        h.sign_in()
+        cut = h.app.store.meta_get("caught_up_at")
+        feed = h.app.backend.recent_chats_page
+
+        def third_page_fails(limit, cursor):
+            if cursor == "40":
+                raise BackendError("暂时无法读取", "unreachable")
+            return feed(limit, cursor)
+
+        with patch.object(h.app.backend, "recent_chats_page", third_page_fails), patch(
+                "openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "WARNING") as logs:
+            away(h, lambda: [h.world.make(cid, "user_example_a", "missed") for cid in h.world.chats])
+            h.app._catchup_timer.fire(h)
+            self.assertGreater(float(h.app.store.meta_get("caught_up_at")), float(cut))
+            self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+            away(h, h.world.history_calls.clear)
+        self.assertEqual(len(h.world.history_calls), 20)
+        self.assertTrue(any("(40 feed chats listed)" in line for line in logs.output))
+
+    def test_final_attempt_stops_after_three_failures_and_untried_debts_do_not_age(self):
+        h = Harness(self, world=active_groups(8), timing=fast(catchup_retries=0))
+        h.sign_in()
+        chats = set(h.world.chats)
+        h.world.history_fail_chats.update(chats)
+        away(h, lambda: [h.world.make(cid, "user_example_a", "missed") for cid in sorted(chats)])
+        self.assertEqual(set(debt(h)), chats)
+        self.assertEqual(len(h.world.history_calls), 11)  # eight initial reads and three failed reads
+        with patch.object(h.app.backend, "history", wraps=h.app.backend.history) as read:
+            away(h, lambda: None)
+        tried = {c.args[0] for c in read.call_args_list}
+        self.assertEqual(len(tried), 3)
+        self.assertEqual({cid: row[2] for cid, row in debt(h).items()}, {cid: int(cid in tried) for cid in chats})
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_sixty_active_chats_are_paged_with_direct_chats_and_mentions_first(self):
+        h = Harness(self, world=FixtureWorld(seed=False))
+        h.sign_in()
+        fresh = []
+
+        for i in range(60):
+            chat = "away-%02d" % i
+            h.world.add_chat(Chat(chat, "dm" if i == 0 else "group", chat))
+            for j in range(40):
+                h.world.make(chat, "user_example_a", "old", ago=3600 - j)
+        for i in range(40):
+            chat = "quiet-%02d" % i
+            h.world.add_chat(Chat(chat, "group", chat))
+            h.world.make(chat, "user_example_a", "old", ago=3600)
+
+        def missed():
+            for i in range(60):
+                fresh.append(h.world.make("away-%02d" % i, "user_example_a", "missed", at_me=i == 1))
+
+        with patch("openmate_core.app.Timer", RetryTimer):
+            away(h, missed)
+            ids = [c for c, _, _ in h.world.history_calls]
+            self.assertEqual(len(ids), 50)
+            self.assertEqual(set(ids[:2]), {"away-00", "away-01"})
+            self.assertEqual(sum(h.app.store.message(m.chat_id, m.id) is not None for m in fresh), 50)
+            self.assertEqual(h.world.recent_page_calls, [(20, None), (20, "20"), (20, "40"), (20, "60")])
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(len(h.world.history_calls), 60)
+        self.assertTrue(all(stored(h, m.chat_id) == [m.id] for m in fresh))
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_the_chat_cap_leaves_the_feed_cursor_for_a_retry(self):
+        h = Harness(self, timing=fast(catchup_chats=2, catchup_max_chats=5), world=FixtureWorld(seed=False))
+        h.sign_in()
+        cut = h.app.store.meta_get("caught_up_at")
+
+        def missed():
+            for i in range(8):
+                chat = "away-%02d" % i
+                h.world.add_chat(Chat(chat, "group", chat))
+                h.world.make(chat, "user_example_a", "missed")
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            away(h, missed)
+            self.assertEqual(len(h.world.history_calls), 5)
+            self.assertEqual(h.app.store.meta_get("caught_up_at"), cut)
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(h.world.recent_page_calls, [(2, None), (2, "2"), (1, "4"), (2, None), (2, "5"), (2, "7")])
+        self.assertEqual(len(h.world.history_calls), 8)
+        self.assertGreater(float(h.app.store.meta_get("caught_up_at")), float(cut))
+        self.assertTrue(any("list_end=cap" in line for line in logs.output))
+
+    def test_missing_activity_times_read_one_history_page_per_chat(self):
+        h = Harness(self, world=FixtureWorld(seed=False))
+        h.sign_in()
+        h.world.recent_times = False
+
+        def missed():
+            for i in range(24):
+                chat = "away-%02d" % i
+                h.world.add_chat(Chat(chat, "group", chat))
+                for _ in range(31):
+                    h.world.make(chat, "user_example_a", "missed")
+
+        away(h, missed)
+        self.assertEqual([c for c, _, _ in h.world.history_calls],
+                         ["away-%02d" % i for i in reversed(range(24))])
+        self.assertEqual(h.world.recent_page_calls, [(20, None), (20, "20")])
+        self.assertEqual(len(stored(h, "away-00")), 30)
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_retry_backs_off_on_the_same_connection_and_reads_only_the_failed_chat(self):
+        h = Harness(self)
+        h.sign_in()
+        failed, good = "chat_example_team", "chat_example_dm_a"
+        cut = h.app.store.meta_get("caught_up_at")
+        missed = []
+
+        def fail():
+            h.world.history_calls.clear()
+            missed.extend(h.world.make(failed, "user_example_a", "missed") for _ in range(65))
+            h.world.make(good, "user_example_a", "available")
+            h.world.history_fail_chats.add(failed)
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            away(h, fail)
+            connections = h.world.connections
+            for delay in (30, 60, 120, 240, 300):
+                self.assertEqual(h.app.store.meta_get("caught_up_at"), cut)
+                self.assertIsNotNone(h.app._catchup_timer, "an incomplete round schedules a retry on this link")
+                self.assertEqual(h.app._catchup_timer.delay, delay)
+                h.world.history_calls.clear()
+                if delay == 300:
+                    h.world.push(failed, "user_example_a", "live after the failed read")
+                    h.world.history_fail_chats.clear()
+                h.app._catchup_timer.fire(h)
+                self.assertEqual({chat for chat, _, _ in h.world.history_calls}, {failed})
+            self.assertEqual(h.world.connections, connections)
+            self.assertGreater(float(h.app.store.meta_get("caught_up_at")), float(cut))
+            self.assertTrue(set(m.id for m in missed) <= set(stored(h, failed)))
+            self.assertEqual(len(h.world.recent_page_calls), 1, "a finished list never reads the feed during retries")
+            self.assertIsNone(h.app._catchup_timer)
+        self.assertTrue(any("messages_added=1 complete=False next_retry=" in line and "reason=failed" in line
+                            for line in logs.output))
+        self.assertTrue(any("chats_read=1 messages_added=65 complete=True next_retry=none" in line for line in logs.output))
+
+    def test_failed_chat_becomes_debt_without_replaying_a_completed_chat(self):
+        h = Harness(self, timing=fast(catchup_retries=1, catchup_debt_rounds=2))
+        h.sign_in()
+        cut = h.app.store.meta_get("caught_up_at")
+        bad, busy = "chat_example_dm_a", "chat_example_team"
+        missed = []
+
+        def fail():
+            h.world.history_fail_chats.add(bad)
+            h.world.make(bad, "user_example_a", "unavailable")
+            missed.append(h.world.make(busy, "user_example_a", "missed"))
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            away(h, fail)
+            boundary = float(h.app.store.meta_get("catchup_before"))
+            for _ in range(100):
+                h.world.push(busy, "user_example_a", "live")
+            h.world.history_calls.clear()
+            away(h, lambda: missed.append(h.world.make(busy, "user_example_a", "second outage")))
+            self.assertEqual(float(h.app.store.meta_get("catchup_before")), boundary)
+            self.assertEqual(reads_of(h, busy), [(busy, None, 30)])
+            self.assertTrue(all(h.app.store.message(busy, m.id) for m in missed))
+            h.app._catchup_timer.fire(h)
+            self.assertGreater(h.app.store.meta_get("caught_up_at"), cut)
+            self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+            self.assertEqual(debt(h)[bad][0], boundary)
+            for round_number in (1, 2):
+                h.world.history_calls.clear()
+                away(h, lambda: None)
+                h.app._catchup_timer.fire(h)
+                self.assertEqual(len(reads_of(h, bad)), 2)
+                self.assertEqual(reads_of(h, busy), [(busy, None, 30)])
+                if round_number == 1:
+                    self.assertEqual(debt(h)[bad][2], 1)
+            self.assertEqual(debt(h), {})
+            h.world.history_calls.clear()
+            # Once the old activity leaves the overlap, the abandoned chat is no longer listed.
+            h.app.timing.catchup_margin = 0
+            h.app.timing.catchup_chats = 0
+            away(h, lambda: None)
+            self.assertEqual(reads_of(h, bad), [])
+            self.assertIsNone(h.app._catchup_timer)
+        self.assertTrue(any("abandoned a chat (retries)" in line for line in logs.output))
+
+    def test_three_failed_reads_yield_to_the_remaining_chats_at_the_retry(self):
+        h = Harness(self, timing=fast(catchup_retry_min=0.05), world=FixtureWorld(seed=False))
+        h.sign_in()
+        good = "available"
+
+        def missed():
+            h.world.add_chat(Chat(good, "group", good))
+            h.world.make(good, "user_example_a", "missed")
+            for i in range(3):
+                chat = "unavailable-%02d" % i
+                h.world.add_chat(Chat(chat, "dm", chat))
+                h.world.make(chat, "user_example_a", "missed")
+                h.world.history_fail_chats.add(chat)
+
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, missed)
+            wait_until(lambda: stored(h, good), what="the chat after the first three failed reads")
+            caught_up(h)
+        self.assertEqual([c for c, _, _ in h.world.history_calls].index(good), 3)
+        self.assertTrue(any("catch-up stopped after 3 failed chats" in line for line in logs.output))
+
+    def test_budget_exhaustion_continues_from_the_last_read_position(self):
+        h = Harness(self)
+        h.sign_in()
+        h.app.timing.catchup_budget = 32
+        cut = h.app.store.meta_get("caught_up_at")
+        chat = "chat_example_team"
+        missed = []
+
+        def flood():
+            h.world.history_calls.clear()
+            missed.extend(h.world.make(chat, "user_example_a", "missed", at_me=True) for _ in range(43))
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            away(h, flood)
+            self.assertEqual(h.app.store.meta_get("caught_up_at"), cut)
+            reads = [call for call in h.world.history_calls if call[0] == chat]
+            self.assertEqual(reads, [(chat, None, 30), (chat, missed[13].position, 2)])
+            h.app._catchup_timer.fire(h)
+            self.assertEqual([call for call in h.world.history_calls if call[0] == chat][2:],
+                             [(chat, missed[11].position, 30)])
+            self.assertTrue(set(m.id for m in missed) <= set(stored(h, chat)))
+            self.assertGreater(float(h.app.store.meta_get("caught_up_at")), float(cut))
+        self.assertTrue(any("message budget is spent" in line for line in logs.output))
+        self.assertTrue(any("complete=False" in line for line in logs.output))
+
+    def test_disconnect_during_a_read_logs_the_interruption_and_triggers_a_fresh_read(self):
+        h = Harness(self)
+        h.sign_in()
+        cut = h.app.store.meta_get("caught_up_at")
+        chat = "chat_example_team"
+        missed = []
+        history = h.app.backend.history
+
+        def disconnect(chat_id, before, limit):
+            result = history(chat_id, before, limit)
+            if chat_id == chat:
+                h.world.listen_error = BackendError("网络不通", "unreachable")
+                h.world.drop()
+                wait_until(lambda: h.app.link == "down", what="the read's link is down")
+            return result
+
+        with patch.object(h.app.backend, "history", disconnect), self.assertLogs("openmate", "INFO") as logs:
+            away(h, lambda: missed.append(h.world.make(chat, "user_example_a", "missed")), wait_for_up=False)
+            self.assertIsNone(h.app.store.message(chat, missed[0].id))
+            self.assertEqual(h.app.store.meta_get("caught_up_at"), cut)
+            self.assertIsNone(h.app._catchup_timer)
+        self.assertTrue(any("catch-up interrupted: the connection changed" in line for line in logs.output))
+        self.assertTrue(any("complete=False next_retry=on reconnect" in line for line in logs.output))
+        h.app._catchup_done.clear()
+        h.world.listen_error = None
+        h.wait_ok()
+        caught_up(h)
+        self.assertIn(missed[0].id, stored(h, chat))
+
+    def test_a_short_page_above_the_anchor_does_not_end_the_read(self):
+        h = Harness(self)
+        h.sign_in()
+        chat = "chat_example_team"
+        missed = []
+        history = h.app.backend.history
+
+        def short_page(chat_id, before, limit):
+            return history(chat_id, before, 3 if chat_id == chat and before is None else limit)
+
+        with patch.object(h.app.backend, "history", short_page):
+            away(h, lambda: missed.extend(h.world.make(chat, "user_example_a", "missed") for _ in range(8)))
+        self.assertTrue(set(m.id for m in missed) <= set(stored(h, chat)))
+
+    def test_restart_after_two_hundred_live_messages_only_reads_one_page(self):
+        h = Harness(self)
+        h.sign_in()
+        chat = "chat_example_team"
+        live = [h.world.push(chat, "user_example_a", "live") for _ in range(200)]
+        self.assertTrue(all(h.app.store.message(chat, m.id) for m in live))
+        h.world.history_calls.clear()
+        h = h.restart()
+        h.wait_ok()
+        caught_up(h)
+        self.assertEqual(reads_of(h, chat), [(chat, None, 30)])
+        self.assertTrue(all(h.app.store.message(chat, m.id) for m in live))
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_restart_preserves_the_boundary_of_an_unfinished_outage(self):
+        h = Harness(self)
+        h.sign_in()
+        chat = "chat_example_team"
+        missed = []
+
+        def fail():
+            missed.extend(h.world.make(chat, "user_example_a", "missed") for _ in range(65))
+            h.world.history_fail_chats.add(chat)
+
+        with patch("openmate_core.app.Timer", RetryTimer):
+            away(h, fail)
+            self.assertTrue(h.app.store.meta_get("catchup_before"))
+            live = h.world.push(chat, "user_example_a", "after the outage")
+            self.assertIn(live.id, stored(h, chat))
+            h.world.history_fail_chats.clear()
+            h = h.restart()
+            h.wait_ok()
+            caught_up(h)
+        self.assertTrue(set(m.id for m in missed) <= set(stored(h, chat)))
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+
+    def assert_counted_list_is_used(self, page, mode, reason=None, retries=0):
+        h = Harness(self, timing=fast(catchup_retries=retries))
+        h.sign_in()
+        known = "chat_example_team"
+        new = "opened-while-away"
+        history = []
+
+        def missed():
+            h.world.add_chat(Chat(new, "dm", new))
+            history.extend(h.world.make(chat, "user_example_a", "missed") for chat in (known, new))
+
+        with patch("openmate_core.app.Timer", RetryTimer), patch.object(
+                h.app.backend, "recent_chats_page", **page) as feed, patch.object(
+                h.app.backend, "recent_chats", side_effect=lambda n: [h.world.chats[new]]) as recent, self.assertLogs(
+                "openmate", "INFO") as logs:
+            away(h, missed)
+            for attempt in range(retries):
+                self.assertEqual(recent.call_count, attempt + 1)
+                self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in history))
+                self.assertEqual(h.app._catchup_work.mode, "time")
+                self.assertFalse(h.app._catchup_work.complete)
+                h.app._catchup_timer.fire(h)
+            if retries:
+                self.assertEqual([c.args[1] for c in feed.call_args_list], [None] * (retries + 1))
+        self.assertEqual([c.args for c in recent.call_args_list], [(20,)] * (retries + 1))
+        self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in history))
+        self.assertIsNone(h.app._catchup_timer)
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        self.assertTrue(any("mode=" + mode in line and (reason is None or reason in line) for line in logs.output))
+        self.assertTrue(any("list_end=" + ("fallback" if mode == "fallback" else "end") in line for line in logs.output))
+        return logs.output
+
+    def test_first_page_backend_error_falls_back_to_service_and_local_chats(self):
+        self.assert_counted_list_is_used({"side_effect": BackendError("暂时无法读取", "unreachable")},
+                                         "fallback", "first_page_unreachable", retries=2)
+
+    def test_first_page_unexpected_error_falls_back_to_service_and_local_chats(self):
+        logs = self.assert_counted_list_is_used({"side_effect": AttributeError("bad fixture response")},
+                                               "fallback", "first_page_unknown", retries=1)
+        self.assertTrue(any("Traceback" in line for line in logs))
+
+    def test_persistent_first_feed_failure_reads_twenty_one_chats_on_the_first_attempt(self):
+        world = active_groups(60)
+        h = Harness(self, world=world, config={"history_chats": 50})
+        h.sign_in()
+        caught_up(h)
+        new = "new-dm"
+        old = "group-059"
+        missed = []
+
+        def miss():
+            world.history_calls.clear()
+            world.add_chat(Chat(new, "dm", new))
+            missed.append(world.make(old, "user_example_a", "missed in a local chat"))
+            missed.extend(world.make(new, "user_example_a", "missed in a new chat") for _ in range(31))
+
+        unavailable = BackendError("暂时无法读取", "unreachable")
+        with patch("openmate_core.app.Timer", RetryTimer), patch.object(
+                h.app.backend, "recent_chats_page", side_effect=unavailable) as feed, patch.object(
+                h.app.backend, "recent_chats", side_effect=lambda n: [world.chats[new]]):
+            away(h, miss)
+            feed.assert_called_once_with(20, None)
+            self.assertEqual(len({cid for cid, _, _ in world.history_calls}), 21)
+            self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in missed))
+            self.assertFalse(h.app._catchup_work.complete)
+
+    def test_no_service_list_keeps_the_outage_for_the_next_connection(self):
+        h = Harness(self, world=active_groups(60), timing=fast(catchup_retries=1, catchup_margin=0))
+        h.sign_in()
+        caught_up(h)
+        before = h.app.store.meta_get("caught_up_at")
+        unavailable = BackendError("暂时无法读取", "unreachable")
+        with patch("openmate_core.app.Timer", RetryTimer), patch.object(
+                h.app.backend, "recent_chats_page", side_effect=unavailable), patch.object(
+                h.app.backend, "recent_chats", side_effect=unavailable):
+            h.world.history_fail = True
+            missed = []
+            away(h, lambda: missed.extend(h.world.make(cid, "user_example_a", "missed") for cid in h.world.chats))
+            boundary = h.app.store.meta_get("catchup_before")
+            h.app._catchup_timer.fire(h)
+            self.assertIsNone(h.app._catchup_timer)
+            self.assertFalse(h.app._catchup_work.complete)
+            self.assertEqual(h.app.store.meta_get("caught_up_at"), before)
+            self.assertEqual(h.app.store.meta_get("catchup_before"), boundary)
+        h.world.history_fail = False
+        away(h, lambda: None)
+        self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in missed))
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+
+    def test_unsupported_pages_use_the_counted_service_and_local_chats(self):
+        self.assert_counted_list_is_used({"return_value": None}, "count")
+
+    def test_empty_first_page_with_a_cursor_falls_back(self):
+        logs = self.assert_counted_list_is_used({"return_value": RecentChatsPage([], "next", {})},
+                                                "fallback", "empty_first_page")
+        self.assertTrue(any('feed_pages=[{"cards":0,"types":{}}]' in line for line in logs))
+
+    def test_page_of_non_chat_cards_still_uses_its_next_cursor(self):
+        h = Harness(self, world=FixtureWorld(seed=False))
+        h.sign_in()
+        chat = Chat("active", "group", "active", last_active_at=time.time())
+        pages = [RecentChatsPage([], "next", {"3": 20}), RecentChatsPage([chat], None, {"1": 1})]
+        with patch.object(h.app.backend, "recent_chats_page", side_effect=pages) as page:
+            away(h, lambda: None)
+        self.assertEqual([call.args[1] for call in page.call_args_list], [None, "next"])
+        self.assertEqual(len(reads_of(h, chat.id)), 1)
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_repeating_the_first_page_falls_back(self):
+        page = RecentChatsPage([Chat("shown-on-feed", "group", "shown", last_active_at=time.time())], "same", {"1": 1})
+        self.assert_counted_list_is_used({"return_value": page}, "fallback", "first_cursor_stalled")
+
+    def test_an_empty_or_stalled_later_page_finishes_listing(self):
+        for later in (RecentChatsPage([], "next", {}),
+                      RecentChatsPage([Chat("second", "group", "second")], "tail", {"1": 1})):
+            with self.subTest(later=later):
+                self.assert_later_page_finishes_listing(later)
+
+    def assert_later_page_finishes_listing(self, later):
+        h = Harness(self, world=FixtureWorld(seed=False))
+        h.sign_in()
+        pages = [RecentChatsPage([Chat("first", "group", "first")], "tail", {"1": 1}), later]
+        with patch.object(h.app.backend, "recent_chats_page", side_effect=pages) as page, patch.object(
+                h.app.backend, "recent_chats") as recent, self.assertLogs("openmate", "INFO") as logs:
+            away(h, lambda: None)
+        recent.assert_not_called()
+        self.assertEqual([c.args for c in page.call_args_list], [(20, None), (20, "tail")])
+        self.assertEqual(len(reads_of(h, "first")), 1)
+        self.assertIsNone(h.app._catchup_timer)
+        list_end = "cursor_stalled" if later.cursor == "tail" else "end"
+        self.assertTrue(any("list_end=" + list_end in line for line in logs.output))
+
+    def test_mid_feed_failure_keeps_the_cursor_for_a_retry(self):
+        h = Harness(self, timing=fast(catchup_chats=1), world=FixtureWorld(seed=False))
+        h.sign_in()
+        recent = h.app.backend.recent_chats_page
+        missed = []
+        failed = False
+
+        def page(limit, cursor):
+            nonlocal failed
+            if cursor == "1" and not failed:
+                failed = True
+                raise BackendError("暂时无法读取", "unreachable")
+            return recent(limit, cursor)
+
+        def while_down():
+            for chat in ("one", "two", "three"):
+                h.world.add_chat(Chat(chat, "group", chat))
+                missed.append(h.world.make(chat, "user_example_a", "missed"))
+
+        with patch.object(h.app.backend, "recent_chats_page", side_effect=page) as paged, patch(
+                "openmate_core.app.Timer", RetryTimer):
+            away(h, while_down)
+            self.assertEqual(h.app._catchup_work.cursor, "1")
+            self.assertEqual(sum(h.app.store.message(m.chat_id, m.id) is not None for m in missed), 1)
+            h.app._catchup_timer.fire(h)
+        self.assertEqual([c.args[1] for c in paged.call_args_list], [None, "1", None, "1", "2"])
+        self.assertTrue(all(h.app.store.message(m.chat_id, m.id) for m in missed))
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_resume_reads_the_feed_top_before_resuming_the_cursor(self):
+        h = Harness(self, timing=fast(catchup_chats=1, catchup_max_chats=1), world=FixtureWorld(seed=False))
+        h.sign_in()
+        first, promoted = "first", "promoted"
+        missed = []
+
+        def page(limit, cursor):
+            chat_id = first if cursor or len(h.world.history[promoted]) == 1 else promoted
+            at = h.world.history[chat_id][-1].at
+            return RecentChatsPage([Chat(chat_id, "group", chat_id, last_active_at=at)], "tail", {"1": 1})
+
+        def while_down():
+            for chat in (promoted, first):
+                h.world.add_chat(Chat(chat, "group", chat))
+                missed.append(h.world.make(chat, "user_example_a", "missed"))
+
+        with patch.object(h.app.backend, "recent_chats_page", side_effect=page) as paged, patch(
+                "openmate_core.app.Timer", RetryTimer):
+            away(h, while_down)
+            self.assertNotIn(missed[0].id, stored(h, promoted))
+            h.world.push(promoted, "user_example_a", "moved to the top")
+            h.app._catchup_timer.fire(h)
+        self.assertEqual([c.args[1] for c in paged.call_args_list], [None, None, "tail"])
+        self.assertIn(missed[0].id, stored(h, promoted))
+        self.assertEqual(len(reads_of(h, first)), 1)
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_retry_does_not_reopen_a_finished_feed_list(self):
+        h = Harness(self, world=active_groups(75))
+        h.sign_in()
+        ids = sorted(h.world.chats)
+        failed = ids[0]
+        h.world.history_fail_chats.add(failed)
+        with patch("openmate_core.app.Timer", RetryTimer):
+            away(h, lambda: [h.world.make(cid, "user_example_a", "missed") for cid in ids[:60]])
+            self.assertTrue(h.app._catchup_work.listed)
+            for cid in ids[60:]:
+                h.world.push(cid, "user_example_a", "live")
+            h.world.recent_page_calls.clear()
+            h.world.history_calls.clear()
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(h.world.recent_page_calls, [])
+        self.assertEqual([cid for cid, _, _ in h.world.history_calls], [failed])
+
+    def test_short_outage_after_long_live_traffic_only_reads_recent_and_local_chats(self):
+        world = FixtureWorld(seed=False)
+        h = Harness(self, world=world, config={"history_chats": 50})
+        h.sign_in()
+        caught_up(h)
+        h.app.store.meta_set("caught_up_at", str(time.time() - 7200))
+        for i in range(80):
+            chat = "group-%02d" % i
+            world.add_chat(Chat(chat, "group", chat))
+            for _ in range(40):
+                world.make(chat, "user_example_a", "old", ago=86400)
+            world.push(chat, "user_example_a", "live", ago=3600 - i)
+        world.push("group-79", "user_example_a", "last live message before the outage")
+        missed = []
+        away(h, lambda: missed.append(world.make("group-00", "user_example_a", "missed")))
+        self.assertIn(missed[0].id, stored(h, "group-00"))
+        self.assertEqual(len(world.history_calls), 21)
+        self.assertEqual(sum(limit for _, _, limit in world.history_calls), 630)
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_disconnect_cancels_a_retry_and_its_old_callback_cannot_replace_a_reconnect(self):
+        h = Harness(self)
+        h.sign_in()
+        missing = []
+
+        def fail():
+            h.world.history_fail_chats.add("chat_example_team")
+            missing.append(h.world.make("chat_example_team", "user_example_a", "missed"))
+
+        with patch("openmate_core.app.Timer", RetryTimer):
+            away(h, fail)
+            timer = h.app._catchup_timer
+            down(h)
+            self.assertTrue(timer.cancelled)
+            self.assertIsNone(h.app._catchup_timer)
+            reads = list(h.world.history_calls)
+            with patch.object(h.app, "_request_catch_up", wraps=h.app._request_catch_up) as request:
+                timer.callback()
+                request.assert_not_called()
+            # Leave the reconnect queued, as it would be with the previous worker still in a history read.
+            with h.app.lock:
+                h.app._catchup_running = True
+            h.world.history_fail_chats.clear()
+            h.world.listen_error = None
+            h.wait_ok()
+            queued = wait_until(lambda: h.app._catchup_pending, what="reconnect queued")
+            self.assertEqual(queued, (h.app._gen, h.app._catchup_link, False))
+            timer.callback()
+            self.assertEqual(h.app._catchup_pending, queued)
+            self.assertEqual(h.world.history_calls, reads)
+            h.app._catch_up_loop()
+        self.assertIn(missing[0].id, stored(h, "chat_example_team"))
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_wechat_cursor_expiry_reports_up_without_replaying_live_history(self):
+        sys.path.insert(0, os.path.join(ROOT, "extensions", "openmate-wechat"))
+        try:
+            import openmate_wechat
+        finally:
+            sys.path.pop(0)
+        h = Harness(self, platform=openmate_wechat.platform())
+        h.sign_in()
+        chat = "chat_example_team"
+        self.assertIsNone(h.app.backend.recent_chats_page(20))
+        away(h, lambda: h.world.make(chat, "user_example_a", "missed in a previous outage"))
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        live = [h.world.push(chat, "user_example_a", "live") for _ in range(200)]
+        self.assertIn(live[-1].id, stored(h, chat))
+        connections = h.world.connections
+        h.world.history_calls.clear()
+        h.app._catchup_done.clear()
+        with h.world.lock:
+            # The AgentWechat event stream opens again after cursor expiry, without an intervening down event.
+            h.world.link_notes.append(("up", ""))
+        caught_up(h)
+        self.assertEqual(h.world.connections, connections)
+        self.assertEqual(reads_of(h, chat), [(chat, None, 30)])
+        self.assertEqual(h.world.recent_page_calls, [])
+        self.assertEqual(h.app.store.meta_get("catchup_before"), "")
+        self.assertIsNone(h.app._catchup_timer)
+
+    def test_history_depth_cap_spans_attempts(self):
+        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=2))
+        h.sign_in()
+        chat = "chat_example_team"
+
+        def flood():
+            h.world.history_calls.clear()
+            for _ in range(150):
+                h.world.make(chat, "user_example_a", "missed")
+
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            away(h, flood)
+            h.app._catchup_timer.fire(h)
+        self.assertEqual(len(reads_of(h, chat)), 2)
+        self.assertIsNone(h.app._catchup_timer)
+        self.assertTrue(any("history depth limit" in line for line in logs.output))
+
+    def test_history_stops_when_a_page_reaches_the_three_day_window(self):
+        h = Harness(self, world=FixtureWorld(seed=False), timing=fast(catchup_messages=2))
+        h.sign_in()
+        chat = h.world.add_chat(Chat("deep-history", "group", "Deep History"))
+        anchor = h.world.make(chat.id, "user_example_a", "stored", ago=5 * 86400)
+        h.app.store.add_messages([anchor], from_history=True)
+        unread = h.world.make(chat.id, "user_example_a", "below the window", ago=4 * 86400)
+        edge = h.world.make(chat.id, "user_example_a", "page crosses the window", ago=3 * 86400 + 60)
+        h.world.make(chat.id, "user_example_a", "within the window", ago=2 * 86400)
+        recent = h.world.make(chat.id, "user_example_a", "within the window", ago=86400)
+        fresh = h.world.make(chat.id, "user_example_a", "latest")
+        away(h, lambda: None)
+        self.assertEqual(reads_of(h, chat.id), [(chat.id, None, 2), (chat.id, recent.position, 2)])
+        self.assertIn(fresh.id, stored(h, chat.id))
+        self.assertIn(edge.id, stored(h, chat.id))
+        self.assertNotIn(unread.id, stored(h, chat.id))
+
+    def test_debt_older_than_the_inbox_window_is_abandoned_without_a_read(self):
+        h = Harness(self)
+        h.sign_in()
+        past = "expired-debt"
+        active = "chat_example_team"
+        expired = time.time() - h.timing.inbox_window - 1
+        h.app.store.finish_catch_up(time.time(), False, dict.fromkeys((past, active), (expired, expired, 0)),
+                                    (), limited_feed=False)
+        missed = []
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, lambda: missed.append(h.world.make(active, "user_example_a", "missed in this outage")))
+        self.assertFalse(reads_of(h, past))
+        self.assertEqual(debt(h), {})
+        self.assertTrue(h.app.store.message(active, missed[0].id))
+        self.assertTrue(any("abandoned a chat's old debt (window)" in line for line in logs.output))
+
+    def test_not_found_is_abandoned_without_retries(self):
+        h = Harness(self)
+        h.sign_in()
+        missing = "chat_example_dm_a"
+        history = h.app.backend.history
+
+        def read(chat_id, before, limit):
+            if chat_id == missing:
+                raise BackendError("没有这个会话", "not_found")
+            return history(chat_id, before, limit)
+
+        with patch.object(h.app.backend, "history", side_effect=read) as mock, self.assertLogs(
+                "openmate", "INFO") as logs:
+            away(h, lambda: h.world.make(missing, "user_example_a", "missed"))
+            self.assertEqual(debt(h), {})
+            self.assertIsNone(h.app._catchup_timer)
+            away(h, lambda: None)
+        self.assertEqual(sum(c.args[0] == missing for c in mock.call_args_list), 2, "new lists can rediscover the chat")
+        self.assertEqual(debt(h), {})
+        self.assertIsNone(h.app._catchup_timer)
+        self.assertTrue(any("abandoned a chat (not_found)" in line for line in logs.output))
+
     def test_a_chat_opened_while_away_is_read(self):
         h = Harness(self)
         h.sign_in()
@@ -118,6 +1034,22 @@ class CatchUpTest(unittest.TestCase):
         away(h, lambda: None)
         self.assertEqual(h.app.store.meta_get("initial_history_done"), "1")
         self.assertTrue(stored(h, "chat_example_dm_b"), "the initial history, read on the next link up")
+
+    def test_a_live_message_after_a_failed_read_does_not_hide_the_earlier_gap(self):
+        h = Harness(self)
+        h.sign_in()
+        chat = "chat_example_team"
+        missed = []
+
+        def fail():
+            missed.extend(h.world.make(chat, "user_example_a", "missed") for _ in range(65))
+            h.world.history_fail_chats.add(chat)
+
+        away(h, fail)
+        h.world.push(chat, "user_example_a", "live after the failed read")
+        away(h, lambda: h.world.history_fail_chats.clear())
+        ids = set(stored(h, chat))
+        self.assertEqual([m.position for m in missed if m.id not in ids], [])
 
 
 if __name__ == "__main__":

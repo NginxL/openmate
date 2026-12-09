@@ -18,6 +18,8 @@ import re
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass, field
+from threading import Timer
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import tools as toolmod
@@ -25,7 +27,7 @@ from . import views
 from .agent import AgentRunner
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
-from .backend import Account, Backend, BackendError, Chat, CredentialsExpired, Message, SendRejected
+from .backend import Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected
 from .events import Changed
 from .hub import HubAPI
 from .outbound import CAPABILITY as OUTBOUND, Outbound
@@ -49,6 +51,53 @@ class _InboxCollection(NamedTuple):
     mutes: Dict[str, Tuple[str, float]]
     avatars: Dict[str, Tuple[str, float]]
     wants: Tuple[Tuple[str, str], ...] = ()  # (chat id, message id) to ask whether the user read it (inbox_read_reply)
+
+
+@dataclass
+class _CatchUp:
+    gen: int
+    link: int
+    epoch: int
+    started: float
+    before: Optional[float]  # local receipt time before this outage
+    since: float  # activity cutoff for the list and for chats without a stored position
+    list_cutoff: float  # the lower bound left by a previous truncated feed scan
+    first: bool
+    listed: bool = False
+    list_received: bool = False
+    list_end: str = "none"
+    local_listed: bool = False
+    cursor: Optional[str] = None
+    head: Optional[RecentChatsPage] = None
+    pending: Dict[str, Optional[int]] = field(default_factory=dict)  # chat → next history cursor
+    done: set = field(default_factory=set)
+    mode: str = "time"
+    checkpoints: Dict[str, float] = field(default_factory=dict)
+    debts: Dict[str, Tuple[Optional[float], float, int]] = field(default_factory=dict)  # before, since, rounds
+    discarded: set = field(default_factory=set)
+    feed_chats: set = field(default_factory=set)
+    one_page: set = field(default_factory=set)
+    pages: Dict[str, int] = field(default_factory=dict)
+    tried: set = field(default_factory=set)
+    priority: set = field(default_factory=set)  # direct chats and chats that mentioned the account
+    failed: set = field(default_factory=set)  # yield to other chats after a failed history read
+    retries: int = 0
+    complete: bool = False
+
+
+@dataclass
+class _CatchUpAttempt:
+    budget: int
+    chats_read: set = field(default_factory=set)
+    messages_added: int = 0
+    abandoned: int = 0
+    reasons: set = field(default_factory=set)
+    feed_pages: List[dict] = field(default_factory=list)
+
+
+class _CatchUpInterrupted(Exception):
+    pass
+
 
 _RUN = re.compile(r"[A-Za-z0-9+/=_.-]{16,}")
 # words a long run may be and still be logged: an error code (event_cursor_expired) or an exception's name
@@ -165,13 +214,18 @@ class ConnectorApp:
         self._link_line = ""  # the link's last line in the log
         self.last_sync = 0.0
         self.last_event = 0.0
+        self._last_live_checkpoint = 0.0
+        self._last_live_sent_at = 0.0
         self._gen = 0
         self._link_stop = threading.Event()
         self._login_lock = threading.Lock()
         self._login: Optional[dict] = None
-        self._catchup_pending = 0  # the link generation a catch-up was asked for (0: none)
+        self._catchup_pending: Optional[Tuple[int, int, bool]] = None  # listener, connection, resume
         self._catchup_running = False
         self._catchup_done = threading.Event()
+        self._catchup_link = 0  # changes on a disconnect even when _gen (the listener) stays the same
+        self._catchup_work: Optional[_CatchUp] = None
+        self._catchup_timer: Optional[Timer] = None
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
         self._done_ask = False  # ask the service about every chat that needs the user (after a catch-up)
@@ -426,6 +480,7 @@ class ConnectorApp:
         with self.lock:
             self._gen += 1
             self._link_stop.set()
+            self._cancel_catch_up_retry()
         if self.agent is not None:
             self.agent.stop()
         if self.channel is not None:
@@ -851,32 +906,56 @@ class ConnectorApp:
         return self.creds == "present" and self.backend is not None
 
     def _start_link(self, restore: bool) -> None:
-        with self.lock:
-            self._gen += 1
-            gen = self._gen
-            self._link_stop.set()
-            stop = threading.Event()
-            self._link_stop = stop
-            self.link, self.link_reason = "connecting", ""
-            self._link_up.clear()
+        started = time.time()
+        with self._wipe_mu:
+            with self.lock:  # a logout sets _creds_out first, then stops links under this lock
+                if self.closing.is_set():
+                    return
+                if not restore and self._creds_out:
+                    raise RPCError("登录过程中退出了登录，这次扫码作废，请重新扫码")
+                self._gen += 1
+                gen = self._gen
+                self._link_stop.set()
+                self._cancel_catch_up_retry()
+                stop = threading.Event()
+                self._link_stop = stop
+                self.link, self.link_reason = "connecting", ""
+                self._link_up.clear()
+            self._record_catch_up_boundary(started)
         threading.Thread(target=self._link_loop, args=(gen, stop, restore), name="openmate-link", daemon=True).start()
 
+    def _record_catch_up_boundary(self, at: float, only_if_missing: bool = False) -> None:
+        # The caller holds _wipe_mu. A failed checkpoint must never stop the listener.
+        try:
+            if not only_if_missing or not self.store.meta_get("catchup_before"):
+                self.store.begin_catch_up(at, self._last_live_sent_at)
+        except Exception as e:
+            log.warning("catch-up: could not record the outage boundary (%s)", loggable(e))
+
     def _set_link(self, gen: int, state: str, reason: str = "") -> None:
-        with self.lock:
-            if gen != self._gen:
-                return
-            # a new state, or the same not-up state for another reason (a link down for one reason, then for another):
-            # the log says why, so a link stuck down can be told apart from one that is only slow. Compared as logged:
-            # whys that differ only in what the log leaves out are one line.
-            line = "link %s: %s" % (state, loggable(reason)) if reason and state != "up" else "link %s" % state
-            changed = state != self.link or line != self._link_line
-            if changed:
+        at = time.time()
+        with self._wipe_mu:
+            with self.lock:
+                if gen != self._gen or self.closing.is_set():
+                    return
+                was_up = self.link == "up"
+                if was_up:  # WeChat can also open a replacement event stream without a preceding down.
+                    self._catchup_link += 1
+                    self._cancel_catch_up_retry()
+            # Serialize with a catch-up's completion and an account wipe. The app lock is free during SQLite writes.
+            if was_up or state == "up":
+                self._record_catch_up_boundary(at, only_if_missing=not was_up)
+            with self.lock:
+                if gen != self._gen or self.closing.is_set():
+                    return
+                line = "link %s: %s" % (state, loggable(reason)) if reason and state != "up" else "link %s" % state
+                changed = state != self.link or line != self._link_line
                 self._link_line = line
-            self.link, self.link_reason = state, reason
-            if state == "up":
-                self._link_up.set()
-            else:
-                self._link_up.clear()
+                self.link, self.link_reason = state, reason
+                if state == "up":
+                    self._link_up.set()
+                else:
+                    self._link_up.clear()
         if changed:
             log.info("%s", line)
 
@@ -1014,6 +1093,7 @@ class ConnectorApp:
                 self._names.clear()  # and the names it looked up
                 with self.lock:
                     self._account_epoch += 1
+                    self.last_event = self._last_live_checkpoint = self._last_live_sent_at = 0.0
                     self._owner = acct.id
                     self.account = None  # until this one is remembered: nothing said to be the other's is kept
                     self._blank_tried = {}  # when the one before last tried an empty message is not this one's
@@ -1038,22 +1118,51 @@ class ConnectorApp:
     def _on_live(self, gen: int, msg: Message, epoch: Optional[int] = None) -> None:
         if gen != self._gen:
             return
-        self.last_event = time.time()
         try:
-            self.ingest([msg], live=True, epoch=epoch)
+            now = time.time()
+            sent = float(msg.at or 0)
+            sent_at = min(now, sent) if sent > 0 else 0.0
+            self.ingest([msg], live=True, epoch=epoch, live_receipt=(gen, now, sent_at))
         except Exception:
             if not self.closing.is_set():
                 log.exception("a live message could not be stored")
             raise  # not taken: the backend must not count it delivered (it is delivered again, or read as history)
 
+    def _record_live_receipt(self, gen: int, at: float, sent_at: float) -> None:
+        # Called under the ingest's account lock before the message is handed to /agent.
+        with self.lock:
+            if gen != self._gen or self.closing.is_set():
+                return
+            self.last_event = max(self.last_event, at)
+            if sent_at <= self._last_live_sent_at:
+                return
+            self._last_live_sent_at = sent_at
+            if sent_at < self._last_live_checkpoint + 60:
+                return
+            self._last_live_checkpoint = sent_at
+        try:
+            self.store.meta_set("last_live_at", str(sent_at))
+        except Exception as e:
+            log.warning("catch-up: could not save the last live receipt (%s)", loggable(e))
+
     def _on_live_recalled(self, gen: int, chat_id: str, message_id: str, epoch: int) -> None:
         if gen == self._gen and self.agent is not None:
             self.agent.on_recalled(chat_id, message_id, epoch)
 
-    def _request_catch_up(self, gen: int) -> None:
-        """Read history after a link up; one asked for while one runs is run after it (a second outage's messages)."""
+    def _cancel_catch_up_retry(self) -> None:
+        # Call with self.lock held.
+        if self._catchup_timer is not None:
+            self._catchup_timer.cancel()
+            self._catchup_timer = None
+
+    def _request_catch_up(self, gen: int, resume: bool = False) -> None:
+        """Queue a link-up or a retry behind any history read already in flight."""
         with self.lock:
-            self._catchup_pending = gen
+            if gen != self._gen or self.closing.is_set():
+                return
+            self._cancel_catch_up_retry()
+            self._catchup_pending = (gen, self._catchup_link, resume)
+            self._catchup_done.clear()
             if self._catchup_running:
                 return
             self._catchup_running = True
@@ -1062,141 +1171,380 @@ class ConnectorApp:
     def _catch_up_loop(self) -> None:
         while True:
             with self.lock:
-                gen, self._catchup_pending = self._catchup_pending, 0
-                if not gen:
+                request, self._catchup_pending = self._catchup_pending, None
+                if request is None:
                     self._catchup_running = False
                     self._catchup_done.set()
                     return
-            self._catch_up(gen)
+            self._catch_up(*request)
 
-    def _catch_up(self, gen: int) -> None:
-        """After the link is really up: what came while it was down. The service's most recent chats (the first time:
-        history_chats of them, their initial history) and the known recent ones, each read back to what is stored.
-        A chat that cannot be read is skipped; the first time counts as done only once every read worked."""
-        try:
-            t = self.timing
+    def _new_catch_up(self, gen: int, link: Optional[int] = None) -> _CatchUp:
+        with self._wipe_mu:
+            with self.lock:
+                epoch = self._account_epoch
+                if link is None:
+                    link = self._catchup_link
+                elif gen != self._gen or link != self._catchup_link or self.link != "up" or self.closing.is_set():
+                    raise _CatchUpInterrupted
             started = time.time()
-            mine = self.account_epoch()  # the account this catch-up is for: its marks are that account's only
-            done_now = set()
             first = self.store.meta_get("initial_history_done") != "1"
-            whole = True
-            n = _int(self.config.get("history_chats"), 20, 0, 50) if first else t.catchup_chats
-            plan: List[str] = []
-            if n > 0:
+
+            def mark(key: str) -> float:
                 try:
-                    epoch = self.account_epoch()
-                    listed = self.backend.recent_chats(n)[:n]
-                    if gen != self._gen:
-                        return
-                    with self.owned(epoch) as ok:
-                        if not ok:
-                            return  # another account's sign-in took the store while the list was read
-                        for c in listed:
-                            self.store.upsert_chat(c)
-                    if self.outbound is not None:  # how many say their open-platform id (outbound sends name chats so)
-                        log.info("outbound: %d of %d recent chats say their open-platform id (%d known)",
-                                 sum(1 for c in listed if getattr(c, "open_id", "")), len(listed),
-                                 self.store.open_ids_known())
-                    plan.extend(c.id for c in listed)
+                    return float(self.store.meta_get(key) or 0)
+                except ValueError:
+                    return 0.0
+
+            caught_up_at = mark("caught_up_at")
+            before = mark("catchup_before") or caught_up_at or None
+            alive = max(caught_up_at, mark("catchup_alive"))
+            oldest = started - self.timing.inbox_window
+            since = max(oldest, alive - self.timing.catchup_margin) if alive else oldest
+            list_cutoff = max(since, mark("catchup_list_cutoff"))
+            progress = self.store.catchup_progress()
+        return _CatchUp(gen, link, epoch, started, before, since, list_cutoff, first,
+                        mode="count" if first or self.timing.catchup_chats <= 0 else "time",
+                        checkpoints={cid: row[0] for cid, row in progress.items() if row[2] is None},
+                        debts={cid: row for cid, row in progress.items() if row[2] is not None})
+
+    def _check_catch_up_link(self, cycle: _CatchUp) -> None:
+        if (cycle.gen != self._gen or cycle.link != self._catchup_link or self.link != "up"
+                or self.closing.is_set() or cycle.epoch != self._account_epoch):
+            raise _CatchUpInterrupted
+
+    def _schedule_catch_up_retry(self, cycle: _CatchUp) -> str:
+        t = self.timing
+        with self.lock:
+            if cycle.complete or cycle.gen != self._gen or cycle.epoch != self._account_epoch or self.closing.is_set():
+                return "none"
+            if cycle.link != self._catchup_link or self.link != "up":
+                return "on reconnect"
+            if cycle.first or self._catchup_pending:
+                return "none"
+            if cycle.retries >= t.catchup_retries:
+                return "on reconnect"
+            delay = min(t.catchup_retry_min * 2 ** cycle.retries, t.catchup_retry_max)
+            cycle.retries += 1
+
+            def retry():
+                with self.lock:
+                    if self._catchup_timer is timer and cycle.gen == self._gen:
+                        self._request_catch_up(cycle.gen, resume=True)
+
+            timer = Timer(delay, retry)
+            timer.daemon = True
+            self._catchup_timer = timer
+            timer.start()
+            return rfc3339(time.time() + delay) + " (in %gs)" % delay
+
+    def _catch_up_add(self, cycle: _CatchUp, chat_id: str, one_page: bool = False) -> None:
+        if chat_id in cycle.done or chat_id in cycle.pending:
+            return
+        cycle.pending[chat_id] = None
+        if one_page and chat_id not in cycle.debts:
+            cycle.one_page.add(chat_id)
+
+    def _read_recent_page(self, cycle: _CatchUp, attempt: _CatchUpAttempt, limit: int,
+                          cursor: Optional[str]) -> Optional[RecentChatsPage]:
+        try:
+            page = self.backend.recent_chats_page(limit, cursor)
+        except BackendError:
+            raise
+        except Exception as e:
+            log.exception("catch-up: unexpected error reading a recent chat page")
+            raise BackendError("读取最近的会话时出错", "unknown") from e
+        self._check_catch_up_link(cycle)
+        if page is not None:
+            attempt.feed_pages.append({"cards": sum(page.card_types.values()), "types": page.card_types})
+        return page
+
+    def _catch_up_plan(self, cycle: _CatchUp, attempt: _CatchUpAttempt, resume: bool, last_try: bool) -> None:
+        """Add a bounded batch of chats, retaining the feed cursor when a later page fails."""
+        t = self.timing
+        n = _int(self.config.get("history_chats"), 20, 0, 50) if cycle.first else t.catchup_chats
+        listed: List[Chat] = []
+        temporary_fallback = False
+        if cycle.mode == "time" and resume and not cycle.listed and cycle.cursor is not None:
+            try:
+                top = self._read_recent_page(cycle, attempt, n, None)
+                if top is None:
+                    raise BackendError("最近会话的分页不可用", "unsupported")
+                listed.extend(c for c in top.chats if c.last_active_at is not None and c.last_active_at > cycle.started
+                              and c.id not in cycle.done and c.id not in cycle.pending)
+            except CredentialsExpired:
+                raise
+            except BackendError as e:
+                attempt.reasons.add("failed")
+                log.warning("catch-up: the top of the recent chats could not be read (%s)", e.kind)
+        if cycle.mode == "time" and not cycle.listed:
+            left = t.catchup_max_chats - len(cycle.pending)
+            while left > 0:
+                try:
+                    page = self._read_recent_page(cycle, attempt, min(n, left), cycle.cursor)
+                    if page is None:
+                        if cycle.cursor is None:
+                            cycle.mode = "count"
+                            break
+                        raise BackendError("最近会话的分页不可用", "unsupported")
                 except CredentialsExpired:
                     raise
                 except BackendError as e:
-                    whole = False
-                    log.warning("the recent chats could not be read (%s): only the known ones are read", e.kind)
-            for c in self.store.chats_since(time.time() - t.inbox_window, t.catchup_chats):
-                if c["id"] not in plan:
-                    plan.append(c["id"])
-            since = None if first else self._caught_up_since()
-            # the first time: enough for every chat's initial history besides the known ones
-            budget = [t.catchup_budget + (len(plan) * t.initial_messages if first else 0)]
-            failed = 0
-            for chat_id in plan:
-                if gen != self._gen or self.link != "up":
-                    return
-                if budget[0] <= 0:
-                    whole = False
-                    log.info("catch-up: the message budget is spent, %d chat(s) left", len(plan) - len(done_now))
-                    break
-                try:
-                    if not self._catch_up_chat(chat_id, first, since, budget, gen):
-                        whole = False  # the budget cut it short: the first time is not done yet
-                    failed = 0
-                except CredentialsExpired:
-                    raise
-                except BackendError as e:
-                    whole, failed = False, failed + 1
-                    log.warning("catch-up: a chat could not be read (%s)", e.kind)
-                    if failed >= 3:
-                        log.warning("catch-up stopped after %d failed chats in a row", failed)
+                    attempt.reasons.add("failed")
+                    cycle.list_end = "failed"
+                    if cycle.cursor is None and last_try:
+                        cycle.mode = "fallback"
+                        attempt.reasons.add("first_page_" + e.kind)
                         break
-                    continue
-                done_now.add(chat_id)
-            if gen != self._gen:
-                return  # signed out or another account meanwhile: nothing marked for the store it found
-            if whole:
-                with self.owned(mine) as ok:
+                    log.warning("catch-up: a recent chat page could not be read (%s)", e.kind)
+                    temporary_fallback = cycle.cursor is None  # try the first page again at the next attempt
+                    break
+                cards = sum(page.card_types.values())
+                if cycle.cursor is None:
+                    if not cards:
+                        cycle.mode = "fallback"
+                        attempt.reasons.add("empty_first_page")
+                        break
+                    cycle.head = page
+                elif (cycle.head is not None and page.chats and page.cursor == cycle.cursor == cycle.head.cursor
+                      and {c.id for c in page.chats} == {c.id for c in cycle.head.chats}):
+                    # A server ignoring the cursor returns the first page again.
+                    listed.clear()
+                    cycle.mode = "fallback"
+                    attempt.reasons.add("first_cursor_stalled")
+                    break
+                cycle.list_received = True
+                fresh = [c for c in page.chats if c.last_active_at is None or c.last_active_at >= cycle.list_cutoff]
+                listed.extend(fresh)
+                if not cards or not page.cursor or page.cursor == cycle.cursor or (page.chats and not fresh):
+                    cycle.listed = True
+                    cycle.list_end = "cursor_stalled" if page.cursor and page.cursor == cycle.cursor else "end"
+                    break
+                cycle.cursor = page.cursor
+                left -= cards
+            if left <= 0:
+                attempt.reasons.add("cap")
+                cycle.list_end = "cap"
+            cycle.feed_chats.update(c.id for c in listed)
+        use_counted = temporary_fallback or (cycle.mode != "time" and not cycle.listed)
+        if use_counted:
+            cycle.list_end = "end" if cycle.mode == "count" else "fallback"
+            try:
+                if n > 0:
+                    listed.extend(self.backend.recent_chats(n)[:n])
+                cycle.list_received = True
+                if not temporary_fallback:
+                    cycle.listed = True
+            except CredentialsExpired:
+                raise
+            except BackendError as e:
+                attempt.reasons.add("failed")
+                if cycle.mode == "count":
+                    cycle.list_end = "failed"
+                log.warning("the recent chats could not be read (%s): only the known ones are read", e.kind)
+
+        self._check_catch_up_link(cycle)
+        local = []
+        if not cycle.local_listed or listed:
+            with self.owned(cycle.epoch) as ok:
+                if not ok:
+                    raise _CatchUpInterrupted
+                if not cycle.local_listed:
+                    local = self.store.chats_since(cycle.started - t.inbox_window, t.catchup_chats)
+                    cycle.local_listed = True
+                for chat in listed:
+                    self.store.upsert_chat(chat)
+        for chat in listed:
+            if chat.kind == "dm" or chat.at_me:
+                cycle.priority.add(chat.id)
+            self._catch_up_add(cycle, chat.id, one_page=not use_counted and chat.last_active_at is None)
+        for row in local:
+            if row["kind"] == "dm":
+                cycle.priority.add(row["id"])
+            self._catch_up_add(cycle, row["id"])
+        if listed and self.outbound is not None:
+            log.info("outbound: %d of %d recent chats say their open-platform id (%d known)",
+                     sum(1 for c in listed if c.open_id), len(listed), self.store.open_ids_known())
+
+    def _catch_up_expire_debts(self, cycle: _CatchUp, attempt: _CatchUpAttempt) -> None:
+        cutoff = cycle.started - self.timing.inbox_window
+        for chat_id, (before, since, _) in list(cycle.debts.items()):
+            if (before if before is not None else since) < cutoff:
+                del cycle.debts[chat_id]
+                cycle.discarded.add(chat_id)
+                attempt.abandoned += 1
+                log.warning("catch-up: abandoned a chat's old debt (window)")
+
+    def _catch_up_defer(self, cycle: _CatchUp, attempt: _CatchUpAttempt) -> None:
+        for chat_id in cycle.pending:
+            debt = cycle.debts.get(chat_id)
+            if debt is None:
+                cycle.debts[chat_id] = (cycle.checkpoints.get(chat_id, cycle.before), cycle.since, 0)
+            elif chat_id in cycle.tried:
+                before, since, rounds = debt
+                if rounds + 1 >= self.timing.catchup_debt_rounds:
+                    del cycle.debts[chat_id]
+                    cycle.discarded.add(chat_id)
+                    attempt.abandoned += 1
+                    log.warning("catch-up: abandoned a chat (retries)")
+                else:
+                    cycle.debts[chat_id] = (before, since, rounds + 1)
+
+    def _catch_up(self, gen: int, link: int, resume: bool) -> None:
+        cycle = self._catchup_work if resume else None
+        attempt = _CatchUpAttempt(self.timing.catchup_budget)
+        expired = False
+        try:
+            if cycle is None:
+                cycle = self._new_catch_up(gen, link)
+            self._check_catch_up_link(cycle)
+            self._catchup_work = cycle
+            if not resume:
+                self._catch_up_expire_debts(cycle, attempt)
+            last_try = cycle.retries >= self.timing.catchup_retries
+            self._catch_up_plan(cycle, attempt, resume, last_try)
+            if not resume:
+                for chat_id in cycle.debts:
+                    self._catch_up_add(cycle, chat_id)
+
+            def priority(chat_id: str) -> int:
+                if chat_id in cycle.failed:
+                    return 3
+                if chat_id in cycle.priority:
+                    return 0
+                return 1 if chat_id in cycle.debts else 2
+
+            if cycle.first:
+                attempt.budget += len(cycle.pending) * self.timing.initial_messages
+            failed = 0
+            # First sign-in keeps the service order for the initial archive import.
+            order = list(cycle.pending) if cycle.first else sorted(cycle.pending, key=priority)
+            for chat_id in order:
+                self._check_catch_up_link(cycle)
+                if attempt.budget <= 0:
+                    attempt.reasons.add("budget")
+                    log.info("catch-up: the message budget is spent, %d chat(s) left", len(cycle.pending))
+                    break
+                cycle.tried.add(chat_id)
+                try:
+                    finished = self._catch_up_chat(chat_id, cycle, attempt)
+                    cycle.failed.discard(chat_id)
+                    if not finished:
+                        failed = 0
+                        continue
+                except CredentialsExpired:
+                    raise
+                except BackendError as e:
+                    attempt.reasons.add("failed")
+                    if cycle.first or e.kind != "not_found":
+                        cycle.failed.add(chat_id)
+                        cycle.pending[chat_id] = cycle.pending.pop(chat_id)  # give other chats the next turn
+                        failed += 1
+                        log.warning("catch-up: a chat could not be read (%s)", e.kind)
+                        if failed >= 3:
+                            log.warning("catch-up stopped after %d failed chats in a row", failed)
+                            break
+                        continue
+                    attempt.abandoned += 1
+                    log.warning("catch-up: abandoned a chat (not_found)")
+                    cycle.discarded.add(chat_id)
+                else:
+                    if not cycle.first:
+                        with self.owned(cycle.epoch) as ok:
+                            if not ok:
+                                raise _CatchUpInterrupted
+                            self._check_catch_up_link(cycle)
+                            self.store.mark_catchup_chat(chat_id)
+                failed = 0
+                cycle.done.add(chat_id)
+                del cycle.pending[chat_id]
+                cycle.debts.pop(chat_id, None)
+            self._check_catch_up_link(cycle)
+            if cycle.pending and not attempt.reasons:
+                attempt.reasons.add("budget" if attempt.budget <= 0 else "cap")
+            if last_try and not cycle.first and not cycle.listed:
+                log.warning("catch-up: recent chat list incomplete after the last attempt (%d feed chats listed)",
+                            len(cycle.feed_chats))
+            if (cycle.listed and not cycle.pending) or (last_try and not cycle.first and cycle.list_received):
+                self._catch_up_defer(cycle, attempt)
+                with self.owned(cycle.epoch) as ok:
                     if not ok:
-                        return  # the next account's first history is still to be read
-                    if first:
-                        self.store.meta_set("initial_history_done", "1")
-                    self.store.meta_set("caught_up_at", "%.3f" % started)
-            # a newer backend reads some messages better: their recent chats once more, so the stored text is renewed
-            version = str(getattr(self.backend, "render_version", "") or "")
-            kinds = tuple(getattr(self.backend, "rerender_types", ()) or ())
-            if version and self.store.meta_get("render_version") != version:
-                if kinds and not first:  # a first history was just read this way
-                    for chat_id in self.store.chats_with_types(kinds, time.time() - t.rerender_window, t.rerender_chats):
-                        if gen != self._gen or self.link != "up":
-                            return
-                        if chat_id not in done_now:
-                            epoch = self.account_epoch()
-                            got = self.backend.history(chat_id, None, t.rerender_messages)
-                            if gen != self._gen:
-                                return
-                            self.ingest(got, live=False, epoch=epoch, catchup=True)
-                empty = tuple(getattr(self.backend, "rerender_empty", ()) or ())
-                again = False
-                if empty:  # a new reading: every one of the window
-                    # messages stored with no text (an older reading, also from a first sync cut short): read again
-                    # where they are, from right after the newest back to the oldest (bounded); a chat that cannot be
-                    # read is passed over, and the whole re-read is tried again next time only for a network failure
-                    gaps = self.store.empty_positions(empty, time.time() - t.rerender_window, t.rerender_chats)
-                    for chat_id, (lo, hi, _) in gaps.items():
-                        before = hi + 1
-                        try:
-                            for _ in range(EMPTY_PAGES):
-                                if gen != self._gen or self.link != "up":
-                                    return
-                                epoch = self.account_epoch()
-                                got = self.backend.history(chat_id, before, t.rerender_messages)
-                                if gen != self._gen:
-                                    return
-                                self.ingest(got, live=False, epoch=epoch, catchup=True)
-                                if not got:
-                                    break
-                                before = min(m.position for m in got)
-                                if before <= lo:
-                                    break
-                        except CredentialsExpired:
-                            raise
-                        except BackendError as e:
-                            log.info("re-reading messages stored empty: a chat could not be read (%s)", e.kind)
-                            again = again or e.kind in ("unreachable", "unknown", "proxy")
-                if not again:
-                    with self.owned(mine) as ok:
-                        if ok:
-                            self.store.meta_set("render_version", version)
-            elif tuple(getattr(self.backend, "rerender_empty", ()) or ()):
-                # the same reading: the messages of the last day still empty (held for review, or read too soon)
-                self._read_blank_again(gen)
+                        raise _CatchUpInterrupted
+                    self._check_catch_up_link(cycle)
+                    self.store.finish_catch_up(cycle.started, cycle.first, cycle.debts, cycle.discarded,
+                                               limited_feed=cycle.mode == "time" and not cycle.listed)
+                    cycle.complete = True
+                    cycle.pending.clear()
+            if not resume:
+                self._refresh_history_rendering(cycle)
             self.last_sync = time.time()
             self.mark_changed("inbox", "chats")
             self._ask_done()
+        except _CatchUpInterrupted:
+            log.info("catch-up interrupted: the connection changed")
         except BackendError as e:
+            expired = isinstance(e, CredentialsExpired)
+            attempt.reasons.add("failed")
             log.warning("history catch-up stopped: %s", e.kind)
         except Exception:
+            attempt.reasons.add("failed")
             if not self.closing.is_set():
                 log.exception("history catch-up failed")
+        finally:
+            retry_at = self._schedule_catch_up_retry(cycle) if cycle is not None and not expired else "none"
+            log.info("catch-up: chats_read=%d messages_added=%d complete=%s next_retry=%s "
+                     "pending=%d mode=%s reason=%s abandoned=%d debt=%d lookback=%s list_end=%s feed_pages=%s",
+                     len(attempt.chats_read), attempt.messages_added, bool(cycle and cycle.complete), retry_at,
+                     len(cycle.pending) if cycle else 0, cycle.mode if cycle else "none",
+                     ",".join(sorted(attempt.reasons)) or "none", attempt.abandoned,
+                     len(cycle.debts) if cycle else 0,
+                     "%.0f" % (cycle.started - cycle.since) if cycle else "none", cycle.list_end if cycle else "none",
+                     json.dumps(attempt.feed_pages, separators=(",", ":")))
+
+    def _refresh_history_rendering(self, cycle: _CatchUp) -> None:
+        t = self.timing
+        # a newer backend reads some messages better: their recent chats once more, so the stored text is renewed
+        version = str(getattr(self.backend, "render_version", "") or "")
+        kinds = tuple(getattr(self.backend, "rerender_types", ()) or ())
+        if version and self.store.meta_get("render_version") != version:
+            if kinds and not cycle.first:  # a first history was just read this way
+                for chat_id in self.store.chats_with_types(kinds, time.time() - t.rerender_window, t.rerender_chats):
+                    self._check_catch_up_link(cycle)
+                    if chat_id not in cycle.done:
+                        got = self.backend.history(chat_id, None, t.rerender_messages)
+                        self._check_catch_up_link(cycle)
+                        self.ingest(got, live=False, epoch=cycle.epoch, catchup=True)
+            empty = tuple(getattr(self.backend, "rerender_empty", ()) or ())
+            again = False
+            if empty:  # a new reading: every one of the window
+                # messages stored with no text (an older reading, also from a first sync cut short): read again
+                # where they are, from right after the newest back to the oldest (bounded); a chat that cannot be
+                # read is passed over, and the whole re-read is tried again next time only for a network failure
+                gaps = self.store.empty_positions(empty, time.time() - t.rerender_window, t.rerender_chats)
+                for chat_id, (lo, hi, _) in gaps.items():
+                    before = hi + 1
+                    try:
+                        for _ in range(EMPTY_PAGES):
+                            self._check_catch_up_link(cycle)
+                            got = self.backend.history(chat_id, before, t.rerender_messages)
+                            self._check_catch_up_link(cycle)
+                            self.ingest(got, live=False, epoch=cycle.epoch, catchup=True)
+                            if not got:
+                                break
+                            before = min(m.position for m in got)
+                            if before <= lo:
+                                break
+                    except CredentialsExpired:
+                        raise
+                    except BackendError as e:
+                        log.info("re-reading messages stored empty: a chat could not be read (%s)", e.kind)
+                        again = again or e.kind in ("unreachable", "unknown", "proxy")
+            if not again:
+                with self.owned(cycle.epoch) as ok:
+                    if ok:
+                        self.store.meta_set("render_version", version)
+        elif tuple(getattr(self.backend, "rerender_empty", ()) or ()):
+            # the same reading: the messages of the last day still empty (held for review, or read too soon)
+            self._read_blank_again(cycle.gen)
 
     def _read_blank_soon(self) -> None:
         with self.lock:
@@ -1250,54 +1598,73 @@ class ConnectorApp:
         if filled:
             self.mark_changed("inbox", "chats")
 
-    def _caught_up_since(self) -> float:
-        """Messages of a chat new to the store are kept from here: the last whole catch-up (less a margin), else the
-        inbox window."""
+    def _catch_up_chat(self, chat_id: str, cycle: _CatchUp, attempt: _CatchUpAttempt) -> bool:
+        """Read back to what was already stored before the outage, or to the time cutoff for a new chat."""
         t = self.timing
-        try:
-            return float(self.store.meta_get("caught_up_at") or "") - t.catchup_margin
-        except ValueError:
-            return time.time() - t.inbox_window
-
-    def _catch_up_chat(self, chat_id: str, first: bool, since: Optional[float], budget: List[int],
-                       gen: int = 0) -> bool:
-        """Read chat back to its newest stored message (catchup_messages at a time, catchup_pages times at most). One
-        with nothing stored: the first time one page of initial history; later one page, what came since the last
-        catch-up. Nothing read is stored once the account changed (gen)."""
-        t = self.timing
-        known = self.store.newest_position(chat_id)
-        initial = known is None and (first or since is None)
-        before: Optional[int] = None
-        for _ in range(max(1, t.catchup_pages) if known is not None else 1):
+        known = None
+        before_at = cycle.checkpoints.get(chat_id, cycle.before)
+        since = cycle.since
+        debt = cycle.debts.get(chat_id)
+        if debt is not None:
+            debt_before, debt_since, _ = debt
+            if debt_before is not None:
+                before_at = debt_before if before_at is None else min(before_at, debt_before)
+            since = min(since, debt_since)
+        oldest_at = cycle.started - t.inbox_window
+        since = max(oldest_at, since)
+        if cycle.first:
+            known = self.store.newest_position(chat_id)
+        elif before_at is not None:
+            known = self.store.newest_position_before(chat_id, before_at)
+        initial = cycle.first and known is None
+        before = cycle.pending[chat_id]
+        pages = 1 if initial else max(1, t.catchup_pages)
+        for _ in range(pages):
+            self._check_catch_up_link(cycle)
             want = t.initial_messages if initial else t.catchup_messages
-            limit = min(want, budget[0])
+            limit = min(want, attempt.budget)
             if limit <= 0:
+                attempt.reasons.add("budget")
                 return False
-            epoch = self.account_epoch()
             got = self.backend.history(chat_id, before, limit)
-            budget[0] -= len(got)
-            if gen and gen != self._gen:
-                return True  # read for an account signed out meanwhile: not into the store
-            if known is None and not initial:
-                self.ingest([m for m in got if m.at >= since], live=False, epoch=epoch, catchup=True)
-            else:
-                self.ingest(got, live=False, epoch=epoch, catchup=True)
-            if len(got) < limit:
-                return limit == want  # the chat's start (or the budget's end)
+            self._check_catch_up_link(cycle)
+            attempt.budget -= len(got)
+            attempt.chats_read.add(chat_id)
+            keep = [m for m in got if m.at >= since] if known is None and not initial else got
+            attempt.messages_added += len(self.ingest(keep, live=False, epoch=cycle.epoch, catchup=True))
+            if not got:
+                return not cycle.first or limit == want
             oldest = min(got, key=lambda m: m.position)
-            if known is not None and oldest.position <= known:
-                return True  # back to what is stored
-            if known is None and not initial and oldest.at < since:
+            if not cycle.first and 0 < oldest.at < oldest_at:
+                log.info("catch-up: reached a chat's history depth limit (window)")
                 return True
-            if limit < want:
-                return False
+            if len(got) < limit and (cycle.first or known is None):
+                return not cycle.first or limit == want
+            if known is not None and oldest.position <= known:
+                return True
+            if not cycle.first and (chat_id in cycle.one_page or (known is None and oldest.at < since)):
+                return True
+            if before is not None and oldest.position >= before:
+                raise BackendError("历史消息的游标没有前进", "unreachable")
             before = oldest.position
-        return True
+            if not cycle.first:
+                cycle.pending[chat_id] = before
+                cycle.pages[chat_id] = cycle.pages.get(chat_id, 0) + 1
+                if cycle.pages[chat_id] >= max(1, t.catchup_max_pages):
+                    log.info("catch-up: reached a chat's history depth limit (pages)")
+                    return True
+            if limit < want:
+                attempt.reasons.add("budget")
+                return False
+        if not cycle.first:
+            attempt.reasons.add("budget" if attempt.budget <= 0 else "cap")
+        return cycle.first
 
     # ------------------------------------------------------------------ storing messages
 
     def ingest(self, msgs: List[Message], live: bool, account: str = "", epoch: Optional[int] = None, *,
-               catchup: bool = False, thread_history: bool = False) -> List[dict]:
+               catchup: bool = False, thread_history: bool = False,
+               live_receipt: Optional[Tuple[int, float, float]] = None) -> List[dict]:
         """account: whose the messages are, when the adapter says (another account's are never kept). epoch: the
         account generation (account_epoch) when they were asked for or heard (None: now); none of them, nor anything
         they bring (the chat, the names, a chat back from gone, an /agent request), is kept once another account's
@@ -1373,6 +1740,8 @@ class ConnectorApp:
             new = self.store.add_messages(msgs, from_history=not live,
                                           catchup=catchup and self.platform.message_retention,
                                           thread_history=thread_history and self.platform.message_retention)
+            if live_receipt is not None:
+                self._record_live_receipt(*live_receipt)
         if new:
             self.mark_changed("inbox", "chats")
             if live and self.agent is not None:
@@ -1637,10 +2006,7 @@ class ConnectorApp:
             # signed in, but the user turned the connector off in Persona: nothing is received or sent
             self.mark_changed("inbox", "chats")
             return {"done": True, "account": acct.name or acct.id}
-        with self.lock:  # a logout sets _creds_out first, then stops links under this lock: never a link after it
-            if self._creds_out:
-                raise RPCError("登录过程中退出了登录，这次扫码作废，请重新扫码")
-            self._start_link(restore=False)
+        self._start_link(restore=False)
         # Report done once the link is really up and the first history is in (bounded); polls meanwhile wait.
         deadline = time.monotonic() + self.timing.login_wait
         if self._link_up.wait(max(0.0, deadline - time.monotonic())):
@@ -1658,6 +2024,7 @@ class ConnectorApp:
         with self.lock:
             self._gen += 1
             self._link_stop.set()
+            self._cancel_catch_up_retry()
             self.link, self.link_reason = "expired", why
             self._link_up.clear()
         try:
@@ -1675,6 +2042,7 @@ class ConnectorApp:
         with self.lock:
             self._gen += 1
             self._link_stop.set()
+            self._cancel_catch_up_retry()
             self.link, self.link_reason = "idle", ""
             self._link_up.clear()
         with self._login_lock:

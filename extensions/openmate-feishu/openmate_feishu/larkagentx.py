@@ -41,7 +41,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 from openmate_core.backend import (Account, Backend, BackendError, Chat, CredentialsExpired, DocMention, LoginDone, LoginQR,
-                                   Media, Message, Person, SendRejected)
+                                   Media, Message, Person, RecentChatsPage, SendRejected)
 from openmate_core import markup
 from openmate_core.textutil import mention_spans, span_pieces
 
@@ -125,7 +125,9 @@ PUSH_FEED_CARDS_CMD = 1002  # feed.PushFeedCardsRequest: feed cards changed, amo
 FEED_DONE = (2, "DONE")  # entities.FeedType of a card in 完成, as a number (protobuf_to_dict) or a name (MessageToDict)
 FEED_INBOX = (1, "INBOX")  # …and of one in the message list
 FEED_CHAT = (1, "CHAT")  # entities.FeedCard.Type of a chat's card
+FEED_TYPE_CODES = {"CHAT": 1, "THREAD": 4, "TOPIC": 7, "APP_CHAT": 8, "MSG_THREAD": 11}
 FEED_GONE = (2, 3, "PENDING_DELETE", "DELETED")  # entities.FeedCard.Status of a card on its way out
+FEED_UNREAD_AT = (3, "3", "UNREAD_AT")  # entities.PriorityInfo.PriorityMsgType
 DONE_ASK_MOST = 50  # chats asked about in one feed.PullFeedCardsByIdsRequest
 PUSH_CHATS_CMD = 18  # chats.PushChatsRequest: chats changed (a group made, joined, renamed, left, dissolved)
 # a thread's messages may come on their own command, not PUSH_CMD: seen 2026-12-02, a bot's two replies in a thread of
@@ -3592,6 +3594,57 @@ class LarkXBackend(Backend):
                 seen.add(cid)
                 out.append(self._chat_of(cid, raw[cid]))
         return out
+
+    def recent_chats_page(self, limit: int, cursor: Optional[str] = None) -> RecentChatsPage:
+        what = "读取最近的会话"
+        try:
+            client, me = self._signed_in()
+            params = {"type": FEED_INBOX[0], "pullType": 1 if cursor is None else 2, "count": limit,
+                      "pullFeedType": 1, "withMessageEntity": True, "useMsCursor": True}
+            if cursor is not None:
+                params["cursor"] = int(cursor)
+            resp = self._answer(client.api("feed.PullFeedCardsRequest", params), what)
+            if _packet_only(resp, ("chats", "cards", "nextCursor")):
+                raise BackendError("飞书没有给出最近的会话", "unreachable")
+            cards = resp.get("cards") or []
+            raw = {str(cid): chat for cid, chat in (resp.get("chats") or {}).items()}
+            mentioned = {_id(m.get("chatId") or m.get("channelId")) for m in (resp.get("messages") or {}).values()
+                         if _id(m.get("fromId")) != me.id and me.id in map(_id, m.get("atUserIdList") or [])}
+            out, seen, counts = [], set(), {}
+            for card in cards:
+                kind = card.get("type")
+                # Enum values only: unexpected response values must never end up in the log.
+                code = FEED_TYPE_CODES.get(kind, kind)
+                label = str(code) if type(code) is int and 0 <= code <= 32 else "other"
+                counts[label] = counts.get(label, 0) + 1
+                cid = _id(card.get("id"))
+                if (not cid or cid in seen or (kind not in FEED_CHAT and cid not in raw)
+                        or card.get("status") in FEED_GONE):
+                    continue
+                try:
+                    info = raw.get(cid)
+                    chat = self._chat_of(cid, info) if info else self._chat_read(client, cid, me)[1]
+                except CredentialsExpired:
+                    raise
+                except Exception:
+                    continue  # the card did not yield a chat, but the rest of the page is usable
+                seen.add(cid)
+                at = _int(card.get("updateTimeMs")) / 1000.0 or _seconds(card.get("updateTime"))
+                priority = (card.get("feedCardField") or {}).get("priorityInfo") or {}
+                marks = priority.get("priorityMsgType2SinglePriorityMsg") or {}
+                at_me = cid in mentioned or any(k in marks for k in FEED_UNREAD_AT)
+                out.append(dataclasses.replace(chat, last_active_at=at if at > 0 else None, at_me=at_me))
+            now = time.monotonic()
+            with self._lock:
+                if self._still(me) and not getattr(_READS_ONLY, "on", False):
+                    for chat in out:
+                        self._chats[chat.id] = (now + CHAT_TTL, chat)
+            nxt = _int(resp.get("nextCursor"))
+            return RecentChatsPage(out, str(nxt) if nxt > 0 else None, counts)
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what) from None
 
     def search(self, query: str, limit: int = 20) -> List[Person]:
         client, _ = self._signed_in()

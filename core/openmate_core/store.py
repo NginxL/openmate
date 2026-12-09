@@ -36,6 +36,7 @@ _PRUNED_POSITION = "message_pruned_position:"
 _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS catchup_progress (chat_id TEXT PRIMARY KEY, before_at REAL, since REAL, rounds INTEGER)",
     """CREATE TABLE IF NOT EXISTS chats (
         id TEXT PRIMARY KEY,
         kind TEXT NOT NULL DEFAULT 'group',
@@ -442,6 +443,45 @@ class Store:
     def meta_delete(self, key: str) -> None:
         self._tx(lambda db: db.execute("DELETE FROM meta WHERE key = ?", (key,)), chat_ids=())
 
+    def begin_catch_up(self, at: float, last_event: float) -> None:
+        """Keep the oldest outage, and freeze the boundary for chats covered on the link that just ended."""
+        def run(db):
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('catchup_before', ?)", (str(at),))
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('catchup_alive', "
+                       "MAX(?, COALESCE((SELECT CAST(value AS REAL) FROM meta WHERE key = 'last_live_at'), 0)))",
+                       (last_event,))
+            db.execute("UPDATE catchup_progress SET before_at = ? WHERE before_at IS NULL AND rounds IS NULL", (at,))
+
+        self._tx(run, count=False)
+
+    def catchup_progress(self) -> Dict[str, tuple]:
+        """A covered chat has no rounds; a deferred chat keeps its original bounds and number of later tries."""
+        return {r["chat_id"]: (r["before_at"], r["since"], r["rounds"]) for r in self._all(
+            "SELECT chat_id, before_at, since, rounds FROM catchup_progress WHERE before_at IS NOT NULL OR rounds IS NOT NULL")}
+
+    def mark_catchup_chat(self, chat_id: str) -> None:
+        self._tx(lambda db: db.execute("INSERT OR REPLACE INTO catchup_progress (chat_id) VALUES (?)",
+                                       (chat_id,)), count=False)
+
+    def finish_catch_up(self, started: float, first: bool, debts: Dict[str, tuple], discarded: Iterable[str],
+                        limited_feed: bool) -> None:
+        """Publish the checkpoint and its remaining per-chat debts together."""
+        def run(db):
+            db.execute("DELETE FROM meta WHERE key IN ('catchup_before', 'catchup_alive')")
+            db.execute("DELETE FROM catchup_progress WHERE rounds IS NULL")
+            db.executemany("DELETE FROM catchup_progress WHERE chat_id = ?", ((cid,) for cid in discarded))
+            db.executemany("INSERT OR REPLACE INTO catchup_progress (chat_id, before_at, since, rounds) VALUES (?, ?, ?, ?)",
+                           ((cid, *progress) for cid, progress in debts.items()))
+            values = [("caught_up_at", "%.3f" % started)]
+            if first:
+                values.append(("initial_history_done", "1"))
+            if limited_feed:
+                # The normal overlap would list the same capped prefix again on a quick reconnect.
+                values.append(("catchup_list_cutoff", str(started)))
+            db.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", values)
+
+        self._tx(run, count=False)
+
     # ---- chats ----
 
     def upsert_chat(self, chat: Chat, now: Optional[float] = None) -> None:
@@ -725,6 +765,12 @@ class Store:
         rows = self._all("SELECT MAX(position) AS p FROM messages WHERE chat_id = ?", (chat_id,))
         p = rows[0]["p"] if rows else None
         return None if p is None else int(p)
+
+    def newest_position_before(self, chat_id: str, before: float) -> Optional[int]:
+        """The highest position already stored before this instant, by local receipt time."""
+        row = self._one("SELECT position FROM messages WHERE chat_id = ? AND received < ? "
+                        "ORDER BY position DESC LIMIT 1", (chat_id, before))
+        return int(row["position"]) if row else None
 
     def chats_since(self, since: float, limit: int, only: Optional[Iterable[str]] = None) -> List[dict]:
         """Chats active since then (none the account left), the most recent first; with only, just those ids."""
@@ -1671,11 +1717,12 @@ class Store:
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
-                          "owner_reactions", "owner_reads"):
+                          "owner_reactions", "owner_reads", "catchup_progress"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)
-            db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'render_version', "
+            db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
+                       "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
                        "'account_name')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             if owner:

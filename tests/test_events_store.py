@@ -117,6 +117,30 @@ class StoreTest(unittest.TestCase):
         rows = self.store.archive_rows(0, 10)
         self.assertEqual([r["id"] for r in rows], ["m5", "m1", "m3", "m2", "m4"])  # the archive goes by arrival
 
+    def test_newest_position_before_uses_when_the_store_received_the_row(self):
+        self.store.add_messages([Message("known", "chat", 7, at=10)], from_history=True, now=20)
+        self.store.add_messages([Message("late", "chat", 9, at=15)], from_history=False, now=30)
+        self.store.add_messages([Message("other", "other", 100, at=0)], from_history=False, now=10)
+        self.assertIsNone(self.store.newest_position_before("chat", 20))
+        self.assertEqual(self.store.newest_position_before("chat", 30), 7)
+        self.assertEqual(self.store.newest_position_before("chat", 31), 9)
+
+    def test_account_switch_clears_all_catchup_state(self):
+        self.store.finish_catch_up(10, True, {"old-chat": (8, 5, 1)}, (), limited_feed=True)
+        self.store.meta_set("last_live_at", "15")
+        self.store.begin_catch_up(20, 0)
+        self.store.mark_catchup_chat("shared")
+        self.store.begin_catch_up(30, 29)
+        self.store.begin_catch_up(40, 39)
+        self.assertEqual(self.store.meta_get("catchup_before"), "20")
+        self.assertEqual(float(self.store.meta_get("catchup_alive")), 15)
+        self.assertEqual(self.store.catchup_progress(), {"shared": (30, None, None), "old-chat": (8, 5, 1)})
+        self.store.wipe_account_data("next-account")
+        self.assertEqual(self.store.catchup_progress(), {})
+        for key in ("initial_history_done", "caught_up_at", "catchup_before", "catchup_alive",
+                    "last_live_at", "catchup_list_cutoff"):
+            self.assertEqual(self.store.meta_get(key), "")
+
     def test_send_journal(self):
         self.assertTrue(self.store.send_claim("k", "x"))
         self.assertFalse(self.store.send_claim("k", "x"))

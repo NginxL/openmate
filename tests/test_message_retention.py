@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from harness import ROOT, ConnectorApp, FixtureBackend, FixtureWorld, fast, openmate_feishu, wait_until
 from openmate_core import tools
+from openmate_core.app import _CatchUpAttempt
 from openmate_core.agent import AgentRunner
 from openmate_core.backend import BackendError, Chat, Media, Message
 from openmate_core.people import People
@@ -322,7 +323,11 @@ class ConnectorRetentionTest(unittest.TestCase):
         self.assertEqual(self.app.prune_messages(now=self.now), 10)
         missed = self.world.make(CHAT, "user_example_a", "missed while away")
         self.app.timing.catchup_messages = 400  # deliberately crosses the prune boundary on the last catch-up page
-        self.assertTrue(self.app._catch_up_chat(CHAT, False, self.now - 600, [500]))
+        self.store.meta_set("initial_history_done", "1")
+        self.store.meta_set("caught_up_at", str(self.now))
+        cycle = self.app._new_catch_up(self.app._gen)
+        cycle.pending[CHAT] = None
+        self.assertTrue(self.app._catch_up_chat(CHAT, cycle, _CatchUpAttempt(500)))
         self.assertEqual([r["id"] for r in self.store.messages_before(CHAT, None, 400)],
                          [m.id for m in msgs[10:]] + [missed.id])
 

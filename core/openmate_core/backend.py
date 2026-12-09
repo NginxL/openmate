@@ -108,6 +108,10 @@ class Chat:
     #: the chat's id on the service's open platform when the service says it (Feishu's "oc_…" openChatId): how Persona's
     #: outbound sends name a chat (outbound.prepare's target). "" when not known; a backend without one never sets it
     open_id: str = ""
+    #: Last activity in the recent-chat feed, in Unix seconds. None when the service cannot say.
+    last_active_at: Optional[float] = None
+    #: The recent-chat feed indicates a mention of the account.
+    at_me: bool = False
 
 
 @dataclass
@@ -159,6 +163,13 @@ class LoginDone:
 
     credentials: Dict
     account: Account
+
+
+@dataclass
+class RecentChatsPage:
+    chats: List[Chat]
+    cursor: Optional[str]
+    card_types: Dict[str, int]  # counts before filtering the feed's cards down to chats
 
 
 # ---- errors ----
@@ -344,6 +355,11 @@ class Backend(abc.ABC):
     def recent_chats(self, limit: int) -> List[Chat]:
         """The account's most recently active conversations, newest first (the initial history; the catch-up after
         each reconnect). BackendError when the service could not say: an empty list means there are none."""
+
+    def recent_chats_page(self, limit: int, cursor: Optional[str] = None) -> Optional[RecentChatsPage]:
+        """A page of the recent chat feed, newest first, or None when unsupported. Adapters with non-chat cards
+        can provide their counts so callers can distinguish an empty feed page from one with only non-chat cards."""
+        return None
 
     @abc.abstractmethod
     def search(self, query: str, limit: int = 20) -> List[Person]:

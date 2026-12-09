@@ -11,10 +11,11 @@ import struct
 import threading
 import time
 import zlib
+from dataclasses import replace
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, LoginDone, LoginQR, Media, Message,
-                      Person, SendRejected)
+                      Person, RecentChatsPage, SendRejected)
 
 ME = Account("user_example_me", "示例用户")
 
@@ -107,6 +108,8 @@ class FixtureWorld:
         self.history_fail = False
         self.history_fail_chats: set = set()  # history raises for these chats only
         self.recent_fail = False  # recent_chats raises
+        self.recent_times = True  # whether the paginated feed includes activity times
+        self.recent_page_calls: List[Tuple[int, Optional[str]]] = []
         # what happened
         self.sent: List[dict] = []
         self.images: List[dict] = []  # pictures sent: chat, path, size, id
@@ -340,6 +343,20 @@ class FixtureBackend(Backend):
 
             ids = sorted(w.chats, key=last, reverse=True)
             return [w.chats[c] for c in ids[:limit]]
+
+    def recent_chats_page(self, limit: int, cursor: Optional[str] = None) -> RecentChatsPage:
+        w = self.world
+        with w.lock:
+            w.recent_page_calls.append((limit, cursor))
+            start = int(cursor or 0)
+            chats = self.recent_chats(start + limit + 1)
+            rows = []
+            for chat in chats[start:start + limit]:
+                messages = w.history.get(chat.id) or []
+                rows.append(replace(chat, last_active_at=(messages[-1].at if messages else 0) if w.recent_times else None,
+                                    at_me=any(m.at_me and not m.mine for m in messages)))
+            next_cursor = str(start + limit) if len(chats) > start + limit else None
+            return RecentChatsPage(rows, next_cursor, {"chat": len(rows)} if rows else {})
 
     def search(self, query: str, limit: int = 20) -> List[Person]:
         w = self.world

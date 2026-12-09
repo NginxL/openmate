@@ -1802,6 +1802,43 @@ class ReadTest(Base):
         with self.assertRaises(BackendError):
             self.b.recent_chats(5)
 
+    def test_recent_chat_pages_use_the_feed_cursor_time_and_mention_hints(self):
+        group = S.chats["500"]
+        S.api_answers["feed.PullFeedCardsRequest"] = {
+            "cards": [{"id": "500", "type": 1, "updateTimeMs": "1763000000500", "updateTime": "1763000000"},
+                      {"id": "501", "type": "APP_CHAT", "updateTime": "1762999999", "feedCardField": {"priorityInfo": {
+                          "priorityMsgType2SinglePriorityMsg": {"3": {"priorityMsgPosition": 2}}}}},
+                      {"id": "doc-1", "type": 3}, {"id": "502", "type": 1, "status": 3},
+                      {"id": "503", "type": 1}, {"id": "500", "type": 1}],
+            "chats": {"500": group, "501": group}, "nextCursor": "1762999999",
+            "messages": {"10": {"chatId": "500", "fromId": "7002", "atUserIdList": [7001]}}}
+        S.chats["503"] = R.ConnectionError("a chat that cannot be resolved")
+        page = self.b.recent_chats_page(20)
+        self.assertEqual([(c.id, c.last_active_at, c.at_me) for c in page.chats],
+                         [("500", 1763000000.5, True), ("501", 1762999999, True)])
+        self.assertEqual(page.cursor, "1762999999")
+        self.assertEqual(page.card_types, {"1": 4, "8": 1, "3": 1})
+        self.assertEqual(S.api_calls[-1], ("feed.PullFeedCardsRequest", {
+            "type": 1, "pullType": 1, "count": 20, "pullFeedType": 1, "withMessageEntity": True, "useMsCursor": True}))
+
+        S.api_answers["feed.PullFeedCardsRequest"] = {"cards": [{"id": "doc-2", "type": 3}], "nextCursor": 12}
+        page = self.b.recent_chats_page(20, page.cursor)
+        self.assertEqual((page.chats, page.cursor, page.card_types), ([], "12", {"3": 1}))
+        self.assertEqual(S.api_calls[-1], ("feed.PullFeedCardsRequest", {
+            "type": 1, "pullType": 2, "cursor": 1762999999, "count": 20, "pullFeedType": 1,
+            "withMessageEntity": True, "useMsCursor": True}))
+
+        S.api_answers["feed.PullFeedCardsRequest"] = {"cards": [{"id": "500", "type": 1}], "chats": {"500": group}}
+        page = self.b.recent_chats_page(20, "12")
+        self.assertIsNone(page.chats[0].last_active_at)
+        self.assertIsNone(page.cursor)
+
+    def test_recent_chat_pages_wrap_malformed_responses_as_backend_errors(self):
+        S.api_answers["feed.PullFeedCardsRequest"] = {"cards": [None]}
+        with self.assertRaises(BackendError) as error:
+            self.b.recent_chats_page(20)
+        self.assertEqual(error.exception.kind, "unknown")
+
     def test_recent_chats_a_status_is_a_failure_not_none(self):
         # the service answered only a status: the catch-up must not count the initial history read
         S.api_answers["chats.PullRecentChatsRequest"] = {"status": 503}

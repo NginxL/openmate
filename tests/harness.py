@@ -25,6 +25,7 @@ for p in (os.path.join(ROOT, "core"), os.path.join(ROOT, "extensions", "openmate
 
 import openmate_feishu  # noqa: E402
 from openmate_core.app import ConnectorApp  # noqa: E402
+from openmate_core.backend import Backend  # noqa: E402
 from openmate_core.fixture import FixtureBackend, FixtureWorld  # noqa: E402
 from openmate_core.platform import Timing  # noqa: E402
 from openmate_core.wire import Peer  # noqa: E402
@@ -714,6 +715,7 @@ class Harness:
         b = FixtureBackend(self.world)
         if self.platform.name != "飞书":
             b.can_mention = b.topic_groups = False
+            b.recent_chats_page = Backend.recent_chats_page.__get__(b)
         return b
 
     def _serve(self) -> None:
