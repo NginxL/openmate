@@ -4891,7 +4891,8 @@ class AgentRunner:
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
                                  setting="agent",
                                  summary="/agent 以你的身份发了一张图片到" + views.where(self.app.platform.name, chat,
-                                                                                run["chat_id"]))
+                                                                                run["chat_id"]),
+                                 **self._authorship(run))  # the reply's picture: the model's, as its words
             return {"text": "已发出", "message_ref": mid}
 
         mid = ""

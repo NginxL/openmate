@@ -105,6 +105,7 @@ class SendTest(Pictures):
         rec = [r for r in h.hub.sent_records if r["text"].startswith("[图片]")][0]
         self.assertEqual(rec["text"], "[图片] flow.png")
         self.assertEqual(rec["setting"], "agent")
+        self.assertNotIn("authored", rec, "WeChat's rows as before (who wrote it and its tone card: Feishu only)")
         n = len(h.sent())
         with self.assertRaises(Exception) as e:
             h.tool("agent_reply", request=run["id"], text="再补一张", image=self.picture("b.png", PNG + b"x"))

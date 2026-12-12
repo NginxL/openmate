@@ -93,8 +93,10 @@ class PlaceTest(unittest.TestCase):
     def test_the_card_of_an_answer(self):
         self.assertEqual(tone.card_of(resolution()), {"block": BLOCK, "id": "card_casual", "version": 3})
         for res in (None, [], {}, resolution(card=False), resolution(block=""), resolution(block="  \n"),
-                    resolution(block=7), resolution(block="x" * (tone.BLOCK_MOST + 1))):
+                    resolution(block=7), resolution(block="x" * (tone.BLOCK_MOST + 1)), resolution(block="\x01\x02 ")):
             self.assertIsNone(tone.card_of(res))
+        self.assertEqual(tone.card_of(resolution(block="\x01写随意些\x7f\n第二行\t"))["block"], "写随意些\n第二行",
+                         "without what a message cannot carry")
         for card in ({"id": "a\u200bb", "version": 2}, {"id": "x" * 65, "version": 2}, {"id": " a", "version": 2}, {"name": "无 id"}):
             self.assertEqual(tone.card_of(resolution(card=card)), {"block": BLOCK, "id": "", "version": 0},
                              "a card the ledger could not keep is not named there; its block still words the reply")
@@ -425,6 +427,21 @@ class LedgerTest(unittest.TestCase):
         self.assertNotIn("authored", notice)
         self.assertNotIn("tone_card", notice)
         self.assertEqual(run2["tone"], {"id": "card_casual", "version": 3})
+
+    def test_after_a_restart_the_prompt_is_the_one_sent_and_the_card_is_still_named(self):
+        h = toned(self)
+        msg = ask(h, "/agent 帮我看下")
+        run = running(h, msg)
+        h2 = h.restart(hub_capabilities=["style_cards"])
+        h2.hub.style = lambda params: resolution(card={"id": "card_other", "version": 9})
+        wait_until(lambda: h2.app._catchup_done.is_set(), what="catch-up")
+        time.sleep(0.3)
+        self.assertEqual(h2.hub.style_calls, [], "a request already handed over is not resolved again")
+        self.assertEqual(len(h2.http.starts()), 1)
+        h2.tool("agent_reply", request=run["id"], text="重启后答的")
+        rec = wait_until(lambda: [r for r in h2.hub.sent_records if "重启后答的" in r["text"]], what="the row")[0]
+        self.assertEqual((rec["authored"], rec["tone_card"], rec["tone_card_version"]), ("model", "card_casual", 3),
+                         "the card its prompt carried, kept with the run")
 
     def test_a_card_the_ledger_could_not_keep_is_not_named(self):
         h = toned(self, lambda p: resolution(card={"id": "bad\u200bid", "version": 2}))

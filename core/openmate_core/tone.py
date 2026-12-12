@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import logging
+import re
 import threading
 import unicodedata
 from typing import Any, Callable, Dict, Iterable, Optional
@@ -30,6 +31,7 @@ SMALL_GROUP = 10  # a group of at most this many members can be familiar (tone-c
 ID_BYTES = 256  # StyleConversation, StyleContact
 CARD_ID_MOST = 64  # StyleCardID
 VERSION_MOST = 9007199254740991  # sent.record's tone_card_version
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # what agents.control refuses in a message (as agent.py's)
 BLOCK_MOST = 12000  # a block longer than this is not put into a prompt (PROMPT_MOST is 30000)
 
 
@@ -86,12 +88,15 @@ def place(channel: str, chat: Optional[dict], chat_id: str, contact: str = "", r
 
 
 def card_of(res: Any) -> Optional[dict]:
-    """What a resolution says to write with: {"block", "id", "version"} ("" and 0 for an id or a version the ledger
-    could not keep), None when no card applies."""
+    """What a resolution says to write with: {"block", "id", "version"} (the block without the control characters a
+    message cannot carry; "" and 0 for an id or a version the ledger could not keep), None when no card applies."""
     if not isinstance(res, dict):
         return None
     block = res.get("block")
-    if not isinstance(block, str) or not block.strip() or len(block) > BLOCK_MOST:
+    if not isinstance(block, str) or len(block) > BLOCK_MOST:
+        return None
+    block = _CONTROL.sub("", block).strip()  # as it can go into a message: one with nothing left is no card
+    if not block:
         return None
     card = res.get("card") if isinstance(res.get("card"), dict) else {}
     cid = card.get("id")
