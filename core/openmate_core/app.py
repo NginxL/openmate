@@ -615,7 +615,8 @@ class ConnectorApp:
 
     def record_sent(self, chat_id: str, text: str, message_ref: str, reply_to: str = "", root: str = "",
                     session_id: str = "", machine_id: str = "", setting: str = "", summary: str = "",
-                    target: Optional[Dict[str, Any]] = None) -> None:
+                    target: Optional[Dict[str, Any]] = None, *, authored: str = "", tone_card: str = "",
+                    tone_card_version: int = 0) -> None:
         """Tell the hub about a message sent in the user's name without the hub's gate (sent.record, which the
         manifest's sends_as_user allows), in the background: the send happened, so a failed record never undoes it.
         A gated write (actions.do) and the user's own Inbox Send are recorded by the hub, never here."""
@@ -630,6 +631,14 @@ class ConnectorApp:
                      ("machine_id", machine_id), ("setting", setting)):
             if v:
                 params[k] = v
+        # who wrote the text and with which tone card (nwverse/persona#28377): only when the caller says so; a hub
+        # from before these fields ignores them. A version goes only beside its card
+        if authored:
+            params["authored"] = authored
+        if tone_card:
+            params["tone_card"] = tone_card
+            if tone_card_version:
+                params["tone_card_version"] = int(tone_card_version)
         threading.Thread(target=self._record_sent, args=(params,), name="openmate-sent", daemon=True).start()
 
     def _record_sent(self, params: dict) -> None:

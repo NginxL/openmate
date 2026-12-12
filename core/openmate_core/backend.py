@@ -112,6 +112,9 @@ class Chat:
     last_active_at: Optional[float] = None
     #: The recent-chat feed indicates a mention of the account.
     at_me: bool = False
+    #: whether the chat stays inside the account's organisation, as the service marks it: "internal", "external" (an
+    #: external contact's chat, an external or cross-organisation group), "" when the record did not say
+    reach: str = ""
 
 
 @dataclass

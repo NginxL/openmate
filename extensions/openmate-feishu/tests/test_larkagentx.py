@@ -2804,6 +2804,26 @@ class ReadTest(Base):
             self.b.chat_info("404")
         self.assertEqual(e.exception.kind, "not_found")
 
+    def test_a_chats_reach_as_its_record_marks_it(self):
+        # for Persona's tone cards: external when a cross-organisation mark is set, internal when isCrossTenant is
+        # there and none is, not known when the record leaves the marks out (left out is not false)
+        cases = [
+            ({"isCrossTenant": False}, "internal"),
+            ({"isCrossTenant": True}, "external"),
+            ({"isCrossTenant": False, "isCrossWithKa": True}, "external"),
+            ({"isCrossTenant": False, "isCrossTenantV1": True}, "external"),
+            ({"isCrossTenantV1": True}, "external"),
+            ({}, ""),
+            ({"isCrossWithKa": False}, ""),  # the main mark is not there: not known
+            ({"isCrossTenant": 0}, ""),  # only a bool counts
+        ]
+        for i, (fields, want) in enumerate(cases):
+            for kind in (1, 2):
+                cid = str(700 + 10 * i + kind)
+                S.chats[cid] = dict({"id": cid, "type": kind, "name": "会话%d" % i}, **fields)
+                self.assertEqual(self.b.chat_info(cid).reach, want, (fields, kind))
+        self.assertEqual(larkagentx.chat_reach(None), "")
+
     def test_a_chats_open_platform_id_when_its_record_says_it(self):
         S.chats["503"] = {"id": "503", "type": 2, "name": "群", "openChatId": "oc_0a1b2c3d4e5f60718293a4b5c6d7e8f9"}
         S.chats["504"] = {"id": "504", "type": 1, "name": "私聊", "openChatId": " oc_ffee "}

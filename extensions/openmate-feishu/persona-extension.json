@@ -567,7 +567,7 @@
   "permissions": {
     "network": ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com", "larkoffice.com", "*.larkoffice.com",
                 "config:starkmesh_url:http"],
-    "hub": ["agents.control", "agents.read", "assistant.ask", "extensions.call:openmate-wechat", "inbox.read", "kb.read", "machines.read", "notify", "todos.read"],
+    "hub": ["agents.control", "agents.read", "assistant.ask", "extensions.call:openmate-wechat", "inbox.read", "kb.read", "machines.read", "notify", "style.read", "todos.read"],
     "launcher_keys": true
   },
   "host_integrations": [{"id": "lark-cli", "version": ">=1.0.72 <2.0.0"}]

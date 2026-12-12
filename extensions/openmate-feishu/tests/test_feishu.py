@@ -70,7 +70,8 @@ class ManifestTest(unittest.TestCase):
         perms = MANIFEST["permissions"]
         self.assertEqual(sorted(perms["hub"]), ["agents.control", "agents.read", "assistant.ask",
                                                 "extensions.call:openmate-wechat", "inbox.read", "kb.read", "machines.read",
-                                                "notify", "todos.read"])  # machines.read: /agent's placement by load
+                                                "notify", "style.read", "todos.read"])
+        # machines.read: /agent's placement by load; style.read: the tone card a reply is written with (read-only)
         self.assertEqual(perms["network"], ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com",
                                             "larkoffice.com", "*.larkoffice.com", "config:starkmesh_url:http"])
         props = MANIFEST["configuration"]["properties"]

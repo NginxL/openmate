@@ -103,6 +103,9 @@ class StdioHub:
         self.sent_records: List[dict] = []  # sent.record calls the hub accepted
         self.sent_calls = 0
         self.sent_answer: Optional[Callable[[dict], Any]] = None  # before accepting: raise HubSideError to refuse
+        # style.resolve (tone cards): params → the resolution; raise HubSideError to refuse. None: a hub without it
+        self.style: Optional[Callable[[dict], Any]] = None
+        self.style_calls: List[dict] = []
         self.received: List[dict] = []  # channel.receive calls the hub took (the owner's messages handed over)
         self.receive_answer: Optional[Callable[[dict], Any]] = None  # before taking one: raise HubSideError to refuse
         self.receive_calls = 0
@@ -186,6 +189,12 @@ class StdioHub:
                         self.received.append(params)
                     self._cv.notify_all()
                 result = {}
+            elif method == "style.resolve":
+                if self.style is None:
+                    raise HubSideError("unknown_method", "unknown method " + method)
+                with self._cv:
+                    self.style_calls.append(params)
+                result = self.style(params)
             elif method == "cli.call":
                 if self.cli is None:
                     raise HubSideError("permission_denied", "host CLI: integration is not enabled by the manager")

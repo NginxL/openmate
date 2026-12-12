@@ -416,6 +416,22 @@ def group_alive(info: dict) -> bool:
             and not info.get("isDissolved") and not info.get("isFrozen") and info.get("role") not in CHAT_NOT_MEMBER)
 
 
+CHAT_CROSS_FIELDS = ("isCrossTenant", "isCrossWithKa", "isCrossTenantV1")  # entities.Chat 41, 125, 149
+
+
+def chat_reach(info) -> str:
+    """Whether a chat's record (entities.Chat, as protobuf_to_dict gives it: a field the record leaves out is absent)
+    says it stays inside the account's organisation: "external" when one of its cross-organisation marks is set (an
+    external contact's chat, an external group), "internal" when isCrossTenant is there and none is set, "" when the
+    record does not say. For Persona's tone cards (tone.py): a reach not known reads as the formal one."""
+    if not isinstance(info, dict):
+        return ""
+    marks = [info[k] for k in CHAT_CROSS_FIELDS if isinstance(info.get(k), bool)]
+    if any(marks):
+        return "external"
+    return "internal" if isinstance(info.get("isCrossTenant"), bool) else ""
+
+
 def mute_of(info) -> Optional[bool]:
     """Whether a chat's record (entities.Chat, as protobuf_to_dict gives it) says the account muted it (消息免打扰:
     its reminder is off): True muted, False surely not, None when it does not say. Two fields say it, the chat's own
@@ -2263,7 +2279,7 @@ class LarkXBackend(Backend):
                         name = str(names.get(self.region.locale.lower()) or next(iter(names.values())) or "") or old.name
                 members = _int(info.get("memberCount")) or _int(info.get("userCount")) or old.members
                 update[cid] = Chat(id=cid, kind="group", name=name, members=members, topic=old.topic,
-                                   open_id=old.open_id)
+                                   open_id=old.open_id, reach=chat_reach(info) or old.reach)
         self._groups = [update.get(g.id, g) for g in self._groups if g.id not in drop]
         self._groups_whole_ids -= drop  # told now: a whole read without it does not tell it again
         for cid in drop:
@@ -3459,7 +3475,7 @@ class LarkXBackend(Backend):
         open_id = str(info.get("openChatId") or "").strip()
         return Chat(id=chat_id, kind=kind, name=name, peer_id=peer if kind == "dm" else "", topic=topic and kind == "group",
                     members=members if kind == "group" else 0, avatar=avatar,
-                    open_id=open_id if OPEN_CHAT_ID.fullmatch(open_id) else "")
+                    open_id=open_id if OPEN_CHAT_ID.fullmatch(open_id) else "", reach=chat_reach(info))
 
     def _prune_expired_caches_locked(self, now: float) -> None:
         # Member, avatar and name lookups treat expired entries as misses. Some chat reads, like _topic_group,

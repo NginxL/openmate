@@ -132,6 +132,10 @@ class Platform:
     #: for the request instead of failing, and a failure of that start is said without the hub's words. Feishu: yes.
     #: WeChat: no (the request fails with the hub's reason, as before)
     agent_restart_gone: bool = False
+    #: what /agent and 自动代答 write follows Persona's tone cards (tone.py): the channel name the place is resolved
+    #: under (style.resolve, scope style.read; "lark" for Feishu), and each reply's ledger row says a model wrote it
+    #: and with which card. Empty: none, the prompts and the ledger rows as before (WeChat)
+    tone_channel: str = ""
 
 
 @dataclass

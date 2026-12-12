@@ -15,6 +15,7 @@ asks for (docs/extensions/extensions.md "Hub API: scopes"):
     kb.read         GET  /api/v1/kb/chats/{id}/context
     inbox.read      GET  /api/v1/inbox (the 今天 page)
     todos.read      GET  /api/v1/todos (the 今天 page; /agent: the open task its conversation handed out)
+    style.read      (over stdio, not here: style.resolve, the tone card a reply is written with; tone.py)
     (none)          GET  /api/v1/health, the hub's one route without authentication: is the hub reachable now?
 
 The manager relays these to the hub. While its bus connection is down it answers 503 manager_offline (nothing was sent);
