@@ -251,7 +251,9 @@ class LinkAlertTest(unittest.TestCase):
             self.assertTrue(held.wait(5), "up 0.4 s of the 0.6, looked at all along")
             note(h, "down", "又断了一下")  # down and up again while the loop does something else
             note(h, "up")
-            blip = time.monotonic()
+            with h.app.lock, h.app.link_watch._mu:  # (the link and the watch's edge are set under the app's lock)
+                self.assertTrue(h.app.link_watch._up_now)
+                blip = h.app.link_watch._edge  # when it came up again, as the watch counts from: not this thread's
             busy.end()
             wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
             back = time.monotonic()
@@ -603,10 +605,11 @@ class LinkAlertTest(unittest.TestCase):
         def tick():
             busy.tick()
             f = h.app.link_watch._fault
-            if not moment.is_set() and f is not None and f.get("need") == "user" and f.get("need_for", 0) >= 0.3:
-                # not signed in 0.3 s by the looks (at most 0.45: one look adds 3 checks at most): the loop busy from
-                # here on, by this look itself, so the moment stays well short of link_alert_user_after however late
-                # this test's own thread comes to sign it in again
+            if not moment.is_set() and f is not None and f.get("need") == "user":
+                # the first look that saw it not signed in (a reason only the user can mend): the loop busy from here
+                # on, by this look itself, so the moment stays well short of link_alert_user_after however late this
+                # test's own thread comes to sign it in again. (Not a time not signed in counted by the looks: each
+                # reconnect shows connecting a moment, and a look that sees it starts that count over.)
                 busy.free.clear()
                 moment.set()
 

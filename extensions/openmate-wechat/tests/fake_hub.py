@@ -438,6 +438,9 @@ class FakeHub:
                         hub.streams_held += 1
                     gate.wait(10)
                 hub.streams += 1
+                # what drop is as this stream answers (before its headers: the extension may say it is up as soon as it
+                # has them, and a drop bumped then is this stream's to end)
+                drop = hub.drop
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -445,7 +448,6 @@ class FakeHub:
                 try:
                     self.wfile.write(b":connected\n\n")
                     self.wfile.flush()
-                    drop = hub.drop
                     while True:
                         if hub.drop != drop:
                             self.close_connection = True  # the connection goes too (no length: the end of the body)
