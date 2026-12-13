@@ -23,7 +23,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from harness import HubSideError, wait_until
+from harness import Harness, HubSideError, wait_until
 from openmate_core.agent import AgentRunner
 from openmate_core.backend import BackendError, SendRejected
 from openmate_core.store import Store
@@ -627,6 +627,56 @@ class FeishuCutOffReplyTest(unittest.TestCase):
         self.assertEqual(len(replies(h)), 1)
 
 
+    def test_a_place_left_held_and_the_same_words_again_each_keep_their_own_place(self):
+        # a reply's place is left held in this process (its settling failed: the store was busy); the same words again
+        # are refused for sure. Each hold is its own (a token of its own, not the key, which both share): the next
+        # start still finds the first, gives it back, and the turn's end answers
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态"))
+        with patch.object(h.app.agent, "_marked", side_effect=RuntimeError("a bug before the send")), \
+                patch("openmate_core.agent.count_held", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(HubSideError):
+                h.tool("agent_reply", request=run["id"], text="一切正常。")
+        self.assertEqual(h.app.store.run_get(run["id"])["reply_inflight"], 1, "left held")
+        h.world.send_fail = "rejected"
+        with self.assertRaises(HubSideError):
+            h.tool("agent_reply", request=run["id"], text="一切正常。")
+        h = h.restart(platform=h.platform)
+        h.wait_ok()
+        end_turn(h, run, "一切正常。最后的总结。")
+        self.assertEqual([s["text"].split("\n\n")[0] for s in replies(h)], ["一切正常。最后的总结。"])
+
+    def test_the_same_words_with_a_mark_of_a_model_read_later_go_once(self):
+        # the words end with a mark of the model, which is known only once the fallback has read it: the same words
+        # asked again are the fallback's all the same
+        h = Harness(self, config={"agent": True, "agent_reply_header": "—— {model}（{effort}）", "agent_mark_effort": True})
+        h.sign_in()
+        wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
+        run = running(h, ask(h, "/agent 写个周报"))
+        words = "周报写好了\n\n—— Opus 5.5（xhigh）"
+        h = cut_reply(self, h, after_the_hold, run["id"], words)
+        self.assertFalse(h.app.store.run_get(run["id"]).get("model"), "the model not read yet")
+        answers = lambda: [s for s in h.sent() if s["text"].startswith("周报写好了")]  # noqa: E731
+        end_turn(h, run, words)
+        self.assertEqual(len(answers()), 1)
+        self.assertIn("已回复", h.tool("agent_reply", request=run["id"], text=words))
+        self.assertEqual(len(answers()), 1, "the same words: never a second time")
+
+    def test_the_named_requests_fallback_is_not_sent_again_to_a_follow_up(self):
+        # the first request's turn ended with its last words as its answer; a follow-up waits for the task's result.
+        # The same words naming the first request are its answer asked again, never one to the follow-up
+        h, first, run1, sid = dispatched(self)
+        forwarded(self, h, first, sid)  # B: waits for the task's result
+        _, c = went_to_the_assistant(self, h, first, sid, "/agent 问助手：现在整体进度怎么样")
+        h.app.platform.agent_task_wait = False  # C's turn's end posts its last words as its answer
+        h.http.add(sid, "assistant", "text", "整体进度过半")
+        h.http.end_turn(sid)
+        fallback_sent(h, c)
+        said = lambda: [s for s in h.sent() if s["text"].startswith("整体进度过半")]  # noqa: E731
+        self.assertEqual(len(said()), 1, "C's answer")
+        self.assertIn("已回复", h.tool("agent_reply", request=c["id"], text="整体进度过半"))
+        self.assertEqual(len(said()), 1, "the same words naming C: C's answer again, never one to B")
+
     def test_a_stop_quoting_the_reply_finds_its_request_after_a_failed_first_settling(self):
         # as below, with the first settling of the request failing once at start: the live link starts only after
         # it is settled
@@ -668,6 +718,28 @@ class FeishuCutOffReplyTest(unittest.TestCase):
         time.sleep(0.5)  # (an answer of A's own would be on its way by now)
         self.assertEqual(len(h.sent()), n, "nothing of A's posted at start")
         self.assertEqual(h.app.store.run_get(a["id"])["reply_inflight"], 0)
+
+    def test_the_fallbacks_words_asked_again_with_their_picture_send_the_picture(self):
+        # a reply with a picture held its place and was cut off; its words went as the turn's fallback. Asked again
+        # with its picture: the words are that answer, the picture still goes, once
+        h = agent(self)
+        h.world.images_ok = True
+        where = os.path.realpath(tempfile.mkdtemp(prefix="openmate-image-test-"))
+        self.addCleanup(shutil.rmtree, where, True)
+        path = os.path.join(where, "flow.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        run = running(h, ask(h, "/agent 画个流程"))
+        h = cut_reply(self, h, after_the_hold, run["id"], "流程见图", image=path)
+        h.world.images_ok = True
+        end_turn(h, run, "流程见图")
+        self.assertEqual((len(replies(h)), len(h.world.images)), (1, 0))
+        out = h.tool("agent_reply", request=run["id"], text="流程见图", image=path)
+        self.assertEqual((len(replies(h)), len(h.world.images)), (1, 1), "(answers, pictures)")
+        self.assertIn("已回复", out)
+        self.assertIn("图片也发出了", out)
+        h.tool("agent_reply", request=run["id"], text="流程见图", image=path)
+        self.assertEqual((len(replies(h)), len(h.world.images)), (1, 1), "asked again: neither goes twice")
 
     def test_a_follow_ups_answer_asked_again_is_never_recorded_for_another_request(self):
         # B: a follow-up handed to the task's Agent; C: a request asked after it, already answered and ended. The

@@ -483,8 +483,11 @@ CUT_OFF_TRIES = 10  # then by the runner this many rounds, then left for the nex
 _NO_HOLD = object()
 
 
-def _said(words: str) -> str:
-    return hashlib.sha256((words or "").strip().encode("utf-8")).hexdigest()[:32]
+def _norm_words(words: str) -> str:
+    """Words as they read, for telling the same words twice: each line without its trailing spaces, no blank lines at
+    either end, a run of blank lines as one."""
+    lines = [line.rstrip() for line in (words or "").strip().splitlines()]
+    return "\n".join(line for i, line in enumerate(lines) if line or (i and lines[i - 1]))
 
 
 def _unhold(cur: dict, hold: str) -> bool:
@@ -4461,7 +4464,7 @@ class AgentRunner:
                 if text.strip() and self._clean_answer(text, cur).strip():  # never a mark alone
                     cur["fallback"] = "claimed"  # first, so a reply through the tool now cannot also go out
                     # its words, so the same words asked through the tool are this answer again (_fallback_said)
-                    cur["fallback_said"] = _said(self._clean_answer(text, cur))
+                    cur["fallback_text"] = text
                     post = text
             elif not awaiting and not cur["replies"] and cur["reply_inflight"] and not cur.get("fallback"):
                 cur["end_held"] = True  # nothing posted for a reply on its way: decided again if it surely did not go
@@ -5042,7 +5045,14 @@ class AgentRunner:
         done = self.store.send_get(key)
         if done is not None and done["state"] == "done":  # the same reply asked again after it went: what it got
             return self._replayed(run, key, done, pic, skipped)
-        said = _said(self._clean_answer(text, run))  # its words, as a fallback's are kept (_fallback_said)
+        if run["id"] != named:
+            # answering a follow-up instead (_answered_follow_up): the same words as the named request's own fallback
+            # are that answer, asked again (a reply cut off, then posted as its turn's last words), never a second one
+            with self._lock(named):
+                asked = self.store.run_get(named)
+                reused = self._fallback_said(asked, text) if asked and asked.get("kind") not in QUIET_KINDS else None
+            if reused is not None:
+                return reused + (self._send_image(asked, pic, key) if pic is not None else "")
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is None:  # wiped by another account's sign-in meanwhile
@@ -5054,29 +5064,31 @@ class AgentRunner:
             # journal (sent or uncertain; one that surely failed is released, a quiet run's is never posted)
             posted = lambda what: self.store.send_get("agent:%s:%s" % (cur["id"], what)) is not None  # noqa: E731
             quiet = cur.get("kind") in QUIET_KINDS  # a run that never posts a fallback or a timeout notice
-            if self._can_edit() and not quiet:  # answered more than once here: never these words twice
-                again = self._fallback_said(cur, said)
-                if again is not None:
-                    return again
-            answered = int(cur.get("replies") or 0) + int(cur.get("reply_inflight") or 0) > 0 \
-                or (not quiet and (cur.get("fallback") == "claimed" or cur.get("timeout_notice") == "claimed")) \
-                or posted("fallback") or posted("timeout")
-            if (not self._can_edit() or cur.get("kind") == "doc") and answered:
-                done = self.store.send_get(key)
-                if done is not None and done["state"] == "done":  # the same reply asked again: what it got
-                    ref = (done.get("result") or {}).get("message_ref") or "未知"
-                    return "已回复到%s（消息 id=%s）%s" % (self.app.platform.name, ref, cur.get("image_note") or "")
-                raise RPCError("%s只回复一次，这条已经回复过了（或者结果还不确定），不要再发" % self.app.platform.name)
-            # only one answer @s its asker (a second would remind them again), kept with the run so a restart keeps it
-            asker = self._asker_at(cur) if self._at_turn(cur, key) else None
-            if asker:
-                cur["at_key"] = key
-            hold = self._hold_reply(cur, key)
-            try:
-                self.store.run_put(cur)
-            except BaseException:
-                self._settle_reply(cur["id"], hold)  # written or not: its token tells
-                raise
+            # answered more than once here: never the same words twice (the text again, its picture on its own)
+            reused = self._fallback_said(cur, text) if self._can_edit() and not quiet else None
+            if reused is None:
+                answered = int(cur.get("replies") or 0) + int(cur.get("reply_inflight") or 0) > 0 \
+                    or (not quiet and (cur.get("fallback") == "claimed" or cur.get("timeout_notice") == "claimed")) \
+                    or posted("fallback") or posted("timeout")
+                if (not self._can_edit() or cur.get("kind") == "doc") and answered:
+                    done = self.store.send_get(key)
+                    if done is not None and done["state"] == "done":  # the same reply asked again: what it got
+                        ref = (done.get("result") or {}).get("message_ref") or "未知"
+                        return "已回复到%s（消息 id=%s）%s" % (self.app.platform.name, ref, cur.get("image_note") or "")
+                    raise RPCError("%s只回复一次，这条已经回复过了（或者结果还不确定），不要再发" % self.app.platform.name)
+                # only one answer @s its asker (a second would remind them again), kept with the run so a restart
+                # keeps it
+                asker = self._asker_at(cur) if self._at_turn(cur, key) else None
+                if asker:
+                    cur["at_key"] = key
+                hold = self._hold_reply(cur, key)
+                try:
+                    self.store.run_put(cur)
+                except BaseException:
+                    self._settle_reply(cur["id"], hold)  # written or not: its token tells
+                    raise
+        if reused is not None:
+            return reused + (self._send_image(cur, pic, key) if pic is not None else "")
         try:
             return self._reply_held(cur, key, hold, text, image, quiet, ats, asker, pic, skipped)
         except BaseException:
@@ -5192,11 +5204,15 @@ class AgentRunner:
         except Exception:
             log.exception("/agent: the end of a request could not be decided again")
 
-    def _fallback_said(self, cur: dict, said: str) -> Optional[str]:
-        """Under the run's lock, where a request may be answered more than once: these words are the run's fallback (its
-        turn's last words, _turn_ended), which went (what it got), or is going or may have gone (RPCError). None when
-        they are other words, or the fallback surely did not go."""
-        if not said or cur.get("fallback_said") != said or cur.get("fallback") not in ("claimed", "sent", "failed"):
+    def _fallback_said(self, cur: dict, text: str) -> Optional[str]:
+        """Under the run's lock: these words are the run's fallback (its turn's last words, _turn_ended), which went
+        (what it got), or is going or may have gone (RPCError). None when they are other words, or the fallback surely
+        did not go. The same words are told by what both read as (_clean_answer with what the run knows now, the same
+        for both: a mark of the model is taken off both or neither), lines and blank lines aside (_norm_words)."""
+        words = cur.get("fallback_text") or ""
+        if not words or cur.get("fallback") not in ("claimed", "sent", "failed"):
+            return None
+        if _norm_words(self._clean_answer(words, cur)) != _norm_words(self._clean_answer(text, cur)):
             return None
         row = self.store.send_get("agent:%s:fallback" % cur["id"])
         if row is not None and row["state"] == "done":
