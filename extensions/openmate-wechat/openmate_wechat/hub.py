@@ -416,6 +416,21 @@ class _SignedOut(Exception):
     """The account is not signed in on the hub (signed out in the desktop app, pushed out, or never signed in)."""
 
 
+def _stuck_doc(raw: str) -> Optional[Tuple[str, str, int, dict]]:
+    """A stuck event as the backend kept it (HubLink._stuck_keep's JSON): None when there is none, or it does not
+    read."""
+    try:
+        d = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("event"), dict):
+        return None
+    at, acct, count = str(d.get("at") or ""), str(d.get("account") or ""), d.get("count")
+    if not at.isdigit() or not acct or not isinstance(count, int):
+        return None
+    return acct, at, count, d["event"]
+
+
 class _Listen:
     """One listen: its stop, and the stream it reads (closed to wake the read)."""
 
@@ -474,6 +489,10 @@ class HubLink:
         self.on_settled: Optional[Callable[[str], None]] = None  # a pending send's key whose message is known now
         self._inflight: Dict[str, int] = {}  # sends being made, by chat
         self._group_sync_at = 0.0
+        # the event that keeps failing (hub account, its cursor, failures in a row, the event itself): kept across the
+        # listens of this link (a reconnect makes a new one), and handed to the backend to keep across restarts
+        # ("stuck" events, given back to _op_listen), so no listen's catch-up ever moves the cursor past it
+        self._stuck: Optional[Tuple[str, str, int, dict]] = None
 
     # ---------------------------------------------------------------- life
 
@@ -1193,11 +1212,14 @@ class HubLink:
 
     # ---------------------------------------------------------------- the live link
 
-    def _op_listen(self, timeout: float, cursor: str = "", gen: int = 0, **_: Any) -> dict:
+    def _op_listen(self, timeout: float, cursor: str = "", gen: int = 0, stuck: str = "", **_: Any) -> dict:
+        kept = _stuck_doc(stuck)  # the backend's (a run before this one's): this link's own, if any, is newer
         li = _Listen()
         with self._mu:
             if not self._alive:
                 raise NativeGone("AgentWechat 的连接已关闭")
+            if self._stuck is None and kept is not None:
+                self._stuck = kept
             old = self._listens.pop(gen, None)
             self._listens[gen] = li
         if old is not None:
@@ -1221,6 +1243,30 @@ class HubLink:
                  if isinstance(t, dict) and not t.get("deleted")]
         return (int(head) if head.isdigit() else 0), items
 
+    def _stuck_load(self, gen: int, after: int) -> Tuple[str, int, Optional[dict]]:
+        """The event kept as stuck, when it is still ahead of this listen's cursor (this hub account's): its cursor,
+        failures in a row and the event; else nothing (it went through, or the cursor is another's), forgotten."""
+        with self._mu:
+            s = self._stuck
+            if s is None:
+                return "", 0, None
+            acct, at, count, ev = s
+            if acct == self.account and after >= 0 and at.isdigit() and int(at) > after:
+                return at, count, ev
+            self._stuck = None
+        self._emit(gen, {"event": "stuck", "stuck": ""})
+        return "", 0, None
+
+    def _stuck_keep(self, gen: int, stop: threading.Event, at: str, count: int, ev: Optional[dict]) -> None:
+        """The listen's stuck event now (at "" when none): for the next listen of this link, and for the backend."""
+        with self._mu:
+            if stop.is_set():
+                return  # a listen that ended: the one after it keeps its own
+            self._stuck = (self.account, at, count, ev) if at and ev is not None else None
+            doc = json.dumps({"account": self.account, "at": at, "count": count, "event": ev},
+                             ensure_ascii=False, separators=(",", ":")) if self._stuck is not None else ""
+        self._emit(gen, {"event": "stuck", "stuck": doc})
+
     def cursor_of(self, saved: str) -> int:
         """A cursor saved here ("<hub account>:<n>"): its n when it is this hub account's, else -1 (none; 0 is the
         start of an empty log, a cursor like any other)."""
@@ -1242,8 +1288,9 @@ class HubLink:
         after = self.cursor_of(saved)
         backoff = 1.0
         caught_up = -1e9
-        stuck_at, stuck = "", 0  # the event that failed the last time it was read, and how many times in a row
-        stuck_ev: Optional[dict] = None  # that event itself: handled again by itself should the log drop it
+        # the event that failed the last time it was read, how many times in a row, and that event itself (handled
+        # again by itself should the log drop it): kept by the link, so a listen made again goes on with it
+        stuck_at, stuck, stuck_ev = self._stuck_load(gen, after)
         while not stop.is_set() and self._alive:
             reason = "连接断开，正在重连"
             handling = failed_on = ""  # the event being handled now; the one this round failed on
@@ -1253,7 +1300,16 @@ class HubLink:
                 head, _ = self._head()
                 if after < 0 or after > head:
                     # none yet, or from another log (a new hub, a log started over): the recent chats as history,
-                    # then from there
+                    # then from there; the event that keeps failing first, by itself (failing still, the cursor
+                    # stays where it is: counted against that event, as in the stream)
+                    if stuck_ev is not None:
+                        handling, handling_ev = stuck_at, stuck_ev
+                        self._on_event(gen, stuck_ev, stop, replay=True)
+                        handling, handling_ev = "", None
+                        log.warning("the event at cursor %s went through by itself after %d failures in a row "
+                                    "(the log is another one now)", stuck_at, stuck)
+                        stuck_at, stuck, stuck_ev = "", 0, None
+                        self._stuck_keep(gen, stop, "", 0, None)
                     after = self._catch_up(gen, stop)
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                 began = time.monotonic()
@@ -1308,6 +1364,7 @@ class HubLink:
                         if stuck >= STUCK_AFTER:
                             log.warning("the event at cursor %s went through after %d failures in a row", stuck_at, stuck)
                         stuck_at, stuck, stuck_ev = "", 0, None
+                        self._stuck_keep(gen, stop, "", 0, None)
                     if signal == "signed_out":
                         over = self._signed_out_before() if replay else None
                         if over is None:
@@ -1338,6 +1395,7 @@ class HubLink:
                             log.warning("the event at cursor %s went through by itself after %d failures in a row "
                                         "(the log no longer has it)", stuck_at, stuck)
                             stuck_at, stuck, stuck_ev = "", 0, None
+                            self._stuck_keep(gen, stop, "", 0, None)
                         after = self._catch_up(gen, stop)
                         self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                         continue
@@ -1370,6 +1428,7 @@ class HubLink:
                     stuck, stuck_ev = 0, handling_ev
                 stuck += 1
                 stuck_at = failed_on
+                self._stuck_keep(gen, stop, stuck_at, stuck, stuck_ev)
                 if stuck >= STUCK_AFTER:
                     reason = STUCK
                     if stuck == STUCK_AFTER or stuck % STUCK_NOTE_EVERY == 0:

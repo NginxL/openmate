@@ -56,6 +56,7 @@ GROUPS_CHECK_EVERY = 600.0
 GROUP_NAME_PAUSE = 0.3
 CATALOG_STUCK_MOST = 3  # reads in a row that could not go on from the catalog's stopping point before starting over
 CATALOG_BACKOFF = 900.0  # after such a read the next one waits this long per failure in a row
+STUCK_KEY = "hub_stuck"  # the AgentWechat event that keeps failing after the kept cursor (hub.HubLink._stuck_keep)
 MEMBER_EVERY = 6 * 3600.0  # each group's member list is read this often: one the account left (unseen) goes
 MEMBER_MOST = 50  # at most this many groups' member lists per round
 KINDS_LOOKUP_MOST = 20  # people_kinds asks WeChat about at most this many undescribed ids per call
@@ -163,7 +164,8 @@ class Store:
         with self._mu:
             for t in ("messages", "chats", "names", "media"):
                 self._db.execute("DELETE FROM " + t)
-            self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'groups_at', 'catalog_cursor', "
+            self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'hub_stuck', 'groups_at', "
+                             "'catalog_cursor', "
                              "'catalog_after', "
                              "'catalog_stuck') "
                              "OR key LIKE 'acked:%' OR key LIKE 'hub_unsure:%' "
@@ -700,6 +702,7 @@ class WeChatBackend(Backend):
         if self.hub_url and n is not None:
             n.close()
         self.store.put(self._cursor_key(), "")
+        self.store.put(STUCK_KEY, "")
 
     # ---------------------------------------------------------------- the live link
 
@@ -719,7 +722,10 @@ class WeChatBackend(Backend):
         me = self.me  # this listen's account: what it hands over is said to be its
         events = n.subscribe(gen)  # this listen's own queue: an older listen never takes its events
         try:
-            self._call(n, "listen", 10, cursor=self.store.get(self._cursor_key()), gen=gen)
+            # through AgentWechat, with the event kept as stuck after the cursor (if any): never passed, whatever
+            # listen reads the log next
+            extra = {"stuck": self.store.get(STUCK_KEY) or ""} if self.hub_url else {}
+            self._call(n, "listen", 10, cursor=self.store.get(self._cursor_key()), gen=gen, **extra)
         except BackendError:
             n.unsubscribe(gen)
             raise
@@ -760,6 +766,8 @@ class WeChatBackend(Backend):
                     if not held:
                         # after the messages before it
                         self.store.put(self._cursor_key(), str(ev.get("cursor") or ""))
+                elif kind == "stuck":  # the event that keeps failing after the cursor (or none any more)
+                    self.store.put(STUCK_KEY, str(ev.get("stuck") or ""))
                 elif kind == "link":
                     on_link("up" if ev.get("up") else "down",
                             "" if ev.get("up") else str(ev.get("why") or "连接断开，正在重连"))

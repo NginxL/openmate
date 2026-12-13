@@ -525,6 +525,61 @@ class ReconnectWaitTest(Base):
             self.assertTrue(wait_until(lambda: any(g.text == "之后的" for g in got), timeout=8), links)
             stop.set()
 
+    def stuck_then_dropped(self, b, waits, again):
+        """astra b 4: an event fails each time it is read (its message answers 503, its chat cannot be listed either);
+        then the listen is made again (again(): a reconnect, or the extension's restart) while the log drops it: the
+        new listen's stream is event_cursor_expired, and the chat list's catch-up cannot read that chat either. The
+        cursor never passes it; once the hub can read it, it comes (as history) and the cursor moves on."""
+        got, links, stop, _ = self.listen(b)
+        self.hub.push("noise", {})
+        before = "account-1:%d" % self.hub.cursor()
+        self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") == before))
+        self.hub.fail_messages = 10 ** 6  # its message answers 503 each time it is read
+        self.hub.big_chats.add("wxid_friend")  # and its chat's messages cannot be listed either
+        self.hub.message("wxid_friend", "一直读不出来的那条")
+        self.assertTrue(wait_until(lambda: ("down", wh.STUCK) in links, timeout=15), links)
+        stop.set()
+        self.assertTrue(wait_until(lambda: not b._native._listens, timeout=5), "the first listen ended")
+        self.hub.oldest = self.hub.cursor()  # meanwhile the log drops it: a stream from before it is expired
+        b = again(b)
+        got, links, stop = [], [], threading.Event()
+        t = threading.Thread(target=lambda: b.listen(got.append, lambda s, r: links.append((s, r)), stop), daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(stop.set)
+        # tried again and again (or, as before, caught up past it at once)
+        wait_until(lambda: len(links) >= 3 or b.store.get("hub_cursor") != before, timeout=15)
+        time.sleep(0.5)
+        self.assertEqual(b.store.get("hub_cursor"), before, "the cursor stays before it: never skipped")
+        self.assertFalse(any(h.text == "一直读不出来的那条" for h in self.history))
+        self.assertNotIn(("up", ""), links)
+        self.hub.fail_messages = 0  # the hub can read it again: it comes, as history, then the rest from the log
+        self.assertTrue(wait_until(lambda: any(h.text == "一直读不出来的那条" for h in self.history), timeout=15))
+        self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") != before, timeout=5))
+        self.assertTrue(wait_until(lambda: links and links[-1] == ("up", ""), timeout=5), links)
+        self.hub.message("wxid_x", "之后的")
+        self.assertTrue(wait_until(lambda: any(g.text == "之后的" for g in got), timeout=8), links)
+        stop.set()
+
+    def test_an_event_stuck_before_the_listen_was_made_again_is_still_never_skipped(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits), patch.object(wh, "CATCH_UP_EVERY", 0.0, create=True):
+            self.stuck_then_dropped(b, waits, lambda b: b)  # the same extension listens again (the core reconnects)
+
+    def test_an_event_stuck_before_a_restart_is_still_never_skipped(self):
+        b = self.signed_in()
+        waits = []
+
+        def restarted(b):
+            b.close()
+            b2 = self.backend()  # the same data: the saved cursor, and what it kept of the event stuck after it
+            b2.restore({"v": 1, "hub": True, "account": "wxid_me"})
+            return b2
+
+        with self.recorded(waits), patch.object(wh, "CATCH_UP_EVERY", 0.0, create=True):
+            self.stuck_then_dropped(b, waits, restarted)
+
     def test_a_refused_token_on_an_events_read_is_said_as_itself(self):
         b = self.signed_in()
         waits = []
