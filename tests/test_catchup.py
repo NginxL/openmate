@@ -6,6 +6,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import contextlib
 import json
 import os
 import sqlite3
@@ -72,6 +73,31 @@ def debt(h):
 
 def reads_of(h, chat):
     return [entry for entry in h.world.history_calls if entry[0] == chat]
+
+
+@contextlib.contextmanager
+def owed_reads_held(h):
+    """The owed chats' read again (its timer's _request_owed) held while the test sets up and checks what it is to
+    read: asked for meanwhile, it runs once this ends; asked for after, at once. Without it a short catchup_retry_min
+    on a busy machine reads the chat back while the test is still pushing what comes after the gap."""
+    real, mu, asked, holding = h.app._request_owed, threading.Lock(), [], [True]
+
+    def request(gen):
+        with mu:
+            if holding:
+                asked.append(gen)
+                return
+        real(gen)
+
+    try:
+        with patch.object(h.app, "_request_owed", request):
+            yield
+    finally:
+        with mu:  # a timer that took the stand-in before it was put back is let through, not lost
+            holding.clear()
+            due = list(asked)
+        for gen in due:
+            real(gen)
 
 
 def active_groups(count, old=1):
@@ -1117,13 +1143,14 @@ class OwedTest(unittest.TestCase):
                 raise sqlite3.OperationalError("database is locked")
             return real(msgs, live, *a, **kw)
 
-        with patch.object(h.app, "ingest", side_effect=ingest), self.assertLogs("openmate", "ERROR"), \
-                self.assertRaises(sqlite3.OperationalError):
-            h.world.push(chat, "me", text)  # the backend logs it and goes on (Feishu's _take_pushed)
-        m = h.world.history[chat][-1]
-        for i in range(after):  # a page's worth and more after it, stored as they come
-            h.world.push(chat, "user_example_a", "之后的第 %d 条" % i)
-        self.assertNotIn(m.id, stored(h, chat))
+        with owed_reads_held(h):  # not read back before all that comes after it is stored
+            with patch.object(h.app, "ingest", side_effect=ingest), self.assertLogs("openmate", "ERROR"), \
+                    self.assertRaises(sqlite3.OperationalError):
+                h.world.push(chat, "me", text)  # the backend logs it and goes on (Feishu's _take_pushed)
+            m = h.world.history[chat][-1]
+            for i in range(after):  # a page's worth and more after it, stored as they come
+                h.world.push(chat, "user_example_a", "之后的第 %d 条" % i)
+            self.assertNotIn(m.id, stored(h, chat))
         return m
 
     def test_read_again_as_history_soon(self):
