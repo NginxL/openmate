@@ -434,7 +434,7 @@ class ConnectorApp:
             # settling fails is left to the runner to try again, and the keys it holds are not pruned meanwhile
             keep = None
             try:
-                self.cut_off_left = settle_cut_off(self.store, self.timing.agent_keep)
+                self.cut_off_left = settle_cut_off(self.store, self.timing.agent_fresh)
                 keep = held_keys(self.store)
             except Exception:
                 log.exception("what a stop left held could not be settled at start")

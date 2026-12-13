@@ -12,6 +12,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import json
 import os
 import shutil
 import sqlite3
@@ -23,11 +24,12 @@ from unittest.mock import patch
 
 from harness import HubSideError, wait_until
 from openmate_core.agent import AgentRunner
+from openmate_core.backend import BackendError, SendRejected
 from openmate_core.store import Store
 from test_agent import agent, ask, replies, running
 from test_agent_forward import dispatched, forwarded, went_to_the_assistant
 from test_docreply import doc_run, make as doc_make, mention
-from test_wechat_platform import wechat
+from test_wechat_platform import TEAM, wechat
 
 DAY = 86400.0
 
@@ -58,8 +60,7 @@ def cut(test, h, arm, act, must_stop=True) -> str:
     def stop():
         if not taken:
             taken.append(_snapshot(h, test))
-            # a killed process sends nothing more: what this one would still do after the stop never goes out
-            h.world.send_fail_always, h.world.doc_reply_fail = "rejected", True
+            _killed(h)
             raise Cut()
 
     arm(h, stop)
@@ -71,11 +72,44 @@ def cut(test, h, arm, act, must_stop=True) -> str:
     return taken[0]
 
 
+def _killed(h) -> None:
+    """A killed process does nothing more: what this one would still do after the stop (its runner's threads, a send
+    under way) never reaches the world, which the next run shares."""
+    h.app.agent.enabled = False
+    h.app.agent._stop.set()
+    backend = h.app.backend
+
+    def refused(*a, **kw):
+        raise SendRejected("the process was stopped")
+
+    def unavailable(*a, **kw):
+        raise BackendError("the process was stopped", "unavailable")
+
+    for name in ("send", "send_image"):
+        setattr(backend, name, refused)
+    for name in ("reply_doc_comment", "edit", "react", "unreact"):
+        setattr(backend, name, unavailable)
+
+
+def aged(snapshot: str, run_id: str, seconds: float) -> None:
+    """The run in the store taken at a cut, as if it had ended (and been written) seconds earlier."""
+    db = sqlite3.connect(snapshot)
+    try:
+        with db:
+            updated, data = db.execute("SELECT updated, data FROM runs WHERE id = ?", (run_id,)).fetchone()
+            run = json.loads(data)
+            if run.get("ended_at"):
+                run["ended_at"] -= seconds
+            db.execute("UPDATE runs SET updated = ?, data = ? WHERE id = ?",
+                       (updated - seconds, json.dumps(run, ensure_ascii=False), run_id))
+    finally:
+        db.close()
+
+
 def restart_on(test, h, snapshot: str):
     """The next run of the program, on the store taken at a cut."""
     h.close()
     wait_until(lambda: h.world.listener is None, what="the stopped run's live link gone")
-    h.world.send_fail_always, h.world.doc_reply_fail = None, False
     for ext in ("", "-wal", "-shm"):
         try:
             os.remove(os.path.join(h.data_dir, "openmate.db" + ext))
@@ -87,11 +121,11 @@ def restart_on(test, h, snapshot: str):
     return h2
 
 
-def reply(test, h, request: str, text: str, must_stop=True):
+def reply(test, h, request: str, text: str, must_stop=True, **more):
     """The act of a cut: agent_reply(request, text), which the stop ends (when it comes)."""
     def act():
         try:
-            h.tool("agent_reply", request=request, text=text)
+            h.tool("agent_reply", request=request, text=text, **more)
         except HubSideError:
             return
         test.assertFalse(must_stop, "the reply was meant to be stopped")
@@ -99,8 +133,8 @@ def reply(test, h, request: str, text: str, must_stop=True):
     return act
 
 
-def cut_reply(test, h, arm, request: str, text: str, must_stop=True):
-    return restart_on(test, h, cut(test, h, arm, reply(test, h, request, text, must_stop), must_stop))
+def cut_reply(test, h, arm, request: str, text: str, must_stop=True, **more):
+    return restart_on(test, h, cut(test, h, arm, reply(test, h, request, text, must_stop, **more), must_stop))
 
 
 def after_the_hold(h, stop):
@@ -160,7 +194,8 @@ def ended(h, run):
     """The run's end and what it posts are over: not running, its fallback not on its way, nothing to decide again."""
     def over():
         cur = h.app.store.run_get(run["id"])
-        return cur["state"] != "running" and cur.get("fallback") != "claimed" and not cur.get("end_again")
+        return (cur["state"] != "running" and "claimed" not in (cur.get("fallback"), cur.get("timeout_notice"))
+                and not cur.get("end_again"))
 
     wait_until(over, what="the turn's end and its fallback, if any")
 
@@ -392,6 +427,110 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         self.refused(h, "一切正常。", "一切正常，没有告警。")
         self.assertEqual(len(h.sent()), self.before + 1, "the reply that went is never sent again")
 
+    def test_a_stop_while_the_end_is_decided_again_posts_no_answer(self):
+        # the end is decided again after a restart (a reply held its place when the turn ended, then was cut off before
+        # it went); while that asks the hub whether a card waits, the user's /stop stops the request: its last words
+        # are never posted after "已停止"
+        h, run = self.h, self.run
+        deliver = h.app.agent._deliver_reply
+
+        def arm(h, stop):
+            def held_while_it_ends(*a, **kw):
+                h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the end while held")
+                stop()
+                return deliver(*a, **kw)
+
+            h.app.agent._deliver_reply = held_while_it_ends
+
+        snapshot = cut(self, h, arm, reply(self, h, run["id"], "一切正常。"))
+        card_waits, killed = AgentRunner._card_waits, h.app
+        stopped = []
+
+        def stop_meanwhile(runner, r, *a, **kw):
+            if runner.app is not killed and r["id"] == run["id"] and not stopped:
+                wait_until(lambda: h.world.listener is not None, what="the live link")
+                stopped.append(h.world.push(TEAM, "me", "/stop", parent_id=r["request_id"]))
+                wait_until(lambda: runner.store.run_get(r["id"])["state"] == "stopped", what="the /stop")
+            return card_waits(runner, r, *a, **kw)
+
+        with patch.object(AgentRunner, "_card_waits", stop_meanwhile):
+            h = restart_on(self, h, snapshot)
+            wait_until(lambda: stopped, what="the end decided again")
+            wait_until(lambda: not h.app.store.run_get(run["id"]).get("end_again"), what="the decision over")
+            time.sleep(0.2)  # (a fallback would be on its way by now: nothing waits on its send)
+        self.assertEqual([s for s in h.sent() if s["text"].startswith("一切正常，没有告警。")], [], "no answer after it")
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "stopped")
+
+
+    def test_a_claimed_fallback_found_long_after_its_end_is_only_given_back(self):
+        # the fallback was claimed, then the extension stopped; it starts again an hour later: the claim is given back
+        # and recorded, nothing is posted (an answer that late is a stray message); a reply now still goes
+        h, run = self.h, self.run
+
+        def act():
+            h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+            h.http.end_turn(run["session_id"])
+
+        snapshot = cut(self, h, after_the_claim("fallback"), act)
+        aged(snapshot, run["id"], 3600)
+        h = restart_on(self, h, snapshot)
+        ended(h, run)
+        self.assertEqual(len(h.sent()), self.before, "nothing posted that late")
+        h.tool("agent_reply", request=run["id"], text="一切正常。")
+        self.assertEqual(len(h.sent()), self.before + 1, "a reply now goes, once")
+
+    def test_a_claimed_timeout_notice_found_long_after_is_only_given_back(self):
+        h, rid = self.h, self.run["id"]
+        post_once = h.app.agent._post_once
+
+        def arm(h, stop):
+            def post(run, key, *a, **kw):
+                if key == "agent:%s:timeout" % rid:
+                    stop()
+                return post_once(run, key, *a, **kw)
+
+            h.app.agent._post_once = post
+
+        def act():
+            try:
+                h.app.agent._timeout(rid)
+            except Cut:
+                pass
+
+        snapshot = cut(self, h, arm, act)
+        aged(snapshot, rid, 3600)
+        h = restart_on(self, h, snapshot)
+        ended(h, self.run)
+        self.assertEqual(len(h.sent()), self.before, "no notice that late")
+        h.tool("agent_reply", request=rid, text="终于好了")
+        self.assertEqual(len(h.sent()), self.before + 1, "a late reply goes, once")
+
+    def test_an_end_held_by_a_reply_found_long_after_is_not_decided_again(self):
+        # the turn ended while a reply held its place, the reply was cut off before it went, and the extension starts
+        # again an hour later: the place is given back, the end is not decided again
+        h, run = self.h, self.run
+        deliver = h.app.agent._deliver_reply
+
+        def arm(h, stop):
+            def held_while_it_ends(*a, **kw):
+                h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the end while held")
+                stop()
+                return deliver(*a, **kw)
+
+            h.app.agent._deliver_reply = held_while_it_ends
+
+        snapshot = cut(self, h, arm, reply(self, h, run["id"], "一切正常。"))
+        aged(snapshot, run["id"], 3600)
+        h = restart_on(self, h, snapshot)
+        ended(h, run)
+        self.assertEqual(len(h.sent()), self.before, "nothing posted that late")
+        h.tool("agent_reply", request=run["id"], text="一切正常。")
+        self.assertEqual(len(h.sent()), self.before + 1, "a reply now goes, once")
+
     def test_one_run_failing_to_settle_leaves_the_others_settled_and_is_tried_again(self):
         h = self.h
         second = running(h, ask(h, "/agent 状态二"))
@@ -485,6 +624,24 @@ class FeishuCutOffReplyTest(unittest.TestCase):
             gate.set()
         fallback_sent(h, run)
         self.assertEqual(len(replies(h)), 1)
+
+
+    def test_a_request_handed_to_a_newer_one_is_never_answered_again_at_start(self):
+        # A's turn goes on as B's (B asked in the same conversation): A is done and never posts its own end. A reply
+        # naming A held its place and was cut off before it went: settling it gives the place back, nothing more
+        h = agent(self)
+        first = ask(h, "/agent 帮我把发版说明整理一下")
+        a = running(h, first)
+        sid = a["session_id"]
+        h.http.add(sid, "assistant", "text", "先看一下现有的说明")
+        wait_until(lambda: (h.app.store.run_get(a["id"]).get("last_text") or {}).get("text"), what="A's words")
+        _, b = went_to_the_assistant(self, h, first, sid, "/agent 问助手 顺便看看进度")
+        self.assertEqual(h.app.store.run_get(a["id"]).get("superseded_by"), b["id"])
+        n = len(h.sent())
+        h = cut_reply(self, h, after_the_hold, a["id"], "说明已经整理好了")
+        time.sleep(0.5)  # (an answer of A's own would be on its way by now)
+        self.assertEqual(len(h.sent()), n, "nothing of A's posted at start")
+        self.assertEqual(h.app.store.run_get(a["id"])["reply_inflight"], 0)
 
     def test_a_follow_ups_answer_asked_again_is_never_recorded_for_another_request(self):
         # B: a follow-up handed to the task's Agent; C: a request asked after it, already answered and ended. The
