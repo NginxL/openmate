@@ -58,6 +58,7 @@ from .textutil import clip, local_stamp, mention_spans, one_line, strip_leading_
 from .wire import RPCError
 
 START_REPLAY_MOST = 25 * 86400.0  # a start older than this is not asked again (the hub keeps receipts 30 days)
+POLL_BACKOFF_MOST = 60.0  # a polling round that keeps failing as a whole is tried again this often at least
 CARD_SKEW = 30.0  # a card raised this long before its request (the hub's clock against this one's) is still the request's
 # What the chat is told, in the user's own words, when a request held for a card stops waiting (_timeout)
 CARD_TIMEOUT_WORDS = "这个请求在等我本人确认一步操作，超过一天没有处理，先不等了。"
@@ -3662,6 +3663,10 @@ class AgentRunner:
         return r["state"] if r else ""
 
     def _loop(self) -> None:
+        """The one polling thread. A round that fails as a whole (the store cannot be read, the bound queue or the
+        pruning raise) never ends it: the next round comes after a short wait that doubles while rounds keep failing
+        (POLL_BACKOFF_MOST at most), then the polling goes on as before, its timeouts with it."""
+        failed = 0
         while not self._stop.is_set():
             self._wake.wait(self.app.timing.agent_poll)
             self._wake.clear()
@@ -3670,25 +3675,45 @@ class AgentRunner:
             if not self.enabled:
                 continue  # off here (the connector, or a member hub): runs left running are not answered from here
             try:
-                self._retry_notes()
-            except Exception:
-                log.exception("/agent: the notes of follow-ups handed on could not be tried again")
-            try:
-                self._tasks_sweep()
-            except Exception:
-                log.exception("/agent: the requests waiting for their answers could not be looked at")
-            for run in self.store.runs_in_state(["running"]):
-                if self._stop.is_set():
+                self._round()
+            except Exception as e:
+                failed += 1
+                wait = min(self.app.timing.agent_poll * 2 ** (failed - 1), POLL_BACKOFF_MOST)
+                if failed == 1:
+                    log.exception("/agent: a round of polling failed; the next in %gs", wait)
+                else:
+                    log.warning("/agent: a round of polling failed again (%s, %d in a row); the next in %gs",
+                                type(e).__name__, failed, wait)
+                if self._stop.wait(wait):
                     return
-                try:
-                    self._poll(run)
-                except HubError as e:
-                    log.info("/agent poll: HTTP %s", e.status)
-                except Exception:
-                    log.exception("/agent poll failed")
-            if getattr(self.app.platform, "agent_session_bindings", False) and not self._stop.is_set():
-                self._start_bound_heads()
-            self._prune()
+            else:
+                if failed:
+                    log.info("/agent: polling goes on after %d failed round(s)", failed)
+                failed = 0
+
+    def _round(self) -> None:
+        """One round of _loop: the notes handed on, the requests waiting for their answers, each running request's
+        conversation, the bound queues, then the pruning. One request's failure is its own; the rest raise."""
+        try:
+            self._retry_notes()
+        except Exception:
+            log.exception("/agent: the notes of follow-ups handed on could not be tried again")
+        try:
+            self._tasks_sweep()
+        except Exception:
+            log.exception("/agent: the requests waiting for their answers could not be looked at")
+        for run in self.store.runs_in_state(["running"]):
+            if self._stop.is_set():
+                return
+            try:
+                self._poll(run)
+            except HubError as e:
+                log.info("/agent poll: HTTP %s", e.status)
+            except Exception:
+                log.exception("/agent poll failed")
+        if getattr(self.app.platform, "agent_session_bindings", False) and not self._stop.is_set():
+            self._start_bound_heads()
+        self._prune()
 
     def _transcript(self, mid: str, sid: str, after: int, deadline: Optional[float] = None) -> tuple:
         items: List[dict] = []

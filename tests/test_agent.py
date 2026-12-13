@@ -1282,6 +1282,36 @@ class TimeoutRestartTest(unittest.TestCase):
         self.assertIn("不再等待", texts[0])
         self.assertEqual(h.app.store.run_get(run["id"])["state"], "timeout")
 
+    def test_a_round_of_polling_that_fails_as_a_whole_does_not_end_the_polling(self):
+        h = agent(self, timing=fast(agent_timeout=1.0))
+        a = h.app.agent
+        failures = {"runs_in_state": 1, "_start_bound_heads": 1, "_prune": 1}  # one round each, one after the other
+
+        def once(name, real):
+            def call(*args, **kw):
+                if name == "runs_in_state" and args[:1] != (["running"],):
+                    return real(*args, **kw)  # the round's own read of the running requests, not the sweep's
+                if threading.current_thread() is a._thread and failures[name] and not any(
+                        failures[n] for n in list(failures)[:list(failures).index(name)]):
+                    failures[name] -= 1
+                    raise RuntimeError("%s failed" % name)
+                return real(*args, **kw)
+            return call
+
+        with patch.object(h.app.store, "runs_in_state", side_effect=once("runs_in_state", h.app.store.runs_in_state)), \
+                patch.object(a, "_start_bound_heads", side_effect=once("_start_bound_heads", a._start_bound_heads)), \
+                patch.object(a, "_prune", side_effect=once("_prune", a._prune)), \
+                self.assertLogs("openmate", "INFO") as logs:
+            m = ask(h, "/agent 慢慢来")
+            run = running(h, m)
+            wait_until(lambda: replies(h), timeout=8, what="the timeout, after the failed rounds")
+        self.assertEqual(failures, {"runs_in_state": 0, "_start_bound_heads": 0, "_prune": 0})
+        self.assertTrue(a._thread.is_alive())
+        self.assertIn("不再等待", replies(h)[0]["text"])
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "timeout")
+        self.assertTrue(any("a round of polling failed again (RuntimeError, 3 in a row)" in line for line in logs.output))
+        self.assertTrue(any("polling goes on after 3 failed round(s)" in line for line in logs.output))
+
     def test_resume_after_restart(self):
         h = agent(self)
         m = ask(h, "/agent 重启后接上")
