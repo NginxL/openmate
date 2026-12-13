@@ -477,6 +477,10 @@ CUT_OFF_TRIES = 10  # a run whose settling failed at start is tried again this m
 _NO_HOLD = object()
 
 
+def _said(words: str) -> str:
+    return hashlib.sha256((words or "").strip().encode("utf-8")).hexdigest()[:32]
+
+
 def _unhold(cur: dict, hold: str) -> bool:
     """The hold given back in cur (the caller counts what it did, and writes cur); False when it is not there any
     more (given back already, or never written: nothing to give back)."""
@@ -494,12 +498,14 @@ def _unhold(cur: dict, hold: str) -> bool:
 def _count_key(store, cur: dict, key: str, keep: float, certain: bool = False) -> str:
     """What became of a reply sent under key for cur, by the send journal (in cur; the caller writes it): "released"
     when no send was ever taken under it (surely not sent: the place is free again, for the same words or reworded
-    ones); "done" when it went (a reply, its
+    ones), or it went for another run (a follow-up's answer: that run counts it); "done" when it went (a reply, its
     message kept with the run, as if it had come back); else it may have gone ("uncertain"): counted as a reply, so
     nothing that takes the one reply goes after it. "Never taken" is told from "taken and pruned since" only for a run
     within the journal's keep (Store.SENDS_KEEP), unless the caller knows (certain: in this process)."""
     row = store.send_get(key) if key else None
     result = (row or {}).get("result") or {}
+    if row is not None and row["state"] == "done" and result.get("run") not in (None, "", cur["id"]):
+        row, certain = None, True
     if row is None and (certain or time.time() - float(cur.get("created") or 0) < SENDS_KEEP):
         return "released"
     cur["replies"] = int(cur.get("replies") or 0) + 1
@@ -4337,6 +4343,8 @@ class AgentRunner:
                         pass
                 if text.strip() and self._clean_answer(text, cur).strip():  # never a mark alone
                     cur["fallback"] = "claimed"  # first, so a reply through the tool now cannot also go out
+                    # its words, so the same words asked through the tool are this answer again (_fallback_said)
+                    cur["fallback_said"] = _said(self._clean_answer(text, cur))
                     post = text
             cur["state"] = "done"
             self.store.run_put(cur)
@@ -4738,7 +4746,7 @@ class AgentRunner:
                                  setting="agent",
                                  summary="/agent 以你的身份回复到" + views.where(self.app.platform.name, chat, run["chat_id"]),
                                  **(self._authorship(run) if model else {}))
-            return {"text": "已回复", "message_ref": mid}
+            return {"text": "已回复", "message_ref": mid, "run": run["id"]}
 
         return self.app.send_once(key, "agent", go)
 
@@ -4772,7 +4780,7 @@ class AgentRunner:
             self.app.record_sent("", body, str(rid or ""), setting="auto_reply_docs",
                                  summary="文档代答以你的身份回复了文档《%s》里的评论" % (run.get("doc_title") or "（无标题）"),
                                  target={"doc": run["doc_url"], "comment": run["comment_id"]})
-            return {"text": "已回复", "message_ref": rid}
+            return {"text": "已回复", "message_ref": rid, "run": run["id"]}
 
         return self.app.send_once(key, "agent", go)
 
@@ -4903,6 +4911,10 @@ class AgentRunner:
             key = "agent:%s:doc" % run["id"]  # one comment per task, whatever its words (a retry may reword it)
         else:
             key = named_key
+        done = self.store.send_get(key)
+        if done is not None and done["state"] == "done":  # the same reply asked again after it went: what it got
+            return self._replayed(run, key, done, pic, skipped)
+        said = _said(self._clean_answer(text, run))  # its words, as a fallback's are kept (_fallback_said)
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is None:  # wiped by another account's sign-in meanwhile
@@ -4914,6 +4926,10 @@ class AgentRunner:
             # journal (sent or uncertain; one that surely failed is released, a quiet run's is never posted)
             posted = lambda what: self.store.send_get("agent:%s:%s" % (cur["id"], what)) is not None  # noqa: E731
             quiet = cur.get("kind") in QUIET_KINDS  # a run that never posts a fallback or a timeout notice
+            if self._can_edit() and not quiet:  # answered more than once here: never these words twice
+                again = self._fallback_said(cur, said)
+                if again is not None:
+                    return again
             answered = int(cur.get("replies") or 0) + int(cur.get("reply_inflight") or 0) > 0 \
                 or (not quiet and (cur.get("fallback") == "claimed" or cur.get("timeout_notice") == "claimed")) \
                 or posted("fallback") or posted("timeout")
@@ -5016,6 +5032,32 @@ class AgentRunner:
             log.warning("%d /agent request(s) with what a stop left held are left for the next start", len(left))
             left = []
         self._cut_off_left = left
+
+    def _fallback_said(self, cur: dict, said: str) -> Optional[str]:
+        """Under the run's lock, where a request may be answered more than once: these words are the run's fallback (its
+        turn's last words, _turn_ended), which went (what it got), or is going or may have gone (RPCError). None when
+        they are other words, or the fallback surely did not go."""
+        if not said or cur.get("fallback_said") != said or cur.get("fallback") not in ("claimed", "sent", "failed"):
+            return None
+        row = self.store.send_get("agent:%s:fallback" % cur["id"])
+        if row is not None and row["state"] == "done":
+            ref = str((row.get("result") or {}).get("message_ref") or "") or "未知"
+            return "已回复到%s（消息 id=%s）" % (self.app.platform.name, ref)
+        if row is None and cur.get("fallback") != "claimed":
+            return None
+        raise RPCError("这段话已经作为这次请求的回复发出了（或者正在发出、结果还不确定），"
+                       "不要再发")
+
+    def _replayed(self, run: dict, key: str, done: dict, pic: Optional[tuple], skipped: str) -> str:
+        """The same reply asked again after it went (its journal entry is done): what it got, never sent or counted a
+        second time, on the run it went to (a follow-up's answer goes to the follow-up: _answered_follow_up), whose
+        /stop finds it there. Its picture, asked for with it, goes once with it there (_send_image keeps each picture
+        once and tries one again only when it surely did not go out)."""
+        result = done.get("result") or {}
+        went = self.store.run_get(str(result.get("run") or "")) or self.store.run_get(run["id"]) or run
+        ref = str(result.get("message_ref") or "") or "未知"
+        note = self._send_image(went, pic, key) if pic is not None else (went.get("image_note") or skipped)
+        return "已回复到%s（消息 id=%s）%s" % (self.app.platform.name, ref, note)
 
     def _deliver_reply(self, cur: dict, key: str, hold: str, text: str, me: tuple, asker: Optional[tuple],
                        pic: Optional[tuple], skipped: str, *, cleaned: bool = False, fulltext: str = "", ats=()) -> str:

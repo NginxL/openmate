@@ -25,6 +25,7 @@ from harness import HubSideError, wait_until
 from openmate_core.agent import AgentRunner
 from openmate_core.store import Store
 from test_agent import agent, ask, replies, running
+from test_agent_forward import dispatched, forwarded, went_to_the_assistant
 from test_docreply import doc_run, make as doc_make, mention
 from test_wechat_platform import wechat
 
@@ -152,6 +153,10 @@ def end_turn(h, run, words="一切正常，没有告警。"):
     h.http.add(run["session_id"], "assistant", "text", words)
     h.http.end_turn(run["session_id"])
     ended(h, run)
+
+
+def fallback_sent(h, run):
+    wait_until(lambda: h.app.store.run_get(run["id"]).get("fallback") == "sent", what="the fallback")
 
 
 def failing_once(key: str, failed: list):
@@ -302,6 +307,71 @@ class FeishuCutOffReplyTest(unittest.TestCase):
         self.assertEqual(replies(h), [])
         end_turn(h, run, "一切正常。最后的总结。")
         self.assertEqual([s["text"].split("\n\n")[0] for s in replies(h)], ["一切正常。最后的总结。"])
+
+    def test_the_fallback_that_went_is_not_sent_again_by_the_same_words(self):
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态"))
+        h = cut_reply(self, h, after_the_hold, run["id"], "一切正常。")
+        end_turn(h, run, "一切正常。")  # its last words are the words the cut-off reply had
+        self.assertEqual(len(replies(h)), 1)
+        self.assertIn("已回复", h.tool("agent_reply", request=run["id"], text="一切正常。"))
+        self.assertEqual(len(replies(h)), 1, "the same words went as the fallback: never a second time")
+        h.tool("agent_reply", request=run["id"], text="补充：日志也查过了。")
+        self.assertEqual(len(replies(h)), 2, "other words still go: Feishu answers more than once")
+
+    def test_a_fallback_that_may_have_gone_is_not_sent_again_by_the_same_words(self):
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态"))
+        h = cut_reply(self, h, after_the_hold, run["id"], "一切正常。")
+        h.world.send_fail = "uncertain"  # the fallback: no answer came back
+        end_turn(h, run, "一切正常。")
+        n = len(h.sent())
+        with self.assertRaises(HubSideError):
+            h.tool("agent_reply", request=run["id"], text="一切正常。")
+        self.assertEqual(len(h.sent()), n, "it may have gone as the fallback: not sent again")
+
+    def test_a_fallback_on_its_way_is_not_sent_again_by_the_same_words(self):
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态"))
+        real, entered, gate = h.app.backend.send, threading.Event(), threading.Event()
+
+        def send(chat, text, *a, **kw):
+            if text.startswith("一切正常。") and not entered.is_set():  # the fallback: held on its way
+                entered.set()
+                gate.wait(5)
+            return real(chat, text, *a, **kw)
+
+        h.app.backend.send = send
+        h.http.add(run["session_id"], "assistant", "text", "一切正常。")
+        h.http.end_turn(run["session_id"])
+        wait_until(entered.is_set, what="the fallback on its way")
+        try:
+            with self.assertRaises(HubSideError):
+                h.tool("agent_reply", request=run["id"], text="一切正常。")
+        finally:
+            gate.set()
+        fallback_sent(h, run)
+        self.assertEqual(len(replies(h)), 1)
+
+    def test_a_follow_ups_answer_asked_again_is_never_recorded_for_another_request(self):
+        # B: a follow-up handed to the task's Agent; C: a request asked after it, already answered and ended. The
+        # task's result names C and goes under B (its message M). Asked again (here with a stop after its place would
+        # be held), it is the same reply: M stays B's, and a /stop quoting M finds B
+        h, first, run1, sid = dispatched(self)
+        msg, b = forwarded(self, h, first, sid)
+        _, c = went_to_the_assistant(self, h, first, sid, "/agent 问助手：现在整体进度怎么样")
+        h.tool("agent_reply", request=c["id"], text="整体进度过半")
+        h.http.end_turn(sid)
+        wait_until(lambda: h.app.store.run_get(c["id"])["state"] == "done", what="C's turn's end")
+        h.tool("agent_reply", request=c["id"], text="README 也改好了")
+        m = h.sent()[-1]
+        self.assertEqual(m["reply_to"], msg.id)
+        n = len(h.sent())
+        h = cut_reply(self, h, after_the_hold, c["id"], "README 也改好了", must_stop=False)
+        self.assertEqual(len(h.sent()), n, "asked again: never sent again")
+        self.assertNotIn(m["id"], h.app.store.run_get(c["id"]).get("reply_ids") or [])
+        self.assertEqual((h.app.store.run_get(b["id"]).get("reply_ids") or []).count(m["id"]), 1)
+        self.assertEqual(h.app.agent._quoted_run(m["chat"], m["id"], first.id)["id"], b["id"], "a /stop quoting M")
 
     def test_a_stop_quoting_the_reply_while_the_extension_starts_finds_its_request(self):
         # a private chat's reply went (journal done, run not told); while the next start had its live link up and its
