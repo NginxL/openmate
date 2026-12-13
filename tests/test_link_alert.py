@@ -14,6 +14,7 @@ from unittest.mock import patch
 from harness import Harness, fast, wait_until
 from openmate_core import linkwatch
 from openmate_core.backend import Account, BackendError
+from openmate_core.fixture import FixtureBackend, FixtureWorld
 
 NOTIFY = ["agents.control", "agents.read", "assistant.ask", "kb.read", "notify"]
 OTHER = Account("user_example_other", "另一个示例用户")
@@ -74,6 +75,27 @@ class LinkAlertTest(unittest.TestCase):
             wait_until(lambda: calls, what="the failed look")
             time.sleep(0.5)
         self.assertLess(len(calls), 5, "rested a check period (at least a second) after it failed, never spun")
+        self.assertTrue(h.app.ready.is_set())
+
+    def test_without_done_marks_the_loop_waits_for_the_watch_only(self):
+        class NoMarks(FixtureBackend):
+            done_marks = False
+
+        world = FixtureWorld()
+        h = self.signed_in(world=world, timing=timing(done_check=0.05),
+                           backend_factory=lambda cfg, data: NoMarks(world))
+        wait_until(lambda: h.app._catchup_done.is_set(), what="the first catch-up")
+        looks = []
+        real = h.app.link_watch.tick
+
+        def tick():
+            looks.append(time.monotonic())
+            real()
+
+        with patch.object(h.app.link_watch, "tick", side_effect=tick):
+            h.app._done_wake.set()
+            time.sleep(0.6)  # done_check is long past: nothing of its own to wait for, a link up wants no look
+        self.assertLess(len(looks), 10, "the loop spun with nothing to wait for")
         self.assertTrue(h.app.ready.is_set())
 
     def test_down_a_long_time_is_told_once_and_back_for_good_once(self):

@@ -819,9 +819,10 @@ class ConnectorApp:
         next_check = time.monotonic() + t.done_check
         done_marks = getattr(self.backend, "done_marks", False)
         while not self.closing.is_set():
-            wait = max(0.0, next_check - time.monotonic())
+            # without done marks only the link's watch has a time of its own (none: a change of the link wakes it)
+            wait = max(0.0, next_check - time.monotonic()) if done_marks else None
             look = self.link_watch.due()
-            self._done_wake.wait(wait if look is None else min(wait, look))
+            self._done_wake.wait(look if wait is None else wait if look is None else min(wait, look))
             self._done_wake.clear()
             if self.closing.is_set():
                 return
