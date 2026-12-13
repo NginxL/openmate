@@ -426,6 +426,108 @@ class LiveTest(Base):
         self.assertEqual(err, [])
 
 
+class SignOutReplayTest(Base):
+    """One sign-out on AgentWechat writes several events at one moment; the stream stops after the first that says
+    signed out, so after signing back in it opens on the second one, an event from before it was taken."""
+
+    def sign_out_as_the_hub_does(self) -> int:
+        acct = self.hub.account
+        self.hub.push("account.updated", {"accountId": acct, "connection": "disconnected"})
+        self.hub.push("account.updated", {"accountId": acct, "authentication": "logged_out"})
+        self.hub.push("operation.updated", {"kind": "send", "state": "cancelled"})
+        self.hub.push("operation.updated", {"kind": "metadata", "state": "cancelled"})
+        return self.hub.push("account.connection", {"accountId": acct, "state": "auth_required",
+                                                    "authentication": "logged_out"})
+
+    def signed_out(self, b):
+        got, links, stop, err = self.listen(b)
+        self.hub.authenticated = False
+        last = self.sign_out_as_the_hub_does()
+        self.assertTrue(wait_until(lambda: links[-1] == ("down", wh.SIGNED_OUT)), links)
+        self.assertNotEqual(b.store.get("hub_cursor"), "account-1:%d" % last)  # stopped at the first sign-out
+        return got, links, err, last
+
+    def first_up_after(self, links, n):
+        self.assertTrue(wait_until(lambda: ("up", "") in links[n:], timeout=8), links)
+        return links.index(("up", ""), n)
+
+    def test_signed_back_in_the_older_sign_out_does_not_take_the_link_down_again(self):
+        b = self.signed_in()
+        got, links, err, last = self.signed_out(b)
+        self.hub.authenticated = True
+        up = self.first_up_after(links, len(links) - 1)
+        self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") == "account-1:%d" % last), links)
+        # the same stream goes on: what comes next is live, not history after another minute down
+        self.hub.message("wxid_friend", "重新登录后马上来的")
+        self.assertTrue(wait_until(lambda: any(g.text == "重新登录后马上来的" for g in got), timeout=3),
+                        (links, [h.text for h in self.history]))
+        self.assertEqual(links[up:], [("up", "")])
+        self.assertFalse(any(h.text == "重新登录后马上来的" for h in self.history))
+        self.assertEqual(err, [])
+
+    def test_an_older_sign_out_read_while_still_signed_out_keeps_the_link_down(self):
+        b = self.signed_in()
+        got, links, err, last = self.signed_out(b)
+        real = self.hub.account_obj
+        once = [True]
+
+        def account_obj():
+            obj = real()
+            if once and once.pop():  # signed in for the connect's check only: signed out again by the next read
+                obj.update(authenticated=True, connection="connected", ownUsername=self.hub.me)
+            return obj
+
+        n = len(links)
+        with patch.object(self.hub, "account_obj", side_effect=account_obj):
+            up = self.first_up_after(links, n)
+            self.assertTrue(wait_until(lambda: ("down", wh.SIGNED_OUT) in links[up:], timeout=3), links)
+        self.hub.message("wxid_friend", "还没登录时")
+        time.sleep(0.3)
+        self.assertEqual(got, [])
+
+    def test_an_older_sign_out_read_with_another_account_signed_in_is_another_account(self):
+        b = self.signed_in()
+        got, links, err, last = self.signed_out(b)
+        self.hub.me = "wxid_other_person"
+        self.hub.authenticated = True
+        real = self.hub.account_obj
+        once = [True]
+
+        def account_obj():
+            obj = real()
+            if once and once.pop():  # the connect's check still saw the account served here
+                obj["ownUsername"] = "wxid_me"
+            return obj
+
+        n = len(links)
+        with patch.object(self.hub, "account_obj", side_effect=account_obj):
+            up = self.first_up_after(links, n)
+            self.assertTrue(wait_until(lambda: ("down", wh.OTHER_ACCOUNT) in links[up:], timeout=3), links)
+        self.assertTrue(b._native.foreign)
+        self.hub.message("wxid_x", "别人的号收到的")
+        time.sleep(0.3)
+        self.assertEqual(got, [])
+        with self.assertRaises(SendRejected):
+            b.send("wxid_friend", "不能用别人的号发")
+
+    def test_signed_back_in_an_old_message_synced_down_as_live_starts_no_request(self):
+        h = Harness(self, platform=platform(), config={"agent": True}, initialize=False,
+                    backend_factory=lambda cfg, data: wb.WeChatBackend(None, data, hub_url=self.hub.url))
+        h.initialize(secrets={"hub_token": self.hub.token})
+        h.sign_in()
+        self.assertTrue(wait_until(h.app._catchup_done.is_set))
+        self.hub.authenticated = False
+        self.sign_out_as_the_hub_does()
+        self.assertTrue(wait_until(lambda: h.app.link == "down"))
+        self.hub.authenticated = True
+        self.assertTrue(wait_until(lambda: h.app.link == "up", timeout=8))
+        # what WeChat syncs down after the sign-in is committed live, its own time hours ago: never a request
+        old = self.hub.message("wxid_friend", "/agent 五小时前发的", direction="outgoing", at=time.time() - 5 * 3600)
+        new = self.hub.message("wxid_friend", "/agent 刚发的", direction="outgoing")
+        self.assertTrue(wait_until(lambda: h.app.store.runs_for_request("wxid_friend", new["serverId"]), timeout=8))
+        self.assertEqual(h.app.store.runs_for_request("wxid_friend", old["serverId"]), [])
+
+
 class LinkRecoveryTest(Base):
     soft_down = ("down", "AgentWechat 暂时连不上微信，正在重连")
     up = ("up", "")

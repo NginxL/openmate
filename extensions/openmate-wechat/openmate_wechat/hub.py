@@ -1234,17 +1234,7 @@ class HubLink:
         while not stop.is_set() and self._alive:
             reason = "连接断开，正在重连"
             try:
-                a = self._get("", timeout=10)
-                if not isinstance(a, dict) or not a.get("authenticated"):
-                    raise _SignedOut()
-                own = str(a.get("ownUsername") or "")
-                if not own:
-                    raise _SignedOut()  # no name for the account yet: as restore takes it, never another account
-                if self.expect and own != self.expect:
-                    self.foreign = True
-                    raise _OtherAccount()
-                self.foreign = False
-                self.me = own or self.me
+                self._check_account()
                 head, _ = self._head()
                 if after < 0 or after > head:
                     # none yet, or from another log (a new hub, a log started over): the recent chats as history,
@@ -1297,7 +1287,7 @@ class HubLink:
                         self._emit(gen, {"event": "link", "up": True})
                     after = int(cur)
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
-                    if signal == "signed_out":
+                    if signal == "signed_out" and not (replay and self._signed_out_before()):
                         raise _SignedOut()  # after its cursor: a reconnect never reads this event again
                     if time.monotonic() - began > 60:
                         backoff = 1.0  # a stable stream: start over
@@ -1330,6 +1320,37 @@ class HubLink:
             self._emit(gen, {"event": "link", "up": False, "why": reason})
             stop.wait(backoff)
             backoff = min(backoff * 2, 60.0)
+
+    def _check_account(self) -> None:
+        """The hub's account is signed in as the one this extension serves: _SignedOut when it is not signed in (or its
+        name cannot be read yet), _OtherAccount when another WeChat account is."""
+        a = self._get("", timeout=10)
+        if not isinstance(a, dict) or not a.get("authenticated"):
+            raise _SignedOut()
+        own = str(a.get("ownUsername") or "")
+        if not own:
+            raise _SignedOut()  # no name for the account yet: as restore takes it, never another account
+        if self.expect and own != self.expect:
+            self.foreign = True
+            raise _OtherAccount()
+        self.foreign = False
+        self.me = own or self.me
+
+    def _signed_out_before(self) -> bool:
+        """A sign-out the log kept from before this stream was taken, read now: is it over? One sign-out on the hub
+        writes two such events (account.updated, then account.connection) and the cursor stops after the first, so
+        after a sign-in the stream opens on the second. The account is asked again here: True when it is signed in
+        as the one served (that sign-out is over, the stream goes on); False when it is not, or the hub cannot say
+        (down, as for a sign-out read live); _OtherAccount when another account is."""
+        try:
+            self._check_account()
+        except _SignedOut:
+            return False
+        except (HubError, HubDown) as e:
+            log.info("a sign-out from before this stream could not be checked: %s", getattr(e, "code", "") or "hub_down")
+            return False
+        log.info("a sign-out from before this stream was read again: signed in still, the stream goes on")
+        return True
 
     def _on_event(self, gen: int, ev: dict, stop: threading.Event, replay: bool) -> str:
         """Handle one log event and return any signal it carries about the WeChat connection."""
