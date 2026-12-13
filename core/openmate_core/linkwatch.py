@@ -26,7 +26,8 @@ done loop busy elsewhere) is never taken for one that stayed up, and its time do
 (tick) before it skips its round for a link that is not up. A send happens outside every lock, with a short timeout.
 
 A send whose fate is not known is never sent again: the alert is written down as being sent (SENDING) before it is
-asked of the hub, so a restart while its answer is on the way (or lost) takes it as told; an answer that breaks off,
+asked of the hub (and not asked when that cannot be written: stopping, the store failing), so a restart while its
+answer is on the way (or lost) takes it as told; an answer that breaks off,
 times out, or says nothing about delivery is taken as told too. Only a send the hub certainly never got (not
 connected, the manager offline) is tried again, TRIES times at most. At most SENDS_PER_HOUR go out in any hour,
 counted from before each is asked: those that may have reached the user count, those certainly not delivered (refused,
@@ -320,8 +321,8 @@ class LinkWatch:
     def _send(self, title: str, body: str, level: str, alert: Optional[dict] = None) -> str:
         """POST /api/v1/notify: 'sent', 'held', 'unknown' (it may have gone), 'declined' (it will not be) or 'failed'
         (certainly not sent). Counted in the hour's sends before it is asked, and so is alert (the fault's) written
-        down as SENDING: a restart meanwhile never sends either again. Only a send certainly not delivered is taken
-        back off the count."""
+        down as SENDING: a restart meanwhile never sends either again; when that cannot be written it is not asked
+        at all ('failed'). Only a send certainly not delivered is taken back off the count."""
         wall = time.time()
         with self._mu:
             self._sends = [at for at in self._sends if 0 <= wall - at < 3600.0]
@@ -331,7 +332,16 @@ class LinkWatch:
             self._sends.append(wall)
             if alert is not None and self._fault is alert:
                 alert["told"] = SENDING
-        self._save()  # before it is asked: its answer may never be read (a shutdown, a kill)
+        if not self._save():  # before it is asked: its answer may never be read (a shutdown, a kill)
+            # not written down (stopping, or the store would not take it): a restart would not know it was asked, so
+            # it is not asked; certainly not delivered, so not one of the hour's (an alert is tried again later)
+            with self._mu:
+                if wall in self._sends:
+                    self._sends.remove(wall)
+                if alert is not None and self._fault is alert and alert["told"] == SENDING:
+                    alert["told"] = UNTOLD
+            log.info("link alert not sent: it could not be written down as being sent first")
+            return "failed"
         outcome = self._ask(title, body, level)
         if outcome in ("failed", "declined"):  # certainly not delivered: not one of the hour's
             with self._mu:
@@ -414,7 +424,9 @@ class LinkWatch:
                                "retry_at": float(f.get("retry_at") or 0.0), "session": None}
                 self._saved_down = self._fault["down"]
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """The fault and the hour's sends written to the store: False when they were not (stopping, or the store
+        failing)."""
         app = self.app
         with self._mu:
             f = dict(self._fault) if self._fault is not None else None
@@ -425,7 +437,7 @@ class LinkWatch:
             doc = {"v": 1, "fault": f, "sends": list(self._sends)}
         with app._done_mu:  # never after the store closed, nor in the middle of an account switch's wipe
             if app.closing.is_set() or app.store is None:
-                return
+                return False
             try:
                 if f is None and not doc["sends"]:
                     app.store.meta_delete(META)
@@ -433,3 +445,5 @@ class LinkWatch:
                     app.store.meta_set(META, json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
             except Exception as e:  # noqa: BLE001
                 log.info("link alert: the state could not be kept (%s)", type(e).__name__)
+                return False
+        return True

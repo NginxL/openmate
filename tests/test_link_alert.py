@@ -478,6 +478,53 @@ class LinkAlertTest(unittest.TestCase):
         self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)], [("飞书需要重新登录", "P0")],
                          "the old sign-in's expired, still shown while the new one is saved, is no new fault")
         self.assertIsNone(h.app.link_watch._fault)
+    def test_an_alert_not_written_down_before_a_shutdown_is_not_sent(self):
+        # astra b 7: the extension is stopped just before the alert is written down as being sent: it is not sent
+        # (the run after this one tells it, once), and nothing of it is counted in the hour
+        h = self.signed_in()
+        w = h.app.link_watch
+        real = w._save
+
+        def save():
+            if w._fault is not None and w._fault.get("told") == linkwatch.SENDING:
+                h.app.closing.set()  # stopped now: the store takes nothing more
+            return real()
+
+        with patch.object(w, "_save", side_effect=save):
+            down(h)
+            wait_until(lambda: h.app.closing.is_set(), what="the stop")
+            time.sleep(0.3)
+            asked, counted = len(alerts(h)), list(w._sends)
+        h2 = h.restart()  # still down: the listener's error stays
+        wait_until(lambda: alerts(h2), what="the alert, after the restart")
+        time.sleep(0.6)
+        self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h2)], [("飞书连不上了", "P1")], "told once")
+        self.assertEqual(asked, 0, "not written down as being sent: never asked of the hub")
+        self.assertEqual(counted, [], "nor counted in the hour")
+
+    def test_an_alert_that_cannot_be_written_down_is_not_sent(self):
+        # the store will not take it (its placeholder): not sent either, tried again later (a few times), as an alert
+        # certainly not delivered is
+        h = self.signed_in()
+        w = h.app.link_watch
+        real = w._save
+        broken = [True]
+
+        def save():
+            if broken[0] and w._fault is not None and w._fault.get("told") == linkwatch.SENDING:
+                with patch.object(h.app.store, "meta_set", side_effect=OSError("disk full")):
+                    return real()
+            return real()
+
+        with patch.object(w, "_save", side_effect=save), patch.object(linkwatch, "RETRY_AFTER", 0.3):
+            down(h)
+            wait_until(lambda: w._fault is not None and w._fault["tries"] >= 1, what="a try not made")
+            self.assertEqual(alerts(h), [])
+            broken[0] = False
+            wait_until(lambda: alerts(h), what="the alert, once it can be written down")
+            time.sleep(0.4)
+        self.assertEqual(len(alerts(h)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
