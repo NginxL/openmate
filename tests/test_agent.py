@@ -1730,12 +1730,14 @@ class NetworkTest(unittest.TestCase):
         m = ask(h, "/agent 旧版本留下的")
         wait_until(lambda: run_of(h, m).get("start_op"), what="its operation id")
         h.app.agent._stop.set()  # the start gives up; then it looks as an older version left it
-        time.sleep(0.2)
         run = run_of(h, m)
         run.pop("start_op", None)
         run.pop("start_prompt", None)
         run["state"] = "starting"
         h.app.store.run_put(run)
+        # closed before the hub is back: a health probe still on its way, answered "up" once it is, would let this
+        # run's start go on (_stop is looked at before each probe, not after); closing stops it from being written down
+        h.close()
         h.http.offline = 0
         h2 = h.restart()
         h2.wait_ok()
@@ -1948,12 +1950,12 @@ class OffHereTest(unittest.TestCase):
         m = ask(h, "/agent 很久以前的")
         wait_until(lambda: run_of(h, m).get("start_op"), what="its operation id")
         h.app.agent._stop.set()
-        time.sleep(0.2)
         run = run_of(h, m)
         run["state"] = "starting"
         h.app.store.run_put(run)
         old = time.time() - 26 * 86400
         h.app.store._tx(lambda db: db.execute("UPDATE runs SET created = ? WHERE id = ?", (old, run["id"])))
+        h.close()  # before the hub is back (as above: a probe on its way, answered "up", would start it here)
         h.http.offline = 0
         h2 = h.restart()
         h2.wait_ok()
