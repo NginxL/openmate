@@ -1,0 +1,297 @@
+"""Telling the user when the live link stays down.
+
+A fault begins when the link of a signed-in account is not up (connecting, down, error or expired) and ends only once
+the link has stayed up for Timing.link_alert_stable without a break: a link that comes up for a moment and drops again
+(as a WeChat sign-in did twice, a minute before it really came back) is still the same fault. Its time counts while
+this computer is awake: each look adds at most a few check periods, so a lid closed for hours is not hours down.
+
+- Not up for link_alert_after (10 minutes) of that time, and not up now: one alert (POST /api/v1/notify, scope notify).
+- Expired with nothing that will try it again (the user has to sign in again): the alert goes at once.
+- Once an alert reached the user, the link back up for good is said once, with how long it was down.
+- The fault is kept in the store's meta (its account, start, time down, whether it was told), so a restart neither
+  starts the clock again nor tells it twice. Another account signed in here, or signing out here, ends it untold.
+- Without the notify scope (the manifest does not ask for it, or the hub did not grant it) nothing is sent: the status
+  says how long the link has been down, and the log says it once.
+
+The done loop looks (tick) before it skips its round for a link that is not up. A send happens outside every lock, with
+a short timeout; at most SENDS_PER_HOUR go out in any hour, and the hub's own answer (muted, no device) is final.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from datetime import datetime
+from typing import List, Optional
+
+from .hub import HubError
+
+log = logging.getLogger("openmate")
+
+META = "link_alert"
+NOTIFY_WAIT = 10.0  # one send waits this long for the hub
+SENDS_PER_HOUR = 6  # alerts and recoveries together, in any hour
+TRIES = 3  # an alert the hub could not be asked to deliver is tried this many times in one fault
+RETRY_AFTER = 120.0  # …this much awake time apart
+SAVE_EVERY = 60.0  # the fault's time down is written at least this often while it lasts
+FAULTS = ("connecting", "down", "error", "expired")
+_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+# told: what became of the alert in this fault
+UNTOLD, TOLD, NOT_TOLD = 0, 1, 2  # not yet; the hub took it; it will not be (declined, no permission, gave up)
+
+
+def _code(v: object) -> str:
+    s = str(v or "")
+    return s if _CODE.fullmatch(s) else "unknown"
+
+
+class LinkWatch:
+    def __init__(self, app):
+        self.app = app
+        self._mu = threading.Lock()  # a leaf: nothing else is taken, and nothing waits, while it is held
+        self._loaded = False
+        self._fault: Optional[dict] = None  # account, since (wall clock), awake, kind, reason, told, tries, retry_at
+        self._epoch: Optional[int] = None  # the account generation the fault began in (this run only)
+        self._sends: List[float] = []  # when an alert or a recovery went out (wall clock), the last hour's
+        self._up = 0.0  # awake time up without a break, in this fault
+        self._was_up = False
+        self._last: Optional[float] = None  # monotonic time of the last look
+        self._saved_awake = 0.0
+        self._due: Optional[float] = None  # monotonic time the next look is wanted (None: only on a change)
+        self._noted_quiet = False  # "no notify permission" said once in the log for this fault
+        self._refused = False  # the hub refused the scope in this run: no more asking
+
+    # ---------------------------------------------------------------- reads
+
+    def due(self) -> Optional[float]:
+        """Seconds until the watch wants another look (None: no fault, a change of the link wakes the loop)."""
+        with self._mu:
+            if self._due is None:
+                return None
+            return max(0.0, self._due - time.monotonic())
+
+    def rest(self) -> None:
+        """A look failed: the next one after a check period (a look that keeps failing never spins the loop)."""
+        with self._mu:
+            self._due = time.monotonic() + max(1.0, self.app.timing.link_alert_check)
+
+    def down_for(self) -> float:
+        """How long (awake time) the link has been down in the fault going on now; 0 when none or up now."""
+        with self._mu:
+            f = self._fault
+            return float(f["awake"]) if f is not None and not self._was_up else 0.0
+
+    def can_notify(self) -> bool:
+        app = self.app
+        perms = app.manifest.get("permissions") or {}
+        named = perms.get("hub")
+        asked = "notify" in named if isinstance(named, list) else perms.get("hub_api") is True
+        granted = app.hub_scopes is None or "notify" in app.hub_scopes  # None: an older hub that does not say
+        return bool(asked and granted and app.hub.available and not self._refused)
+
+    # ---------------------------------------------------------------- the look
+
+    def tick(self) -> None:
+        """One look at the link (the done loop's thread only): begin, go on with or end the fault, and send what is
+        due, outside every lock."""
+        app = self.app
+        t = app.timing
+        with app.lock:
+            if app.closing.is_set() or app.store is None:
+                return
+            state, reason = app.link, app.link_reason
+            active = app.signed_in and app.connector_on and state != "idle" and bool(app._owner)
+            owner, epoch = app._owner, app._account_epoch
+            expired_final = state == "expired"  # nothing tries a sign-in that expired again
+        if not self._loaded:
+            self._load(owner)
+        now, wall = time.monotonic(), time.time()
+        save = send = None
+        with self._mu:
+            dt = 0.0 if self._last is None else min(max(0.0, now - self._last), 3 * t.link_alert_check)
+            self._last = now
+            f = self._fault
+            if f is not None and self._epoch is None:
+                self._epoch = epoch  # kept from the run before: this run's generation from now on
+            if f is not None and (not active or f["account"] != owner or (self._epoch is not None and self._epoch != epoch)):
+                self._fault, f = None, None  # signed out here, another account, or the connector off: untold
+                save = "end"
+            if not active:
+                self._due = None
+            elif state == "up":
+                if f is None:
+                    self._due = None
+                else:
+                    f["awake"] += dt
+                    self._up = self._up + dt if self._was_up else 0.0
+                    self._was_up = True
+                    if self._up >= t.link_alert_stable:
+                        self._fault = None
+                        save = "end"
+                        if f["told"] == TOLD:
+                            send = ("recovered", f)
+                        self._due = None
+                    else:
+                        self._due = now + min(t.link_alert_check, t.link_alert_stable - self._up)
+            else:
+                if f is None:
+                    f = self._fault = {"account": owner, "since": wall, "awake": 0.0, "kind": state,
+                                       "reason": reason, "told": UNTOLD, "tries": 0, "retry_at": 0.0}
+                    self._epoch, self._up, self._noted_quiet = epoch, 0.0, False
+                    self._saved_awake = 0.0
+                    save = "fault"
+                else:
+                    f["awake"] += dt
+                    f["kind"], f["reason"] = state, reason
+                    if f["awake"] - self._saved_awake >= SAVE_EVERY:
+                        save = "fault"
+                self._was_up, self._up = False, 0.0
+                wait = 0.0 if expired_final else t.link_alert_after
+                if f["told"] == UNTOLD and f["awake"] >= max(wait, f["retry_at"]):
+                    send = ("down", f)
+                self._due = now + t.link_alert_check
+        if send is not None:
+            kind, f = send
+            if kind == "down":
+                outcome = self._alert(f)
+                with self._mu:
+                    if self._fault is f:
+                        if outcome == "failed":
+                            f["tries"] += 1
+                            f["retry_at"] = f["awake"] + RETRY_AFTER
+                            if f["tries"] >= TRIES:
+                                f["told"] = NOT_TOLD
+                                log.warning("link alert: gave up after %d tries", f["tries"])
+                        else:
+                            f["told"] = TOLD if outcome == "sent" else NOT_TOLD
+                        save = save or "fault"
+            else:
+                self._recovered(f)
+                save = "end"
+        if save is not None:
+            self._save()
+
+    # ---------------------------------------------------------------- sends
+
+    def _alert(self, f: dict) -> str:
+        """'sent', 'declined' (it will not be: no permission, muted, too many this hour) or 'failed' (again later)."""
+        app = self.app
+        name = app.platform.name
+        minutes = max(1, int(f["awake"] // 60))
+        if not self.can_notify():
+            if not self._noted_quiet:
+                self._noted_quiet = True
+                log.warning("link %s for %ds: no notify permission, only the status says it", f["kind"], int(f["awake"]))
+            return "declined"
+        if f["kind"] == "expired":
+            title = "%s需要重新登录" % name
+            body = "%s的登录失效了：%s。重新登录之前收不到新消息，/agent 和自动代答也不工作。" % (
+                name, self._why(f) or "需要重新扫码登录")
+        else:
+            title = "%s连不上了" % name
+            body = "从 %s 起连不上%s（%s），已经约 %d 分钟，扩展在自动重连。这段时间收不到新消息，/agent 和自动代答也不工作。" % (
+                self._clock(f["since"]), name, self._why(f) or "连接断开了", minutes)
+        outcome = self._send(title, body, "P1")
+        if outcome == "sent":
+            log.warning("link %s for %ds: the user was told", f["kind"], int(f["awake"]))
+        return outcome
+
+    def _recovered(self, f: dict) -> None:
+        app = self.app
+        name = app.platform.name
+        minutes = max(1, int(round((f["awake"] - self._up) / 60.0)))
+        body = "%s从 %s 起断开约 %d 分钟，现在已经稳定连上；断开期间的消息会自动补读。" % (
+            name, self._clock(f["since"]), minutes)
+        if self.can_notify() and self._send("%s已恢复连接" % name, body, "P2") == "sent":
+            log.info("link back for good after %d min down: the user was told", minutes)
+
+    def _send(self, title: str, body: str, level: str) -> str:
+        wall = time.time()
+        with self._mu:
+            self._sends = [at for at in self._sends if 0 <= wall - at < 3600.0]
+            if len(self._sends) >= SENDS_PER_HOUR:
+                log.warning("link alert: %d sent in the last hour already, this one is not", len(self._sends))
+                return "declined"
+        try:
+            result = self.app.hub.request("POST", "/api/v1/notify", {
+                "id": ("openmate-link-" + self.app.cid)[:56], "title": title[:120], "body": body[:1000],
+                "push_level": level}, timeout=NOTIFY_WAIT)
+        except HubError as e:
+            if e.status in (400, 401, 403, 404, 405, 422):  # the hub will not take it however often it is asked
+                if e.status in (401, 403):
+                    self._refused = True
+                log.warning("link alert refused by the hub: HTTP %d %s", e.status, _code(e.code))
+                return "declined"
+            log.info("link alert not sent: HTTP %d %s", e.status, _code(e.code))
+            return "failed"
+        except Exception as e:  # noqa: BLE001 (whatever it is, the watch goes on)
+            log.info("link alert not sent: %s", type(e).__name__)
+            return "failed"
+        with self._mu:
+            self._sends.append(wall)
+        if isinstance(result, dict) and result.get("sent") is False:  # muted, held, no device: the hub's call
+            log.info("link alert not delivered: %s", _code(result.get("reason")))
+            return "declined"
+        return "sent"
+
+    def _why(self, f: dict) -> str:
+        from .app import loggable  # (app imports this module)
+
+        return loggable(str(f.get("reason") or ""))[:200]
+
+    def _clock(self, at: float) -> str:
+        try:
+            return datetime.fromtimestamp(at, self.app.tz).strftime("%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            return "之前"
+
+    # ---------------------------------------------------------------- kept in the store
+
+    def _load(self, owner: str) -> None:
+        self._loaded = True
+        store = self.app.store
+        try:
+            raw = store.meta_get(META)
+            doc = json.loads(raw) if raw else {}
+        except Exception as e:  # noqa: BLE001
+            log.info("link alert: the kept state could not be read (%s)", type(e).__name__)
+            return
+        if not isinstance(doc, dict) or doc.get("v") != 1:
+            return
+        sends = doc.get("sends")
+        f = doc.get("fault")
+        with self._mu:
+            if isinstance(sends, list):
+                self._sends = [float(at) for at in sends if isinstance(at, (int, float))][-SENDS_PER_HOUR:]
+            if (isinstance(f, dict) and f.get("account") == owner and owner
+                    and isinstance(f.get("since"), (int, float)) and isinstance(f.get("awake"), (int, float))
+                    and f.get("told") in (UNTOLD, TOLD, NOT_TOLD)):
+                self._fault = {"account": owner, "since": float(f["since"]), "awake": float(f["awake"]),
+                               "kind": str(f.get("kind") or "down"), "reason": str(f.get("reason") or ""),
+                               "told": f["told"], "tries": int(f.get("tries") or 0),
+                               "retry_at": float(f.get("retry_at") or 0.0)}
+                self._saved_awake = self._fault["awake"]
+                self._was_up = False
+
+    def _save(self) -> None:
+        app = self.app
+        with self._mu:
+            f = dict(self._fault) if self._fault is not None else None
+            if f is not None:
+                f["reason"] = str(f["reason"])[:200]
+                self._saved_awake = f["awake"]
+            doc = {"v": 1, "fault": f, "sends": list(self._sends)}
+        with app._done_mu:  # never after the store closed, nor in the middle of an account switch's wipe
+            if app.closing.is_set() or app.store is None:
+                return
+            try:
+                if f is None and not doc["sends"]:
+                    app.store.meta_delete(META)
+                else:
+                    app.store.meta_set(META, json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
+            except Exception as e:  # noqa: BLE001
+                log.info("link alert: the state could not be kept (%s)", type(e).__name__)

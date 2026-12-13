@@ -283,6 +283,8 @@ class FakeHubHTTP:
         self.working: Optional[Dict[str, int]] = {}
         self.working_more = False  # that list says it has more than one page
         self.refuse_on: Dict[str, Any] = {}  # machine id → (status, code, delivered) a start there is refused with
+        # POST /api/v1/notify (notify): what the next ones answer, in order, as (status, body); then {"sent": true}
+        self.notify_answers: List[tuple] = []
         self._n = itertools.count(1)
         hub = self
 
@@ -436,6 +438,8 @@ class FakeHubHTTP:
                              "code": "manager_offline"}
             if method == "GET" and p == "/api/v1/health":
                 return 200, {"ok": True}
+            if method == "POST" and p == "/api/v1/notify":
+                return self.notify_answers.pop(0) if self.notify_answers else (200, {"sent": True})
             if method == "GET" and p == "/api/v1/assistant/capabilities":
                 return (404, {"error": "no route"}) if self.no_guest else (200, {"guest_conversations": True})
             if method == "POST" and p == "/api/v1/assistant/conversations":
@@ -683,8 +687,9 @@ class Harness:
                  world: Optional[FixtureWorld] = None, http: Optional[FakeHubHTTP] = None, data_dir: Optional[str] = None,
                  secrets: Optional[Dict[str, str]] = None, hub_url: Optional[str] = None, initialize: bool = True,
                  backend_factory=None, platform=None, env: Optional[Dict[str, str]] = None,
-                 hub_capabilities: Optional[List[str]] = None):
+                 hub_capabilities: Optional[List[str]] = None, scopes: Optional[List[str]] = None):
         self.test = test
+        self.scopes = list(scopes) if scopes is not None else ["agents.control", "agents.read", "assistant.ask", "kb.read"]
         self.hub_capabilities = hub_capabilities  # initialize's hub.capabilities (None: an older hub sends none)
         self.platform = platform or openmate_feishu.platform()
         self.cid = self.platform.connector_id
@@ -737,7 +742,7 @@ class Harness:
             "protocol": 1,
             "hub": {"build": 202611130000, "extension_points": {"connectors": 2}, "role": "center",
                     "timezone": "Asia/Shanghai", "locale": "zh-Hans", "url": self.hub_url, "token": TOKEN,
-                    "scopes": ["agents.control", "agents.read", "assistant.ask", "kb.read"]},
+                    "scopes": list(self.scopes)},
             "extension": {"id": self.ext, "version": "0.1.0", "dir": ROOT, "data_dir": self.data_dir},
             "config": self.config,
             "secrets": {},
@@ -791,7 +796,7 @@ class Harness:
         """Stop this run and start the next on the same data directory, world, HTTP hub and saved secrets."""
         self.close()
         kw = dict(config=self.config, timing=self.timing, world=self.world, http=self.http, data_dir=self.data_dir,
-                  secrets=dict(self.hub.secrets), hub_url=self.hub_url)
+                  secrets=dict(self.hub.secrets), hub_url=self.hub_url, scopes=self.scopes)
         kw.update(over)
         return Harness(self.test, **kw)
 

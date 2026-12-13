@@ -30,6 +30,7 @@ from .ui import UI, ChatsToday
 from .backend import Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected
 from .events import Changed
 from .hub import HubAPI
+from .linkwatch import LinkWatch
 from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
@@ -297,6 +298,8 @@ class ConnectorApp:
         self.connector_on = True  # initialize's active.connectors names this connector (off: no link, no /agent)
         self.hub_role = "center"  # "member": another hub is primary, the chat-driven work (/agent, 代答) is its own
         self.hub_capabilities: frozenset = frozenset()  # initialize's hub.capabilities
+        self.hub_scopes: Optional[frozenset] = None  # initialize's hub.scopes (None: a hub that does not say)
+        self.link_watch = LinkWatch(self)  # tells the user when the live link stays down (linkwatch.py)
 
     # ------------------------------------------------------------------ the protocol
 
@@ -382,6 +385,8 @@ class ConnectorApp:
                 self.hub_role = str(hub.get("role") or "center")
                 caps = hub.get("capabilities")  # what this hub can do (tool_images: pictures in a tool's answer)
                 self.hub_capabilities = frozenset(str(c) for c in caps) if isinstance(caps, list) else frozenset()
+                scopes = hub.get("scopes")  # the hub API scopes this start's token was granted
+                self.hub_scopes = frozenset(str(c) for c in scopes) if isinstance(scopes, list) else None
                 self.initialized = True
                 self._start_today_api()  # /health answers from now on: the host checks it as soon as this returns
         out = {"protocol": PROTOCOL, "id": self.manifest["id"], "version": self.manifest["version"]}
@@ -447,7 +452,7 @@ class ConnectorApp:
                     self._start_link(restore=True)  # off: no link, nothing received or sent in the user's name
             self.agent.start()
             self.channel.start()
-            if getattr(self.backend, "done_marks", False):
+            if self.backend is not None:  # the done marks, and the live link's watch (linkwatch.py)
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
             if self._retention_days():
                 self.store.observe_message_retention()
@@ -805,14 +810,26 @@ class ConnectorApp:
     def _done_loop(self) -> None:
         """The service's done mark as 处理完: the chats the live link heard about, at once; every chat that needs the
         user after each catch-up and every done_check (marks made while the link was down, or never pushed). While
-        the link is not up nothing is asked: the catch-up after it comes back asks."""
+        the link is not up nothing is asked: the catch-up after it comes back asks. Each turn first looks at the live
+        link itself (link_watch: a link that stays down is told), whether it is up or not."""
         t = self.timing
         next_check = time.monotonic() + t.done_check
+        done_marks = getattr(self.backend, "done_marks", False)
         while not self.closing.is_set():
-            self._done_wake.wait(max(0.0, next_check - time.monotonic()))
+            wait = max(0.0, next_check - time.monotonic())
+            look = self.link_watch.due()
+            self._done_wake.wait(wait if look is None else min(wait, look))
             self._done_wake.clear()
             if self.closing.is_set():
                 return
+            try:  # before the skip below: a link that is not up is just what it looks at
+                self.link_watch.tick()
+            except Exception:
+                self.link_watch.rest()  # its next look after a check period, never at once again
+                if not self.closing.is_set():
+                    log.exception("the live link's watch failed")
+            if not done_marks:
+                continue
             with self.lock:
                 heard, self._done_heard = self._done_heard, set()
                 ask, self._done_ask = self._done_ask, False
@@ -968,6 +985,7 @@ class ConnectorApp:
                     self._link_up.clear()
         if changed:
             log.info("%s", line)
+            self._done_wake.set()  # the link's watch looks at the change (linkwatch.py)
 
     def _link_loop(self, gen: int, stop: threading.Event, restore: bool) -> None:
         t = self.timing
@@ -1830,12 +1848,17 @@ class ConnectorApp:
             out.update(state="error", error=reason or CredentialsExpired().message,
                        guide=["先退出登录，再点“登录”重新扫码"])
         elif link == "error":
-            out.update(state="error", error=reason or "连接%s出错了" % pname)
+            out.update(state="error", error=(reason or "连接%s出错了" % pname) + self._down_for())
         elif link == "down":
-            out.update(state="error", error="连不上%s：%s，正在自动重连" % (pname, reason or "连接断开了"))
+            out.update(state="error", error="连不上%s：%s，正在自动重连%s" % (pname, reason or "连接断开了", self._down_for()))
         else:
             out.update(state=starting, error="正在连接%s…" % pname)
         return out
+
+    def _down_for(self) -> str:
+        """How long the link has been down, said once that is long (link_alert_after), else nothing."""
+        down = self.link_watch.down_for()
+        return "（已断开约 %d 分钟）" % max(1, int(down // 60)) if down and down >= self.timing.link_alert_after else ""
 
     # ------------------------------------------------------------------ sign-in
 
@@ -2045,6 +2068,7 @@ class ConnectorApp:
             self._cancel_catch_up_retry()
             self.link, self.link_reason = "expired", why
             self._link_up.clear()
+        self._done_wake.set()
         try:
             self.backend.logout()
         except Exception:
@@ -2063,6 +2087,7 @@ class ConnectorApp:
             self._cancel_catch_up_retry()
             self.link, self.link_reason = "idle", ""
             self._link_up.clear()
+        self._done_wake.set()  # signing out here ends a fault of the link untold
         with self._login_lock:
             self._login = None
         if self.channel is not None:
