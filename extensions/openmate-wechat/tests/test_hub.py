@@ -554,6 +554,39 @@ class SignOutReplayTest(Base):
         self.assertFalse(any(h.text == "重新登录后马上来的" for h in self.history))
         self.assertEqual(err, [])
 
+    def signed_out_and_in_while_not_listening(self, b) -> int:
+        b.store.put("hub_cursor", "account-1:%d" % self.hub.cursor())
+        self.hub.authenticated = False
+        last = self.sign_out_as_the_hub_does()  # the whole sign-out, and the sign-in after it, kept in the log
+        self.hub.authenticated = True
+        return last
+
+    def test_a_whole_sign_out_and_in_read_back_leaves_the_link_up(self):
+        b = self.signed_in()
+        last = self.signed_out_and_in_while_not_listening(b)
+        got, links, stop, err = self.listen(b)
+        self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") == "account-1:%d" % last), links)
+        self.hub.message("wxid_friend", "重新登录后来的")
+        self.assertTrue(wait_until(lambda: any(g.text == "重新登录后来的" for g in got), timeout=3), links)
+        time.sleep(0.3)
+        self.assertEqual(links[-1], ("up", ""), "the disconnect read back was that sign-out's")
+        self.assertNotIn(("down", wh.SIGNED_OUT), links)
+        self.assertEqual(err, [])
+
+    def test_a_whole_sign_out_read_back_while_not_connected_now_stays_down(self):
+        b = self.signed_in()
+        self.signed_out_and_in_while_not_listening(b)
+        real = self.hub.account_obj
+
+        def account_obj():  # signed in again, but WeChat not connected now: a disconnect of its own
+            return dict(real(), connection="disconnected")
+
+        with patch.object(self.hub, "account_obj", side_effect=account_obj):
+            got, links, stop, err = self.listen(b)
+            self.assertTrue(wait_until(lambda: ("down", "AgentWechat 断开了与微信的连接") in links), links)
+            time.sleep(0.5)
+        self.assertEqual(links[-1], ("down", "AgentWechat 断开了与微信的连接"))
+
     def test_an_older_sign_out_read_while_still_signed_out_keeps_the_link_down(self):
         b = self.signed_in()
         got, links, err, last = self.signed_out(b)

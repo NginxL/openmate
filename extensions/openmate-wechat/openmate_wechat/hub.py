@@ -1305,8 +1305,17 @@ class HubLink:
                         if stuck >= STUCK_AFTER:
                             log.warning("the event at cursor %s went through after %d failures in a row", stuck_at, stuck)
                         stuck_at, stuck = "", 0
-                    if signal == "signed_out" and not (replay and self._signed_out_before()):
-                        raise _SignedOut()  # after its cursor: a reconnect never reads this event again
+                    if signal == "signed_out":
+                        over = self._signed_out_before() if replay else None
+                        if over is None:
+                            raise _SignedOut()  # after its cursor: a reconnect never reads this event again
+                        if over and (disconnected or soft_down_at is not None) and not self.foreign:
+                            # the disconnect read before it was that same sign-out's (the log kept both while
+                            # nothing listened): signed in again since and connected, as the account says now
+                            disconnected = False
+                            soft_down_at = None
+                            log.info("a disconnect from before this stream was that sign-out's: the link is up")
+                            self._emit(gen, {"event": "link", "up": True})
                     if time.monotonic() - began > 60:
                         backoff = 1.0  # a stable stream: start over
             except _SignedOut:
@@ -1351,9 +1360,9 @@ class HubLink:
             stop.wait(min(backoff, SIGNED_OUT_POLL) if reason == SIGNED_OUT else backoff)
             backoff = min(backoff * 2, 60.0)
 
-    def _check_account(self) -> None:
-        """The hub's account is signed in as the one this extension serves: _SignedOut when it is not signed in (or its
-        name cannot be read yet), _OtherAccount when another WeChat account is."""
+    def _check_account(self) -> dict:
+        """The hub's account is signed in as the one this extension serves (its answer): _SignedOut when it is not
+        signed in (or its name cannot be read yet), _OtherAccount when another WeChat account is."""
         a = self._get("", timeout=10)
         if not isinstance(a, dict) or not a.get("authenticated"):
             raise _SignedOut()
@@ -1365,22 +1374,26 @@ class HubLink:
             raise _OtherAccount()
         self.foreign = False
         self.me = own or self.me
+        return a
 
-    def _signed_out_before(self) -> bool:
+    def _signed_out_before(self) -> Optional[bool]:
         """A sign-out the log kept from before this stream was taken, read now: is it over? One sign-out on the hub
-        writes two such events (account.updated, then account.connection) and the cursor stops after the first, so
-        after a sign-in the stream opens on the second. The account is asked again here: True when it is signed in
-        as the one served (that sign-out is over, the stream goes on); False when it is not, or the hub cannot say
-        (down, as for a sign-out read live); _OtherAccount when another account is."""
+        writes several events (account.updated disconnected, then logged out, then account.connection) and the
+        cursor stops after the first that says signed out, so after a sign-in the stream opens on the next; and an
+        extension that was not listening at all reads every one of them. The account is asked again here: None when
+        it is not signed in, or the hub cannot say (down, as for a sign-out read live); else the sign-out is over
+        (the stream goes on), and True when the account says it is connected now (or does not say: as a reconnect
+        would take it), False when it says otherwise; _OtherAccount when another account is signed in."""
         try:
-            self._check_account()
+            a = self._check_account()
         except _SignedOut:
-            return False
+            return None
         except (HubError, HubDown) as e:
             log.info("a sign-out from before this stream could not be checked: %s", getattr(e, "code", "") or "hub_down")
-            return False
+            return None
         log.info("a sign-out from before this stream was read again: signed in still, the stream goes on")
-        return True
+        conn = a.get("connection")
+        return conn is None or str(conn) == "connected"
 
     def _on_event(self, gen: int, ev: dict, stop: threading.Event, replay: bool) -> str:
         """Handle one log event and return any signal it carries about the WeChat connection."""
