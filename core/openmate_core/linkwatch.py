@@ -23,8 +23,14 @@ not hours down, and the moments up inside a fault are not down either.
 
 The app says each change of the link as it happens (saw): a link that went down and up again between two looks (the
 done loop busy elsewhere) is never taken for one that stayed up, and its time down is counted. The done loop looks
-(tick) before it skips its round for a link that is not up. A send happens outside every lock, with a short timeout; at
-most SENDS_PER_HOUR go out in any hour, and the hub's own answer (muted, no device) is final.
+(tick) before it skips its round for a link that is not up. A send happens outside every lock, with a short timeout.
+
+A send whose fate is not known is never sent again: the alert is written down as being sent (SENDING) before it is
+asked of the hub, so a restart while its answer is on the way (or lost) takes it as told; an answer that breaks off,
+times out, or says nothing about delivery is taken as told too. Only a send the hub certainly never got (not
+connected, the manager offline) is tried again, TRIES times at most. At most SENDS_PER_HOUR go out in any hour,
+counted from before each is asked: those that may have reached the user count, those certainly not delivered (refused,
+muted, no device, never sent) do not. The hub's own answer (muted, no device) is final.
 """
 
 from __future__ import annotations
@@ -49,8 +55,9 @@ RETRY_AFTER = 120.0  # …this much more time down apart
 SAVE_EVERY = 60.0  # the fault's time down is written at least this often while it lasts
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
-# told: what became of the alert in this fault
-UNTOLD, TOLD, NOT_TOLD = 0, 1, 2  # not yet; the hub took it; it will not be (declined, no permission, gave up)
+# told: what became of the alert in this fault: not yet; the hub took it (or may have: its answer was lost); it will
+# not be (declined, no permission, gave up); asked of the hub, the answer not in yet (a restart takes it as told)
+UNTOLD, TOLD, NOT_TOLD, SENDING = 0, 1, 2, 3
 
 
 def _code(v: object) -> str:
@@ -216,17 +223,18 @@ class LinkWatch:
                 outcome = self._alert(f)
                 with self._mu:
                     if self._fault is f:
-                        if outcome == "failed":
+                        if outcome == "failed":  # certainly not delivered: again later, a few times
+                            f["told"] = UNTOLD
                             f["tries"] += 1
                             f["retry_at"] = f["down"] + RETRY_AFTER
                             if f["tries"] >= TRIES:
                                 f["told"] = NOT_TOLD
                                 log.warning("link alert: gave up after %d tries", f["tries"])
-                        else:
-                            f["told"] = TOLD if outcome in ("sent", "held") else NOT_TOLD
+                        else:  # sent, held, or not known (it may have reached the user): never again
+                            f["told"] = NOT_TOLD if outcome == "declined" else TOLD
                         save = save or "fault"
             else:
-                self._recovered(f)
+                self._recovered(f)  # the fault's end is written before it is asked (_send): never said twice
                 save = "end"
         if save is not None:
             self._save()
@@ -234,8 +242,9 @@ class LinkWatch:
     # ---------------------------------------------------------------- sends
 
     def _alert(self, f: dict) -> str:
-        """'sent', 'held' (the hub keeps it for the user's digest: told), 'declined' (it will not be: no permission,
-        muted, too many this hour) or 'failed' (again later)."""
+        """'sent', 'held' (the hub keeps it for the user's digest: told), 'unknown' (it may have gone: told),
+        'declined' (it will not be: no permission, muted, too many this hour) or 'failed' (certainly not sent: again
+        later)."""
         app = self.app
         name = app.platform.name
         minutes = max(1, int(f["down"] // 60))
@@ -256,10 +265,11 @@ class LinkWatch:
             title = "%s连不上了" % name
             body = "从 %s 起连不上%s（%s），已经约 %d 分钟，扩展在自动重连。这段时间收不到新消息，/agent 和自动代答也不工作。" % (
                 self._clock(f["since"]), name, self._why(f) or "连接断开了", minutes)
-        outcome = self._send(title, body, f["level"])
-        if outcome in ("sent", "held"):
+        outcome = self._send(title, body, f["level"], f)
+        if outcome in ("sent", "held", "unknown"):
             log.warning("link %s for %ds: the user was told (%s%s)", f["kind"], int(f["down"]), f["level"],
-                        ", held for the digest" if outcome == "held" else "")
+                        {"held": ", held for the digest", "unknown": ", it may have reached them: not sent again"}
+                        .get(outcome, ""))
         return outcome
 
     def _recovered(self, f: dict) -> None:
@@ -268,16 +278,32 @@ class LinkWatch:
         minutes = max(1, int(round(f["down"] / 60.0)))
         body = "%s从 %s 起断开约 %d 分钟，现在已经稳定连上；断开期间的消息会自动补读。" % (
             name, self._clock(f["since"]), minutes)
-        if self.can_notify() and self._send("%s已恢复连接" % name, body, "P2") == "sent":
+        if self.can_notify() and self._send("%s已恢复连接" % name, body, "P2") in ("sent", "held", "unknown"):
             log.info("link back for good after %d min down: the user was told", minutes)
 
-    def _send(self, title: str, body: str, level: str) -> str:
+    def _send(self, title: str, body: str, level: str, alert: Optional[dict] = None) -> str:
+        """POST /api/v1/notify: 'sent', 'held', 'unknown' (it may have gone), 'declined' (it will not be) or 'failed'
+        (certainly not sent). Counted in the hour's sends before it is asked, and so is alert (the fault's) written
+        down as SENDING: a restart meanwhile never sends either again. Only a send certainly not delivered is taken
+        back off the count."""
         wall = time.time()
         with self._mu:
             self._sends = [at for at in self._sends if 0 <= wall - at < 3600.0]
             if len(self._sends) >= SENDS_PER_HOUR:
                 log.warning("link alert: %d sent in the last hour already, this one is not", len(self._sends))
                 return "declined"
+            self._sends.append(wall)
+            if alert is not None and self._fault is alert:
+                alert["told"] = SENDING
+        self._save()  # before it is asked: its answer may never be read (a shutdown, a kill)
+        outcome = self._ask(title, body, level)
+        if outcome in ("failed", "declined"):  # certainly not delivered: not one of the hour's
+            with self._mu:
+                if wall in self._sends:
+                    self._sends.remove(wall)
+        return outcome
+
+    def _ask(self, title: str, body: str, level: str) -> str:
         try:
             result = self.app.hub.request("POST", "/api/v1/notify", {
                 "id": ("openmate-link-" + self.app.cid)[:56], "title": title[:120], "body": body[:1000],
@@ -288,20 +314,25 @@ class LinkWatch:
                     self._refused = True
                 log.warning("link alert refused by the hub: HTTP %d %s", e.status, _code(e.code))
                 return "declined"
-            log.info("link alert not sent: HTTP %d %s", e.status, _code(e.code))
-            return "failed"
-        except Exception as e:  # noqa: BLE001 (whatever it is, the watch goes on)
-            log.info("link alert not sent: %s", type(e).__name__)
-            return "failed"
-        with self._mu:
-            self._sends.append(wall)
+            if e.unsent:  # never reached the hub (not connected, the manager offline): again later
+                log.info("link alert not sent: HTTP %d %s", e.status, _code(e.code))
+                return "failed"
+            # timed out, broke off, or the relay lost the hub's answer: it may have been delivered
+            log.info("link alert sent, its fate not known: HTTP %d %s", e.status, _code(e.code))
+            return "unknown"
+        except Exception as e:  # noqa: BLE001 (whatever it is, the watch goes on; never sent twice)
+            log.info("link alert sent, its fate not known: %s", type(e).__name__)
+            return "unknown"
+        if isinstance(result, dict) and result.get("sent") is True:
+            return "sent"
         if isinstance(result, dict) and result.get("sent") is False:
             if result.get("held") is True:  # the hub's push grading keeps it for the user's digest: seen later
                 log.info("link alert held by the hub: %s", _code(result.get("reason")))
                 return "held"
             log.info("link alert not delivered: %s", _code(result.get("reason")))  # muted, no device: the hub's call
             return "declined"
-        return "sent"
+        log.info("link alert sent, the hub's answer says nothing of its delivery")  # empty, or another shape
+        return "unknown"
 
     def _why(self, f: dict) -> str:
         from .app import loggable  # (app imports this module)
@@ -334,11 +365,12 @@ class LinkWatch:
                 self._sends = [float(at) for at in sends if isinstance(at, (int, float))][-SENDS_PER_HOUR:]
             if (isinstance(f, dict) and f.get("account") == owner and owner
                     and isinstance(f.get("since"), (int, float)) and isinstance(f.get("down"), (int, float))
-                    and f.get("told") in (UNTOLD, TOLD, NOT_TOLD)):
+                    and f.get("told") in (UNTOLD, TOLD, NOT_TOLD, SENDING)):
                 # the session is this run's (None: taken at the next look), as the generation is
                 self._fault = {"account": owner, "since": float(f["since"]), "down": float(f["down"]),
                                "kind": str(f.get("kind") or "down"), "reason": str(f.get("reason") or ""),
-                               "need": str(f.get("need") or ""), "told": f["told"],
+                               # asked of the hub when the run before ended: it may have reached the user
+                               "need": str(f.get("need") or ""), "told": TOLD if f["told"] == SENDING else f["told"],
                                "level": str(f.get("level") or ""), "tries": int(f.get("tries") or 0),
                                "retry_at": float(f.get("retry_at") or 0.0), "session": None}
                 self._saved_down = self._fault["down"]

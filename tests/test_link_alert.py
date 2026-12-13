@@ -285,6 +285,55 @@ class LinkAlertTest(unittest.TestCase):
             time.sleep(0.6)
         self.assertEqual(len(alerts(h)), linkwatch.TRIES)
 
+    def test_an_alert_whose_fate_is_not_known_is_not_sent_again(self):
+        answers = {"the relay lost the hub's answer": (502, {"error": "lost", "code": "hub_unreachable"}),
+                   "an answer that says nothing of delivery": (200, {})}
+        for case, answer in answers.items():
+            with self.subTest(case=case):
+                h = self.signed_in()
+                h.http.notify_answers = [answer] * 5
+                with patch.object(linkwatch, "RETRY_AFTER", 0.1):
+                    down(h)
+                    wait_until(lambda: alerts(h), what="the alert")
+                    time.sleep(0.6)
+                    self.assertEqual(len(alerts(h)), 1, "it may have reached the user: never sent twice")
+                    up(h)
+                    wait_until(lambda: len(alerts(h)) == 2, what="the recovery (it may have been told)")
+                h.close()
+
+    def test_sends_whose_fate_is_not_known_count_in_the_hour(self):
+        h = self.signed_in()
+        h.http.notify_answers = [(502, {"error": "lost", "code": "hub_unreachable"})] * 10
+        with patch.object(linkwatch, "SENDS_PER_HOUR", 2), patch.object(linkwatch, "RETRY_AFTER", 0.1):
+            down(h)
+            wait_until(lambda: alerts(h), what="the alert")
+            up(h)
+            wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
+            down(h)
+            time.sleep(1.0)
+            up(h)
+            time.sleep(0.6)
+        self.assertEqual(len(alerts(h)), 2, "two asked in this hour, whatever became of them")
+
+    def test_an_alert_whose_answer_is_lost_to_a_shutdown_is_not_sent_again_after_it(self):
+        h = self.signed_in()
+        real = h.app.hub.request
+
+        def request(method, path, *a, **kw):
+            out = real(method, path, *a, **kw)
+            if path == "/api/v1/notify":
+                h.app.closing.set()  # the extension is stopped while the hub's answer is on its way
+            return out
+
+        with patch.object(h.app.hub, "request", side_effect=request):
+            down(h)
+            wait_until(lambda: alerts(h), what="the alert")
+            time.sleep(0.2)
+        h2 = h.restart()  # still down: the listener's error stays
+        wait_until(lambda: h2.app.link_watch._fault is not None, what="the kept fault")
+        time.sleep(0.8)
+        self.assertEqual(len(alerts(h2)), 1, "asked of the hub before the end: told, not again")
+
     def test_a_refused_scope_is_not_asked_again(self):
         h = self.signed_in()
         h.http.notify_answers = [(403, {"error": "missing scope notify"})]
