@@ -7,6 +7,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,35 @@ def down(h, why="网络不通"):
 def up(h):
     h.world.listen_error = None
     wait_until(lambda: h.app.link == "up", timeout=8, what="up")
+
+
+def note(h, state, why=""):
+    """The open connection says the link is state now (no reconnect: as a service's own down / up notices are)."""
+    with h.world.lock:
+        h.world.link_notes.append((state, why))
+    wait_until(lambda: h.app.link == state, what=state)
+
+
+class Busy:
+    """The done loop busy elsewhere (a done round's request, say): its looks wait while busy is set."""
+
+    def __init__(self, h):
+        self.free = threading.Event()
+        self.free.set()
+        self.real = h.app.link_watch.tick
+        self.h = h
+
+    def tick(self):
+        self.free.wait(5)
+        self.real()
+
+    def begin(self):
+        self.free.clear()
+        self.h.app._done_wake.set()  # it takes up a look, and waits there
+        time.sleep(0.1)
+
+    def end(self):
+        self.free.set()
 
 
 class LinkAlertTest(unittest.TestCase):
@@ -143,6 +173,54 @@ class LinkAlertTest(unittest.TestCase):
         wait_until(lambda: len(alerts(h2)) == 2, what="the recovery")
         time.sleep(0.4)
         self.assertEqual([a["title"] for a in alerts(h2)], ["飞书连不上了", "飞书已恢复连接"])
+
+    def test_only_the_time_down_counts(self):
+        h = self.signed_in(timing=timing(link_alert_after=1.2, link_alert_stable=30.0))
+        for _ in range(6):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
+            note(h, "down", "网络抖了一下")
+            time.sleep(0.04)
+            note(h, "up")
+            time.sleep(0.25)
+        self.assertEqual(alerts(h), [], "down well under link_alert_after in all, up the rest of the time")
+        f = h.app.link_watch._fault
+        self.assertIsNotNone(f, "still the one fault")
+        self.assertLess(f["down"], 1.0)
+        note(h, "down", "这次真的断了")
+        wait_until(lambda: alerts(h), what="the alert, once down long enough")
+        self.assertGreaterEqual(h.app.link_watch._fault["down"], 1.2)
+
+    def test_a_blip_between_two_looks_starts_the_time_up_over(self):
+        h = self.signed_in(timing=timing(link_alert_stable=0.6))
+        down(h)
+        wait_until(lambda: alerts(h), what="the alert")
+        busy = Busy(h)
+        with patch.object(h.app.link_watch, "tick", side_effect=busy.tick):
+            up(h)
+            time.sleep(0.4)  # up 0.4 s of the 0.6, looked at all along
+            busy.begin()
+            note(h, "down", "又断了一下")  # down and up again while the loop does something else
+            note(h, "up")
+            blip = time.monotonic()
+            busy.end()
+            wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
+            back = time.monotonic()
+        self.assertEqual(alerts(h)[1]["title"], "飞书已恢复连接")
+        self.assertGreaterEqual(back - blip, 0.5, "back for good only once up link_alert_stable since the blip")
+
+    def test_signing_out_and_in_again_between_two_looks_ends_the_fault_untold(self):
+        h = self.signed_in()
+        down(h)
+        wait_until(lambda: alerts(h), what="the alert")
+        busy = Busy(h)
+        with patch.object(h.app.link_watch, "tick", side_effect=busy.tick):
+            busy.begin()
+            h.world.listen_error = None
+            h.c("logout")
+            h.sign_in()  # the same account again, before the watch looks
+            busy.end()
+            time.sleep(1.0)  # up well past link_alert_stable
+        self.assertEqual(len(alerts(h)), 1, "a link signed out and in again here has no recovery to tell")
+        self.assertIsNone(h.app.link_watch._fault)
 
     def test_signing_out_here_ends_it_untold(self):
         h = self.signed_in()

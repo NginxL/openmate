@@ -951,6 +951,7 @@ class ConnectorApp:
                 stop = threading.Event()
                 self._link_stop = stop
                 self.link, self.link_reason = "connecting", ""
+                self.link_watch.saw("connecting")
                 self._link_up.clear()
             self._record_catch_up_boundary(started)
         threading.Thread(target=self._link_loop, args=(gen, stop, restore), name="openmate-link", daemon=True).start()
@@ -983,6 +984,7 @@ class ConnectorApp:
                 changed = state != self.link or line != self._link_line
                 self._link_line = line
                 self.link, self.link_reason = state, reason
+                self.link_watch.saw(state)  # as it happens: the watch's looks may come later than the next change
                 if state == "up":
                     self._link_up.set()
                 else:
@@ -2023,6 +2025,7 @@ class ConnectorApp:
         nothing read meanwhile is kept for the account before; an account's work waits until it is bound (settle)
         and goes on only if it is still its store. A sign-in voided or not sealed leaves the store the new account's:
         it is signed out here then, and the next sign-in or restore binds again."""
+        self.link_watch.session_over()  # signed in here (again): a fault of the link before it is over, untold
         with self._creds_cv:
             self._creds_hold = True  # until this sign-in is sealed (or not): background rotations wait
         try:
@@ -2120,7 +2123,9 @@ class ConnectorApp:
             self._link_stop.set()
             self._cancel_catch_up_retry()
             self.link, self.link_reason = "expired", why
+            self.link_watch.saw("expired")
             self._link_up.clear()
+        self.link_watch.session_over()  # a fault of the link before it is over, untold
         self._done_wake.set()
         try:
             self.backend.logout()
@@ -2139,8 +2144,11 @@ class ConnectorApp:
             self._link_stop.set()
             self._cancel_catch_up_retry()
             self.link, self.link_reason = "idle", ""
+            self.link_watch.saw("idle")
             self._link_up.clear()
-        self._done_wake.set()  # signing out here ends a fault of the link untold
+        # signing out here ends a fault of the link untold, even if the same account signs in before the watch looks
+        self.link_watch.session_over()
+        self._done_wake.set()
         with self._login_lock:
             self._login = None
         if self.channel is not None:

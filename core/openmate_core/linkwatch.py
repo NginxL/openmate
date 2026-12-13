@@ -2,20 +2,24 @@
 
 A fault begins when the link of a signed-in account is not up (connecting, down, error or expired) and ends only once
 the link has stayed up for Timing.link_alert_stable without a break: a link that comes up for a moment and drops again
-(as a WeChat sign-in did twice, a minute before it really came back) is still the same fault. Its time counts while
-this computer is awake: each look adds at most a few check periods, so a lid closed for hours is not hours down.
+(as a WeChat sign-in did twice, a minute before it really came back) is still the same fault. Only the time it is not up
+counts, and only while this computer is awake: each look adds at most a few check periods, so a lid closed for hours is
+not hours down, and the moments up inside a fault are not down either.
 
 - Not up for link_alert_after (10 minutes) of that time, and not up now: one alert (POST /api/v1/notify, scope notify).
 - Expired with nothing that will try it again (the user has to sign in again): the alert goes at once; a refused
   sign-in the link will restore again later (SignInRefused) waits as a link down does.
 - Once an alert reached the user, the link back up for good is said once, with how long it was down.
 - The fault is kept in the store's meta (its account, start, time down, whether it was told), so a restart neither
-  starts the clock again nor tells it twice. Another account signed in here, or signing out here, ends it untold.
+  starts the clock again nor tells it twice. Another account signed in here, signing out here, or signing in here again
+  (the same account too) ends it untold.
 - Without the notify scope (the manifest does not ask for it, or the hub did not grant it) nothing is sent: the status
   says how long the link has been down, and the log says it once.
 
-The done loop looks (tick) before it skips its round for a link that is not up. A send happens outside every lock, with
-a short timeout; at most SENDS_PER_HOUR go out in any hour, and the hub's own answer (muted, no device) is final.
+The app says each change of the link as it happens (saw): a link that went down and up again between two looks (the
+done loop busy elsewhere) is never taken for one that stayed up, and its time down is counted. The done loop looks
+(tick) before it skips its round for a link that is not up. A send happens outside every lock, with a short timeout; at
+most SENDS_PER_HOUR go out in any hour, and the hub's own answer (muted, no device) is final.
 """
 
 from __future__ import annotations
@@ -36,9 +40,8 @@ META = "link_alert"
 NOTIFY_WAIT = 10.0  # one send waits this long for the hub
 SENDS_PER_HOUR = 6  # alerts and recoveries together, in any hour
 TRIES = 3  # an alert the hub could not be asked to deliver is tried this many times in one fault
-RETRY_AFTER = 120.0  # …this much awake time apart
+RETRY_AFTER = 120.0  # …this much more time down apart
 SAVE_EVERY = 60.0  # the fault's time down is written at least this often while it lasts
-FAULTS = ("connecting", "down", "error", "expired")
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 # told: what became of the alert in this fault
@@ -55,16 +58,43 @@ class LinkWatch:
         self.app = app
         self._mu = threading.Lock()  # a leaf: nothing else is taken, and nothing waits, while it is held
         self._loaded = False
-        self._fault: Optional[dict] = None  # account, since (wall clock), awake, kind, reason, told, tries, retry_at
+        # account, since (wall clock), down (time not up), kind, reason, told, tries, retry_at, session
+        self._fault: Optional[dict] = None
         self._epoch: Optional[int] = None  # the account generation the fault began in (this run only)
         self._sends: List[float] = []  # when an alert or a recovery went out (wall clock), the last hour's
         self._up = 0.0  # awake time up without a break, in this fault
-        self._was_up = False
         self._last: Optional[float] = None  # monotonic time of the last look
-        self._saved_awake = 0.0
+        self._saved_down = 0.0
         self._due: Optional[float] = None  # monotonic time the next look is wanted (None: only on a change)
         self._noted_quiet = False  # "no notify permission" said once in the log for this fault
         self._refused = False  # the hub refused the scope in this run: no more asking
+        # the link as the app said it (saw), between two looks
+        self._up_now: Optional[bool] = None  # up when it was last said (None: not said yet)
+        self._edge = 0.0  # monotonic time it last went up, or down
+        self._not_up = 0.0  # time not up in spans that ended since the last look
+        self._session = 0  # sign-outs and sign-ins here in this run: a fault begun before one of them is over
+
+    # ---------------------------------------------------------------- what the app says
+
+    def saw(self, state: str) -> None:
+        """The link is state now (the app, as it changes it). Cheap, under any lock of the app's."""
+        now = time.monotonic()
+        up = state == "up"
+        with self._mu:
+            self._edge_to(up, now)
+
+    def _edge_to(self, up: bool, now: float) -> None:
+        # under _mu: a span not up that ends now is counted, up to the last look at least
+        if self._up_now is not None and up == self._up_now:
+            return
+        if up and self._up_now is False:
+            self._not_up += max(0.0, now - (self._edge if self._last is None else max(self._edge, self._last)))
+        self._up_now, self._edge = up, now
+
+    def session_over(self) -> None:
+        """Signed out here, or signed in here (again): the fault going on, if any, is over untold."""
+        with self._mu:
+            self._session += 1
 
     # ---------------------------------------------------------------- reads
 
@@ -81,10 +111,10 @@ class LinkWatch:
             self._due = time.monotonic() + max(1.0, self.app.timing.link_alert_check)
 
     def down_for(self) -> float:
-        """How long (awake time) the link has been down in the fault going on now; 0 when none or up now."""
+        """How long (awake time not up) the link has been down in the fault going on now; 0 when none or up now."""
         with self._mu:
             f = self._fault
-            return float(f["awake"]) if f is not None and not self._was_up else 0.0
+            return float(f["down"]) if f is not None and not self._up_now else 0.0
 
     def can_notify(self) -> bool:
         app = self.app
@@ -113,23 +143,32 @@ class LinkWatch:
         now, wall = time.monotonic(), time.time()
         save = send = None
         with self._mu:
-            dt = 0.0 if self._last is None else min(max(0.0, now - self._last), 3 * t.link_alert_check)
+            up = state == "up"
+            self._edge_to(up, now)  # a change the app did not say (none should be) is taken as made now
+            cap = 3 * t.link_alert_check  # a look long after the one before (asleep, or busy): this much at most
+            since = now if self._last is None else max(self._edge, self._last)
+            elapsed = 0.0 if self._last is None else min(max(0.0, now - self._last), cap)
+            down_dt = min(self._not_up + (0.0 if up else max(0.0, now - since)), elapsed)
+            self._not_up = 0.0
             self._last = now
             f = self._fault
             if f is not None and self._epoch is None:
                 self._epoch = epoch  # kept from the run before: this run's generation from now on
-            if f is not None and (not active or f["account"] != owner or (self._epoch is not None and self._epoch != epoch)):
-                self._fault, f = None, None  # signed out here, another account, or the connector off: untold
+            if f is not None and f.get("session") is None:
+                f["session"] = self._session  # kept from the run before: this run's sign-ins from now on
+            if f is not None and (not active or f["account"] != owner or (self._epoch is not None and self._epoch != epoch)
+                                  or f["session"] != self._session):
+                self._fault, f = None, None  # signed out or in here, another account, or the connector off: untold
                 save = "end"
             if not active:
                 self._due = None
-            elif state == "up":
+            elif up:
                 if f is None:
                     self._due = None
                 else:
-                    f["awake"] += dt
-                    self._up = self._up + dt if self._was_up else 0.0
-                    self._was_up = True
+                    f["down"] += down_dt  # down and up again since the last look: that time down counts
+                    # up without a break since it last came up, never longer (a blip unseen by the looks restarts it)
+                    self._up = min(self._up + elapsed, now - self._edge)
                     if self._up >= t.link_alert_stable:
                         self._fault = None
                         save = "end"
@@ -140,19 +179,20 @@ class LinkWatch:
                         self._due = now + min(t.link_alert_check, t.link_alert_stable - self._up)
             else:
                 if f is None:
-                    f = self._fault = {"account": owner, "since": wall, "awake": 0.0, "kind": state,
-                                       "reason": reason, "told": UNTOLD, "tries": 0, "retry_at": 0.0}
-                    self._epoch, self._up, self._noted_quiet = epoch, 0.0, False
-                    self._saved_awake = 0.0
+                    f = self._fault = {"account": owner, "since": wall, "down": down_dt, "kind": state,
+                                       "reason": reason, "told": UNTOLD, "tries": 0, "retry_at": 0.0,
+                                       "session": self._session}
+                    self._epoch, self._noted_quiet = epoch, False
+                    self._saved_down = 0.0
                     save = "fault"
                 else:
-                    f["awake"] += dt
+                    f["down"] += down_dt
                     f["kind"], f["reason"] = state, reason
-                    if f["awake"] - self._saved_awake >= SAVE_EVERY:
+                    if f["down"] - self._saved_down >= SAVE_EVERY:
                         save = "fault"
-                self._was_up, self._up = False, 0.0
+                self._up = 0.0
                 wait = 0.0 if expired_final else t.link_alert_after
-                if f["told"] == UNTOLD and f["awake"] >= max(wait, f["retry_at"]):
+                if f["told"] == UNTOLD and f["down"] >= max(wait, f["retry_at"]):
                     send = ("down", f)
                 self._due = now + t.link_alert_check
         if send is not None:
@@ -163,7 +203,7 @@ class LinkWatch:
                     if self._fault is f:
                         if outcome == "failed":
                             f["tries"] += 1
-                            f["retry_at"] = f["awake"] + RETRY_AFTER
+                            f["retry_at"] = f["down"] + RETRY_AFTER
                             if f["tries"] >= TRIES:
                                 f["told"] = NOT_TOLD
                                 log.warning("link alert: gave up after %d tries", f["tries"])
@@ -182,11 +222,11 @@ class LinkWatch:
         """'sent', 'declined' (it will not be: no permission, muted, too many this hour) or 'failed' (again later)."""
         app = self.app
         name = app.platform.name
-        minutes = max(1, int(f["awake"] // 60))
+        minutes = max(1, int(f["down"] // 60))
         if not self.can_notify():
             if not self._noted_quiet:
                 self._noted_quiet = True
-                log.warning("link %s for %ds: no notify permission, only the status says it", f["kind"], int(f["awake"]))
+                log.warning("link %s for %ds: no notify permission, only the status says it", f["kind"], int(f["down"]))
             return "declined"
         if f["kind"] == "expired":
             title = "%s需要重新登录" % name
@@ -198,13 +238,13 @@ class LinkWatch:
                 self._clock(f["since"]), name, self._why(f) or "连接断开了", minutes)
         outcome = self._send(title, body, "P1")
         if outcome == "sent":
-            log.warning("link %s for %ds: the user was told", f["kind"], int(f["awake"]))
+            log.warning("link %s for %ds: the user was told", f["kind"], int(f["down"]))
         return outcome
 
     def _recovered(self, f: dict) -> None:
         app = self.app
         name = app.platform.name
-        minutes = max(1, int(round((f["awake"] - self._up) / 60.0)))
+        minutes = max(1, int(round(f["down"] / 60.0)))
         body = "%s从 %s 起断开约 %d 分钟，现在已经稳定连上；断开期间的消息会自动补读。" % (
             name, self._clock(f["since"]), minutes)
         if self.can_notify() and self._send("%s已恢复连接" % name, body, "P2") == "sent":
@@ -269,14 +309,14 @@ class LinkWatch:
             if isinstance(sends, list):
                 self._sends = [float(at) for at in sends if isinstance(at, (int, float))][-SENDS_PER_HOUR:]
             if (isinstance(f, dict) and f.get("account") == owner and owner
-                    and isinstance(f.get("since"), (int, float)) and isinstance(f.get("awake"), (int, float))
+                    and isinstance(f.get("since"), (int, float)) and isinstance(f.get("down"), (int, float))
                     and f.get("told") in (UNTOLD, TOLD, NOT_TOLD)):
-                self._fault = {"account": owner, "since": float(f["since"]), "awake": float(f["awake"]),
+                # the session is this run's (None: taken at the next look), as the generation is
+                self._fault = {"account": owner, "since": float(f["since"]), "down": float(f["down"]),
                                "kind": str(f.get("kind") or "down"), "reason": str(f.get("reason") or ""),
                                "told": f["told"], "tries": int(f.get("tries") or 0),
-                               "retry_at": float(f.get("retry_at") or 0.0)}
-                self._saved_awake = self._fault["awake"]
-                self._was_up = False
+                               "retry_at": float(f.get("retry_at") or 0.0), "session": None}
+                self._saved_down = self._fault["down"]
 
     def _save(self) -> None:
         app = self.app
@@ -284,7 +324,8 @@ class LinkWatch:
             f = dict(self._fault) if self._fault is not None else None
             if f is not None:
                 f["reason"] = str(f["reason"])[:200]
-                self._saved_awake = f["awake"]
+                f.pop("session", None)  # this run's count only
+                self._saved_down = f["down"]
             doc = {"v": 1, "fault": f, "sends": list(self._sends)}
         with app._done_mu:  # never after the store closed, nor in the middle of an account switch's wipe
             if app.closing.is_set() or app.store is None:
