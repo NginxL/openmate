@@ -191,6 +191,8 @@ def wechat_tools(app) -> Dict:
 
 
 def platform(manifest_path: str = "") -> Platform:
+    from .hub import OTHER_ACCOUNT, SIGNED_OUT, STUCK
+
     return Platform(
         extension_id=EXTENSION_ID,
         connector_id=CONNECTOR_ID,
@@ -212,6 +214,9 @@ def platform(manifest_path: str = "") -> Platform:
         handle_kind="",  # no sender handles in archive batches (WeChat ids are not a kind the knowledge base knows)
         today_api_callers=("extension:openmate-feishu",),  # Feishu's 今天 shows these chats (its own HTTP)
         tools=wechat_tools,
+        # a link down for these is mended in AgentWechat by the user (signing in there, the right account, a message
+        # it cannot read): the alert is urgent (P0); not reaching AgentWechat, or it not reaching WeChat, mends itself
+        link_needs_user=(SIGNED_OUT, OTHER_ACCOUNT, STUCK),
     )
 
 

@@ -8,8 +8,13 @@ not hours down, and the moments up inside a fault are not down either.
 
 - Not up for link_alert_after (10 minutes) of that time, and not up now: one alert (POST /api/v1/notify, scope notify).
 - Expired with nothing that will try it again (the user has to sign in again): the alert goes at once; a refused
-  sign-in the link will restore again later (SignInRefused) waits as a link down does.
-- Once an alert reached the user, the link back up for good is said once, with how long it was down.
+  sign-in the link will restore again later (SignInRefused) waits as a link down does, and is said as one.
+- How urgent (the user's call, 2026-12-13): P0 for what only the user can mend (an expired sign-in nothing tries
+  again; a reason the platform names in link_needs_user: WeChat not signed in in AgentWechat, another account there, a
+  message stuck there), P1 for a link that mends itself (the network, the service, a sign-in re-check still to come).
+  A fault told at P1 that comes to need the user is told once more, at P0.
+- Once an alert reached the user (sent, or held by the hub's push grading for the user's digest), the link back up for
+  good is said once (P2), with how long it was down.
 - The fault is kept in the store's meta (its account, start, time down, whether it was told), so a restart neither
   starts the clock again nor tells it twice. Another account signed in here, signing out here, or signing in here again
   (the same account too) ends it untold.
@@ -58,7 +63,8 @@ class LinkWatch:
         self.app = app
         self._mu = threading.Lock()  # a leaf: nothing else is taken, and nothing waits, while it is held
         self._loaded = False
-        # account, since (wall clock), down (time not up), kind, reason, told, tries, retry_at, session
+        # account, since (wall clock), down (time not up), kind, reason, need ("signin", "user" or ""), told, level
+        # (that of the alert told or tried), tries, retry_at, session
         self._fault: Optional[dict] = None
         self._epoch: Optional[int] = None  # the account generation the fault began in (this run only)
         self._sends: List[float] = []  # when an alert or a recovery went out (wall clock), the last hour's
@@ -138,6 +144,10 @@ class LinkWatch:
             active = app.signed_in and app.connector_on and state != "idle" and bool(app._owner)
             owner, epoch = app._owner, app._account_epoch
             expired_final = state == "expired" and app.signin_recheck_at is None  # nothing will try it again
+            needs = tuple(n for n in (getattr(app.platform, "link_needs_user", ()) or ()) if n)
+        # what mends it: the user signing in again, the user otherwise, or the link itself (the network, a re-check)
+        need = "signin" if expired_final else ("user" if state not in ("up", "expired") and reason and any(
+            reason.startswith(n) for n in needs) else "")
         if not self._loaded:
             self._load(owner)
         now, wall = time.monotonic(), time.time()
@@ -180,19 +190,24 @@ class LinkWatch:
             else:
                 if f is None:
                     f = self._fault = {"account": owner, "since": wall, "down": down_dt, "kind": state,
-                                       "reason": reason, "told": UNTOLD, "tries": 0, "retry_at": 0.0,
-                                       "session": self._session}
+                                       "reason": reason, "need": need, "told": UNTOLD, "level": "", "tries": 0,
+                                       "retry_at": 0.0, "session": self._session}
                     self._epoch, self._noted_quiet = epoch, False
                     self._saved_down = 0.0
                     save = "fault"
                 else:
                     f["down"] += down_dt
-                    f["kind"], f["reason"] = state, reason
+                    f["kind"], f["reason"], f["need"] = state, reason, need
                     if f["down"] - self._saved_down >= SAVE_EVERY:
+                        save = "fault"
+                    if need and f["told"] != UNTOLD and f["level"] == "P1":
+                        # told (or tried) as a link that mends itself, it needs the user now: told again, urgently
+                        f.update(told=UNTOLD, tries=0, retry_at=0.0)
                         save = "fault"
                 self._up = 0.0
                 wait = 0.0 if expired_final else t.link_alert_after
                 if f["told"] == UNTOLD and f["down"] >= max(wait, f["retry_at"]):
+                    f["level"] = "P0" if need else "P1"
                     send = ("down", f)
                 self._due = now + t.link_alert_check
         if send is not None:
@@ -208,7 +223,7 @@ class LinkWatch:
                                 f["told"] = NOT_TOLD
                                 log.warning("link alert: gave up after %d tries", f["tries"])
                         else:
-                            f["told"] = TOLD if outcome == "sent" else NOT_TOLD
+                            f["told"] = TOLD if outcome in ("sent", "held") else NOT_TOLD
                         save = save or "fault"
             else:
                 self._recovered(f)
@@ -219,7 +234,8 @@ class LinkWatch:
     # ---------------------------------------------------------------- sends
 
     def _alert(self, f: dict) -> str:
-        """'sent', 'declined' (it will not be: no permission, muted, too many this hour) or 'failed' (again later)."""
+        """'sent', 'held' (the hub keeps it for the user's digest: told), 'declined' (it will not be: no permission,
+        muted, too many this hour) or 'failed' (again later)."""
         app = self.app
         name = app.platform.name
         minutes = max(1, int(f["down"] // 60))
@@ -228,17 +244,22 @@ class LinkWatch:
                 self._noted_quiet = True
                 log.warning("link %s for %ds: no notify permission, only the status says it", f["kind"], int(f["down"]))
             return "declined"
-        if f["kind"] == "expired":
+        if f["need"] == "signin":
             title = "%s需要重新登录" % name
             body = "%s的登录失效了：%s。重新登录之前收不到新消息，/agent 和自动代答也不工作。" % (
                 name, self._why(f) or "需要重新扫码登录")
+        elif f["need"] == "user":
+            title = "%s需要你处理一下" % name
+            body = "从 %s 起%s连不上：%s。已经约 %d 分钟，处理好之前收不到新消息，/agent 和自动代答也不工作。" % (
+                self._clock(f["since"]), name, self._why(f), minutes)
         else:
             title = "%s连不上了" % name
             body = "从 %s 起连不上%s（%s），已经约 %d 分钟，扩展在自动重连。这段时间收不到新消息，/agent 和自动代答也不工作。" % (
                 self._clock(f["since"]), name, self._why(f) or "连接断开了", minutes)
-        outcome = self._send(title, body, "P1")
-        if outcome == "sent":
-            log.warning("link %s for %ds: the user was told", f["kind"], int(f["down"]))
+        outcome = self._send(title, body, f["level"])
+        if outcome in ("sent", "held"):
+            log.warning("link %s for %ds: the user was told (%s%s)", f["kind"], int(f["down"]), f["level"],
+                        ", held for the digest" if outcome == "held" else "")
         return outcome
 
     def _recovered(self, f: dict) -> None:
@@ -274,8 +295,11 @@ class LinkWatch:
             return "failed"
         with self._mu:
             self._sends.append(wall)
-        if isinstance(result, dict) and result.get("sent") is False:  # muted, held, no device: the hub's call
-            log.info("link alert not delivered: %s", _code(result.get("reason")))
+        if isinstance(result, dict) and result.get("sent") is False:
+            if result.get("held") is True:  # the hub's push grading keeps it for the user's digest: seen later
+                log.info("link alert held by the hub: %s", _code(result.get("reason")))
+                return "held"
+            log.info("link alert not delivered: %s", _code(result.get("reason")))  # muted, no device: the hub's call
             return "declined"
         return "sent"
 
@@ -314,7 +338,8 @@ class LinkWatch:
                 # the session is this run's (None: taken at the next look), as the generation is
                 self._fault = {"account": owner, "since": float(f["since"]), "down": float(f["down"]),
                                "kind": str(f.get("kind") or "down"), "reason": str(f.get("reason") or ""),
-                               "told": f["told"], "tries": int(f.get("tries") or 0),
+                               "need": str(f.get("need") or ""), "told": f["told"],
+                               "level": str(f.get("level") or ""), "tries": int(f.get("tries") or 0),
                                "retry_at": float(f.get("retry_at") or 0.0), "session": None}
                 self._saved_down = self._fault["down"]
 

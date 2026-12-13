@@ -64,6 +64,11 @@ class Platform:
     auto_reply_full: bool = False
     #: whether 自动代答 answers a bot's @ too (only when it asks something, agent.BOT_THREAD_MOST a thread a day)
     auto_reply_bots: bool = False
+    #: the reasons (the link's, as the backend says them) for a link not up that only the user can mend, not the
+    #: service or the network by itself: told urgently (P0) once down long enough (linkwatch.py). WeChat: not signed
+    #: in in AgentWechat, another account signed in there, a message stuck there. An expired sign-in nothing tries
+    #: again is such a one on every platform.
+    link_needs_user: Tuple[str, ...] = ()
     #: connector methods this platform does not serve at all (a platform that offers less than the core can do):
     #: they are not in the method table, so the hub's call gets unknown_method whatever its manifest says
     methods_off: Tuple[str, ...] = ()

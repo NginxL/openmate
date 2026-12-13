@@ -7,18 +7,36 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import os
+import sys
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from harness import Harness, fast, wait_until
+from harness import ROOT, Harness, fast, wait_until
 from openmate_core import linkwatch
 from openmate_core.backend import Account, BackendError
 from openmate_core.fixture import FixtureBackend, FixtureWorld
 
 NOTIFY = ["agents.control", "agents.read", "assistant.ask", "kb.read", "notify"]
 OTHER = Account("user_example_other", "另一个示例用户")
+
+
+def wechat():
+    if os.path.join(ROOT, "extensions", "openmate-wechat") not in sys.path:
+        sys.path.insert(0, os.path.join(ROOT, "extensions", "openmate-wechat"))
+    import openmate_wechat
+    from openmate_wechat import hub
+
+    return openmate_wechat, hub
+
+
+def asking_for_notify(h):
+    """This run's manifest with notify asked for (as the release that asks for it will have it)."""
+    perms = dict(h.app.manifest.get("permissions") or {})
+    perms["hub"] = sorted(set(perms.get("hub") or []) | {"notify"})
+    h.app.manifest = dict(h.app.manifest, permissions=perms)
 
 
 def timing(**kw):
@@ -314,6 +332,49 @@ class LinkAlertTest(unittest.TestCase):
         wait_until(lambda: alerts(h), timeout=3, what="the alert")
         alert, = alerts(h)
         self.assertEqual(alert["title"], "飞书需要重新登录")
+        self.assertEqual(alert["push_level"], "P0", "only the user can mend it: urgent")
+
+    def test_an_alert_the_hub_holds_for_the_digest_is_told(self):
+        h = self.signed_in()
+        h.http.notify_answers = [(200, {"sent": False, "held": True, "reason": "ln_p1_held"})]
+        down(h)
+        wait_until(lambda: alerts(h), what="the alert")
+        time.sleep(0.5)
+        self.assertEqual(len(alerts(h)), 1, "held: the user sees it in the digest, not asked again")
+        up(h)
+        wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
+        back = alerts(h)[1]
+        self.assertEqual((back["title"], back["push_level"]), ("飞书已恢复连接", "P2"))
+
+    def test_down_by_itself_then_needing_the_user_is_told_again_urgently(self):
+        h = self.signed_in()
+        down(h)
+        wait_until(lambda: alerts(h), what="the alert")
+        h.world.expired = True  # signed out there for good meanwhile: only the user can mend it now
+        wait_until(lambda: len(alerts(h)) == 2, what="the urgent alert")
+        time.sleep(0.4)
+        first, second = alerts(h)
+        self.assertEqual((first["title"], first["push_level"]), ("飞书连不上了", "P1"))
+        self.assertEqual((second["title"], second["push_level"]), ("飞书需要重新登录", "P0"))
+        self.assertEqual(second["id"], first["id"], "in the first one's place on the phone")
+
+    def test_wechat_what_only_the_user_can_mend_is_urgent(self):
+        openmate_wechat, hub = wechat()
+        cases = [(hub.SIGNED_OUT, "微信需要你处理一下", "P0"), (hub.OTHER_ACCOUNT, "微信需要你处理一下", "P0"),
+                 (hub.STUCK, "微信需要你处理一下", "P0"), ("连不上 AgentWechat（refused）", "微信连不上了", "P1"),
+                 ("AgentWechat 暂时连不上微信，正在重连", "微信连不上了", "P1")]
+        for why, title, level in cases:
+            with self.subTest(why=why):
+                h = Harness(self, timing=timing(), platform=openmate_wechat.platform(), scopes=NOTIFY)
+                asking_for_notify(h)
+                h.sign_in()
+                down(h, why)
+                wait_until(lambda: alerts(h), what="the alert")
+                alert, = alerts(h)
+                self.assertEqual((alert["title"], alert["push_level"]), (title, level))
+                self.assertIn(why, alert["body"])
+                h.world.listen_error = None
+                h.close()
 
 
 if __name__ == "__main__":

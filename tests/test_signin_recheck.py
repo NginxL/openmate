@@ -156,7 +156,22 @@ class SignInRecheckTest(unittest.TestCase):
         wait_until(lambda: alerts(), timeout=5, what="the alert after the last check")
         alert, = alerts()
         self.assertEqual(alert["title"], "飞书需要重新登录")
+        self.assertEqual(alert["push_level"], "P0")
         self.assertEqual(h.world.restores, before + 2)
+
+    def test_down_long_with_a_check_still_to_come_is_told_as_a_link_down(self):
+        h = self.make(scopes=NOTIFY, timing=fast(signin_rechecks=(30.0,), link_alert_after=0.4, link_alert_stable=0.3,
+                                                 link_alert_check=0.05))
+
+        def alerts():
+            with h.http.lock:
+                return [r["body"] for r in h.http.requests if r["path"] == "/api/v1/notify"]
+
+        self.refuse(h, 1, restores=100)
+        wait_until(lambda: alerts(), what="the alert")
+        alert, = alerts()
+        self.assertEqual((alert["title"], alert["push_level"]), ("飞书连不上了", "P1"), "a check is to come: not yet")
+        self.assertIn("自动再确认", alert["body"])
 
 
 if __name__ == "__main__":
