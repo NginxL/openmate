@@ -425,6 +425,39 @@ class LinkAlertTest(unittest.TestCase):
                 h.world.listen_error = None
                 h.close()
 
+    def sign_in_while_down(self, h):
+        """Scan again; the new link does not come up (its listener's error stays): the steps only, on a thread."""
+        out = []
+
+        def run():
+            p = h.c("login.step", step="", values={})
+            for _ in range(5):
+                if p.get("done"):
+                    break
+                p = h.c("login.step", step=p["step"])
+            out.append(p)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        return out
+
+    def test_signing_in_again_long_after_signing_out_counts_only_the_time_down_since(self):
+        # astra b 5: signed out a while (longer than three check periods), signed in again, and the new link never
+        # comes up: its time down begins at the sign-in, nothing of the time signed out counts (the first look after
+        # it used to add three check periods at once: 90 s of production's 600)
+        h = self.signed_in(timing=timing(link_alert_after=1.5, link_alert_check=0.2))
+        wait_until(lambda: h.app._catchup_done.is_set(), what="the first catch-up")
+        h.c("logout")
+        time.sleep(1.0)  # signed out: 1 s, more than the 0.6 s three looks may add
+        h.world.listen_error = BackendError("网络不通", "unreachable")
+        began = time.monotonic()
+        self.sign_in_while_down(h)
+        wait_until(lambda: alerts(h), timeout=8, what="the alert")
+        told = time.monotonic() - began
+        self.assertGreaterEqual(told, 1.4, "told after %.2f s down, of 1.5" % told)
+        self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)], [("飞书连不上了", "P1")])
+
 
 if __name__ == "__main__":
     unittest.main()

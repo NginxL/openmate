@@ -86,6 +86,7 @@ class LinkWatch:
         self._edge = 0.0  # monotonic time it last went up, or down
         self._not_up = 0.0  # time not up in spans that ended since the last look
         self._session = 0  # sign-outs and sign-ins here in this run: a fault begun before one of them is over
+        self._ended = False  # a fault session_over ended: its end is written at the next look
 
     # ---------------------------------------------------------------- what the app says
 
@@ -105,9 +106,17 @@ class LinkWatch:
         self._up_now, self._edge = up, now
 
     def session_over(self) -> None:
-        """Signed out here, or signed in here (again): the fault going on, if any, is over untold."""
+        """Signed out here, or signed in here (again): the fault going on, if any, is over untold, at once, and nothing
+        counted before now counts in the next one: its time down begins now (the next look adds nothing of the time
+        signed out, nor of anything before it). A fault kept from the run before, not read yet, is over too."""
+        now = time.monotonic()
         with self._mu:
             self._session += 1
+            if self._fault is not None:
+                self._fault = None
+                self._ended = True
+            self._not_up = self._up = 0.0
+            self._last = self._edge = now
 
     # ---------------------------------------------------------------- reads
 
@@ -168,6 +177,9 @@ class LinkWatch:
             down_dt = min(self._not_up + (0.0 if up else max(0.0, now - since)), elapsed)
             self._not_up = 0.0
             self._last = now
+            if self._ended:  # ended by a sign-out or a sign-in here since the last look
+                self._ended = False
+                save = "end"
             f = self._fault
             if f is not None and self._epoch is None:
                 self._epoch = epoch  # kept from the run before: this run's generation from now on
@@ -363,6 +375,9 @@ class LinkWatch:
         with self._mu:
             if isinstance(sends, list):
                 self._sends = [float(at) for at in sends if isinstance(at, (int, float))][-SENDS_PER_HOUR:]
+            if self._session:
+                f = None  # signed out or in here since this run began: that fault is over
+                self._ended = True
             if (isinstance(f, dict) and f.get("account") == owner and owner
                     and isinstance(f.get("since"), (int, float)) and isinstance(f.get("down"), (int, float))
                     and f.get("told") in (UNTOLD, TOLD, NOT_TOLD, SENDING)):
