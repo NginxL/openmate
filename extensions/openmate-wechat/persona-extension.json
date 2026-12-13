@@ -400,7 +400,8 @@
       "agents.read",
       "assistant.ask",
       "kb.read",
-      "machines.read"
+      "machines.read",
+      "notify"
     ]
   }
 }

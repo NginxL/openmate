@@ -379,6 +379,30 @@ class LinkAlertTest(unittest.TestCase):
                 h.world.listen_error = None
                 h.close()
 
+    def test_wechat_asks_for_the_scope_and_says_it_once_granted(self):
+        openmate_wechat, hub = wechat()
+        for granted in (True, False):
+            with self.subTest(granted=granted):
+                h = Harness(self, timing=timing(), platform=openmate_wechat.platform(), scopes=NOTIFY if granted else None)
+                self.assertIn("notify", h.app.manifest["permissions"]["hub"])
+                h.sign_in()
+                down(h, "连不上 AgentWechat（refused）")
+                if granted:
+                    wait_until(lambda: alerts(h), what="the alert")
+                    self.assertEqual((alerts(h)[0]["title"], alerts(h)[0]["push_level"]), ("微信连不上了", "P1"))
+                    up(h)
+                    wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
+                    down(h, hub.SIGNED_OUT)  # a second fault, one only the user can mend
+                    wait_until(lambda: len(alerts(h)) == 3, what="the urgent alert")
+                    self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)],
+                                     [("微信连不上了", "P1"), ("微信已恢复连接", "P2"), ("微信需要你处理一下", "P0")])
+                else:  # an older grant (the permission not approved yet): the status only
+                    wait_until(lambda: "已断开约" in h.status().get("error", ""), what="the status")
+                    time.sleep(0.3)
+                    self.assertEqual(alerts(h), [])
+                h.world.listen_error = None
+                h.close()
+
     def test_an_expired_sign_in_is_told_at_once(self):
         h = self.signed_in(timing=timing(link_alert_after=30.0))  # a long wait for a link down: not for this
         h.world.expired = True
