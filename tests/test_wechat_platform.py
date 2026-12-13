@@ -664,10 +664,14 @@ class FeishuUnchangedTest(unittest.TestCase):
 
 class CoreFixesTest(unittest.TestCase):
     def test_a_new_account_forgets_the_marked_groups(self):
+        from openmate_core.backend import Account
+
         h = wechat(self)
         h.app.store.autoreply_set(TEAM, True)
         h.app.store.set_people_kinds({"user_example_b": "user"})
-        h.app.store.wipe_account_data()
+        # as another account's sign-in takes the store: the wipe and the account generation moving on in one step, so
+        # a kinds lookup still on its way for the account before (the Inbox asks behind) is not written after it
+        h.app._bind_account(Account("user_example_other", "另一个示例用户"))
         self.assertEqual(h.app.store.autoreply_chats(), [])
         self.assertEqual(h.app.store.people_kinds(["user_example_b"]), {})
 
