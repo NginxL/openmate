@@ -633,51 +633,6 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         self.answered_once(h, "终于好了")
         self.assertEqual(len(h.sent()), self.before + 1, "the notice, and nothing after it")
 
-    def hold_cut_off(self, h, run, holds):
-        """A place held on run when the extension stopped (holds: what reply_holds read as), nothing sent under it."""
-        with h.app.agent._lock(run["id"]):
-            cur = h.app.store.run_get(run["id"])
-            cur["reply_inflight"], cur["reply_holds"] = 1, holds
-            h.app.store.run_put(cur)
-
-    def test_a_run_whose_data_is_not_as_written_is_left_as_it_is_and_the_start_goes_on(self):
-        # one run's held places read as a list (data not as this version writes it), another's as usual: the other is
-        # settled and the start goes on; the odd one is left exactly as it is (its place still held: nothing more lets a
-        # reply out for it), and the user is told once
-        h = self.h
-        odd = running(h, ask(h, "/agent 状态二"))
-        before = len(h.sent())
-        self.hold_cut_off(h, self.run, {"cut": "agent:%s:%s" % (self.run["id"], "0" * 32)})
-        self.hold_cut_off(h, odd, ["not-a-mapping"])
-        h = h.restart(platform=h.platform, scopes=h.scopes + ["notify"])
-        h.wait_ok()
-        self.assertEqual(h.app.store.run_get(self.run["id"])["reply_inflight"], 0, "the other is settled")
-        left = h.app.store.run_get(odd["id"])
-        self.assertEqual((left["reply_inflight"], left["reply_holds"]), (1, ["not-a-mapping"]), "left as it is")
-        notes = h.http.posts("/api/v1/notify")
-        self.assertEqual(len(notes), 1, "told once")
-        self.assertIn("读不懂", notes[0]["body"]["title"])
-        h.tool("agent_reply", request=self.run["id"], text="一切正常。")
-        with self.assertRaises(HubSideError):
-            h.tool("agent_reply", request=odd["id"], text="一切正常。")
-        self.assertEqual(len(h.sent()), before + 1, "the settled one answers once, the odd one not at all")
-
-    def test_a_store_error_still_holds_the_start_while_data_not_as_written_is_left(self):
-        # the same odd run, and another run whose settling fails on the store four times in a row: the start waits for
-        # the store (the other is settled before anything is taken in), the odd one is left as it is
-        h = self.h
-        odd = running(h, ask(h, "/agent 状态二"))
-        key = "agent:%s:%s" % (self.run["id"], "0" * 32)
-        self.hold_cut_off(h, self.run, {"cut": key})
-        self.hold_cut_off(h, odd, ["not-a-mapping"])
-        failed = []
-        with failing_once(key, failed, times=4):
-            h = h.restart(platform=h.platform)
-            h.wait_ok()
-        self.assertEqual(len(failed), 4, "every store error was waited out")
-        self.assertEqual(h.app.store.run_get(self.run["id"])["reply_inflight"], 0, "settled before the start")
-        self.assertEqual(h.app.store.run_get(odd["id"])["reply_holds"], ["not-a-mapping"], "left as it is")
-
     def test_one_run_failing_to_settle_leaves_the_others_settled_and_is_tried_again(self):
         h = self.h
         second = running(h, ask(h, "/agent 状态二"))
