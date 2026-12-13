@@ -53,6 +53,7 @@ JSON_MOST = 8 << 20
 LINE_MOST = 4 << 20
 STREAM_IDLE = 60.0  # the hub writes a keepalive every 15 s: this long without a byte is a dead stream
 SOFT_DOWN_RETRY = 60.0  # after this long without another tick failure, let the hub decide the next send
+SIGNED_OUT_POLL = 5.0  # while the account is not signed in there, whether it is is asked at least this often
 TAKEN_SLACK = 0.0  # one clock on this computer: committed before the stream was taken is before it
 OWN_WAIT = 20.0  # a send to the chat still in flight is waited for this long before an outgoing message is judged
 PENDING_KEEP = 30 * 86400.0  # how long a send with no known outcome is asked about (as long as the core keeps it)
@@ -1318,7 +1319,9 @@ class HubLink:
             if stop.is_set():
                 return
             self._emit(gen, {"event": "link", "up": False, "why": reason})
-            stop.wait(backoff)
+            # signed out there: asked again every few seconds at most, so a sign-in there is seen soon (a request to
+            # the hub on this computer each time); a hub that is down, another account or an error backs off as ever
+            stop.wait(min(backoff, SIGNED_OUT_POLL) if reason == SIGNED_OUT else backoff)
             backoff = min(backoff * 2, 60.0)
 
     def _check_account(self) -> None:

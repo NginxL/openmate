@@ -426,6 +426,55 @@ class LiveTest(Base):
         self.assertEqual(err, [])
 
 
+class RecordedStop(threading.Event):
+    """A listen's stop whose timed waits are written down and cut short (the reconnect backoff, without its time)."""
+
+    def __init__(self, waits):
+        super().__init__()
+        self.waits = waits
+
+    def wait(self, timeout=None):
+        if timeout is None:
+            return super().wait()
+        self.waits.append(timeout)
+        return super().wait(0.01)
+
+
+class ReconnectWaitTest(Base):
+    def recorded(self, waits):
+        class Listen(wh._Listen):
+            def __init__(self):
+                super().__init__()
+                self.stop = RecordedStop(waits)
+
+        return patch.object(wh, "_Listen", Listen)
+
+    def test_signed_out_there_it_is_asked_again_every_five_seconds_at_most(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits):
+            _, links, stop, _ = self.listen(b)
+            self.hub.authenticated = False
+            self.hub.push("account.updated", {"accountId": self.hub.account, "authentication": "logged_out"})
+            self.assertTrue(wait_until(lambda: len(waits) >= 7), waits)
+            # (the backend hands the link's events over on its own thread: what it said, before it stops)
+            self.assertTrue(wait_until(lambda: links[-1] == ("down", wh.SIGNED_OUT)), links)
+            stop.set()
+        self.assertEqual(waits[:7], [1.0, 2.0, 4.0, 5.0, 5.0, 5.0, 5.0])
+
+    def test_a_hub_that_is_down_backs_off_as_before(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits):
+            _, links, stop, _ = self.listen(b)
+            with patch.object(b._native, "_get", side_effect=wh.HubDown("refused")):
+                self.hub.drop += 1  # the stream ends: the reconnect finds the hub gone
+                self.assertTrue(wait_until(lambda: len(waits) >= 7), waits)
+                self.assertTrue(wait_until(lambda: "连不上 AgentWechat" in links[-1][1]), links)
+                stop.set()
+        self.assertEqual(waits[:7], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
+
+
 class SignOutReplayTest(Base):
     """One sign-out on AgentWechat writes several events at one moment; the stream stops after the first that says
     signed out, so after signing back in it opens on the second one, an event from before it was taken."""
