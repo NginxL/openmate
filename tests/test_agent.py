@@ -1312,6 +1312,30 @@ class TimeoutRestartTest(unittest.TestCase):
         self.assertTrue(any("a round of polling failed again (RuntimeError, 3 in a row)" in line for line in logs.output))
         self.assertTrue(any("polling goes on after 3 failed round(s)" in line for line in logs.output))
 
+    def test_rounds_failing_for_a_day_and_more_still_do_not_end_the_polling(self):
+        """2 ** 1024 is no float: a wait computed as a power of the count ended the thread after ~18 hours (agent_poll
+        4 s, a round each ~64 s), from inside its own except."""
+        rounds = 2000
+        waits = []
+
+        class Stop(threading.Event):
+            def wait(self, timeout=None):  # the backoff, written down instead of waited
+                waits.append(timeout)
+                if len(waits) >= rounds:
+                    self.set()
+                return self.is_set()
+
+        def broken():
+            raise RuntimeError("the store cannot be read")
+
+        me = Mock(enabled=True, _stop=Stop(), _wake=Mock(wait=Mock(return_value=False)), _round=broken)
+        me.app.timing.agent_poll = 4.0
+        with patch("openmate_core.agent.log"):
+            AgentRunner._loop(me)  # returns once stopped; an OverflowError would come out of it
+        self.assertEqual(len(waits), rounds)
+        self.assertEqual(waits[:6], [4.0, 8.0, 16.0, 32.0, 60.0, 60.0])
+        self.assertEqual(set(waits[5:]), {60.0})
+
     def test_resume_after_restart(self):
         h = agent(self)
         m = ask(h, "/agent 重启后接上")

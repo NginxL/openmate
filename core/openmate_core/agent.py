@@ -3667,6 +3667,7 @@ class AgentRunner:
         pruning raise) never ends it: the next round comes after a short wait that doubles while rounds keep failing
         (POLL_BACKOFF_MOST at most), then the polling goes on as before, its timeouts with it."""
         failed = 0
+        wait = 0.0
         while not self._stop.is_set():
             self._wake.wait(self.app.timing.agent_poll)
             self._wake.clear()
@@ -3678,7 +3679,8 @@ class AgentRunner:
                 self._round()
             except Exception as e:
                 failed += 1
-                wait = min(self.app.timing.agent_poll * 2 ** (failed - 1), POLL_BACKOFF_MOST)
+                # the wait before doubled, never a power of the count: a thread failing for a day stays a float
+                wait = self.app.timing.agent_poll if failed == 1 else min(wait * 2, POLL_BACKOFF_MOST)
                 if failed == 1:
                     log.exception("/agent: a round of polling failed; the next in %gs", wait)
                 else:
