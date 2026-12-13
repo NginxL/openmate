@@ -24,14 +24,14 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import tools as toolmod
 from . import views
-from .agent import AgentRunner, held_keys, settle_cut_off
+from .agent import AgentRunner, settle_cut_off
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
 from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected,
                       SignInRefused)
 from .events import Changed
 from .hub import HubAPI
-from .linkwatch import LinkWatch
+from .linkwatch import NOTIFY_WAIT, LinkWatch
 from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
@@ -274,7 +274,6 @@ class ConnectorApp:
         self._names: Dict[str, str] = {}
         self.changed: Optional[Changed] = None
         self.agent: Optional[AgentRunner] = None
-        self.cut_off_left: List[dict] = []  # what a stop left held whose settling failed at start (agent.py)
         self.channel: Optional[ChannelBridge] = None  # Persona's 渠道 (channel.py), made at the start with the agent
         self.people: Optional[People] = None  # who is a bot (made at the start, with the store)
         self._avatars_by: Optional[threading.Thread] = None  # the round asking the service for chats' pictures
@@ -429,17 +428,13 @@ class ConnectorApp:
             if cut:
                 log.warning("%d send(s) were cut off by a restart: marked uncertain", cut)
             # what a stop left held in the middle of a send (a reply's place, a claimed fallback or timeout notice),
-            # settled by the send journal: before the journal is pruned, and before the live link or the runner can
-            # read a run (a /stop quoting a reply finds its run by the reply's message, recorded here). A run whose
-            # settling fails is left to the runner to try again, and the keys it holds are not pruned meanwhile
-            keep = None
-            try:
-                self.cut_off_left = settle_cut_off(self.store, self.timing.agent_fresh)
-                keep = held_keys(self.store)
-            except Exception:
-                log.exception("what a stop left held could not be settled at start")
-            if keep is not None:  # (unknown which keys are still needed: nothing pruned this time)
-                self.store.sends_prune(time.time() - SENDS_KEEP, keep)
+            # settled by the send journal (nothing is sent for it): all of it before the journal is pruned and before
+            # the backend, the live link or the runner start. No message is taken in while a run is unsettled: a
+            # /stop, an automatic answer's check of a quote, a bot's thread find a run by its replies' messages,
+            # recorded here. Tried again (waiting longer each time) for as long as it takes; told once it takes long
+            if not self._settle_cut_off():
+                return  # (stopped meanwhile)
+            self.store.sends_prune(time.time() - SENDS_KEEP)
             self.changed = Changed(self._emit_changed, self.timing.debounce)
             try:
                 self.backend = self._make_backend(self.config, self.data_dir)
@@ -502,6 +497,42 @@ class ConnectorApp:
                 self.setup_error = "扩展启动失败，详情见扩展日志"
         finally:
             self.ready.set()
+
+    def _settle_cut_off(self) -> bool:
+        """What a stop left held (agent.settle_cut_off), settled before anything else starts: tried again, each wait
+        twice the one before (at most 5 s), until it is all settled; once that has taken cut_off_alert_after, the user
+        is told (_cut_off_alert). False when the extension stops meanwhile."""
+        began, wait, told = time.monotonic(), 0.05, False
+        left = settle_cut_off(self.store)
+        while left is None or left:
+            if not told and time.monotonic() - began >= self.timing.cut_off_alert_after:
+                told = True
+                self._cut_off_alert(time.monotonic() - began)
+            if self.closing.wait(wait):
+                return False
+            wait = min(wait * 2, 5.0)
+            left = settle_cut_off(self.store, left)
+        if told:
+            log.warning("what a stop left held is settled after %ds: starting", int(time.monotonic() - began))
+        return True
+
+    def _cut_off_alert(self, waited: float) -> None:
+        """The start is held by what a stop left held that the store will not let be settled: the user is told once,
+        through the notice the link alerts use (linkwatch.py, its permission); the log says it either way."""
+        log.warning("what a stop left held is still not settled after %ds: nothing is taken in until it is",
+                    int(waited))
+        watch = getattr(self, "link_watch", None)
+        if watch is None or not watch.can_notify():
+            return
+        name = self.platform.name
+        try:
+            self.hub.request("POST", "/api/v1/notify", {
+                "id": ("openmate-start-" + self.cid)[:56], "title": "%s扩展还没启动完" % name,
+                "body": ("%s扩展启动时要先整理上次停下时没发完的回复，已经约 %d 秒没有整理完（扩展的本地数据出错了）。"
+                         "整理完之前收不到新消息，/agent 和自动代答也不工作；扩展会一直重试。") % (name, max(1, int(waited))),
+                "push_level": "P1"}, timeout=NOTIFY_WAIT)
+        except Exception as e:  # noqa: BLE001 (the start goes on waiting either way)
+            log.info("the start's alert was not sent (%s)", type(e).__name__)
 
     def shutdown(self) -> None:
         self.closing.set()

@@ -181,6 +181,7 @@ class Timing:
     agent_poll: float = 4.0  # how often a running /agent's chat is read
     agent_timeout: float = 4 * 3600.0
     agent_fresh: float = 600.0  # a request older than this is not taken
+    cut_off_alert_after: float = 60.0  # start held this long by what a stop left held that cannot be settled: told
     agent_keep: float = 3 * 86400.0  # runs kept this long, at most agent_keep_most of them
     agent_keep_most: int = 200
     agent_hub_wait: float = 300.0  # how long a /agent request waits for the hub to be reachable before it fails

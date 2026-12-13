@@ -1295,7 +1295,7 @@ class Store:
         # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
         # sends has none). An /agent request's sends ("agent:<run id>:…") stay while the request is kept: what it sent
         # (a reply, its fallback, its timeout notice) is how a later reply knows it was answered, whatever the clock
-        # said when this ran. keep: keys something still to be settled refers to (agent.py, held_keys): they stay too
+        # said when this ran. keep: other keys that stay (none so far)
         keep = sorted(set(keep))
         if len(keep) > 500:
             return  # (never so many: nothing pruned this time rather than a statement too long)
@@ -1419,19 +1419,17 @@ class Store:
 
     def runs_cut_off(self) -> List[dict]:
         """The runs a stop may have cut off in the middle of a send (agent.py, settle_cut_off): a reply's place still
-        held (reply_holds, or a document's count kept before them), a fallback or a timeout notice claimed, an end to
-        decide again. At start, before anything else reads a run."""
+        held (reply_holds, or a document's count kept before them), a fallback or a timeout notice claimed. At start,
+        before anything else reads a run."""
         try:
             rows = self._all(
                 "SELECT * FROM runs WHERE json_extract(data, '$.reply_holds') IS NOT NULL "
                 "OR json_extract(data, '$.fallback') = 'claimed' OR json_extract(data, '$.timeout_notice') = 'claimed' "
-                "OR json_extract(data, '$.end_again') IS NOT NULL "
                 "OR (json_extract(data, '$.kind') = 'doc' AND json_extract(data, '$.reply_inflight') > 0)")
         except sqlite3.OperationalError:  # an SQLite without JSON: each kept run read
             rows = self._all("SELECT * FROM runs")
         return [run for run in (self._run_row(r) for r in rows)
-                if run.get("reply_holds") or run.get("end_again")
-                or "claimed" in (run.get("fallback"), run.get("timeout_notice"))
+                if run.get("reply_holds") or "claimed" in (run.get("fallback"), run.get("timeout_notice"))
                 or (run.get("kind") == "doc" and int(run.get("reply_inflight") or 0) > 0)]
 
     def runs_in_thread(self, chat_id: str, thread_key: str) -> List[dict]:
