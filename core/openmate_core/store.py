@@ -1723,7 +1723,7 @@ class Store:
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
-                       "'account_name')")
+                       "'account_name', 'catchup_owed')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))

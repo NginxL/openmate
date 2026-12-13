@@ -1092,5 +1092,52 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual([m.position for m in missed if m.id not in ids], [])
 
 
+class OwedTest(unittest.TestCase):
+    """A live message the store did not take, acked already (Feishu: never pushed again): its chat is read back to it,
+    as history, however many of the chat's later messages were stored; nothing in it is acted on."""
+
+    CHAT = "chat_example_dm_a"
+
+    def signed_in(self, **timing):
+        h = Harness(self, config={"agent": True}, timing=fast(catchup_messages=10, **timing))
+        h.sign_in()
+        caught_up(h)
+        return h
+
+    def pushed_not_stored(self, h, text):
+        real = h.app.ingest
+
+        def ingest(msgs, live, *a, **kw):
+            if live and any(m.text == text for m in msgs):
+                raise sqlite3.OperationalError("database is locked")
+            return real(msgs, live, *a, **kw)
+
+        with patch.object(h.app, "ingest", side_effect=ingest), self.assertLogs("openmate", "ERROR"), \
+                self.assertRaises(sqlite3.OperationalError):
+            h.world.push(self.CHAT, "me", text)  # the backend logs it and goes on (Feishu's _take_pushed)
+        m = h.world.history[self.CHAT][-1]
+        for i in range(30):  # a page's worth and more after it, stored as they come
+            h.world.push(self.CHAT, "user_example_a", "之后的第 %d 条" % i)
+        self.assertNotIn(m.id, stored(h, self.CHAT))
+        return m
+
+    def test_read_again_as_history_soon(self):
+        h = self.signed_in(catchup_retry_min=0.3)
+        m = self.pushed_not_stored(h, "/agent 没存下的那条")
+        wait_until(lambda: m.id in stored(h, self.CHAT), what="the message read again")
+        self.assertEqual(h.app.store.runs_for_request(self.CHAT, m.id), [], "history: never acted on")
+        self.assertEqual(h.http.starts(), [])
+        wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", what="nothing owed any more")
+
+    def test_read_again_after_a_restart_past_what_the_catch_up_stops_at(self):
+        h = self.signed_in(catchup_retry_min=60.0)  # not before the restart
+        m = self.pushed_not_stored(h, "/agent 重启前没存下的那条")
+        h2 = h.restart()  # its catch-up reads each chat back to what was stored before: the 30 after it
+        h2.wait_ok()
+        wait_until(lambda: m.id in stored(h2, self.CHAT), what="the message read again after the restart")
+        self.assertEqual(h2.app.store.runs_for_request(self.CHAT, m.id), [])
+        self.assertEqual(h2.http.starts(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

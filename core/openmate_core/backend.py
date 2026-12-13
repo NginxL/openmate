@@ -302,6 +302,9 @@ class Backend(abc.ABC):
     #: The service has a per-chat done mark (Feishu's 完成: the chat leaves the message list until a new message): the
     #: core asks chat_done_states about the chats that need the user and counts the marked ones as 处理完.
     done_marks: bool = False
+    #: A live message on_message raised for comes again from the backend itself (WeChat: its cursor stays before it).
+    #: False (Feishu: acked as it came): the core keeps its chat's place and reads it again as history, later.
+    live_redelivered: bool = False
     #: Types a message of which an older reading may have stored with no text at all (Feishu: a text that is only a
     #: link). When render_version changes, the core reads those messages again where they are (not only the newest).
     rerender_empty: Tuple[str, ...] = ()

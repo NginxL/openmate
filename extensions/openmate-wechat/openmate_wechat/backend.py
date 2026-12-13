@@ -322,6 +322,8 @@ class WeChatBackend(Backend):
     done_marks = True
     # Leave channel questions in the chat: WeChat allows only two minutes to recall and leaves a notice.
     can_recall = False
+    # a live message the core did not take comes again: the cursor stays before it (listen_with_recall's held)
+    live_redelivered = True
 
     def __init__(self, native_path: Any, data_dir: str, ack_text: str = "", voice_cmd: str = "", hub_url: str = ""):
         """native_path: the program's path, or a callable that returns it (waiting for a download) or raises.

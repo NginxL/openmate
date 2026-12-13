@@ -1777,14 +1777,17 @@ class LarkXBackend(Backend):
         on its own: one that fails is counted and its kind said in the log (once a minute at most), and the next one
         goes on; the connection checks that this thread lives (_watch_stop)."""
         noted: Dict[str, float] = {}
+        what = [""]  # the kind of item being handed over (a message, a doc mention, a group change…)
         while True:
+            what[0] = ""
             try:
-                if not self._deliver_one(inbox, client, me, on_message, on_recalled, noted):
+                if not self._deliver_one(inbox, client, me, on_message, on_recalled, noted, what):
                     return
             except Exception as e:  # one item's failure never ends the deliveries after it
                 self.deliver_failed += 1
-                self._deliver_note(noted, "item:" + type(e).__name__, "a pushed item could not be handed over (%s; %d "
-                                   "in this run)", type(e).__name__, self.deliver_failed)
+                kind = what[0] or "turn"
+                self._deliver_note(noted, "item:%s:%s" % (kind, type(e).__name__), "a pushed %s could not be handed "
+                                   "over (%s; %d items in this run)", kind, type(e).__name__, self.deliver_failed)
 
     @staticmethod
     def _deliver_note(noted: Dict[str, float], key: str, fmt: str, *args) -> None:
@@ -1794,9 +1797,9 @@ class LarkXBackend(Backend):
             log.warning(fmt, *args)
 
     def _deliver_one(self, inbox: "queue.Queue", client, me: Account, on_message, on_recalled,
-                     noted: Dict[str, float]) -> bool:
-        """One turn of _deliver: the group list and the cards due, then one item handed over. False when the
-        connection ended (the None its end queues)."""
+                     noted: Dict[str, float], what: Optional[list] = None) -> bool:
+        """One turn of _deliver: the group list and the cards due, then one item handed over (its kind in what[0]).
+        False when the connection ended (the None its end queues)."""
         try:
             self._refresh_groups(client, me)  # cheap unless due: due ones read in a thread of their own
         except Exception as e:  # the messages go on either way
@@ -1812,6 +1815,9 @@ class LarkXBackend(Backend):
             return True
         if item is None:
             return False
+        if what is not None:
+            what[0] = next((k for k in ("recalled", "doc_feed", "feed_cards", "chats", "reactions", "topic",
+                                        "thread_notice", "fetched") if k in item), "message")
         waiting = inbox.qsize()
         if waiting >= DELIVER_BACKLOG:
             self.deliver_backlog_peak = max(self.deliver_backlog_peak, waiting)
@@ -1874,10 +1880,10 @@ class LarkXBackend(Backend):
                 log.info("a pushed card could not be filled (%s)", type(e).__name__)
         try:
             on_message(msg)
-        except Exception as e:  # acked already: not pushed again; the next catch-up reads it as history
+        except Exception as e:  # acked already: not pushed again; the core reads its chat again as history (_owe)
             self.deliver_untaken += 1
-            log.warning("a pushed message %s in %s was not taken (%s; %d in this run): the next catch-up reads it",
-                        msg.id, msg.chat_id, type(e).__name__, self.deliver_untaken)
+            log.warning("a pushed message %s in %s was not taken (%s; %d in this run): read again as history from "
+                        "its place", msg.id, msg.chat_id, type(e).__name__, self.deliver_untaken)
         self._seen_group(msg.chat_id, me)  # after the core: it reads a chat it does not know (chat_info)
 
     def _topic_push(self, payload: bytes, on_recalled) -> List[dict]:

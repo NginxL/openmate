@@ -3309,7 +3309,9 @@ class ListenTest(Base):
             S.frames.put(frame(messages=[frame_msg("211", "500", 20, text_data("之后的消息"))]))
             wait_until(lambda: [m.id for m in self.got] == ["211"], what="the message after the failed items")
         self.assertEqual(self.b.deliver_failed, 2)
-        self.assertEqual(sum("could not be handed over (ValueError" in line for line in logs.output), 1, "once a minute")
+        for kind in ("doc_feed", "chats"):  # which kind of push was lost, each once a minute at most
+            self.assertEqual(sum("a pushed %s could not be handed over (ValueError" % kind in line
+                                 for line in logs.output), 1, logs.output)
         self.assertEqual(sum("group list could not be kept fresh" in line for line in logs.output), 1)
         self.stop.set()
         t.join(5)

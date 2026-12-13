@@ -119,6 +119,8 @@ def loggable(reason: str) -> str:
 
 EMPTY_PAGES = 6  # a re-read of the messages stored with no text: at most this many pages per chat
 BLANK_MOST = 10  # at every catch-up and done round, this many messages of the last day still empty are read again
+OWED = "catchup_owed"  # meta: chats whose live messages the store did not take, read again as history (_owe)
+OWED_MOST = 500  # chats kept owed at most
 
 PROTOCOL = 1
 THREAD_MOST = 50
@@ -231,6 +233,14 @@ class ConnectorApp:
         self._catchup_link = 0  # changes on a disconnect even when _gen (the listener) stays the same
         self._catchup_work: Optional[_CatchUp] = None
         self._catchup_timer: Optional[Timer] = None
+        # live messages the store could not take, which the service will not deliver again (Backend.live_redelivered
+        # false): chat → [the earliest such position, its time, when the last of them came (wall clock)], of the
+        # account generation _owed_epoch; kept in the store's meta too (OWED). Read again as history (_settle_owed)
+        self._owed: Dict[str, list] = {}
+        self._owed_epoch = -1
+        self._owed_due = False  # the catch-up thread reads them again next
+        self._owed_timer: Optional[Timer] = None
+        self._owed_tries = 0  # reads again that failed in a row
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
         self._done_ask = False  # ask the service about every chat that needs the user (after a catch-up)
@@ -1247,7 +1257,173 @@ class ConnectorApp:
         except Exception:
             if not self.closing.is_set():
                 log.exception("a live message could not be stored")
+                self._owe(gen, msg, epoch)
             raise  # not taken: the backend must not count it delivered (it is delivered again, or read as history)
+
+    # ------------------------------------------------------------------ live messages not stored, read again
+
+    def _owe(self, gen: int, msg: Message, epoch: Optional[int]) -> None:
+        """A live message the store did not take, which the service will not deliver again (acked already): its chat's
+        earliest such position is kept, and soon (catchup_retry_min) the chat is read back past it, as history: what
+        came after it and was stored never hides it, and nothing in it is acted on again (/agent, 自动代答)."""
+        if getattr(self.backend, "live_redelivered", False):
+            return  # delivered again by the backend itself (WeChat's cursor stays before it)
+        if msg.position <= 0 or not msg.chat_id:
+            log.warning("a live message not stored has no place in its chat's history: it cannot be read again")
+            return
+        with self.lock:
+            now_epoch = self._account_epoch
+            if epoch is not None and epoch != now_epoch:
+                return  # another account's by now
+            if self._owed_epoch != now_epoch:
+                self._owed, self._owed_epoch = {}, now_epoch
+            cur = self._owed.get(msg.chat_id)
+            if cur is None or msg.position < cur[0]:
+                cur = [int(msg.position), float(msg.at or 0.0), 0.0]
+            cur[2] = time.time()
+            self._owed[msg.chat_id] = cur
+            while len(self._owed) > OWED_MOST:  # the chat owed the longest goes first
+                self._owed.pop(min(self._owed, key=lambda c: self._owed[c][2]))
+            owed = {c: list(v) for c, v in self._owed.items()}
+        log.warning("a live message was not stored: its chat is read again as history from its place (%d chat(s) owed)",
+                    len(owed))
+        self._owed_keep(owed, now_epoch)
+        self._owed_soon(gen, self.timing.catchup_retry_min)
+
+    def _owed_keep(self, owed: Dict[str, list], epoch: int) -> None:
+        try:
+            with self.owned(epoch) as ok:
+                if not ok:
+                    return
+                if owed:
+                    self.store.meta_set(OWED, json.dumps(owed, separators=(",", ":")))
+                else:
+                    self.store.meta_delete(OWED)
+        except Exception as e:  # the store failing is why most are owed: kept in memory meanwhile
+            log.info("the chats owed a read again could not be kept in the store (%s)", type(e).__name__)
+
+    def _owed_load(self, epoch: int) -> Dict[str, list]:
+        """What is owed (this run's, and the store's from runs before), merged into this run's."""
+        kept: Dict[str, list] = {}
+        try:
+            raw = self.store.meta_get(OWED)
+            doc = json.loads(raw) if raw else {}
+            if isinstance(doc, dict):
+                for c, v in doc.items():
+                    if (isinstance(v, list) and len(v) == 3 and all(isinstance(x, (int, float)) for x in v)
+                            and int(v[0]) > 0):
+                        kept[str(c)] = [int(v[0]), float(v[1]), float(v[2])]
+        except Exception as e:
+            log.info("the chats owed a read again could not be read from the store (%s)", type(e).__name__)
+        with self.lock:
+            if epoch != self._account_epoch:
+                return {}
+            if self._owed_epoch != epoch:
+                self._owed, self._owed_epoch = {}, epoch
+            for c, v in kept.items():
+                cur = self._owed.get(c)
+                self._owed[c] = v if cur is None else [min(cur[0], v[0]), cur[1] if cur[0] <= v[0] else v[1],
+                                                       max(cur[2], v[2])]
+            return {c: list(v) for c, v in self._owed.items()}
+
+    def _owed_soon(self, gen: int, delay: float) -> None:
+        with self.lock:
+            if gen != self._gen or self.closing.is_set() or self._owed_timer is not None:
+                return
+
+            def due():
+                with self.lock:
+                    if self._owed_timer is timer:
+                        self._owed_timer = None
+                self._request_owed(gen)
+
+            timer = Timer(delay, due)
+            timer.daemon = True
+            self._owed_timer = timer
+            timer.start()
+
+    def _request_owed(self, gen: int) -> None:
+        """Read the owed chats again on the catch-up thread (after any catch-up queued there)."""
+        with self.lock:
+            if gen != self._gen or self.closing.is_set():
+                return
+            self._owed_due = True
+            if self._catchup_running:
+                return
+            self._catchup_running = True
+            self._catchup_done.clear()
+        threading.Thread(target=self._catch_up_loop, name="openmate-catchup", daemon=True).start()
+
+    def _settle_owed(self) -> None:
+        """Each owed chat read back, from its newest message to its earliest position owed (catchup_max_pages pages
+        at most), as history; then no longer owed, unless another of its live messages failed meanwhile. A chat that
+        cannot be read now stays owed: tried again later (a few times on this link), and after each catch-up."""
+        with self.lock:
+            gen, epoch = self._gen, self._account_epoch
+            if self.link != "up" or self.closing.is_set() or self.store is None:
+                return
+        owed = self._owed_load(epoch)
+        if not owed:
+            return
+        t = self.timing
+        failed = 0
+        for chat_id, (pos, _, _) in owed.items():
+            with self.lock:
+                if gen != self._gen or epoch != self._account_epoch or self.link != "up" or self.closing.is_set():
+                    return
+            began = time.time()
+            try:
+                reached = self._read_owed(chat_id, pos, gen, epoch)
+            except CredentialsExpired:
+                return
+            except BackendError as e:
+                failed += 1
+                log.info("a chat owed a read again could not be read (%s): later", e.kind)
+                continue
+            except Exception:
+                failed += 1
+                if not self.closing.is_set():
+                    log.exception("reading again a chat owed failed")
+                continue
+            if reached is None:
+                return  # the link or the account changed meanwhile
+            if not reached:
+                log.warning("a chat owed a read again: its place is deeper than %d pages back, given up",
+                            max(1, t.catchup_max_pages))
+            with self.lock:
+                if epoch != self._account_epoch:
+                    return
+                cur = self._owed.get(chat_id)
+                if cur is not None and cur[2] < began:  # none of its live messages failed since this read began
+                    del self._owed[chat_id]
+                left = {c: list(v) for c, v in self._owed.items()}
+            self._owed_keep(left, epoch)
+            log.info("a chat owed a read again was read back to its place (%d chat(s) still owed)", len(left))
+        with self.lock:
+            self._owed_tries = self._owed_tries + 1 if failed else 0
+            tries = self._owed_tries
+        if failed and tries <= t.catchup_retries:
+            self._owed_soon(gen, min(t.catchup_retry_min * 2 ** (tries - 1), t.catchup_retry_max))
+
+    def _read_owed(self, chat_id: str, pos: int, gen: int, epoch: int) -> Optional[bool]:
+        """True once the chat was read back to pos (or has nothing older), False at the page limit, None when the link
+        or the account changed meanwhile."""
+        t = self.timing
+        before: Optional[int] = None
+        for _ in range(max(1, t.catchup_max_pages)):
+            got = self.backend.history(chat_id, before, t.catchup_messages)
+            if gen != self._gen or epoch != self._account_epoch:
+                return None
+            self.ingest(got, live=False, epoch=epoch, catchup=True)
+            if not got:
+                return True
+            oldest = min(m.position for m in got)
+            if oldest <= pos:
+                return True
+            if before is not None and oldest >= before:
+                raise BackendError("历史消息的游标没有前进", "unreachable")
+            before = oldest
+        return False
 
     def _record_live_receipt(self, gen: int, at: float, sent_at: float) -> None:
         # Called under the ingest's account lock before the message is handed to /agent.
@@ -1293,11 +1469,18 @@ class ConnectorApp:
         while True:
             with self.lock:
                 request, self._catchup_pending = self._catchup_pending, None
-                if request is None:
+                owed, self._owed_due = self._owed_due, False
+                if request is None and not owed:
                     self._catchup_running = False
                     self._catchup_done.set()
                     return
-            self._catch_up(*request)
+            if request is not None:
+                self._catch_up(*request)
+            try:  # after each catch-up too: what is owed from before (a run before this one, a read that failed)
+                self._settle_owed()
+            except Exception:
+                if not self.closing.is_set():
+                    log.exception("reading again the chats owed failed")
 
     def _new_catch_up(self, gen: int, link: Optional[int] = None) -> _CatchUp:
         with self._wipe_mu:
