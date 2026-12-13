@@ -6,6 +6,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import json
 import os
 import sqlite3
 import sys
@@ -1177,6 +1178,107 @@ class OwedTest(unittest.TestCase):
         self.assertEqual(h.app.store.runs_for_request(self.CHAT, m.id), [], "history: never acted on")
         self.assertEqual(h.http.starts(), [])
         wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", what="nothing owed any more")
+
+    def test_a_chat_that_fails_again_while_another_is_read_back_is_not_written_off(self):
+        # astra c (90da0c7): A and B each owe one, 600 stored after each; the first read back ends just short of both.
+        # While the second reads A, B's 602nd is not stored and its 603rd is: B's read back, from the place the round's
+        # snapshot kept (below 602), must not write off its gap; its earliest place stays owed, read from the newest
+        h = self.signed_in(catchup_retry_min=60.0, catchup_messages=30, catchup_max_pages=20)  # rounds run by hand
+        a_chat, b_chat = self.CHAT, "chat_example_dm_b"
+        a = self.pushed_not_stored(h, "/agent A 没存下的那条", chat=a_chat, after=600)
+        b = self.pushed_not_stored(h, "/agent B 没存下的那条", chat=b_chat, after=600)
+
+        def round_():
+            h.app._request_owed(h.app._gen)
+            caught_up(h)
+
+        round_()  # 20 pages of 30: each read back ends one short of its place
+        self.assertEqual({c: v[3] for c, v in h.app._owed.items()}, {a_chat: a.position + 1, b_chat: b.position + 1})
+        self.assertNotIn(a.id, stored(h, a_chat))
+        self.assertNotIn(b.id, stored(h, b_chat))
+
+        real_history, real_ingest, late = h.app.backend.history, h.app.ingest, []
+
+        def ingest(msgs, live, *args, **kw):
+            if live and any(m.text == "B 602" for m in msgs):
+                raise sqlite3.OperationalError("database is locked")
+            return real_ingest(msgs, live, *args, **kw)
+
+        def history(chat_id, *args, **kw):
+            if chat_id == a_chat and not late:  # while A is read back, before B is
+                try:
+                    h.world.push(b_chat, "me", "B 602")
+                except sqlite3.OperationalError:
+                    late.append(h.world.history[b_chat][-1])
+                late.append(h.world.push(b_chat, "user_example_b", "B 603"))
+            return real_history(chat_id, *args, **kw)
+
+        with patch.object(h.app, "ingest", side_effect=ingest), patch.object(h.app.backend, "history", history), \
+                self.assertLogs("openmate", "ERROR"):
+            round_()
+        self.assertEqual([m.text for m in late], ["B 602", "B 603"])
+        self.assertNotIn(late[0].id, stored(h, b_chat))
+        self.assertIn(late[1].id, stored(h, b_chat))
+        self.assertIn(a.id, stored(h, a_chat))
+        kept = json.loads(h.app.store.meta_get("catchup_owed") or "{}")
+        self.assertEqual(list(kept), [b_chat], "B still owed, A read back to its place")
+        self.assertEqual((kept[b_chat][0], kept[b_chat][3]), (b.position, 0), "its earliest place, from the newest")
+
+        for _ in range(4):  # from the newest (603) 600 back, then on to its place
+            if not h.app._owed:
+                break
+            round_()
+        self.assertIn(late[0].id, stored(h, b_chat), "B's 602nd read again")
+        self.assertIn(b.id, stored(h, b_chat))
+        self.assertEqual(h.app.store.runs_for_request(b_chat, late[0].id), [], "history: never acted on")
+        self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
+
+    def test_an_older_gap_merged_in_from_the_store_during_a_read_back_is_not_written_off(self):
+        # the same when what the chat owes grows by the store's older gap (a run before), merged in only after the
+        # round's snapshot (the store could not be read when it was taken): the read back to the newer place writes
+        # nothing off
+        h = self.signed_in(catchup_retry_min=60.0, catchup_messages=2)  # rounds run by hand
+        old = self.pushed_not_stored(h, "/agent 之前那次运行留下的", after=3)
+        new = self.pushed_not_stored(h, "/agent 这次运行的", after=3)
+        self.assertEqual(json.loads(h.app.store.meta_get("catchup_owed"))[self.CHAT][0], old.position)
+        with h.app.lock:  # as if this run knew only the newer one, the store's older one not merged in yet
+            h.app._owed[self.CHAT][0] = new.position
+            h.app._owed_synced = -1
+        real_get, real_history, real_ingest, locked = h.app.store.meta_get, h.app.backend.history, h.app.ingest, [1]
+
+        def meta_get(key, *args):
+            if key == "catchup_owed" and locked:
+                raise sqlite3.OperationalError("database is locked")
+            return real_get(key, *args)
+
+        def ingest(msgs, live, *args, **kw):
+            if live and any(m.text == "另一个会话没存下的" for m in msgs):
+                raise sqlite3.OperationalError("database is locked")
+            return real_ingest(msgs, live, *args, **kw)
+
+        def history(chat_id, *args, **kw):
+            if chat_id == self.CHAT and locked:  # while it is read back: the store readable again, merged in on
+                locked.clear()  # another chat's failure
+                try:
+                    h.world.push("chat_example_dm_b", "me", "另一个会话没存下的")
+                except sqlite3.OperationalError:
+                    pass
+            return real_history(chat_id, *args, **kw)
+
+        with patch.object(h.app.store, "meta_get", meta_get), patch.object(h.app, "ingest", side_effect=ingest), \
+                patch.object(h.app.backend, "history", history), self.assertLogs("openmate", "ERROR"):
+            h.app._request_owed(h.app._gen)
+            caught_up(h)
+        self.assertFalse(locked)
+        self.assertIn(self.CHAT, h.app._owed, "the older gap merged in is still owed")
+        self.assertEqual(h.app._owed[self.CHAT][0], old.position)
+        for _ in range(4):
+            if not h.app._owed:
+                break
+            h.app._request_owed(h.app._gen)
+            caught_up(h)
+        self.assertIn(old.id, stored(h, self.CHAT), "the older one read again")
+        self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
 
 
 if __name__ == "__main__":

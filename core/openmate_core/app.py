@@ -235,9 +235,13 @@ class ConnectorApp:
         self._catchup_timer: Optional[Timer] = None
         # live messages the store could not take, which the service will not deliver again (Backend.live_redelivered
         # false): chat → [the earliest such position, its time, when the last of them came (wall clock), the position a
-        # read back that ended short of it reached (0: none, the next read begins at the newest)], of the account
-        # generation _owed_epoch; kept in the store's meta too (OWED). Read again as history (_settle_owed)
+        # read back that ended short of it reached (0: none, the next read begins at the newest), the last change that
+        # made it owe more (_owed_n; in memory only)], of the account generation _owed_epoch; kept in the store's meta
+        # too (OWED). Read again as history (_settle_owed)
         self._owed: Dict[str, list] = {}
+        # counts the changes that make a chat owe more (a failure, the store's merged in): a read back writes a chat off
+        # only if none came after the snapshot it read from
+        self._owed_n = 0
         self._owed_epoch = -1
         # the account generation whose owed chats kept in the store (a run before this one's) are merged into _owed:
         # until then nothing is written over them (_owed_keep)
@@ -1284,11 +1288,13 @@ class ConnectorApp:
                 self._owed, self._owed_epoch = {}, now_epoch
             cur = self._owed.get(msg.chat_id)
             if cur is None:
-                cur = self._owed[msg.chat_id] = [int(msg.position), float(msg.at or 0.0), 0.0, 0]
+                cur = self._owed[msg.chat_id] = [int(msg.position), float(msg.at or 0.0), 0.0, 0, 0]
             elif msg.position < cur[0]:  # each chat's earliest: what is read back to it covers the later ones too
                 cur[0], cur[1] = int(msg.position), float(msg.at or 0.0)
             cur[2] = time.time()
             cur[3] = 0  # one newer than any read back so far: the next read back begins at the newest again
+            self._owed_n += 1
+            cur[4] = self._owed_n  # a read back under way, from a snapshot before it, writes nothing off
             while len(self._owed) > OWED_MOST:  # the chat owed the longest goes first
                 self._owed.pop(min(self._owed, key=lambda c: self._owed[c][2]))
             n = len(self._owed)
@@ -1307,7 +1313,7 @@ class ConnectorApp:
             with self.lock:
                 if epoch != self._account_epoch:
                     return
-                owed = {c: list(v) for c, v in self._owed.items()}
+                owed = {c: v[:4] for c, v in self._owed.items()}
             try:
                 with self.owned(epoch) as ok:
                     if not ok:
@@ -1338,7 +1344,7 @@ class ConnectorApp:
                 for c, v in doc.items():
                     if (isinstance(v, list) and len(v) in (3, 4) and all(isinstance(x, (int, float)) for x in v)
                             and int(v[0]) > 0):
-                        kept[str(c)] = [int(v[0]), float(v[1]), float(v[2]), int(v[3]) if len(v) == 4 else 0]
+                        kept[str(c)] = [int(v[0]), float(v[1]), float(v[2]), int(v[3]) if len(v) == 4 else 0, 0]
         except Exception as e:
             log.info("the chats owed a read again could not be read from the store (%s)", type(e).__name__)
             return False
@@ -1349,14 +1355,17 @@ class ConnectorApp:
                 self._owed, self._owed_epoch = {}, epoch
             if self._owed_synced != epoch:
                 for c, v in kept.items():
+                    self._owed_n += 1
                     cur = self._owed.get(c)
                     if cur is None:
+                        v[4] = self._owed_n
                         self._owed[c] = v
                         continue
                     if v[0] < cur[0]:
                         cur[0], cur[1] = v[0], v[1]
                     cur[2] = max(cur[2], v[2])
                     cur[3] = 0  # failed again in this run: read back from the newest
+                    cur[4] = self._owed_n  # a read back from a snapshot before this merge writes nothing off
                 self._owed_synced = epoch
             return True
 
@@ -1398,10 +1407,11 @@ class ConnectorApp:
 
     def _settle_owed(self) -> None:
         """Each owed chat read back, from its newest message (or where the read before stopped) to its earliest
-        position owed (catchup_max_pages pages at a time), as history; once reached, no longer owed, unless another of
-        its live messages failed meanwhile. A chat deeper than that is read on from where it stopped soon after
-        (catchup_retry_min), never dropped before its place is reached; one that cannot be read now stays owed: tried
-        again later (a few times on this link), and after each catch-up."""
+        position owed (catchup_max_pages pages at a time), as history; once reached, no longer owed, unless it came to
+        owe more after this round's snapshot (another of its live messages failed, or the store's older gap was merged
+        in): then it stays owed, its earliest place read from the newest. A chat deeper than that is read on from where
+        it stopped soon after (catchup_retry_min), never dropped before its place is reached; one that cannot be read
+        now stays owed: tried again later (a few times on this link), and after each catch-up."""
         with self.lock:
             gen, epoch = self._gen, self._account_epoch
             if self.link != "up" or self.closing.is_set() or self.store is None:
@@ -1412,11 +1422,10 @@ class ConnectorApp:
         t = self.timing
         failed = 0
         short = False  # a chat read back as far as one read goes, not to its place yet
-        for chat_id, (pos, _, _, start) in owed.items():
+        for chat_id, (pos, _, _, start, mark) in owed.items():
             with self.lock:
                 if gen != self._gen or epoch != self._account_epoch or self.link != "up" or self.closing.is_set():
                     return
-            began = time.time()
             try:
                 got = self._read_owed(chat_id, pos, start, gen, epoch)
             except CredentialsExpired:
@@ -1437,7 +1446,7 @@ class ConnectorApp:
                 if epoch != self._account_epoch:
                     return
                 cur = self._owed.get(chat_id)
-                if cur is not None and cur[2] < began:  # none of its live messages failed since this read began
+                if cur is not None and cur[4] == mark:  # it owes no more than in the snapshot read from (_owed_n)
                     if reached:
                         del self._owed[chat_id]
                     elif deepest:
