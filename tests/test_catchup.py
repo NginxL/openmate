@@ -1170,6 +1170,31 @@ class OwedTest(unittest.TestCase):
         self.assertEqual(h2.app.store.runs_for_request(self.CHAT, m.id), [])
         self.assertEqual(h2.http.starts(), [])
 
+    def test_a_read_again_still_due_from_the_link_before_does_not_hold_up_the_new_links(self):
+        # signed in again (a new link) while A's read again is still due: the new link's catch-up reads A; B, not
+        # stored on the new link, is read again soon too, not only at its next catch-up. The link before's timer, when
+        # it goes off, reads nothing (its link is over): it must not stand in for B's
+        h = self.signed_in(catchup_retry_min=60.0)
+        b_chat = "chat_example_dm_b"
+        with patch("openmate_core.app.Timer", RetryTimer):  # each fired by hand
+            a = self.pushed_not_stored(h, "/agent 上一条连接上没存下的 A", after=3)
+            before = h.app._owed_timer
+            self.assertIsNotNone(before, "A's read again is due")
+            h.sign_in()  # the same account again: a new link
+            caught_up(h)
+            self.assertIn(a.id, stored(h, self.CHAT), "read again after the new link's catch-up")
+            b = self.pushed_not_stored(h, "/agent 新连接上没存下的 B", chat=b_chat, after=3)
+            if not before.cancelled:
+                before.fire(h)  # its time came: the link before's, it reads nothing
+            due = h.app._owed_timer
+            self.assertIsNotNone(due, "B's read again is due on the new link")
+            self.assertEqual(due.delay, h.app.timing.catchup_retry_min)
+            due.fire(h)
+        self.assertIn(b.id, stored(h, b_chat), "B read again")
+        self.assertEqual(h.app.store.runs_for_request(b_chat, b.id), [], "history: never acted on")
+        self.assertEqual(h.http.starts(), [])
+        self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
+
     def test_a_gap_kept_from_before_a_restart_is_not_written_over_by_a_new_one(self):
         # astra b 3: after a restart, before its first catch-up is over, another live message is not stored (B): the
         # gap kept from the run before (A) stays owed beside it, in the same chat (the earliest) or in another one

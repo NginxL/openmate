@@ -249,6 +249,7 @@ class ConnectorApp:
         self._owed_mu = threading.Lock()  # one write of what is owed at a time (before _wipe_mu and self.lock)
         self._owed_due = False  # the catch-up thread reads them again next
         self._owed_timer: Optional[Timer] = None
+        self._owed_timer_gen = 0  # the link (_gen) _owed_timer reads them again for
         self._owed_tries = 0  # reads again that failed in a row
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
@@ -1422,8 +1423,14 @@ class ConnectorApp:
 
     def _owed_soon(self, gen: int, delay: float) -> None:
         with self.lock:
-            if gen != self._gen or self.closing.is_set() or self._owed_timer is not None:
+            if gen != self._gen or self.closing.is_set():
                 return
+            if self._owed_timer is not None:
+                if self._owed_timer_gen == gen:
+                    return  # one is due on this link already
+                # a link before this one's (signed in again meanwhile): when it went off it would read nothing (its
+                # link is over), and nothing would be due on this one until its next catch-up
+                self._owed_timer.cancel()
 
             def due():
                 with self.lock:
@@ -1433,7 +1440,7 @@ class ConnectorApp:
 
             timer = Timer(delay, due)
             timer.daemon = True
-            self._owed_timer = timer
+            self._owed_timer, self._owed_timer_gen = timer, gen
             timer.start()
 
     def _request_owed(self, gen: int) -> None:
