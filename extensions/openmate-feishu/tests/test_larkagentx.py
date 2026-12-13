@@ -3267,6 +3267,74 @@ class ListenTest(Base):
         self.start().join(5)
         self.assertEqual(self.error[0].kind, "unreachable")
 
+    def test_an_item_that_fails_does_not_stop_the_messages_after_it(self):
+        from larkx._fake import frame, text_data
+
+        def broken(*a, **kw):
+            raise ValueError("a document notice it cannot read")
+
+        self.b._doc_feed = broken
+        self.b._pushed_chats = broken
+        self.b._refresh_groups = broken  # the group list failing on every turn: the messages still go on
+        with self.assertLogs("openmate", "WARNING") as logs:
+            t = self.start()
+            S.frames.put(frame(cmd=larkagentx.PUSH_DOC_FEED_CMD, payload=b"\x01"))
+            S.frames.put(frame(cmd=larkagentx.PUSH_CHATS_CMD, payload=b"\x02"))
+            S.frames.put(frame(messages=[frame_msg("211", "500", 20, text_data("之后的消息"))]))
+            wait_until(lambda: [m.id for m in self.got] == ["211"], what="the message after the failed items")
+        self.assertEqual(self.b.deliver_failed, 2)
+        self.assertEqual(sum("could not be handed over (ValueError" in line for line in logs.output), 1, "once a minute")
+        self.assertEqual(sum("group list could not be kept fresh" in line for line in logs.output), 1)
+        self.stop.set()
+        t.join(5)
+        self.assertEqual(self.error, [])
+
+    def test_a_message_the_core_did_not_take_is_counted_by_its_id(self):
+        from larkx._fake import frame, text_data
+
+        def take(m):
+            if m.id == "221":
+                raise OSError("the store could not write")
+            self.got.append(m)
+
+        def run():
+            try:
+                self.b.listen_with_recall(take, lambda s, r="": self.links.append(s), self.stop, None)
+            except BaseException as e:
+                self.error.append(e)
+
+        with self.assertLogs("openmate", "WARNING") as logs:
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.addCleanup(self.stop.set)
+            S.frames.put(frame(messages=[frame_msg("221", "500", 20, text_data("没存下")),
+                                         frame_msg("222", "500", 21, text_data("下一条"))]))
+            wait_until(lambda: [m.id for m in self.got] == ["222"], what="the next message")
+        self.assertEqual(self.b.deliver_untaken, 1)
+        self.assertTrue(any("pushed message 221 in 500 was not taken (OSError" in line for line in logs.output),
+                        logs.output)
+        self.stop.set()
+        t.join(5)
+
+    def test_the_connection_ends_when_its_deliveries_stopped(self):
+        from larkx._fake import frame, text_data
+
+        def gone(*a, **kw):
+            raise SystemExit  # ends the thread as nothing it catches can
+
+        t = self.start()
+        S.frames.put(frame(messages=[frame_msg("231", "500", 20, text_data("还在"))]))
+        wait_until(lambda: self.got, what="the first message")
+        with patch.object(self.b, "_deliver_one", side_effect=gone), self.assertLogs("openmate", "WARNING") as logs:
+            S.frames.put(frame(messages=[frame_msg("232", "500", 21, text_data("没人交出去"))]))
+            t.join(5)
+        self.assertFalse(t.is_alive(), "the connection ended")
+        self.assertIsInstance(self.error[0], BackendError)
+        self.assertNotIsInstance(self.error[0], CredentialsExpired)
+        self.assertEqual(self.error[0].kind, "unreachable")
+        self.assertEqual(self.error[0].message, larkagentx.DELIVER_DEAD)
+        self.assertTrue(any("handing pushed messages over ended" in line for line in logs.output))
+
     def test_no_ticket(self):
         S.tickets = ["expired", "expired", "expired"]
         self.start().join(5)

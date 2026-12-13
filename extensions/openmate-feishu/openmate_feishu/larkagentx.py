@@ -196,6 +196,10 @@ QR_KEEP = 4
 WS_MAX = 32 << 20
 OPEN_TIMEOUT = 20.0
 DELIVER_JOIN = 10.0
+DELIVER_BACKLOG = 200  # pushed items waiting this many to be handed to the core: said in the log…
+DELIVER_NOTE_EVERY = 60.0  # …at most once a minute, as is each kind of failure in handing one over
+DELIVER_DEAD = "处理飞书推送的线程意外停了：重新连接，断开前收到的消息由补读读回"
+
 
 _TAGS = re.compile(r"</?[a-zA-Z][^>]*>")
 
@@ -1315,6 +1319,11 @@ class LarkXBackend(Backend):
         self._groups_pending: Dict[str, Optional[dict]] = {}  # queued, or push fields received during its lookup
         self._groups_missed: Dict[str, float] = {}
         self._groups_probe_at, self._groups_probe_backoff = 0.0, GROUPS_SPACING
+        # the live link's deliveries (_deliver), this run: items that failed, messages the core did not take (acked
+        # already: the next catch-up reads them), and the most items seen waiting at once
+        self.deliver_failed = 0
+        self.deliver_untaken = 0
+        self.deliver_backlog_peak = 0
 
     # ------------------------------------------------------------ the session
 
@@ -1596,7 +1605,7 @@ class LarkXBackend(Backend):
         worker.start()
         loop = asyncio.new_event_loop()
         try:
-            loop.run_until_complete(self._connection(client, url, inbox, on_link, stop))
+            loop.run_until_complete(self._connection(client, url, inbox, on_link, stop, worker))
         finally:
             try:
                 loop.run_until_complete(loop.shutdown_asyncgens())
@@ -1606,7 +1615,11 @@ class LarkXBackend(Backend):
             inbox.put(None)
             worker.join(DELIVER_JOIN)
 
-    async def _connection(self, client, url: str, inbox: "queue.Queue", on_link, stop: threading.Event) -> None:
+    async def _connection(self, client, url: str, inbox: "queue.Queue", on_link, stop: threading.Event,
+                          worker: Optional[threading.Thread] = None) -> None:
+        """The connection, until it ends or stop is set. Each frame is acked as it comes and its messages queued for
+        worker (_deliver): should that thread end, nothing would be kept while the connection looks up, so its end
+        ends the connection (BackendError): the core reconnects, and the catch-up after it reads what was missed."""
         wsx = self.lx.websockets
         exc = wsx.exceptions
         proxy_errors = tuple(c for c in (getattr(exc, "InvalidProxy", None), getattr(exc, "ProxyError", None)) if c)
@@ -1635,8 +1648,9 @@ class LarkXBackend(Backend):
 
         loop = asyncio.get_running_loop()
         grace = loop.call_later(self.up_grace, mark_up)
+        dead = [False]
         tasks = [asyncio.ensure_future(client.heartbeat_loop(ws, self.heartbeat)),
-                 asyncio.ensure_future(self._watch_stop(ws, stop))]
+                 asyncio.ensure_future(self._watch_stop(ws, stop, worker, dead))]
         try:
             try:
                 await client.send_heartbeat(ws)
@@ -1654,6 +1668,10 @@ class LarkXBackend(Backend):
                 t.cancel()
             await self._close_ws(ws)
             await asyncio.gather(*tasks, return_exceptions=True)
+        if dead[0] and not stop.is_set():
+            log.warning("the thread handing pushed messages over ended, %d item(s) left in its queue: reconnecting "
+                        "(the catch-up reads them)", inbox.qsize())
+            raise BackendError(DELIVER_DEAD, "unreachable")
 
     @staticmethod
     async def _close_ws(ws) -> None:
@@ -1663,8 +1681,14 @@ class LarkXBackend(Backend):
             pass
 
     @staticmethod
-    async def _watch_stop(ws, stop: threading.Event) -> None:
+    async def _watch_stop(ws, stop: threading.Event, worker: Optional[threading.Thread] = None,
+                          dead: Optional[list] = None) -> None:
+        """Close the connection once stop is set, or once the thread handing its messages over has ended."""
         while not stop.is_set():
+            if worker is not None and not worker.is_alive():
+                if dead is not None:
+                    dead[0] = True
+                break
             await asyncio.sleep(0.2)
         try:
             await ws.close()
@@ -1737,51 +1761,83 @@ class LarkXBackend(Backend):
 
     def _deliver(self, inbox: "queue.Queue", client, me: Account, on_message, on_recalled) -> None:
         """Maps pushed messages and hands them to the core in order, off the connection's loop (the core may look
-        names up), so acks and heartbeats never wait for it. Meanwhile keeps the list of every group fresh."""
+        names up), so acks and heartbeats never wait for it. Meanwhile keeps the list of every group fresh. Each item
+        on its own: one that fails is counted and its kind said in the log (once a minute at most), and the next one
+        goes on; the connection checks that this thread lives (_watch_stop)."""
+        noted: Dict[str, float] = {}
         while True:
+            try:
+                if not self._deliver_one(inbox, client, me, on_message, on_recalled, noted):
+                    return
+            except Exception as e:  # one item's failure never ends the deliveries after it
+                self.deliver_failed += 1
+                self._deliver_note(noted, "item:" + type(e).__name__, "a pushed item could not be handed over (%s; %d "
+                                   "in this run)", type(e).__name__, self.deliver_failed)
+
+    @staticmethod
+    def _deliver_note(noted: Dict[str, float], key: str, fmt: str, *args) -> None:
+        now = time.monotonic()
+        if now - noted.get(key, float("-inf")) >= DELIVER_NOTE_EVERY:
+            noted[key] = now
+            log.warning(fmt, *args)
+
+    def _deliver_one(self, inbox: "queue.Queue", client, me: Account, on_message, on_recalled,
+                     noted: Dict[str, float]) -> bool:
+        """One turn of _deliver: the group list and the cards due, then one item handed over. False when the
+        connection ended (the None its end queues)."""
+        try:
             self._refresh_groups(client, me)  # cheap unless due: due ones read in a thread of their own
-            try:
-                self._cards_due(client, me, on_message)  # pushed cards whose wait is over, read as they are now
-            except Exception as e:
-                log.info("cards due could not be read (%s)", type(e).__name__)
-            try:
-                item = inbox.get(timeout=CARD_DUE_EVERY if self._card_due else GROUPS_SPACING)
-            except queue.Empty:
-                continue
-            if item is None:
-                return
-            if "recalled" in item:
-                if on_recalled is not None:
-                    try:
-                        on_recalled(*item["recalled"])
-                    except Exception as e:
-                        log.warning("a pushed recall was not taken (%s)", type(e).__name__)
-                continue
-            if "doc_feed" in item:
-                self._doc_feed(item["doc_feed"], me, client)
-                continue
-            if "feed_cards" in item:
-                self._feed_cards(item["feed_cards"])
-                continue
-            if "chats" in item:
-                self._pushed_chats(item["chats"], me)
-                continue
-            if "reactions" in item:
-                self._pushed_reactions(item["reactions"], me)
-                continue
-            if "topic" in item:
-                for x in self._topic_push(item["topic"], on_recalled):
-                    self._take_pushed(x, client, me, on_message)
-                continue
-            if "thread_notice" in item:
-                self._thread_notice(item["thread_notice"], inbox)
-                continue
-            if "fetched" in item:  # a thread's newest message a notice named and no push brought, read by its id
-                if _id(item["fetched"].get("msg_id")) not in self._pushed:
-                    log.info("thread message %s came by its notice only: taken as pushed", _id(item["fetched"].get("msg_id")))
-                    self._take_pushed(item["fetched"], client, me, on_message)
-                continue
-            self._take_pushed(item, client, me, on_message)
+        except Exception as e:  # the messages go on either way
+            self._deliver_note(noted, "groups:" + type(e).__name__, "the group list could not be kept fresh (%s)",
+                               type(e).__name__)
+        try:
+            self._cards_due(client, me, on_message)  # pushed cards whose wait is over, read as they are now
+        except Exception as e:
+            log.info("cards due could not be read (%s)", type(e).__name__)
+        try:
+            item = inbox.get(timeout=CARD_DUE_EVERY if self._card_due else GROUPS_SPACING)
+        except queue.Empty:
+            return True
+        if item is None:
+            return False
+        waiting = inbox.qsize()
+        if waiting >= DELIVER_BACKLOG:
+            self.deliver_backlog_peak = max(self.deliver_backlog_peak, waiting)
+            self._deliver_note(noted, "backlog", "%d pushed item(s) wait to be handed over (most this run: %d)",
+                               waiting, self.deliver_backlog_peak)
+        if "recalled" in item:
+            if on_recalled is not None:
+                try:
+                    on_recalled(*item["recalled"])
+                except Exception as e:
+                    log.warning("a pushed recall was not taken (%s)", type(e).__name__)
+            return True
+        if "doc_feed" in item:
+            self._doc_feed(item["doc_feed"], me, client)
+            return True
+        if "feed_cards" in item:
+            self._feed_cards(item["feed_cards"])
+            return True
+        if "chats" in item:
+            self._pushed_chats(item["chats"], me)
+            return True
+        if "reactions" in item:
+            self._pushed_reactions(item["reactions"], me)
+            return True
+        if "topic" in item:
+            for x in self._topic_push(item["topic"], on_recalled):
+                self._take_pushed(x, client, me, on_message)
+            return True
+        if "thread_notice" in item:
+            self._thread_notice(item["thread_notice"], inbox)
+            return True
+        if "fetched" in item:  # a thread's newest message a notice named and no push brought, read by its id
+            if _id(item["fetched"].get("msg_id")) not in self._pushed:
+                log.info("thread message %s came by its notice only: taken as pushed", _id(item["fetched"].get("msg_id")))
+                self._take_pushed(item["fetched"], client, me, on_message)
+            return True
+        self._take_pushed(item, client, me, on_message)
+        return True
 
     def _take_pushed(self, item: dict, client, me: Account, on_message) -> None:
         """One pushed message (a LarkAgentX message dict) handed to the core, and its id remembered."""
@@ -1806,8 +1862,10 @@ class LarkXBackend(Backend):
                 log.info("a pushed card could not be filled (%s)", type(e).__name__)
         try:
             on_message(msg)
-        except Exception as e:
-            log.warning("a pushed message was not taken (%s)", type(e).__name__)
+        except Exception as e:  # acked already: not pushed again; the next catch-up reads it as history
+            self.deliver_untaken += 1
+            log.warning("a pushed message %s in %s was not taken (%s; %d in this run): the next catch-up reads it",
+                        msg.id, msg.chat_id, type(e).__name__, self.deliver_untaken)
         self._seen_group(msg.chat_id, me)  # after the core: it reads a chat it does not know (chat_info)
 
     def _topic_push(self, payload: bytes, on_recalled) -> List[dict]:
