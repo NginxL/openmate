@@ -35,7 +35,7 @@ from .linkwatch import LinkWatch
 from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
-from .store import Store
+from .store import SENDS_KEEP, Store
 from .textutil import rfc3339, zone
 from .wire import Peer, RPCError
 
@@ -427,7 +427,7 @@ class ConnectorApp:
             cut = self.store.sends_interrupted()
             if cut:
                 log.warning("%d send(s) were cut off by a restart: marked uncertain", cut)
-            self.store.sends_prune(time.time() - 30 * 86400)
+            self.store.sends_prune(time.time() - SENDS_KEEP)
             self.changed = Changed(self._emit_changed, self.timing.debounce)
             try:
                 self.backend = self._make_backend(self.config, self.data_dir)

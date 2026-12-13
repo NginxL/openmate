@@ -23,6 +23,7 @@ SNAPSHOT_MAX_BYTES = 1024 * 1024
 
 _DAY = 24 * 3600
 RETAIN_PER_CHAT = 300
+SENDS_KEEP = 30 * _DAY  # a send journal entry is kept this long after its last change (sends_prune)
 GRACE_RECEIVED = _DAY
 ARCHIVE_STALE_DAYS = 7
 BATCH = 5000
@@ -1406,6 +1407,14 @@ class Store:
         states = list(states)
         rows = self._all("SELECT * FROM runs WHERE state IN (%s) ORDER BY created" % ",".join("?" * len(states)), states)
         return [self._run_row(r) for r in rows]
+
+    def runs_holding_replies(self) -> List[dict]:
+        """The runs with a reply's place still held (reply_holds, agent.py): at start, those a stop cut off."""
+        try:
+            rows = self._all("SELECT * FROM runs WHERE json_extract(data, '$.reply_holds') IS NOT NULL")
+        except sqlite3.OperationalError:  # an SQLite without JSON: each kept run read
+            rows = self._all("SELECT * FROM runs")
+        return [run for run in (self._run_row(r) for r in rows) if run.get("reply_holds")]
 
     def runs_in_thread(self, chat_id: str, thread_key: str) -> List[dict]:
         rows = self._all("SELECT * FROM runs WHERE chat_id = ? AND thread_key = ? ORDER BY created DESC", (chat_id, thread_key))

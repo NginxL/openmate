@@ -54,6 +54,7 @@ from urllib.parse import urlsplit
 from . import cards, images, modelimages, placement, tone, views
 from .backend import BackendError
 from .hub import HubError, hub_time, session_busy
+from .store import SENDS_KEEP
 from .textutil import clip, local_stamp, mention_spans, one_line, strip_leading_mentions
 from .wire import RPCError
 
@@ -611,6 +612,10 @@ class AgentRunner:
             return lk
 
     def start(self) -> None:
+        try:
+            self._settle_cut_off_replies()  # first: the fallbacks, notices and prunes below read what runs answered
+        except Exception:
+            log.exception("the reply places held when the extension stopped could not be settled")
         try:
             self.store.quota_backfill()
         except Exception:
@@ -4806,18 +4811,17 @@ class AgentRunner:
             asker = self._asker_at(cur) if self._at_turn(cur, key) else None
             if asker:
                 cur["at_key"] = key
-            cur["reply_inflight"] = int(cur.get("reply_inflight") or 0) + 1
+            hold = self._hold_reply(cur, key)
             self.store.run_put(cur)
         # the place is held; the model is read once, and the answer is cleaned and marked with the same reading
         header = self.auto_header if cur.get("kind") in QUIET_KINDS else self.header
         me = self._model_of(cur, header) if header else ("", "")
         answer = self._clean_answer(text, cur, me)
         if not answer.strip():
-            with self._lock(run["id"]):
-                cur = self.store.run_get(run["id"])
-                if cur is not None:
-                    cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
-                    self.store.run_put(cur)
+            with self._lock(cur["id"]):
+                latest = self.store.run_get(cur["id"])
+                if latest is not None and self._unhold(latest, hold):
+                    self.store.run_put(latest)
             raise RPCError("回复里只有 AI 标记，没有正文：请把答案本身写进 text")
         if not image and not quiet and not ats and cards.enabled(self.app):
             mark = self._mark_line(header, cur, me) or self.suffix.strip().rsplit("\n", 1)[-1]
@@ -4829,15 +4833,79 @@ class AgentRunner:
                         raise RPCError("这个 /agent 请求已经不在了（换了%s账号），不再回复" % self.app.platform.name)
                     stopped = latest["state"] in ("stopped", "failed")
                     if stopped or not words.strip():
-                        latest["reply_inflight"] = max(0, int(latest.get("reply_inflight") or 0) - 1)
-                        self.store.run_put(latest)
+                        if self._unhold(latest, hold):
+                            self.store.run_put(latest)
                         raise RPCError("这个 /agent 请求已经停止了，不再回复" if stopped else "回复内容是空的")
-                return self._deliver_reply(cur, key, words, me, asker, picture, skipped,
+                return self._deliver_reply(cur, key, hold, words, me, asker, picture, skipped,
                                            cleaned=True, fulltext=fulltext)
-        return self._deliver_reply(cur, key, text, me, asker, pic, skipped, ats=ats)
+        return self._deliver_reply(cur, key, hold, text, me, asker, pic, skipped, ats=ats)
 
-    def _deliver_reply(self, cur: dict, key: str, text: str, me: tuple, asker: Optional[tuple], pic: Optional[tuple],
-                       skipped: str, *, cleaned: bool = False, fulltext: str = "", ats=()) -> str:
+    def _hold_reply(self, cur: dict, key: str) -> str:
+        """Under the run's lock, before cur is written: a reply about to go out under the journal key `key` holds its
+        place (reply_inflight: the fallback, the timeout notice and a second one-time reply wait for it), and the key
+        is kept with the hold (reply_holds), so a restart that cuts the reply short can tell from the send journal
+        what became of it (_count_held). Returns the hold's own token: two holds of one key are two."""
+        hold = secrets.token_hex(8)
+        cur["reply_holds"] = dict(cur.get("reply_holds") or {}, **{hold: key})
+        cur["reply_inflight"] = int(cur.get("reply_inflight") or 0) + 1
+        return hold
+
+    @staticmethod
+    def _unhold(cur: dict, hold: str) -> bool:
+        """The hold given back in cur (the caller counts what it did, and writes cur); False when it is not there any
+        more (given back already, or never written: nothing to give back)."""
+        holds = dict(cur.get("reply_holds") or {})
+        if holds.pop(hold, None) is None:
+            return False
+        if holds:
+            cur["reply_holds"] = holds
+        else:
+            cur.pop("reply_holds", None)
+        cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
+        return True
+
+    def _count_held(self, cur: dict, hold: str) -> str:
+        """A hold given back by what the send journal says of its key (under the run's lock; the caller writes cur):
+        "released" when no send was ever taken under it (surely not sent: the place is free again, for the same words
+        or reworded ones); "done" when it went (a reply, its message kept with the run, as if it had come back); else
+        it may have gone ("uncertain"): counted as a reply, so nothing that takes the one reply goes after it. Only a
+        run within the journal's keep (Store.SENDS_KEEP) can tell "never taken" from "taken and pruned since"."""
+        key = (cur.get("reply_holds") or {}).get(hold, "")
+        if not self._unhold(cur, hold):
+            return ""
+        row = self.store.send_get(key) if key else None
+        if row is None and time.time() - float(cur.get("created") or 0) < SENDS_KEEP:
+            return "released"
+        cur["replies"] = int(cur.get("replies") or 0) + 1
+        if row is None or row["state"] != "done":
+            return "uncertain"
+        ref = str((row.get("result") or {}).get("message_ref") or "")
+        if ref and ref not in (cur.get("reply_ids") or []):
+            cur["reply_ids"] = (cur.get("reply_ids") or []) + [ref]
+        return "done"
+
+    def _settle_cut_off_replies(self) -> None:
+        """At start, before anything reads what a run answered: each reply place still held was cut off by the stop
+        (a crash, a restart in the middle of a reply) and is settled by the send journal (_count_held), whose sends cut
+        off are uncertain already (Store.sends_interrupted). Not cleared wholesale: one that may have gone keeps the
+        one reply taken. A count with no key (a version before this held it) stays as it is: nothing tells whether it
+        went."""
+        settled: Dict[str, int] = {}
+        for run in self.store.runs_holding_replies():
+            with self._lock(run["id"]):
+                cur = self.store.run_get(run["id"])
+                if cur is None:
+                    continue
+                for hold in list(cur.get("reply_holds") or {}):
+                    how = self._count_held(cur, hold)
+                    settled[how] = settled.get(how, 0) + 1
+                self.store.run_put(cur)
+        if settled:
+            log.warning("reply places held when the extension stopped, settled by the send journal: %s",
+                        ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
+
+    def _deliver_reply(self, cur: dict, key: str, hold: str, text: str, me: tuple, asker: Optional[tuple],
+                       pic: Optional[tuple], skipped: str, *, cleaned: bool = False, fulltext: str = "", ats=()) -> str:
         rid = cur["id"]
         body, at = self._marked(text, cur, me, "@" + asker[1] if asker else "", cleaned=cleaned)
         if asker and not ai_marked(body, AI_MARKS):  # the mark as it came out is not where others read it: no @
@@ -4866,7 +4934,7 @@ class AgentRunner:
             with self._lock(rid):
                 cur = self.store.run_get(rid)
                 if cur is not None:  # gone: wiped by another account's sign-in meanwhile
-                    cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
+                    self._unhold(cur, hold)
                     if went:
                         cur["replies"] = int(cur.get("replies") or 0) + 1
                     self.store.run_put(cur)
@@ -4875,7 +4943,7 @@ class AgentRunner:
             cur = self.store.run_get(rid)
             if cur is None:  # wiped by another account's sign-in while it went out: nothing more is done for it
                 return "已回复到%s（消息 id=%s）" % (self.app.platform.name, sent_id or "未知")
-            cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
+            self._unhold(cur, hold)
             cur["replies"] = int(cur.get("replies") or 0) + 1
             if skipped:
                 cur["image_note"] = skipped  # asked again, the same reply says it again
