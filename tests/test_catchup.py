@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from harness import ROOT, FixtureWorld, Harness, fast, wait_until
+from harness import ROOT, FixtureWorld, Harness, HubSideError, fast, wait_until
 from openmate_core.app import ConnectorApp
 from openmate_core.backend import BackendError, Chat, RecentChatsPage
 
@@ -1182,18 +1182,53 @@ class OwedTest(unittest.TestCase):
             self.assertIsNotNone(before, "A's read again is due")
             h.sign_in()  # the same account again: a new link
             caught_up(h)
+            self.assertTrue(before.cancelled, "the link before's read again stops with it")
+            self.assertIsNone(h.app._owed_timer)
             self.assertIn(a.id, stored(h, self.CHAT), "read again after the new link's catch-up")
             b = self.pushed_not_stored(h, "/agent 新连接上没存下的 B", chat=b_chat, after=3)
-            if not before.cancelled:
-                before.fire(h)  # its time came: the link before's, it reads nothing
             due = h.app._owed_timer
             self.assertIsNotNone(due, "B's read again is due on the new link")
             self.assertEqual(due.delay, h.app.timing.catchup_retry_min)
+            before.callback()  # it went off all the same (its cancel came too late): refused, another link's
+            self.assertIs(h.app._owed_timer, due, "the link before's timer does not clear the new link's")
+            self.assertNotIn(b.id, stored(h, b_chat), "nothing read for the link before's")
+            c = self.pushed_not_stored(h, "/agent 新连接上又没存下的 C", chat=b_chat, after=1)
+            self.assertIs(h.app._owed_timer, due, "one is due on this link already: not put off by each failure")
+            self.assertFalse(due.cancelled)
             due.fire(h)
         self.assertIn(b.id, stored(h, b_chat), "B read again")
+        self.assertIn(c.id, stored(h, b_chat), "C on the way to it")
         self.assertEqual(h.app.store.runs_for_request(b_chat, b.id), [], "history: never acted on")
+        self.assertEqual(h.app.store.runs_for_request(b_chat, c.id), [])
         self.assertEqual(h.http.starts(), [])
         self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
+
+    def test_signing_out_or_closing_stops_the_read_again_due(self):
+        # what is owed stays owed; the timer of the link that is over does not stay: it would only be refused when it
+        # went off, and kept its thread and the app meanwhile (up to catchup_retry_max)
+        for how in ("logout", "abandoned sign-in", "close"):
+            with self.subTest(how=how):
+                h = self.signed_in(catchup_retry_min=60.0)
+                with patch("openmate_core.app.Timer", RetryTimer):
+                    self.pushed_not_stored(h, "/agent 退出前没存下的")
+                    due = h.app._owed_timer
+                    self.assertIsNotNone(due)
+                    if how == "logout":
+                        h.c("logout")
+                    elif how == "abandoned sign-in":  # signed in again, its credentials not saved: given up
+                        h.hub.secrets_fail = True
+                        with self.assertRaises(HubSideError):
+                            h.sign_in()
+                    else:
+                        h.close()
+                    self.assertTrue(due.cancelled, "it stops with the link")
+                    self.assertIsNone(h.app._owed_timer)
+                    due.callback()  # it went off all the same (its cancel came too late): nothing is read
+                    self.assertFalse(h.app._owed_due)
+                    self.assertFalse(h.app._catchup_running)
+                    self.assertIsNone(h.app._owed_timer)
+                if how != "close":
+                    self.assertIn(self.CHAT, json.loads(h.app.store.meta_get("catchup_owed")), "still owed")
 
     def test_a_gap_kept_from_before_a_restart_is_not_written_over_by_a_new_one(self):
         # astra b 3: after a restart, before its first catch-up is over, another live message is not stored (B): the

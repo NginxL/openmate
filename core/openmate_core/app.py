@@ -248,8 +248,7 @@ class ConnectorApp:
         self._owed_synced = -1
         self._owed_mu = threading.Lock()  # one write of what is owed at a time (before _wipe_mu and self.lock)
         self._owed_due = False  # the catch-up thread reads them again next
-        self._owed_timer: Optional[Timer] = None
-        self._owed_timer_gen = 0  # the link (_gen) _owed_timer reads them again for
+        self._owed_timer: Optional[Timer] = None  # always the link's now (_gen): _next_link cancels the one before's
         self._owed_tries = 0  # reads again that failed in a row
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
@@ -550,9 +549,7 @@ class ConnectorApp:
             except Exception:
                 log.exception("stopping the 今天 API failed")
         with self.lock:
-            self._gen += 1
-            self._link_stop.set()
-            self._cancel_catch_up_retry()
+            self._next_link()
         if self.agent is not None:
             self.agent.stop()
         if self.channel is not None:
@@ -1007,10 +1004,7 @@ class ConnectorApp:
                     return
                 if not restore and self._creds_out:
                     raise RPCError("登录过程中退出了登录，这次扫码作废，请重新扫码")
-                self._gen += 1
-                gen = self._gen
-                self._link_stop.set()
-                self._cancel_catch_up_retry()
+                gen = self._next_link()
                 stop = threading.Event()
                 self._link_stop = stop
                 self.link, self.link_reason = "connecting", ""
@@ -1423,14 +1417,8 @@ class ConnectorApp:
 
     def _owed_soon(self, gen: int, delay: float) -> None:
         with self.lock:
-            if gen != self._gen or self.closing.is_set():
-                return
-            if self._owed_timer is not None:
-                if self._owed_timer_gen == gen:
-                    return  # one is due on this link already
-                # a link before this one's (signed in again meanwhile): when it went off it would read nothing (its
-                # link is over), and nothing would be due on this one until its next catch-up
-                self._owed_timer.cancel()
+            if gen != self._gen or self.closing.is_set() or self._owed_timer is not None:
+                return  # gone, or due on this link already (one pending is always this link's: _next_link)
 
             def due():
                 with self.lock:
@@ -1440,7 +1428,7 @@ class ConnectorApp:
 
             timer = Timer(delay, due)
             timer.daemon = True
-            self._owed_timer, self._owed_timer_gen = timer, gen
+            self._owed_timer = timer
             timer.start()
 
     def _request_owed(self, gen: int) -> None:
@@ -1558,6 +1546,19 @@ class ConnectorApp:
     def _on_live_recalled(self, gen: int, chat_id: str, message_id: str, epoch: int) -> None:
         if gen == self._gen and self.agent is not None:
             self.agent.on_recalled(chat_id, message_id, epoch)
+
+    def _next_link(self) -> int:
+        """A new generation of the link (call with self.lock held): signed in again, signed out, given up or closing.
+        What the one before had going stops with it: its link, its catch-up's retry and its read again of the owed
+        chats. That timer would only be refused when it went off (another link's), and while it was pending the next
+        link could not have its own (_owed_soon), its gaps waiting for its next catch-up."""
+        self._gen += 1
+        self._link_stop.set()
+        self._cancel_catch_up_retry()
+        if self._owed_timer is not None:
+            self._owed_timer.cancel()
+            self._owed_timer = None
+        return self._gen
 
     def _cancel_catch_up_retry(self) -> None:
         # Call with self.lock held.
@@ -2457,9 +2458,7 @@ class ConnectorApp:
         with self._creds_cv:
             self._creds_gen += 1  # what its session handed over is never written (after the hold is let go)
         with self.lock:
-            self._gen += 1
-            self._link_stop.set()
-            self._cancel_catch_up_retry()
+            self._next_link()
             self.link, self.link_reason = "expired", why
             self.link_watch.saw("expired")
             self._link_up.clear()
@@ -2478,9 +2477,7 @@ class ConnectorApp:
             self._creds_out = True
             self._credentials = None
         with self.lock:
-            self._gen += 1
-            self._link_stop.set()
-            self._cancel_catch_up_retry()
+            self._next_link()
             self.link, self.link_reason = "idle", ""
             self.link_watch.saw("idle")
             self._link_up.clear()
