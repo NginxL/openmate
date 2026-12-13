@@ -242,6 +242,25 @@ class SignInRecheckTest(unittest.TestCase):
         self.assertEqual((alert["title"], alert["push_level"]), ("飞书连不上了", "P1"), "a check is to come: not yet")
         self.assertIn("自动再确认", alert["body"])
 
+    def test_down_long_with_a_check_still_to_come_never_says_the_sign_in_is_gone(self):
+        # astra b 6: the tenth minute's P1, a check still to come, says what is so: the saved sign-in was not taken
+        # this time and is checked again by itself; not "飞书登录已失效，需要重新扫码登录" (the refusal's own words)
+        h = self.make(scopes=NOTIFY, timing=fast(signin_rechecks=(30.0,), link_alert_after=0.4, link_alert_stable=0.3,
+                                                 link_alert_check=0.05))
+
+        def alerts():
+            with h.http.lock:
+                return [r["body"] for r in h.http.requests if r["path"] == "/api/v1/notify"]
+
+        self.refuse(h, 1, restores=100)
+        wait_until(lambda: alerts(), what="the alert")
+        alert, = alerts()
+        self.assertEqual((alert["title"], alert["push_level"]), ("飞书连不上了", "P1"))
+        for gone in ("已失效", "需要重新扫码登录", "需要重新登录"):
+            self.assertNotIn(gone, alert["body"])
+        self.assertIn("自动再确认", alert["body"])
+        self.assertIn("没有接受保存的登录", alert["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

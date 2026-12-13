@@ -168,7 +168,8 @@ class LinkWatch:
             active = app.signed_in and app.connector_on and state != "idle" and bool(app._owner)
             owner, epoch = app._owner, app._account_epoch
             link_gen = app._gen
-            expired_final = state == "expired" and app.signin_recheck_at is None  # nothing will try it again
+            recheck_at = app.signin_recheck_at  # when the saved sign-in is checked again (None: it is not)
+            expired_final = state == "expired" and recheck_at is None  # nothing will try it again
             needs = tuple(n for n in (getattr(app.platform, "link_needs_user", ()) or ()) if n)
         # what mends it: the user signing in again, the user otherwise, or the link itself (the network, a re-check)
         need = "signin" if expired_final else ("user" if state not in ("up", "expired") and reason and any(
@@ -223,13 +224,14 @@ class LinkWatch:
                 if f is None:
                     f = self._fault = {"account": owner, "since": wall, "down": down_dt, "kind": state,
                                        "reason": reason, "need": need, "told": UNTOLD, "level": "", "tries": 0,
-                                       "retry_at": 0.0, "session": self._session}
+                                       "retry_at": 0.0, "session": self._session, "recheck_at": recheck_at or 0.0}
                     self._epoch, self._noted_quiet = epoch, False
                     self._saved_down = 0.0
                     save = "fault"
                 else:
                     f["down"] += down_dt
                     f["kind"], f["reason"], f["need"] = state, reason, need
+                    f["recheck_at"] = recheck_at or 0.0
                     if f["down"] - self._saved_down >= SAVE_EVERY:
                         save = "fault"
                     if need and f["told"] != UNTOLD and f["level"] == "P1":
@@ -282,6 +284,15 @@ class LinkWatch:
             title = "%s需要重新登录" % name
             body = "%s的登录失效了：%s。重新登录之前收不到新消息，/agent 和自动代答也不工作。" % (
                 name, self._why(f) or "需要重新扫码登录")
+        elif f["kind"] == "expired":
+            # a refused sign-in the link checks again by itself (SignInRefused): not known to be gone yet, so never
+            # "sign in again" (the refusal's own words); if the last check is refused too, that is told then (P0)
+            at = float(f.get("recheck_at") or 0.0)
+            when = "会在 %s 自动再确认一次" % self._clock(at) if at > time.time() else "正在自动再确认"
+            title = "%s连不上了" % name
+            body = ("从 %s 起%s没有接受保存的登录，已经约 %d 分钟。扩展%s（也可以退出后重新扫码）：确认通过就会自动"
+                    "恢复，仍不通过会再提醒你重新登录。这段时间收不到新消息，/agent 和自动代答也不工作。") % (
+                self._clock(f["since"]), name, minutes, when)
         elif f["need"] == "user":
             title = "%s需要你处理一下" % name
             body = "从 %s 起%s连不上：%s。已经约 %d 分钟，处理好之前收不到新消息，/agent 和自动代答也不工作。" % (
