@@ -140,6 +140,22 @@ def before_the_bookkeeping(h, stop):
     h.app.store.send_finish = send_finish
 
 
+def after_the_claim(field):
+    """Right after the run claimed its fallback or its timeout notice (field), before its send was taken."""
+    def arm(h, stop):
+        put = h.app.store.run_put
+
+        def run_put(run, now=None):
+            ok = put(run, now)
+            if run.get(field) == "claimed":
+                stop()
+            return ok
+
+        h.app.store.run_put = run_put
+
+    return arm
+
+
 def ended(h, run):
     """The run's end and what it posts are over: not running, its fallback not on its way, nothing to decide again."""
     def over():
@@ -242,6 +258,123 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
         self.assertEqual(len(h.sent()), self.before + 1)
         self.assertEqual(self.held(h)[0], 0, "nothing in the journal: surely not sent")
+
+    def test_a_reply_that_went_and_then_failed_its_bookkeeping_keeps_the_one_reply(self):
+        # the journal wrote it done, then the store failed (in this process): it went, so it is the one reply; given
+        # back as "not sent" instead, a reworded answer would go out a second time
+        h = self.h
+        finish, failed = h.app.store.send_finish, []
+
+        def send_finish(key, state, result, now=None):
+            finish(key, state, result, now)
+            if state == "done" and not failed:
+                failed.append(key)
+                raise RuntimeError("written, then the store failed")
+
+        h.app.store.send_finish = send_finish
+        with self.assertRaises(HubSideError):
+            h.tool("agent_reply", request=self.run["id"], text="一切正常。")
+        self.refused(h, "一切正常，没有告警。")
+        self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertEqual(self.held(h), (0, 1, [h.sent()[-1]["id"]], {}))
+
+    def test_a_failed_first_write_of_the_hold_gives_it_back(self):
+        # the hold's first write failed after it was committed: the reply never went and is no answer
+        h = self.h
+        put, failed = h.app.store.run_put, []
+
+        def run_put(run, now=None):
+            ok = put(run, now)
+            if run.get("reply_holds") and not failed:
+                failed.append(1)
+                raise sqlite3.OperationalError("disk I/O error")
+            return ok
+
+        h.app.store.run_put = run_put
+        with self.assertRaises(HubSideError):
+            h.tool("agent_reply", request=self.run["id"], text="一切正常。")
+        h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
+        self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertEqual(self.held(h)[0], 0)
+
+    def test_cut_after_the_fallback_was_claimed_it_still_goes_once(self):
+        h, run = self.h, self.run
+
+        def act():
+            h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+            h.http.end_turn(run["session_id"])
+
+        h = restart_on(self, h, cut(self, h, after_the_claim("fallback"), act))
+        fallback_sent(h, run)
+        self.assertEqual(len(h.sent()), self.before + 1, "the turn's last words went, once")
+        self.assertTrue(h.sent()[-1]["text"].startswith("一切正常，没有告警。"))
+        self.refused(h, "一切正常。")
+        self.assertEqual(len(h.sent()), self.before + 1)
+
+    def test_cut_after_the_timeout_notice_was_claimed_it_still_goes_once(self):
+        h, rid = self.h, self.run["id"]
+        post_once = h.app.agent._post_once
+
+        def arm(h, stop):
+            def post(run, key, *a, **kw):
+                if key == "agent:%s:timeout" % rid:
+                    stop()
+                return post_once(run, key, *a, **kw)
+
+            h.app.agent._post_once = post
+
+        def act():
+            try:
+                h.app.agent._timeout(rid)
+            except Cut:
+                pass
+
+        h = restart_on(self, h, cut(self, h, arm, act))
+        notices = lambda: [s for s in h.sent() if "不再等待" in s["text"]]  # noqa: E731
+        wait_until(notices, what="the timeout notice")
+        wait_until(lambda: h.app.store.run_get(rid).get("timeout_notice") == "done", what="the notice recorded")
+        self.refused(h, "终于好了")
+        self.assertEqual((len(notices()), len(h.sent())), (1, self.before + 1))
+
+    def test_a_turn_that_ends_while_the_reply_holds_its_place_still_answers(self):
+        # the turn ended while the reply held its place (so its end posted nothing), then the reply was cut off before
+        # it was sent: the end is decided again at the next start
+        h, run = self.h, self.run
+        deliver = h.app.agent._deliver_reply
+
+        def arm(h, stop):
+            def held_while_it_ends(*a, **kw):
+                h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the end while held")
+                stop()
+                return deliver(*a, **kw)
+
+            h.app.agent._deliver_reply = held_while_it_ends
+
+        h = restart_on(self, h, cut(self, h, arm, reply(self, h, run["id"], "一切正常。")))
+        fallback_sent(h, run)
+        self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertTrue(h.sent()[-1]["text"].startswith("一切正常，没有告警。"))
+
+    def test_a_turn_that_ends_while_a_refused_reply_holds_its_place_still_answers(self):
+        # the same in this process: the reply held its place while the turn ended, then was refused (surely not sent)
+        h, run = self.h, self.run
+        deliver = h.app.agent._deliver_reply
+
+        def held_while_it_ends(*a, **kw):
+            h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+            h.http.end_turn(run["session_id"])
+            wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the end while held")
+            h.world.send_fail = "rejected"
+            return deliver(*a, **kw)
+
+        h.app.agent._deliver_reply = held_while_it_ends
+        with self.assertRaises(HubSideError):
+            h.tool("agent_reply", request=run["id"], text="一切正常。")
+        fallback_sent(h, run)
+        self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertTrue(h.sent()[-1]["text"].startswith("一切正常，没有告警。"))
 
     def test_a_journal_pruned_with_the_clock_ahead_still_keeps_the_one_reply(self):
         # it went (journal done, run not told); the next start had the clock 31 days ahead (its prune took the entry),
@@ -421,6 +554,21 @@ class DocCutOffReplyTest(unittest.TestCase):
         self.assertEqual(len(h.world.doc_replies), 1)
         cur = h.app.store.run_get(run["id"])
         self.assertEqual((cur["reply_inflight"], cur["replies"]), (0, 1))
+
+    def test_a_place_held_by_the_version_before_is_settled_by_the_tasks_one_key(self):
+        # before reply_holds, a comment's place was a count alone; its key was the task's one all the same
+        h = doc_make(self)
+        mention(h)
+        run = doc_run(h)
+        with h.app.agent._lock(run["id"]):
+            cur = h.app.store.run_get(run["id"])
+            cur["reply_inflight"] = 1  # held, then the extension stopped before anything was sent
+            h.app.store.run_put(cur)
+        h = h.restart(platform=h.platform)
+        h.wait_ok()
+        h.tool("agent_reply", request=run["id"], text="换个说法回一次")
+        self.assertEqual([r[2].split("\n\n")[0] for r in h.world.doc_replies], ["换个说法回一次"])
+
 
 class SettleAtStartTest(unittest.TestCase):
     def test_each_hold_by_its_journal_and_an_unkeyed_count_left_alone(self):

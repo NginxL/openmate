@@ -469,8 +469,9 @@ def _span(seconds: float) -> str:
 # A reply holds its place before it goes (reply_inflight, its send journal key kept with the hold in reply_holds); the
 # fallback and the timeout notice are claimed on the run before theirs go ("claimed"). A stop in between leaves them
 # held. At the next start, right after the journal's cut-off sends were marked uncertain and before anything else reads
-# a run (the live link, the runner) or the journal is pruned, each place is settled by the send journal
-# (settle_cut_off: store work only).
+# a run (the live link, the runner) or the journal is pruned, each is settled by the send journal (settle_cut_off: store
+# work only). A request whose end was decided while a place was held, and whose reply then surely did not go, is marked
+# to have its end decided again (end_again: its fallback, its timeout notice), which the runner does once it runs.
 
 CUT_OFF_TRIES = 10  # a run whose settling failed at start is tried again this many rounds, then left for the next start
 
@@ -495,6 +496,23 @@ def _unhold(cur: dict, hold: str) -> bool:
     return True
 
 
+def _end_again(cur: dict, keep: float) -> bool:
+    """A place given back with nothing sent: a plain request nothing answered, whose end (its turn's end, or the
+    timeout) was decided while the place was held and so posted nothing, is marked to have it decided again (in cur;
+    the caller writes it, then the runner does it: AgentRunner._end_again)."""
+    if (cur.get("binding") or cur.get("kind") in QUIET_KINDS or cur.get("awaiting") or cur.get("end_again")
+            or int(cur.get("replies") or 0) or int(cur.get("reply_inflight") or 0)
+            or time.time() - float(cur.get("created") or 0) > keep):
+        return False
+    if cur["state"] == "done" and not cur.get("fallback"):
+        cur["end_again"] = "end"
+    elif cur["state"] == "timeout" and not cur.get("timeout_notice"):
+        cur["end_again"] = "timeout"
+    else:
+        return False
+    return True
+
+
 def _count_key(store, cur: dict, key: str, keep: float, certain: bool = False) -> str:
     """What became of a reply sent under key for cur, by the send journal (in cur; the caller writes it): "released"
     when no send was ever taken under it (surely not sent: the place is free again, for the same words or reworded
@@ -507,6 +525,7 @@ def _count_key(store, cur: dict, key: str, keep: float, certain: bool = False) -
     if row is not None and row["state"] == "done" and result.get("run") not in (None, "", cur["id"]):
         row, certain = None, True
     if row is None and (certain or time.time() - float(cur.get("created") or 0) < SENDS_KEEP):
+        _end_again(cur, keep)
         return "released"
     cur["replies"] = int(cur.get("replies") or 0) + 1
     if row is None or row["state"] != "done":
@@ -525,12 +544,51 @@ def count_held(store, cur: dict, hold: str, keep: float, certain: bool = False) 
     return _count_key(store, cur, key, keep, certain)
 
 
+def _legacy_doc(run: dict) -> int:
+    """A document comment's places held by a version before reply_holds: their key is the task's one, whatever the
+    words (agent:<id>:doc). A chat's such count cannot be told (its key had the words in it): it stays as it is."""
+    if run.get("kind") != "doc":
+        return 0
+    return max(0, int(run.get("reply_inflight") or 0) - len(run.get("reply_holds") or {}))
+
+
+def _settle_claim(store, cur: dict, what: str) -> str:
+    """A fallback or a timeout notice claimed (written with the run before it goes) and cut off, by its journal key:
+    surely not sent, the claim is dropped and the end decided again; sent, recorded as its send records it; may have
+    gone, as the send records it too (the journal entry keeps the one reply taken). A quiet run posts neither."""
+    field = "fallback" if what == "fallback" else "timeout_notice"
+    if cur.get(field) != "claimed":
+        return ""
+    row = store.send_get("agent:%s:%s" % (cur["id"], what))
+    result = (row or {}).get("result") or {}
+    ref = str(result.get("message_ref") or "") if row is not None and row["state"] == "done" else ""
+    if row is None:
+        if cur.get("kind") in QUIET_KINDS or cur.get("binding"):
+            cur[field] = "failed" if what == "fallback" else "done"  # as it ends in the process: nothing posted
+        else:
+            cur.pop(field, None)
+            if cur["state"] == ("done" if what == "fallback" else "timeout") and not cur.get("end_again"):
+                cur["end_again"] = "end" if what == "fallback" else "timeout"
+        return "released"
+    if what == "fallback":
+        cur["fallback"] = "sent" if ref else "failed"
+        if ref and ref not in (cur.get("reply_ids") or []):
+            cur["reply_ids"] = (cur.get("reply_ids") or []) + [ref]
+    else:
+        cur["timeout_notice"] = "done"
+        if ref:
+            cur["notice_id"] = ref
+    return "done" if ref else "uncertain"
+
+
 def _cut_off(run: dict) -> Optional[dict]:
-    """What a stop left held on the run (its holds' tokens), or None."""
+    """What a stop left held on the run (its holds' tokens, a document's old count, the claims), or None."""
     holds = sorted(run.get("reply_holds") or {})
-    if not holds:
+    claims = [w for w, f in (("fallback", "fallback"), ("timeout", "timeout_notice")) if run.get(f) == "claimed"]
+    legacy = _legacy_doc(run)
+    if not (holds or claims or legacy):
         return None
-    return {"run": run["id"], "holds": holds}
+    return {"run": run["id"], "holds": holds, "legacy_doc": legacy, "claims": claims}
 
 
 def settle_plan(store, cur: dict, plan: dict, keep: float) -> Dict[str, int]:
@@ -544,6 +602,12 @@ def settle_plan(store, cur: dict, plan: dict, keep: float) -> Dict[str, int]:
 
     for hold in plan["holds"]:
         tell(count_held(store, cur, hold, keep))
+    legacy = min(int(plan.get("legacy_doc") or 0), _legacy_doc(cur))
+    if legacy:
+        cur["reply_inflight"] = int(cur.get("reply_inflight") or 0) - legacy
+        tell(_count_key(store, cur, "agent:%s:doc" % cur["id"], keep), legacy)
+    for what in plan["claims"]:
+        tell(_settle_claim(store, cur, what))
     return settled
 
 
@@ -568,7 +632,7 @@ def settle_cut_off(store, keep: float) -> List[dict]:
                         "later", type(e).__name__)
             left.append(plan)
     if settled:
-        log.warning("reply places held when the extension stopped, settled by the send journal: %s",
+        log.warning("reply places and claims held when the extension stopped, settled by the send journal: %s",
                     ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
     return left
 
@@ -579,6 +643,11 @@ def held_keys(store) -> List[str]:
     keys = set()
     for run in store.runs_cut_off():
         keys.update(k for k in (run.get("reply_holds") or {}).values() if k)
+        if _legacy_doc(run):
+            keys.add("agent:%s:doc" % run["id"])
+        for what, field in (("fallback", "fallback"), ("timeout", "timeout_notice")):
+            if run.get(field) == "claimed":
+                keys.add("agent:%s:%s" % (run["id"], what))
     return sorted(keys)
 
 
@@ -733,7 +802,14 @@ class AgentRunner:
             return lk
 
     def start(self) -> None:
-        # (what a stop left held was settled by the app before the live link started: settle_cut_off)
+        # what a stop left held was settled by the app before the live link started (settle_cut_off); the ends to
+        # decide again (then, or left by a stop before they were) are decided now
+        try:
+            for run in self.store.runs_cut_off():
+                if run.get("end_again"):
+                    self._end_again_soon(run["id"])
+        except Exception:
+            log.exception("the /agent requests whose end is to be decided again could not be read")
         try:
             self.store.quota_backfill()
         except Exception:
@@ -4285,7 +4361,8 @@ class AgentRunner:
         log.info("/agent: whether a card waits in the conversation could not be read (%s)", e.code or e.status)
         return refused if last or e.status in (403, 404) else None
 
-    def _turn_ended(self, run_id: str) -> None:
+    def _turn_ended(self, run_id: str, again: bool = False) -> None:
+        """again: the end decided once more (end_again), for a run that ended while a reply held its place."""
         first = self.store.run_get(run_id)
         if first is not None and self._is_bound(first):
             self._finish_bound_turn(run_id)
@@ -4303,8 +4380,11 @@ class AgentRunner:
         tasks = self._open_tasks(first) if card is False and first is not None and self._may_await(first) else "none"
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
-            if cur is None or cur["state"] != "running":
+            if cur is None or not (cur["state"] == "running" or again and cur.get("end_again") == "end"):
                 return
+            if again:  # as at its turn's end: a card still waiting keeps it running, else it ends (below)
+                cur.pop("end_again", None)
+                cur["state"] = "running"
             if card is not False and self._unanswered(cur):
                 if card is None:
                     # whether its last words are an answer cannot be told now: nothing is posted, asked again (at
@@ -4419,11 +4499,13 @@ class AgentRunner:
         except Exception as e:
             log.info("/agent: the waiting request's progress was not sent (%s)", getattr(e, "kind", "") or type(e).__name__)
 
-    def _timeout(self, run_id: str) -> None:
+    def _timeout(self, run_id: str, again: bool = False) -> None:
+        """again: decided once more (end_again), for a run that timed out while a reply held its place."""
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
-            if cur is None or cur["state"] != "running":
+            if cur is None or not (cur["state"] == "running" or again and cur.get("end_again") == "timeout"):
                 return
+            cur.pop("end_again", None)
             replied = self._is_bound(cur) and bool(cur.get("replies"))
             cur["state"] = "done" if replied else "timeout"
             notice = not cur["replies"] and not cur["reply_inflight"] and cur.get("kind") not in QUIET_KINDS
@@ -4944,7 +5026,11 @@ class AgentRunner:
             if asker:
                 cur["at_key"] = key
             hold = self._hold_reply(cur, key)
-            self.store.run_put(cur)
+            try:
+                self.store.run_put(cur)
+            except BaseException:
+                self._settle_reply(cur["id"], hold)  # written or not: its token tells
+                raise
         try:
             return self._reply_held(cur, key, hold, text, image, quiet, ats, asker, pic, skipped)
         except BaseException:
@@ -4960,10 +5046,7 @@ class AgentRunner:
         me = self._model_of(cur, header) if header else ("", "")
         answer = self._clean_answer(text, cur, me)
         if not answer.strip():
-            with self._lock(cur["id"]):
-                latest = self.store.run_get(cur["id"])
-                if latest is not None and self._unhold(latest, hold):
-                    self.store.run_put(latest)
+            self._give_back(cur["id"], hold)
             raise RPCError("回复里只有 AI 标记，没有正文：请把答案本身写进 text")
         if not image and not quiet and not ats and cards.enabled(self.app):
             mark = self._mark_line(header, cur, me) or self.suffix.strip().rsplit("\n", 1)[-1]
@@ -4975,8 +5058,7 @@ class AgentRunner:
                         raise RPCError("这个 /agent 请求已经不在了（换了%s账号），不再回复" % self.app.platform.name)
                     stopped = latest["state"] in ("stopped", "failed")
                     if stopped or not words.strip():
-                        if self._unhold(latest, hold):
-                            self.store.run_put(latest)
+                        self._give_back(cur["id"], hold)
                         raise RPCError("这个 /agent 请求已经停止了，不再回复" if stopped else "回复内容是空的")
                 return self._deliver_reply(cur, key, hold, words, me, asker, picture, skipped,
                                            cleaned=True, fulltext=fulltext)
@@ -4994,6 +5076,18 @@ class AgentRunner:
 
     _unhold = staticmethod(_unhold)
 
+    def _give_back(self, run_id: str, hold: str) -> None:
+        """The hold given back with nothing sent (refused before the send): the end decided meanwhile, if it was, is
+        decided again (_end_again)."""
+        with self._lock(run_id):
+            cur = self.store.run_get(run_id)
+            if cur is None or not self._unhold(cur, hold):
+                return
+            again = _end_again(cur, self.app.timing.agent_keep)
+            self.store.run_put(cur)
+        if again:
+            self._end_again_soon(run_id)
+
     def _settle_reply(self, run_id: str, hold: str) -> None:
         """A reply cut short in this process: its hold, if still there, settled by the journal (count_held; here "no
         entry" surely means never sent). Never raises: what cut the reply short is what its caller hears (a hold left
@@ -5005,7 +5099,10 @@ class AgentRunner:
                     return
                 how = count_held(self.store, cur, hold, self.app.timing.agent_keep, certain=True)
                 self.store.run_put(cur)
+                again = bool(cur.get("end_again"))
             log.warning("an /agent reply was cut short: its place settled (%s)", how)
+            if again:
+                self._end_again_soon(run_id)
         except Exception as e:
             log.warning("an /agent reply was cut short and its place could not be settled now (%s)", type(e).__name__)
 
@@ -5023,15 +5120,41 @@ class AgentRunner:
                         continue
                     settle_plan(self.store, cur, plan, self.app.timing.agent_keep)
                     self.store.run_put(cur)
+                    again = bool(cur.get("end_again"))
             except Exception as e:
                 log.info("what a stop left held on an /agent request is still not settled (%s)", type(e).__name__)
                 left.append(plan)
                 continue
             log.info("what a stop left held on an /agent request is settled now")
+            if again:
+                self._end_again_soon(plan["run"])
         if left and self._cut_off_tries >= CUT_OFF_TRIES:
             log.warning("%d /agent request(s) with what a stop left held are left for the next start", len(left))
             left = []
         self._cut_off_left = left
+
+    def _end_again_soon(self, run_id: str) -> None:
+        if self.enabled:  # off here: nothing is said in the user's name (the mark stays for a start that is on)
+            threading.Thread(target=self._end_again, args=(run_id,), name="openmate-agent-end-again",
+                             daemon=True).start()
+
+    def _end_again(self, run_id: str) -> None:
+        """A request whose end was decided while a reply held its place, and the reply surely did not go: its end is
+        decided again, as at its turn's end (its last words as the answer) or its timeout (the notice)."""
+        with self._lock(run_id):
+            cur = self.store.run_get(run_id)
+            how = (cur or {}).get("end_again")
+            if how and cur["state"] != ("done" if how == "end" else "timeout"):  # stopped meanwhile: nothing to decide
+                cur.pop("end_again", None)
+                self.store.run_put(cur)
+                return
+        try:
+            if how == "end":
+                self._turn_ended(run_id, again=True)
+            elif how == "timeout":
+                self._timeout(run_id, again=True)
+        except Exception:
+            log.exception("/agent: the end of a request could not be decided again")
 
     def _fallback_said(self, cur: dict, said: str) -> Optional[str]:
         """Under the run's lock, where a request may be answered more than once: these words are the run's fallback (its
@@ -5086,13 +5209,18 @@ class AgentRunner:
         except RPCError:
             row = self.store.send_get(key)
             went = row is not None and row["state"] in ("uncertain", "done")  # it may have gone out: no fallback
+            again = False
             with self._lock(rid):
                 cur = self.store.run_get(rid)
                 if cur is not None:  # gone: wiped by another account's sign-in meanwhile
-                    self._unhold(cur, hold)
                     if went:
+                        self._unhold(cur, hold)
                         cur["replies"] = int(cur.get("replies") or 0) + 1
+                    else:
+                        again = self._unhold(cur, hold) and _end_again(cur, self.app.timing.agent_keep)
                     self.store.run_put(cur)
+            if again:
+                self._end_again_soon(rid)
             raise
         with self._lock(rid):
             cur = self.store.run_get(rid)
