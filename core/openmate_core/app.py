@@ -81,7 +81,8 @@ class _CatchUp:
     tried: set = field(default_factory=set)
     priority: set = field(default_factory=set)  # direct chats and chats that mentioned the account
     failed: set = field(default_factory=set)  # yield to other chats after a failed history read
-    retries: int = 0
+    retries: int = 0  # retries scheduled on this connection (catchup_retries bounds them)
+    failures: int = 0  # of them, those after a round that failed or added nothing: they alone back off
     complete: bool = False
 
 
@@ -1221,7 +1222,11 @@ class ConnectorApp:
                 or self.closing.is_set() or cycle.epoch != self._account_epoch):
             raise _CatchUpInterrupted
 
-    def _schedule_catch_up_retry(self, cycle: _CatchUp) -> str:
+    def _schedule_catch_up_retry(self, cycle: _CatchUp, attempt: _CatchUpAttempt) -> str:
+        """The next round on this connection. A round that failed nowhere and added messages (it stopped at the page or
+        message cap with more to read) goes on after catchup_retry_min; one that failed, or added nothing, waits twice
+        as long as the one that failed before it, up to catchup_retry_max. Paging that makes progress never pushes the
+        wait of a later failure up."""
         t = self.timing
         with self.lock:
             if cycle.complete or cycle.gen != self._gen or cycle.epoch != self._account_epoch or self.closing.is_set():
@@ -1232,7 +1237,11 @@ class ConnectorApp:
                 return "none"
             if cycle.retries >= t.catchup_retries:
                 return "on reconnect"
-            delay = min(t.catchup_retry_min * 2 ** cycle.retries, t.catchup_retry_max)
+            if "failed" not in attempt.reasons and attempt.messages_added > 0:
+                delay = t.catchup_retry_min
+            else:
+                delay = min(t.catchup_retry_min * 2 ** cycle.failures, t.catchup_retry_max)
+                cycle.failures += 1
             cycle.retries += 1
 
             def retry():
@@ -1499,7 +1508,7 @@ class ConnectorApp:
             if not self.closing.is_set():
                 log.exception("history catch-up failed")
         finally:
-            retry_at = self._schedule_catch_up_retry(cycle) if cycle is not None and not expired else "none"
+            retry_at = self._schedule_catch_up_retry(cycle, attempt) if cycle is not None and not expired else "none"
             log.info("catch-up: chats_read=%d messages_added=%d complete=%s next_retry=%s "
                      "pending=%d mode=%s reason=%s abandoned=%d debt=%d lookback=%s list_end=%s feed_pages=%s",
                      len(attempt.chats_read), attempt.messages_added, bool(cycle and cycle.complete), retry_at,

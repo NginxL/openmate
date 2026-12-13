@@ -422,6 +422,46 @@ class CatchUpTest(unittest.TestCase):
                             for line in logs.output))
         self.assertTrue(any("chats_read=1 messages_added=65 complete=True next_retry=none" in line for line in logs.output))
 
+    def busy_chat_away(self, h, chat, count):
+        def flood():
+            h.world.history_calls.clear()
+            for _ in range(count):
+                h.world.make(chat, "user_example_a", "missed")
+
+        away(h, flood)
+
+    def test_paging_that_makes_progress_goes_on_after_the_shortest_wait(self):
+        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=4))
+        h.sign_in()
+        chat = "chat_example_team"
+        delays = []
+        with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
+            self.busy_chat_away(h, chat, 200)
+            while h.app._catchup_timer is not None:
+                delays.append(h.app._catchup_timer.delay)
+                h.app._catchup_timer.fire(h)
+        self.assertEqual(delays, [h.app.timing.catchup_retry_min] * 3, "each round stopped at the page cap with more read")
+        self.assertEqual(len(reads_of(h, chat)), 4)
+        self.assertTrue(any("reason=cap" in line and "(in 30s)" in line for line in logs.output))
+
+    def test_a_failed_round_backs_off_by_the_failures_alone(self):
+        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=10))
+        h.sign_in()
+        chat = "chat_example_team"
+        delays = []
+        with patch("openmate_core.app.Timer", RetryTimer):
+            self.busy_chat_away(h, chat, 400)
+            for fails in (True, True, False, True):
+                delays.append(h.app._catchup_timer.delay)
+                if fails:
+                    h.world.history_fail_chats.add(chat)
+                else:
+                    h.world.history_fail_chats.discard(chat)
+                h.app._catchup_timer.fire(h)
+            delays.append(h.app._catchup_timer.delay)
+        # cap → 30; failed → 30, 60 (its own count); cap again → 30; failed → 120 (the third failure)
+        self.assertEqual(delays, [30, 30, 60, 30, 120])
+
     def test_failed_chat_becomes_debt_without_replaying_a_completed_chat(self):
         h = Harness(self, timing=fast(catchup_retries=1, catchup_debt_rounds=2))
         h.sign_in()
