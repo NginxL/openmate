@@ -44,6 +44,7 @@ import os
 import shutil
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -588,33 +589,64 @@ def settle_plan(store, cur: dict, plan: dict) -> Dict[str, int]:
     return settled
 
 
-def settle_cut_off(store, plans: Optional[List[dict]] = None) -> Optional[List[dict]]:
+CUT_OFF_DATA_TRIES = 3  # a run whose data is not as written is tried this many times at start, then left as it is
+
+
+def settle_cut_off(store, plans: Optional[List[dict]] = None) -> Optional[Tuple[List[dict], List[dict]]]:
     """At start: what a stop left held (plans, _cut_off; None: found now), settled by the send journal one run at a
-    time. Returns the plans that failed, to be tried again ([] when all are settled), or None when what is held could
-    not even be read. Store work only: nothing is sent."""
+    time. Returns (the plans to try again: [] when all are settled, the plans given up), or None when what is held
+    could not even be read. A store error (sqlite3.Error: a locked, busy or failing file) is tried again for as long as
+    it takes; a run whose data is not as this version writes it (any other error) is tried CUT_OFF_DATA_TRIES times,
+    then given up: left exactly as it is, so its places stay held (nothing more is let out for it), and the others go
+    on. Store work only: nothing is sent."""
     if plans is None:
         try:
-            plans = [p for p in (_cut_off(r) for r in store.runs_cut_off()) if p]
+            runs = store.runs_cut_off()
         except Exception as e:
             log.warning("what a stop left held could not be read at start (%s)", type(e).__name__)
             return None
+        plans = []
+        for run in runs:
+            try:
+                plan = None if run.get("unreadable") else _cut_off(run)
+                if plan is None and not run.get("unreadable"):
+                    continue
+            except Exception:
+                plan = None
+            plans.append(plan or {"run": run["id"], "unread": True})
     settled: Dict[str, int] = {}
     left: List[dict] = []
+    given_up: List[dict] = []
     for plan in plans:
         try:
             cur = store.run_get(plan["run"])
             if cur is None:
                 continue
-            for how, n in settle_plan(store, cur, plan).items():
-                settled[how] = settled.get(how, 0) + n
+            if plan.get("unread"):  # its plan could not be made from what was read: made again from what is read now
+                again = _cut_off(cur)
+                if again is None:
+                    continue
+                plan = dict(again, tries=plan.get("tries", 0))
+            counted = settle_plan(store, cur, plan)
             store.run_put(cur)
-        except Exception as e:
-            log.info("what a stop left held on an /agent request could not be settled (%s)", type(e).__name__)
+            for how, n in counted.items():
+                settled[how] = settled.get(how, 0) + n
+        except sqlite3.Error as e:
+            log.info("what a stop left held on an /agent request could not be settled (%s): tried again",
+                     type(e).__name__)
             left.append(plan)
+        except Exception as e:
+            tries = int(plan.get("tries") or 0) + 1
+            if tries < CUT_OFF_DATA_TRIES:
+                left.append(dict(plan, tries=tries))
+            else:
+                log.warning("an /agent request's data is not as written (%s): left as it is, its places still held",
+                            type(e).__name__)
+                given_up.append(plan)
     if settled:
         log.warning("reply places and claims held when the extension stopped, settled by the send journal (nothing "
                     "sent for them): %s", ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
-    return left
+    return left, given_up
 
 
 class AgentRunner:

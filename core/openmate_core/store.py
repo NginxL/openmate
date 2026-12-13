@@ -1420,7 +1420,8 @@ class Store:
     def runs_cut_off(self) -> List[dict]:
         """The runs a stop may have cut off in the middle of a send (agent.py, settle_cut_off): a reply's place still
         held (reply_holds, or a document's count kept before them), a fallback or a timeout notice claimed. At start,
-        before anything else reads a run."""
+        before anything else reads a run. A row whose data is not as written (not an object, a field of another kind)
+        is one too, as {"id": …, "unreadable": True}: the caller decides about it, the other rows are read as usual."""
         try:
             rows = self._all(
                 "SELECT * FROM runs WHERE json_extract(data, '$.reply_holds') IS NOT NULL "
@@ -1428,9 +1429,16 @@ class Store:
                 "OR (json_extract(data, '$.kind') = 'doc' AND json_extract(data, '$.reply_inflight') > 0)")
         except sqlite3.OperationalError:  # an SQLite without JSON: each kept run read
             rows = self._all("SELECT * FROM runs")
-        return [run for run in (self._run_row(r) for r in rows)
-                if run.get("reply_holds") or "claimed" in (run.get("fallback"), run.get("timeout_notice"))
-                or (run.get("kind") == "doc" and int(run.get("reply_inflight") or 0) > 0)]
+        out = []
+        for r in rows:
+            try:
+                run = self._run_row(r)
+                if (run.get("reply_holds") or "claimed" in (run.get("fallback"), run.get("timeout_notice"))
+                        or (run.get("kind") == "doc" and int(run.get("reply_inflight") or 0) > 0)):
+                    out.append(run)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                out.append({"id": r["id"], "unreadable": True})
+        return out
 
     def runs_in_thread(self, chat_id: str, thread_key: str) -> List[dict]:
         rows = self._all("SELECT * FROM runs WHERE chat_id = ? AND thread_key = ? ORDER BY created DESC", (chat_id, thread_key))

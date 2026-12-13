@@ -499,39 +499,60 @@ class ConnectorApp:
             self.ready.set()
 
     def _settle_cut_off(self) -> bool:
-        """What a stop left held (agent.settle_cut_off), settled before anything else starts: tried again, each wait
-        twice the one before (at most 5 s), until it is all settled; once that has taken cut_off_alert_after, the user
-        is told (_cut_off_alert). False when the extension stops meanwhile."""
-        began, wait, told = time.monotonic(), 0.05, False
-        left = settle_cut_off(self.store)
-        while left is None or left:
+        """What a stop left held (agent.settle_cut_off), settled before anything else starts: a store error is tried
+        again, each wait twice the one before (at most 5 s), until it is all settled, and once that has taken
+        cut_off_alert_after the user is told; a run whose data is not as written is given up after a few tries (left
+        as it is), the user told at once, and the start goes on. False when the extension stops meanwhile."""
+        began, wait, told, gave_up = time.monotonic(), 0.05, False, 0
+        result = settle_cut_off(self.store)
+        while True:
+            left = None
+            if result is not None:
+                left, given_up = result
+                if given_up and not gave_up:
+                    gave_up = len(given_up)
+                    self._unreadable_alert(gave_up)
+                if not left:
+                    break
             if not told and time.monotonic() - began >= self.timing.cut_off_alert_after:
                 told = True
                 self._cut_off_alert(time.monotonic() - began)
             if self.closing.wait(wait):
                 return False
             wait = min(wait * 2, 5.0)
-            left = settle_cut_off(self.store, left)
+            result = settle_cut_off(self.store, left)
         if told:
             log.warning("what a stop left held is settled after %ds: starting", int(time.monotonic() - began))
         return True
 
     def _cut_off_alert(self, waited: float) -> None:
-        """The start is held by what a stop left held that the store will not let be settled: the user is told once,
-        through the notice the link alerts use (linkwatch.py, its permission); the log says it either way."""
+        """The start is held by what a stop left held that the store will not let be settled: the user is told once."""
         log.warning("what a stop left held is still not settled after %ds: nothing is taken in until it is",
                     int(waited))
+        name = self.platform.name
+        self._start_alert("openmate-start-", "%s扩展还没启动完" % name,
+                          ("%s扩展启动时要先整理上次停下时没发完的回复，已经约 %d 秒没有整理完（扩展的本地数据库出错了）。"
+                           "整理完之前收不到新消息，/agent 和自动代答也不工作；扩展会一直重试。") % (name, max(1, int(waited))))
+
+    def _unreadable_alert(self, n: int) -> None:
+        """Runs whose data is not as written were left as they are at start (agent.settle_cut_off): told once."""
+        log.warning("%d /agent request(s) with data not as written were left as they are at start", n)
+        name = self.platform.name
+        self._start_alert("openmate-data-", "%s扩展跳过了 %d 条读不懂的记录" % (name, n),
+                          ("%s扩展启动时有 %d 条 /agent 请求的本地记录读不懂，没法整理上次停下时没发完的回复，已经原样"
+                           "跳过：这几条请求之后的回复可能发不出去，其他请求和收发照常。反复出现的话，请把扩展日志发给开发者。")
+                          % (name, n))
+
+    def _start_alert(self, prefix: str, title: str, body: str) -> None:
+        """A notice to the user about the start, through the one the link alerts use (linkwatch.py, its permission);
+        the log says it either way."""
         watch = getattr(self, "link_watch", None)
         if watch is None or not watch.can_notify():
             return
-        name = self.platform.name
         try:
-            self.hub.request("POST", "/api/v1/notify", {
-                "id": ("openmate-start-" + self.cid)[:56], "title": "%s扩展还没启动完" % name,
-                "body": ("%s扩展启动时要先整理上次停下时没发完的回复，已经约 %d 秒没有整理完（扩展的本地数据出错了）。"
-                         "整理完之前收不到新消息，/agent 和自动代答也不工作；扩展会一直重试。") % (name, max(1, int(waited))),
-                "push_level": "P1"}, timeout=NOTIFY_WAIT)
-        except Exception as e:  # noqa: BLE001 (the start goes on waiting either way)
+            self.hub.request("POST", "/api/v1/notify", {"id": (prefix + self.cid)[:56], "title": title[:120],
+                                                         "body": body[:1000], "push_level": "P1"}, timeout=NOTIFY_WAIT)
+        except Exception as e:  # noqa: BLE001 (the start goes on either way)
             log.info("the start's alert was not sent (%s)", type(e).__name__)
 
     def shutdown(self) -> None:
