@@ -9,11 +9,13 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import os
 import sqlite3
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from harness import ROOT, FixtureWorld, Harness, fast, wait_until
+from openmate_core.app import ConnectorApp
 from openmate_core.backend import BackendError, Chat, RecentChatsPage
 
 
@@ -1099,12 +1101,14 @@ class OwedTest(unittest.TestCase):
     CHAT = "chat_example_dm_a"
 
     def signed_in(self, **timing):
-        h = Harness(self, config={"agent": True}, timing=fast(catchup_messages=10, **timing))
+        timing.setdefault("catchup_messages", 10)
+        h = Harness(self, config={"agent": True}, timing=fast(**timing))
         h.sign_in()
         caught_up(h)
         return h
 
-    def pushed_not_stored(self, h, text):
+    def pushed_not_stored(self, h, text, chat=None, after=30):
+        chat = chat or self.CHAT
         real = h.app.ingest
 
         def ingest(msgs, live, *a, **kw):
@@ -1114,11 +1118,11 @@ class OwedTest(unittest.TestCase):
 
         with patch.object(h.app, "ingest", side_effect=ingest), self.assertLogs("openmate", "ERROR"), \
                 self.assertRaises(sqlite3.OperationalError):
-            h.world.push(self.CHAT, "me", text)  # the backend logs it and goes on (Feishu's _take_pushed)
-        m = h.world.history[self.CHAT][-1]
-        for i in range(30):  # a page's worth and more after it, stored as they come
-            h.world.push(self.CHAT, "user_example_a", "之后的第 %d 条" % i)
-        self.assertNotIn(m.id, stored(h, self.CHAT))
+            h.world.push(chat, "me", text)  # the backend logs it and goes on (Feishu's _take_pushed)
+        m = h.world.history[chat][-1]
+        for i in range(after):  # a page's worth and more after it, stored as they come
+            h.world.push(chat, "user_example_a", "之后的第 %d 条" % i)
+        self.assertNotIn(m.id, stored(h, chat))
         return m
 
     def test_read_again_as_history_soon(self):
@@ -1137,6 +1141,42 @@ class OwedTest(unittest.TestCase):
         wait_until(lambda: m.id in stored(h2, self.CHAT), what="the message read again after the restart")
         self.assertEqual(h2.app.store.runs_for_request(self.CHAT, m.id), [])
         self.assertEqual(h2.http.starts(), [])
+
+    def test_a_gap_kept_from_before_a_restart_is_not_written_over_by_a_new_one(self):
+        # astra b 3: after a restart, before its first catch-up is over, another live message is not stored (B): the
+        # gap kept from the run before (A) stays owed beside it, in the same chat (the earliest) or in another one
+        for other in (self.CHAT, "chat_example_dm_b"):
+            with self.subTest(b_in=other):
+                h = self.signed_in(catchup_retry_min=60.0)  # not before the restart
+                a = self.pushed_not_stored(h, "/agent 重启前没存下的 A")
+                real = ConnectorApp._catch_up
+                gate = threading.Event()
+
+                def held(app, *args, **kw):
+                    gate.wait(10)  # the first catch-up after the restart is not over yet
+                    return real(app, *args, **kw)
+
+                with patch.object(ConnectorApp, "_catch_up", held):
+                    h2 = h.restart()
+                    h2.wait_ok()
+                    wait_until(lambda: h2.app._catchup_running, what="the catch-up begun")
+                    b = self.pushed_not_stored(h2, "/agent 重启后、补读结束前没存下的 B", chat=other)
+                    gate.set()
+                    wait_until(lambda: b.id in stored(h2, other), timeout=8, what="B read again")
+                    wait_until(lambda: a.id in stored(h2, self.CHAT), timeout=8, what="A read again too")
+                self.assertEqual(h2.http.starts(), [], "history: never acted on")
+                wait_until(lambda: h2.app.store.meta_get("catchup_owed") == "", what="nothing owed any more")
+                h2.close()
+
+    def test_a_gap_deeper_than_one_read_back_is_read_on_until_it_is_reached(self):
+        # astra b 3: 600 stored after it, a read back of 20 full pages of 30 ends just short of it: still owed (the
+        # next read goes on from there), never dropped before it is reached
+        h = self.signed_in(catchup_retry_min=0.3, catchup_messages=30, catchup_max_pages=20)
+        m = self.pushed_not_stored(h, "/agent 后面又存了 600 条的那条", after=600)
+        wait_until(lambda: m.id in stored(h, self.CHAT), timeout=15, what="the message read again")
+        self.assertEqual(h.app.store.runs_for_request(self.CHAT, m.id), [], "history: never acted on")
+        self.assertEqual(h.http.starts(), [])
+        wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", what="nothing owed any more")
 
 
 if __name__ == "__main__":
