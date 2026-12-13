@@ -670,6 +670,20 @@ class SignOutReplayTest(Base):
             time.sleep(0.5)
         self.assertEqual(links[-1], ("down", "AgentWechat 断开了与微信的连接"))
 
+    def test_a_whole_sign_out_read_back_while_reconnecting_now_stays_down(self):
+        b = self.signed_in()
+        self.signed_out_and_in_while_not_listening(b)
+        real = self.hub.account_obj
+
+        def account_obj():  # signed in again, AgentWechat still reconnecting to WeChat: not connected yet
+            return dict(real(), connection="reconnecting")
+
+        with patch.object(self.hub, "account_obj", side_effect=account_obj):
+            got, links, stop, err = self.listen(b)
+            self.assertTrue(wait_until(lambda: ("down", "AgentWechat 断开了与微信的连接") in links), links)
+            time.sleep(0.5)
+        self.assertEqual(links[-1], ("down", "AgentWechat 断开了与微信的连接"))
+
     def test_an_older_sign_out_read_while_still_signed_out_keeps_the_link_down(self):
         b = self.signed_in()
         got, links, err, last = self.signed_out(b)
@@ -679,7 +693,7 @@ class SignOutReplayTest(Base):
         def account_obj():
             obj = real()
             if once and once.pop():  # signed in for the connect's check only: signed out again by the next read
-                obj.update(authenticated=True, connection="connected", ownUsername=self.hub.me)
+                obj.update(authenticated=True, connection="online", ownUsername=self.hub.me)
             return obj
 
         n = len(links)

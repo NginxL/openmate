@@ -466,5 +466,6 @@ class FakeHub:
 
     def account_obj(self) -> dict:
         return {"id": self.account, "alias": "me", "authenticated": self.authenticated,
-                "connection": "connected" if self.authenticated else "disconnected",
+                # AgentWechat's own values (wechat-core runtime.rs account_status): online, reconnecting, disconnected
+                "connection": "online" if self.authenticated else "disconnected",
                 "ownUsername": self.me if self.authenticated else None}

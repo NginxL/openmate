@@ -1462,8 +1462,9 @@ class HubLink:
         cursor stops after the first that says signed out, so after a sign-in the stream opens on the next; and an
         extension that was not listening at all reads every one of them. The account is asked again here: None when
         it is not signed in, or the hub cannot say (down, as for a sign-out read live); else the sign-out is over
-        (the stream goes on), and True when the account says it is connected now (or does not say: as a reconnect
-        would take it), False when it says otherwise; _OtherAccount when another account is signed in."""
+        (the stream goes on), and True when the account says it is connected now (online, or it does not say: as a
+        reconnect would take it), False when it says otherwise (reconnecting, disconnected); _OtherAccount when another
+        account is signed in."""
         try:
             a = self._check_account()
         except _SignedOut:
@@ -1473,7 +1474,8 @@ class HubLink:
             return None
         log.info("a sign-out from before this stream was read again: signed in still, the stream goes on")
         conn = a.get("connection")
-        return conn is None or str(conn) == "connected"
+        # AgentWechat says online (reconnecting and disconnected are not connected); connected as the hub's events say
+        return conn is None or str(conn) in ("online", "connected")
 
     def _on_event(self, gen: int, ev: dict, stop: threading.Event, replay: bool) -> str:
         """Handle one log event and return any signal it carries about the WeChat connection."""
