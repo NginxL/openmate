@@ -497,6 +497,34 @@ class ReconnectWaitTest(Base):
         self.assertTrue(any("went through after %d failures" % (wh.STUCK_AFTER + 2) in line for line in logs.output))
         self.assertEqual(links.count(("down", wh.STUCK)), 3, "said from the third failure on, while it lasts")
 
+    def test_an_event_stuck_when_the_log_drops_it_is_still_never_skipped(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits), patch.object(wh, "CATCH_UP_EVERY", 0.0, create=True):
+            got, links, stop, _ = self.listen(b)
+            self.hub.push("noise", {})
+            before = "account-1:%d" % self.hub.cursor()
+            self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") == before))
+            self.hub.fail_messages = 10 ** 6  # its message answers 503 each time it is read
+            self.hub.big_chats.add("wxid_friend")  # and its chat's messages cannot be listed either
+            self.hub.message("wxid_friend", "一直读不出来的那条")
+            self.assertTrue(wait_until(lambda: ("down", wh.STUCK) in links, timeout=15), links)
+            listed = len(self.hub.sent("/threads"))
+            self.hub.oldest = self.hub.cursor()  # the log drops it: a stream from before it is event_cursor_expired
+            self.assertTrue(wait_until(lambda: len(self.hub.sent("/threads")) > listed, timeout=10),
+                            "the catch-up from the chat list")
+            time.sleep(1.5)  # tried again and again meanwhile
+            self.assertEqual(b.store.get("hub_cursor"), before, "the cursor stays before it: never skipped")
+            self.assertFalse(any(h.text == "一直读不出来的那条" for h in self.history))
+            self.assertEqual(links[-1], ("down", wh.STUCK))
+            self.hub.fail_messages = 0  # the hub can read it again: it comes, as history, then the rest from the log
+            self.assertTrue(wait_until(lambda: any(h.text == "一直读不出来的那条" for h in self.history), timeout=15))
+            self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") != before, timeout=5))
+            self.assertTrue(wait_until(lambda: links[-1] == ("up", ""), timeout=5), links)
+            self.hub.message("wxid_x", "之后的")
+            self.assertTrue(wait_until(lambda: any(g.text == "之后的" for g in got), timeout=8), links)
+            stop.set()
+
     def test_a_refused_token_on_an_events_read_is_said_as_itself(self):
         b = self.signed_in()
         waits = []

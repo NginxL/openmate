@@ -56,6 +56,7 @@ SOFT_DOWN_RETRY = 60.0  # after this long without another tick failure, let the 
 SIGNED_OUT_POLL = 5.0  # while the account is not signed in there, whether it is is asked at least this often
 STUCK_AFTER = 3  # the same event failing this many times in a row is said (the link's reason, the log)…
 STUCK_NOTE_EVERY = 10  # …and the log says it again every this many failures more
+CATCH_UP_EVERY = 60.0  # a log that no longer has the cursor's events is caught up from the chat list this often at most
 TAKEN_SLACK = 0.0  # one clock on this computer: committed before the stream was taken is before it
 OWN_WAIT = 20.0  # a send to the chat still in flight is waited for this long before an outgoing message is judged
 PENDING_KEEP = 30 * 86400.0  # how long a send with no known outcome is asked about (as long as the core keeps it)
@@ -1242,9 +1243,11 @@ class HubLink:
         backoff = 1.0
         caught_up = -1e9
         stuck_at, stuck = "", 0  # the event that failed the last time it was read, and how many times in a row
+        stuck_ev: Optional[dict] = None  # that event itself: handled again by itself should the log drop it
         while not stop.is_set() and self._alive:
             reason = "连接断开，正在重连"
             handling = failed_on = ""  # the event being handled now; the one this round failed on
+            handling_ev: Optional[dict] = None
             try:
                 self._check_account()
                 head, _ = self._head()
@@ -1280,7 +1283,7 @@ class HubLink:
                     cur = str(ev.get("cursor") or eid or "") if isinstance(ev, dict) else ""
                     if not cur.isdigit():
                         continue
-                    handling = cur
+                    handling, handling_ev = cur, ev
                     # committed before this stream was taken: kept while not listening, history only
                     replay = stamp(ev.get("createdAt")) < taken - TAKEN_SLACK
                     signal = self._on_event(gen, ev, stop, replay=replay)
@@ -1300,11 +1303,11 @@ class HubLink:
                         self._emit(gen, {"event": "link", "up": True})
                     after = int(cur)
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
-                    handling = ""
+                    handling, handling_ev = "", None
                     if stuck_at and after >= int(stuck_at):
                         if stuck >= STUCK_AFTER:
                             log.warning("the event at cursor %s went through after %d failures in a row", stuck_at, stuck)
-                        stuck_at, stuck = "", 0
+                        stuck_at, stuck, stuck_ev = "", 0, None
                     if signal == "signed_out":
                         over = self._signed_out_before() if replay else None
                         if over is None:
@@ -1323,19 +1326,35 @@ class HubLink:
             except _OtherAccount:
                 reason = OTHER_ACCOUNT
             except HubError as e:
-                if e.code == "event_cursor_expired" and time.monotonic() - caught_up > 60:
+                if e.code == "event_cursor_expired" and time.monotonic() - caught_up > CATCH_UP_EVERY:
                     caught_up = time.monotonic()  # once a minute at most: a log that keeps expiring backs off
                     log.warning("AgentWechat no longer has events after %s: catching up from the chat list", after)
                     try:
+                        if stuck_ev is not None:
+                            # the event that keeps failing is gone from the log: handled again by itself (as
+                            # history) before the chat list's catch-up moves the cursor past it; failing still, the
+                            # cursor stays before it (never skipped, as in the stream)
+                            self._on_event(gen, stuck_ev, stop, replay=True)
+                            log.warning("the event at cursor %s went through by itself after %d failures in a row "
+                                        "(the log no longer has it)", stuck_at, stuck)
+                            stuck_at, stuck, stuck_ev = "", 0, None
                         after = self._catch_up(gen, stop)
                         self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                         continue
                     except (HubError, HubDown) as e2:
                         reason = "补读漏掉的消息时出错：%s" % e2
+                        failed_on = stuck_at  # still the event that keeps failing (when one does)
+                    except Exception:
+                        if stuck_ev is None:
+                            raise
+                        log.exception("the event the AgentWechat log dropped failed again")
+                        failed_on = stuck_at
                 elif e.status in (401, 403):
                     reason = self._refusal(e)
                 elif e.code in ("auth_required", "profile_keys_missing"):
                     reason = SIGNED_OUT
+                elif e.code == "event_cursor_expired" and stuck >= STUCK_AFTER:
+                    reason = STUCK  # the catch-up's next turn is not yet: still the event that keeps failing
                 else:
                     reason = "AgentWechat 出错了：%s" % e.code
                     failed_on = handling  # the hub answered an event's read with an error of its own
@@ -1347,7 +1366,9 @@ class HubLink:
             if stop.is_set():
                 return
             if failed_on:
-                stuck = stuck + 1 if failed_on == stuck_at else 1
+                if failed_on != stuck_at:
+                    stuck, stuck_ev = 0, handling_ev
+                stuck += 1
                 stuck_at = failed_on
                 if stuck >= STUCK_AFTER:
                     reason = STUCK
