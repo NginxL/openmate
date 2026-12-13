@@ -633,6 +633,53 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         self.answered_once(h, "终于好了")
         self.assertEqual(len(h.sent()), self.before + 1, "the notice, and nothing after it")
 
+    def test_data_not_as_written_holds_the_start_and_tells_once_until_it_is_mended(self):
+        # two runs whose data no version of this program writes (a held place whose key is a list; a document's count
+        # too big for an integer) and a plain one held when the extension stopped. The start stays held: no live link,
+        # nothing sent, the user told once. Mended (one row fixed, the other deleted), the same start goes on by
+        # itself and settles the plain one
+        h, rid = self.h, self.run["id"]
+        with h.app.agent._lock(rid):
+            cur = h.app.store.run_get(rid)
+            cur["reply_inflight"], cur["reply_holds"] = 1, {"cut": "agent:%s:%s" % (rid, "0" * 32)}
+            h.app.store.run_put(cur)
+        before = len(h.sent())
+        h.close()
+        wait_until(lambda: h.world.listener is None, what="the stopped run's live link gone")
+        path = os.path.join(h.data_dir, "openmate.db")
+        odd_key, odd_count = "omr_" + "5" * 20, "omr_" + "6" * 20
+        db = sqlite3.connect(path, timeout=5)
+        with db:
+            for run_id, data in ((odd_key, '{"reply_inflight": 1, "reply_holds": {"cut": ["bad"]}, "replies": 0}'),
+                                 (odd_count, '{"kind": "doc", "reply_inflight": 1e999, "replies": 0}')):
+                db.execute("INSERT INTO runs (id, chat_id, request_id, thread_key, state, created, updated, data) "
+                           "VALUES (?, ?, ?, ?, 'done', ?, ?, ?)", (run_id, TEAM, run_id, run_id, time.time(),
+                                                                  time.time(), data))
+        db.close()
+        h = h.restart(platform=h.platform, timing=fast(cut_off_alert_after=0.3), scopes=h.scopes + ["notify"],
+                      initialize=False)
+        with patch("harness.wait_until", lambda *a, **kw: None):
+            h.initialize()  # (not waiting for the start: it is held)
+        notes = lambda: h.http.posts("/api/v1/notify")  # noqa: E731
+        wait_until(lambda: notes(), what="the user told")
+        time.sleep(0.6)  # (a few more tries meanwhile: still held, told no more)
+        self.assertFalse(h.app.ready.is_set(), "the start is held")
+        self.assertIsNone(h.world.listener, "no live link")
+        self.assertEqual(len(h.sent()), before, "nothing sent")
+        self.assertEqual(len(notes()), 1, "told once")
+        self.assertIn("还没启动完", notes()[0]["body"]["title"])
+        db = sqlite3.connect(path, timeout=5)
+        with db:  # mended: one fixed, the other deleted
+            db.execute("UPDATE runs SET data = ? WHERE id = ?", ('{"reply_inflight": 0, "replies": 0}', odd_key))
+            db.execute("DELETE FROM runs WHERE id = ?", (odd_count,))
+        db.close()
+        wait_until(h.app.ready.is_set, timeout=15, what="the same start going on")
+        h.wait_ok()
+        self.assertEqual(h.app.store.run_get(rid)["reply_inflight"], 0, "the plain one settled")
+        self.assertEqual((len(notes()), len(h.sent())), (1, before), "(told, sent)")
+        h.tool("agent_reply", request=rid, text="一切正常。")
+        self.assertEqual(len(h.sent()), before + 1, "its reply now goes, once")
+
     def test_one_run_failing_to_settle_leaves_the_others_settled_and_is_tried_again(self):
         h = self.h
         second = running(h, ask(h, "/agent 状态二"))
