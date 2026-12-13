@@ -1007,18 +1007,24 @@ class ConnectorApp:
                 kind, reason = "down", "连接断开了"
                 if restore:
                     try:
-                        acct = self.backend.restore(dict(self._credentials or {}))
+                        # asked of the service, nothing taken yet: the adapter's session and any renewed credentials
+                        # wait for the checks below (a refused sign-in's check must find the same account)
+                        ready = self.backend.prepare_restore(dict(self._credentials or {}))
                         # checked and kept at once, never between a sign-in's (or a logout's) steps: one that came
                         # while this restore asked the service starts its own link (gen), and this one leaves the
                         # store alone
                         with self._login_lock:
                             if stop.is_set() or gen != self._gen:
+                                self._drop_restore(ready)
                                 return  # signed out or in again meanwhile: this restore is not the account's any more
-                            if recheck is not None and (acct.id != recheck[0] or self._account_epoch != recheck[1]):
+                            if recheck is not None and (ready.account.id != recheck[0]
+                                                        or self._account_epoch != recheck[1]):
                                 # the saved sign-in tried again is not the account the link was for: never taken
+                                self._drop_restore(ready)
                                 log.warning("a refused sign-in tried again came back as another account: left expired")
                                 self._set_link(gen, "expired", CredentialsExpired().message)
                                 return
+                            acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
                             self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
                             self._remember_account(acct)
                         if recheck is not None:
@@ -1099,6 +1105,13 @@ class ConnectorApp:
                 backoff = min(backoff * 2, t.backoff_max)
         finally:
             self._recheck_over(marker)
+
+    @staticmethod
+    def _drop_restore(ready) -> None:
+        try:
+            ready.drop()
+        except Exception:
+            log.exception("letting go of a restore not taken failed")
 
     def _recheck_over(self, at: Optional[float]) -> None:
         """The restore a refused sign-in waited for (signin_recheck_at, at) has its result: the mark goes, unless a newer

@@ -720,6 +720,30 @@ class RestoreTest(Base):
         auth.save()
         self.assertEqual([r["csrf_token"] for r in self.rotated[1:]], ["csrf-2"])
 
+    def test_a_prepared_restore_keeps_nothing_until_it_is_taken(self):
+        b = self.backend()
+        S.api_answers["chatters.PullChattersByIdsRequest"] = {"chatters": {ME: {"name": "示例用户"}}}
+        c = dict(CREDS, app_key="", user_name="")  # LarkAgentX fills these in: renewed credentials to hand over
+        ready = b.prepare_restore(c)
+        self.assertEqual(ready.account.id, ME)
+        self.assertEqual(b._session(), (None, None), "no session before the core took it")
+        self.assertEqual(self.rotated, [], "no credentials handed over before the core took it")
+        ready.drop()
+        self.assertEqual(b._session(), (None, None))
+        self.assertEqual(self.rotated, [])
+        ready = b.prepare_restore(c)
+        self.assertEqual(ready.take().id, ME)
+        self.assertEqual(b._session()[1].id, ME)
+        self.assertEqual([r["app_key"] for r in self.rotated], ["appkey-fetched"], "handed over once taken")
+
+    def test_a_prepared_restore_taken_after_a_logout_is_let_go(self):
+        b = self.backend()
+        ready = b.prepare_restore(dict(CREDS))
+        b.logout()  # signed out here while the core checked it
+        with self.assertRaises(BackendError):
+            ready.take()
+        self.assertEqual(b._session(), (None, None))
+
     def test_expired_only_when_refused_twice(self):
         b = self.backend()
         S.tickets = ["expired", "expired"]

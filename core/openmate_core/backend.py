@@ -168,6 +168,26 @@ class LoginDone:
     account: Account
 
 
+class RestoreReady:
+    """A restore asked of the service and not taken yet (Backend.prepare_restore). account: whose sign-in it found.
+    take() makes it the adapter's session (and hands over any credentials the restore renewed), and returns the
+    account; it may raise BackendError when the session moved on meanwhile (a sign-in or a logout here). drop() lets
+    it go: nothing of it is kept. The core calls one of them, once."""
+
+    def __init__(self, account: Account, take: Optional[Callable[[], Account]] = None,
+                 drop: Optional[Callable[[], None]] = None):
+        self.account = account
+        self._take = take
+        self._drop = drop
+
+    def take(self) -> Account:
+        return self._take() if self._take is not None else self.account
+
+    def drop(self) -> None:
+        if self._drop is not None:
+            self._drop()
+
+
 @dataclass
 class RecentChatsPage:
     chats: List[Chat]
@@ -322,6 +342,14 @@ class Backend(abc.ABC):
     @abc.abstractmethod
     def restore(self, credentials: Dict) -> Account:
         """Sign in again with saved credentials (no QR). Raise CredentialsExpired when they no longer work."""
+
+    def prepare_restore(self, credentials: Dict) -> RestoreReady:
+        """restore in two steps: the service asked now (the same errors as restore), nothing kept yet: no session
+        taken, no renewed credentials handed over; then RestoreReady.take() once the core has checked whose it is and
+        that it is still wanted, or drop(). An adapter whose restore takes a session another account's could be
+        mistaken for overrides it (Feishu). The default restores at once: take() returns that account, drop() leaves
+        it as it is."""
+        return RestoreReady(self.restore(credentials))
 
     def logout(self) -> None:
         """Forget the session (the core deletes the saved credentials itself)."""

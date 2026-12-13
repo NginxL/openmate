@@ -41,7 +41,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 from openmate_core.backend import (Account, Backend, BackendError, Chat, CredentialsExpired, DocMention, LoginDone, LoginQR,
-                                   Media, Message, Person, RecentChatsPage, SendRejected, SignInRefused)
+                                   Media, Message, Person, RecentChatsPage, RestoreReady, SendRejected, SignInRefused)
 from openmate_core import markup
 from openmate_core.textutil import mention_spans, span_pieces
 
@@ -1520,6 +1520,12 @@ class LarkXBackend(Backend):
         return LoginDone(credentials=dict(creds), account=acct)
 
     def restore(self, credentials: Dict) -> Account:
+        return self.prepare_restore(credentials).take()
+
+    def prepare_restore(self, credentials: Dict) -> RestoreReady:
+        """The service asked (the ticket, a client, the name), nothing kept: take() makes it the session, unless a
+        sign-in or logout came since this began (BackendError), and hands over what LarkAgentX filled in; drop()
+        closes its client. The core checks whose it is in between (a refused sign-in's check: the same account)."""
         c = credentials if isinstance(credentials, dict) else {}
         if not c.get("cookies") or not isinstance(c.get("cookies"), dict) or not c.get("user_id"):
             raise CredentialsExpired("保存的%s登录信息不完整，需要重新扫码登录" % self.region.label)
@@ -1543,10 +1549,15 @@ class LarkXBackend(Backend):
         name = str(c.get("user_name") or "") or self._chatter_name(client, uid)
         acct = Account(uid, name)
         creds = self._creds_of(auth, name)
-        self._set_session(auth, client, acct, creds, since=since)
-        if creds != {k: c.get(k) for k in creds}:
-            self._rotated(creds)  # LarkAgentX filled something in (the app key, the name): seal the new copy
-        return acct
+        renewed = creds != {k: c.get(k) for k in creds}  # LarkAgentX filled something in (the app key, the name)
+
+        def take() -> Account:
+            self._set_session(auth, client, acct, creds, since=since)
+            if renewed:
+                self._rotated(creds)  # seal the new copy, once it is the session's
+            return acct
+
+        return RestoreReady(acct, take, lambda: self._close_client(client))
 
     def logout(self) -> None:
         with self._lock:

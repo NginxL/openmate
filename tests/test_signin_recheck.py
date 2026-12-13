@@ -11,7 +11,7 @@ import time
 import unittest
 
 from harness import Harness, fast, wait_until
-from openmate_core.backend import Account, SignInRefused
+from openmate_core.backend import Account, CredentialsExpired, RestoreReady, SignInRefused
 from openmate_core.fixture import FixtureBackend, FixtureWorld
 
 OTHER = Account("user_example_other", "另一个示例用户")
@@ -19,7 +19,9 @@ NOTIFY = ["agents.control", "agents.read", "assistant.ask", "kb.read", "notify"]
 
 
 class Refusing(FixtureBackend):
-    """The fixture, whose service refuses the sign-in's ticket while the world says so."""
+    """The fixture, whose service refuses the sign-in's ticket while the world says so. Its restore, as Feishu's, takes
+    the session it found and hands over the credentials it renewed: the second step (take) only, after the core's
+    checks (prepare_restore)."""
 
     def __init__(self, world):
         super().__init__(world)
@@ -28,8 +30,13 @@ class Refusing(FixtureBackend):
         world.restores = 0  # restores asked for
         world.restore_takes = 0.0  # each restore asks the service this long (Feishu's: a round trip, 2 s refused)
         world.restore_seen = None  # called as each restore begins and as it ends (before its answer is given)
+        world.taken = []  # the accounts whose restored session the adapter took
+        world.handed = []  # the accounts whose renewed credentials it handed to the core
 
     def restore(self, credentials):
+        return self.prepare_restore(credentials).take()
+
+    def prepare_restore(self, credentials):
         w = self.world
         with w.lock:
             w.restores += 1
@@ -43,7 +50,19 @@ class Refusing(FixtureBackend):
             w.restore_seen("end")
         if refused:
             raise SignInRefused()
-        return super().restore(credentials)
+        if w.expired or not credentials.get("fixture_token"):
+            raise CredentialsExpired()
+        acct = w.me
+
+        def take():
+            self.signed_in = acct
+            w.taken.append(acct.id)
+            if self.on_credentials is not None:  # renewed on the way (as LarkAgentX fills in an app key)
+                w.handed.append(acct.id)
+                self.on_credentials(dict(credentials, user=acct.id))
+            return acct
+
+        return RestoreReady(acct, take)
 
     def listen(self, on_message, on_link, stop):
         w = self.world
@@ -144,6 +163,9 @@ class SignInRecheckTest(unittest.TestCase):
         h.world.me = OTHER  # the saved sign-in now answers as someone else
         wait_until(lambda: h.app.signin_recheck_at is None and not link_threads(), timeout=5, what="the check")
         self.assertEqual(h.app.link, "expired")
+        self.assertEqual(h.world.taken, [], "the adapter never took the other account's session")
+        self.assertEqual(h.world.handed, [], "nor handed over its credentials")
+        self.assertEqual(h.app.backend.signed_in.id, me.id)
         self.assertEqual(h.app.account.id, me.id)
         self.assertEqual(h.app.store.meta_get("account_id"), me.id, "the store was not handed to the other one")
         self.assertEqual(h.app.store._all("SELECT COUNT(*) AS n FROM chats")[0]["n"], chats, "nothing wiped")
