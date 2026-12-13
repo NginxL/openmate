@@ -304,12 +304,16 @@ class FixtureBackend(Backend):
                     on_link(state, why)
                 stop.wait(0.02)
         finally:
+            # only this connection's own: a sign-in again starts the next listen without waiting for this one to end,
+            # and the next one may be up already (its listener and up_event are not this one's to clear)
             with w.lock:
-                w.listener = None
-                w.doc_listener = None
-                w.done_listener = None
-                w.reacted_listener = None
-            w.up_event.clear()
+                mine = w.listener is on_message
+                if mine:
+                    w.listener = None
+                    w.doc_listener = None
+                    w.done_listener = None
+                    w.reacted_listener = None
+                    w.up_event.clear()
 
     # reads
 
