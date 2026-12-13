@@ -249,7 +249,7 @@ class ConnectorApp:
         self._owed_mu = threading.Lock()  # one write of what is owed at a time (before _wipe_mu and self.lock)
         self._owed_due = False  # the catch-up thread reads them again next
         self._owed_timer: Optional[Timer] = None  # always the link's now (_gen): _next_link cancels the one before's
-        self._owed_tries = 0  # reads again that failed in a row
+        self._owed_tries = 0  # reads again that failed in a row, on this link (_next_link starts it over)
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
         self._done_ask = False  # ask the service about every chat that needs the user (after a catch-up)
@@ -1304,22 +1304,24 @@ class ConnectorApp:
         except Exception:
             if not self.closing.is_set():
                 log.exception("a live message could not be stored")
-                self._owe(gen, msg, epoch)
+                self._owe(msg, epoch)
             raise  # not taken: the backend must not count it delivered (it is delivered again, or read as history)
 
     # ------------------------------------------------------------------ live messages not stored, read again
 
-    def _owe(self, gen: int, msg: Message, epoch: Optional[int]) -> None:
+    def _owe(self, msg: Message, epoch: Optional[int]) -> None:
         """A live message the store did not take, which the service will not deliver again (acked already): its chat's
         earliest such position is kept, and soon (catchup_retry_min) the chat is read back past it, as history: what
-        came after it and was stored never hides it, and nothing in it is acted on again (/agent, 自动代答)."""
+        came after it and was stored never hides it, and nothing in it is acted on again (/agent, 自动代答). Owed by the
+        account, it is read on the link there is now: one signed in again since it was heard (its write failing only
+        after) does not leave it to that link's next catch-up."""
         if getattr(self.backend, "live_redelivered", False):
             return  # delivered again by the backend itself (WeChat's cursor stays before it)
         if msg.position <= 0 or not msg.chat_id:
             log.warning("a live message not stored has no place in its chat's history: it cannot be read again")
             return
         with self.lock:
-            now_epoch = self._account_epoch
+            now_epoch, now_gen = self._account_epoch, self._gen
             if epoch is not None and epoch != now_epoch:
                 return  # another account's by now
             if self._owed_epoch != now_epoch:
@@ -1339,7 +1341,7 @@ class ConnectorApp:
         log.warning("a live message was not stored: its chat is read again as history from its place (%d chat(s) owed)",
                     n)
         self._owed_keep(now_epoch)
-        self._owed_soon(gen, self.timing.catchup_retry_min)
+        self._owed_soon(now_gen, self.timing.catchup_retry_min)
 
     def _owed_keep(self, epoch: int) -> None:
         """What is owed now, written to the store: only once what the store kept from before (a run before this one)
@@ -1498,6 +1500,8 @@ class ConnectorApp:
                 log.info("a chat owed a read again was read %d pages back, not to its place yet: read on soon",
                          max(1, t.catchup_max_pages))
         with self.lock:
+            if gen != self._gen:
+                return  # the link before's round: its failures and its next read were its own
             self._owed_tries = self._owed_tries + 1 if failed else 0
             tries = self._owed_tries
         if short:  # going deeper each time (the read stops when its cursor does not): on soon
@@ -1558,6 +1562,7 @@ class ConnectorApp:
         if self._owed_timer is not None:
             self._owed_timer.cancel()
             self._owed_timer = None
+        self._owed_tries = 0  # a few times on each link: the one before giving up does not stop this one's
         return self._gen
 
     def _cancel_catch_up_retry(self) -> None:

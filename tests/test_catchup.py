@@ -1230,6 +1230,104 @@ class OwedTest(unittest.TestCase):
                 if how != "close":
                     self.assertIn(self.CHAT, json.loads(h.app.store.meta_get("catchup_owed")), "still owed")
 
+    def test_a_gap_heard_on_the_link_before_and_owed_after_a_sign_in_again_is_read_soon(self):
+        # heard on one link, its write failing only once the same account signed in again (a new link, its catch-up
+        # over): owed by the account, read again soon on the link there is now, not left for its next catch-up
+        h = self.signed_in(catchup_retry_min=60.0)
+        text = "/agent 换代前听到、换代后才没存下的"
+        entered, release, refused = threading.Event(), threading.Event(), []
+        real = h.app.ingest
+
+        def ingest(msgs, live, *args, **kw):
+            if live and any(m.text == text for m in msgs):
+                entered.set()
+                release.wait(10)  # the write under way while the account signs in again
+                raise sqlite3.OperationalError("database is locked")
+            return real(msgs, live, *args, **kw)
+
+        def push():
+            try:
+                h.world.push(self.CHAT, "me", text)
+            except sqlite3.OperationalError:
+                refused.append(True)
+
+        with patch("openmate_core.app.Timer", RetryTimer), patch.object(h.app, "ingest", side_effect=ingest), \
+                self.assertLogs("openmate", "ERROR"):
+            pusher = threading.Thread(target=push, daemon=True)
+            pusher.start()
+            self.assertTrue(entered.wait(5), "heard on the first link")
+            m = h.world.history[self.CHAT][-1]
+            for i in range(30):  # stored after it on the first link: the next catch-up stops at them
+                h.world.push(self.CHAT, "user_example_a", "之后的第 %d 条" % i)
+            h.sign_in()  # the same account again: a new link
+            caught_up(h)
+            self.assertIsNone(h.app._owed_timer)
+            release.set()
+            pusher.join(5)
+            self.assertEqual(refused, [True], "not taken: the backend does not count it delivered")
+            self.assertNotIn(m.id, stored(h, self.CHAT))
+            due = h.app._owed_timer
+            self.assertIsNotNone(due, "read again soon on the link there is now")
+            self.assertEqual(due.delay, h.app.timing.catchup_retry_min)
+            due.fire(h)
+        self.assertIn(m.id, stored(h, self.CHAT))
+        self.assertEqual(h.app.store.runs_for_request(self.CHAT, m.id), [], "history: never acted on")
+        self.assertEqual(h.http.starts(), [])
+
+    def test_a_new_link_tries_a_chat_that_cannot_be_read_afresh(self):
+        # the link before gave up reading a chat again (catchup_retries failed in a row): signed in again, the new
+        # link's first failure is tried again too, as many times
+        h = self.signed_in(catchup_retry_min=60.0, catchup_retries=1)
+        with patch("openmate_core.app.Timer", RetryTimer):
+            m = self.pushed_not_stored(h, "/agent 一直读不出来的那条")
+            h.world.history_fail_chats.add(self.CHAT)
+            for _ in range(2):  # the first read again and its one retry, both failing
+                h.app._owed_timer.fire(h)
+            self.assertIsNone(h.app._owed_timer, "given up on this link")
+            h.sign_in()  # the same account again: its catch-up reads the chat again, and fails again
+            caught_up(h)
+            due = h.app._owed_timer
+            self.assertIsNotNone(due, "the new link tries again")
+            self.assertEqual(due.delay, h.app.timing.catchup_retry_min, "its first failure")
+            h.world.history_fail_chats.clear()
+            due.fire(h)
+        self.assertIn(m.id, stored(h, self.CHAT))
+        self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
+
+    def test_a_read_again_of_the_link_before_failing_after_a_sign_in_again_does_not_count_on_the_new_one(self):
+        # the link before's read again, under way when the account signs in again, fails only after: that failure is
+        # the link before's, and the new link's own first failure is still tried again
+        h = self.signed_in(catchup_retry_min=60.0, catchup_retries=1)
+        entered, release = threading.Event(), threading.Event()
+        real_history = h.app.backend.history
+
+        def history(chat_id, *args, **kw):
+            if chat_id == self.CHAT and not release.is_set():
+                entered.set()
+                release.wait(10)  # read while the account signs in again
+                raise BackendError("网络不通", "unreachable")
+            return real_history(chat_id, *args, **kw)
+
+        with patch("openmate_core.app.Timer", RetryTimer):
+            m = self.pushed_not_stored(h, "/agent 换代时正在补读的那条")
+            with patch.object(h.app.backend, "history", history):
+                h.app._owed_timer.callback()  # its time came: read on the catch-up thread
+                self.assertTrue(entered.wait(5), "the link before's read again under way")
+                again = threading.Thread(target=h.sign_in, daemon=True)  # the same account again
+                again.start()
+                wait_until(lambda: h.app._catchup_pending is not None, what="the new link's catch-up queued")
+                h.world.history_fail_chats.add(self.CHAT)  # it cannot read the chat either
+                release.set()
+                again.join(10)
+                self.assertFalse(again.is_alive())
+                caught_up(h)
+            due = h.app._owed_timer
+            self.assertIsNotNone(due, "the new link's first failure is tried again")
+            self.assertEqual(due.delay, h.app.timing.catchup_retry_min)
+            h.world.history_fail_chats.clear()
+            due.fire(h)
+        self.assertIn(m.id, stored(h, self.CHAT))
+
     def test_a_gap_kept_from_before_a_restart_is_not_written_over_by_a_new_one(self):
         # astra b 3: after a restart, before its first catch-up is over, another live message is not stored (B): the
         # gap kept from the run before (A) stays owed beside it, in the same chat (the earliest) or in another one
