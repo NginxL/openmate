@@ -1290,12 +1290,16 @@ class Store:
                 continue
         return out
 
-    def sends_prune(self, before: float) -> None:
+    def sends_prune(self, before: float, keep: Iterable[str] = ()) -> None:
         # an outbound send's key (outbound.py, "outbound:<request_key>") is the hub's and may come again any time: it
         # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
-        # sends has none)
+        # sends has none). keep: keys something still to be settled refers to (agent.py, held_keys): they stay too
+        keep = sorted(set(keep))
+        if len(keep) > 500:
+            return  # (never so many: nothing pruned this time rather than a statement too long)
+        but = " AND key NOT IN (%s)" % ",".join("?" * len(keep)) if keep else ""
         self._tx(lambda db: db.execute("DELETE FROM sends WHERE updated < ? AND state != 'sending' "
-                                       "AND key NOT LIKE 'outbound:%'", (before,)), count=False)
+                                       "AND key NOT LIKE 'outbound:%'" + but, (before, *keep)), count=False)
 
     def sent_message(self, msg_id: str, kind: str) -> bool:
         """Whether a completed send of this kind returned the service's message ID."""
@@ -1408,8 +1412,9 @@ class Store:
         rows = self._all("SELECT * FROM runs WHERE state IN (%s) ORDER BY created" % ",".join("?" * len(states)), states)
         return [self._run_row(r) for r in rows]
 
-    def runs_holding_replies(self) -> List[dict]:
-        """The runs with a reply's place still held (reply_holds, agent.py): at start, those a stop cut off."""
+    def runs_cut_off(self) -> List[dict]:
+        """The runs a stop may have cut off in the middle of a send (agent.py, settle_cut_off): a reply's place still
+        held (reply_holds). At start, before anything else reads a run."""
         try:
             rows = self._all("SELECT * FROM runs WHERE json_extract(data, '$.reply_holds') IS NOT NULL")
         except sqlite3.OperationalError:  # an SQLite without JSON: each kept run read

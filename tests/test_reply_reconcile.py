@@ -1,10 +1,12 @@
 """A reply the extension stopped in the middle of (a crash, a restart) at each point of its way: after its place was
-held, after it went out, and before its bookkeeping. The next start settles the place it held by the send journal:
-surely not sent, the place is free again; gone, it is recorded; may have gone, it keeps the one reply taken. Nothing
-goes out twice, asked again with the same words or reworded, and the turn's end posts no second answer either.
+held, after it went out, and before its bookkeeping; and the fallback and the timeout notice, cut off after they were
+claimed. The next start settles what was held by the send journal, before anything else reads a run or the journal is
+pruned: surely not sent, the place is free again (and an end decided meanwhile is decided again); gone, it is recorded;
+may have gone, it keeps the one reply taken. Nothing goes out twice, asked again with the same words or reworded, nor
+as a fallback and then the same words again.
 
 Each cut is the store as it was at that point (an SQLite backup taken there), and the next run of the program starts
-on it with the same world: what a process killed there leaves behind."""
+on it with the same world: what a process killed there leaves behind. Each test counts what really went out."""
 
 try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
@@ -14,14 +16,19 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from harness import HubSideError, wait_until
+from openmate_core.agent import AgentRunner
+from openmate_core.store import Store
 from test_agent import agent, ask, replies, running
 from test_docreply import doc_run, make as doc_make, mention
 from test_wechat_platform import wechat
+
+DAY = 86400.0
 
 
 class Cut(Exception):
@@ -41,30 +48,58 @@ def _snapshot(h, test) -> str:
     return path
 
 
-def cut_and_restart(test, h, arm, request: str, text: str):
-    """agent_reply(request, text) with the extension stopped at the point arm(h, stop) marks (stop() there takes the
-    store as it is and ends the call, the first time only), then the next run of the program on that store."""
+def cut(test, h, arm, act, must_stop=True) -> str:
+    """act() with the extension stopped at the point arm(h, stop) marks (stop() there takes the store as it is and ends
+    what is under way there, the first time only); the store taken there. must_stop=False: a point that may never come
+    (then the store as act() left it)."""
     taken = []
 
     def stop():
         if not taken:
             taken.append(_snapshot(h, test))
+            # a killed process sends nothing more: what this one would still do after the stop never goes out
+            h.world.send_fail_always, h.world.doc_reply_fail = "rejected", True
             raise Cut()
 
     arm(h, stop)
-    with test.assertRaises(HubSideError):
-        h.tool("agent_reply", request=request, text=text)
-    test.assertEqual(len(taken), 1, "stopped at its point")
+    act()
+    if must_stop:
+        wait_until(lambda: taken, what="the stop at its point")
+    elif not taken:
+        taken.append(_snapshot(h, test))
+    return taken[0]
+
+
+def restart_on(test, h, snapshot: str):
+    """The next run of the program, on the store taken at a cut."""
     h.close()
+    wait_until(lambda: h.world.listener is None, what="the stopped run's live link gone")
+    h.world.send_fail_always, h.world.doc_reply_fail = None, False
     for ext in ("", "-wal", "-shm"):
         try:
             os.remove(os.path.join(h.data_dir, "openmate.db" + ext))
         except FileNotFoundError:
             pass
-    shutil.copyfile(taken[0], os.path.join(h.data_dir, "openmate.db"))
+    shutil.copyfile(snapshot, os.path.join(h.data_dir, "openmate.db"))
     h2 = h.restart(platform=h.platform)
     h2.wait_ok()
     return h2
+
+
+def reply(test, h, request: str, text: str, must_stop=True):
+    """The act of a cut: agent_reply(request, text), which the stop ends (when it comes)."""
+    def act():
+        try:
+            h.tool("agent_reply", request=request, text=text)
+        except HubSideError:
+            return
+        test.assertFalse(must_stop, "the reply was meant to be stopped")
+
+    return act
+
+
+def cut_reply(test, h, arm, request: str, text: str, must_stop=True):
+    return restart_on(test, h, cut(test, h, arm, reply(test, h, request, text, must_stop), must_stop))
 
 
 def after_the_hold(h, stop):
@@ -104,11 +139,32 @@ def before_the_bookkeeping(h, stop):
     h.app.store.send_finish = send_finish
 
 
+def ended(h, run):
+    """The run's end and what it posts are over: not running, its fallback not on its way, nothing to decide again."""
+    def over():
+        cur = h.app.store.run_get(run["id"])
+        return cur["state"] != "running" and cur.get("fallback") != "claimed" and not cur.get("end_again")
+
+    wait_until(over, what="the turn's end and its fallback, if any")
+
+
 def end_turn(h, run, words="一切正常，没有告警。"):
     h.http.add(run["session_id"], "assistant", "text", words)
     h.http.end_turn(run["session_id"])
-    wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the turn's end")
-    time.sleep(0.3)  # a fallback, if any, has gone by now
+    ended(h, run)
+
+
+def failing_once(key: str, failed: list):
+    """Store.send_get failing once for key (an SQLite error), as it may at start."""
+    real = Store.send_get
+
+    def send_get(store, k):
+        if k == key and not failed:
+            failed.append(k)
+            raise sqlite3.OperationalError("database is locked")
+        return real(store, k)
+
+    return patch.object(Store, "send_get", send_get)
 
 
 class WeChatCutOffReplyTest(unittest.TestCase):
@@ -123,8 +179,14 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         cur = h.app.store.run_get(self.run["id"])
         return cur["reply_inflight"], cur["replies"], cur.get("reply_ids") or [], cur.get("reply_holds") or {}
 
+    def refused(self, h, *texts):
+        for text in texts:
+            with self.assertRaises(HubSideError) as e:
+                h.tool("agent_reply", request=self.run["id"], text=text)
+            self.assertIn("只回复一次", e.exception.message)
+
     def test_cut_after_the_hold_the_same_answer_goes_once(self):
-        h = cut_and_restart(self, self.h, after_the_hold, self.run["id"], "一切正常。")
+        h = cut_reply(self, self.h, after_the_hold, self.run["id"], "一切正常。")
         self.assertEqual(len(h.sent()), self.before, "nothing went out before the stop")
         self.assertEqual(self.held(h), (0, 0, [], {}), "surely not sent: the place is free again")
         h.tool("agent_reply", request=self.run["id"], text="一切正常。")
@@ -135,78 +197,133 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         self.assertEqual(len(h.sent()), self.before + 1, "once, and no fallback after it")
 
     def test_cut_after_the_hold_a_reworded_answer_goes_once(self):
-        h = cut_and_restart(self, self.h, after_the_hold, self.run["id"], "一切正常。")
+        h = cut_reply(self, self.h, after_the_hold, self.run["id"], "一切正常。")
         h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
-        with self.assertRaises(HubSideError):
-            h.tool("agent_reply", request=self.run["id"], text="一切正常。")  # the first words after all: one reply
+        self.refused(h, "一切正常。")  # the first words after all: one reply
         self.assertEqual(len(h.sent()), self.before + 1)
         self.assertTrue(h.sent()[-1]["text"].startswith("一切正常，没有告警。"))
 
     def test_cut_after_the_hold_the_turn_end_still_answers(self):
-        h = cut_and_restart(self, self.h, after_the_hold, self.run["id"], "一切正常。")
+        h = cut_reply(self, self.h, after_the_hold, self.run["id"], "一切正常。")
         end_turn(h, self.run)
         self.assertEqual(len(h.sent()), self.before + 1, "the turn's last words went as its answer")
         self.assertTrue(h.sent()[-1]["text"].startswith("一切正常，没有告警。"))
-        with self.assertRaises(HubSideError):
-            h.tool("agent_reply", request=self.run["id"], text="一切正常。")
+        self.refused(h, "一切正常。")
         self.assertEqual(len(h.sent()), self.before + 1)
 
     def test_cut_after_the_send_keeps_the_one_reply_taken(self):
-        h = cut_and_restart(self, self.h, after_the_send, self.run["id"], "一切正常。")
+        h = cut_reply(self, self.h, after_the_send, self.run["id"], "一切正常。")
         self.assertEqual(len(h.sent()), self.before + 1, "it went out before the stop")
-        self.assertEqual(self.held(h), (0, 1, [], {}), "it may have gone: counted as the one reply")
-        for again in ("一切正常。", "一切正常，没有告警。"):  # the same words and reworded ones
-            with self.assertRaises(HubSideError) as e:
-                h.tool("agent_reply", request=self.run["id"], text=again)
-            self.assertIn("只回复一次", e.exception.message)
+        self.refused(h, "一切正常。", "一切正常，没有告警。")  # the same words and reworded ones
         end_turn(h, self.run)
         self.assertEqual(len(h.sent()), self.before + 1, "never a second answer, nor a fallback")
+        self.assertEqual(self.held(h), (0, 1, [], {}), "it may have gone: counted as the one reply")
 
     def test_cut_before_the_bookkeeping_records_the_reply(self):
-        h = cut_and_restart(self, self.h, before_the_bookkeeping, self.run["id"], "一切正常。")
+        h = cut_reply(self, self.h, before_the_bookkeeping, self.run["id"], "一切正常。")
         self.assertEqual(len(h.sent()), self.before + 1)
         mid = h.sent()[-1]["id"]
-        self.assertEqual(self.held(h), (0, 1, [mid], {}), "it went: recorded as if it had come back")
         self.assertIn(mid, h.tool("agent_reply", request=self.run["id"], text="一切正常。"), "asked again: what it got")
-        with self.assertRaises(HubSideError):
-            h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
+        self.refused(h, "一切正常，没有告警。")
         end_turn(h, self.run)
         self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertEqual(self.held(h), (0, 1, [mid], {}), "it went: recorded as if it had come back")
 
     def test_a_reply_cut_short_in_this_process_gives_its_place_back(self):
         h = self.h
         with patch.object(h.app.agent, "_marked", side_effect=RuntimeError("a bug before the send")):
             with self.assertRaises(HubSideError):
                 h.tool("agent_reply", request=self.run["id"], text="一切正常。")
-        self.assertEqual(self.held(h), (0, 0, [], {}), "nothing in the journal: surely not sent")
         h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
         self.assertEqual(len(h.sent()), self.before + 1)
+        self.assertEqual(self.held(h)[0], 0, "nothing in the journal: surely not sent")
+
+    def test_a_journal_pruned_with_the_clock_ahead_still_keeps_the_one_reply(self):
+        # it went (journal done, run not told); the next start had the clock 31 days ahead (its prune took the entry),
+        # the one after it the right time again
+        snapshot = cut(self, self.h, before_the_bookkeeping, reply(self, self.h, self.run["id"], "一切正常。"))
+        real = Store.sends_prune
+
+        def ahead(store, before, *a, **kw):
+            return real(store, before + 31 * DAY, *a, **kw)
+
+        with patch.object(Store, "sends_prune", ahead):
+            h = restart_on(self, self.h, snapshot)
+        h = h.restart(platform=h.platform)
+        h.wait_ok()
+        self.refused(h, "一切正常。", "一切正常，没有告警。")
+        self.assertEqual(len(h.sent()), self.before + 1, "the reply that went is never sent again")
+
+    def test_one_run_failing_to_settle_leaves_the_others_settled_and_is_tried_again(self):
+        h = self.h
+        second = running(h, ask(h, "/agent 状态二"))
+        before = len(h.sent())
+        keys = {}
+        for r in (self.run, second):
+            keys[r["id"]] = "agent:%s:%s" % (r["id"], "0" * 32)
+            with h.app.agent._lock(r["id"]):  # a place held when the extension stopped, nothing sent under it
+                cur = h.app.store.run_get(r["id"])
+                cur["reply_inflight"], cur["reply_holds"] = 1, {"cut": keys[r["id"]]}
+                h.app.store.run_put(cur)
+        failed = []
+        with failing_once(keys[self.run["id"]], failed):
+            h = h.restart(platform=h.platform)
+            h.wait_ok()
+        self.assertEqual(failed, [keys[self.run["id"]]], "its settling failed once at start")
+        wait_until(lambda: all(h.app.store.run_get(r["id"])["reply_inflight"] == 0 for r in (self.run, second)),
+                   what="both settled")
+        for r in (self.run, second):
+            h.tool("agent_reply", request=r["id"], text="一切正常。")
+        self.assertEqual(len(h.sent()), before + 2, "each answers once")
 
 
 class FeishuCutOffReplyTest(unittest.TestCase):
     """Feishu takes more than one reply for a chat's request, but the turn's end posts its last words when nothing
-    answered: a reply that may have gone must count, one surely not sent must not."""
+    answered: a reply that may have gone must count, one surely not sent must not, and the same words never go both as
+    the fallback and through the tool."""
 
     def test_cut_after_the_send_posts_no_fallback(self):
         h = agent(self)
         run = running(h, ask(h, "/agent 状态"))
-        h = cut_and_restart(self, h, after_the_send, run["id"], "一切正常。")
+        h = cut_reply(self, h, after_the_send, run["id"], "一切正常。")
         self.assertEqual(len(replies(h)), 1, "it went out before the stop")
-        cur = h.app.store.run_get(run["id"])
-        self.assertEqual((cur["reply_inflight"], cur["replies"]), (0, 1))
         with self.assertRaises(HubSideError) as e:
             h.tool("agent_reply", request=run["id"], text="一切正常。")  # the same words: never sent again
         self.assertIn("不确定", e.exception.message)
         end_turn(h, run, "一切正常。最后的总结。")
         self.assertEqual(len(replies(h)), 1, "the turn's last words are no second answer")
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual((cur["reply_inflight"], cur["replies"]), (0, 2))
 
     def test_cut_after_the_hold_the_turn_end_still_answers(self):
         h = agent(self)
         run = running(h, ask(h, "/agent 状态"))
-        h = cut_and_restart(self, h, after_the_hold, run["id"], "一切正常。")
+        h = cut_reply(self, h, after_the_hold, run["id"], "一切正常。")
         self.assertEqual(replies(h), [])
         end_turn(h, run, "一切正常。最后的总结。")
         self.assertEqual([s["text"].split("\n\n")[0] for s in replies(h)], ["一切正常。最后的总结。"])
+
+    def test_a_stop_quoting_the_reply_while_the_extension_starts_finds_its_request(self):
+        # a private chat's reply went (journal done, run not told); while the next start had its live link up and its
+        # runner not yet started, a /stop quoting that reply came
+        dm = "chat_example_dm_a"
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态", chat=dm))
+        snapshot = cut(self, h, before_the_bookkeeping, reply(self, h, run["id"], "一切正常。"))
+        mid = h.sent()[-1]["id"]
+        real_start = AgentRunner.start
+
+        def start(runner):
+            wait_until(lambda: h.world.listener is not None, what="the live link")
+            m = h.world.push(dm, "me", "/stop", parent_id=mid)
+            wait_until(lambda: runner.store.seen_has("stop:%s:%s" % (dm, m.id)), what="the /stop taken")
+            wait_until(lambda: not any(t.name == "openmate-agent-stop" for t in threading.enumerate()),
+                       what="the /stop handled")
+            real_start(runner)
+
+        with patch.object(AgentRunner, "start", start):
+            h = restart_on(self, h, snapshot)
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="its request stopped")
 
 
 class DocCutOffReplyTest(unittest.TestCase):
@@ -216,7 +333,7 @@ class DocCutOffReplyTest(unittest.TestCase):
         h = doc_make(self)
         mention(h)
         run = doc_run(h)
-        h = cut_and_restart(self, h, after_the_hold, run["id"], "第一次")
+        h = cut_reply(self, h, after_the_hold, run["id"], "第一次")
         self.assertEqual(h.world.doc_replies, [])
         h.tool("agent_reply", request=run["id"], text="换个说法回一次")
         self.assertIn("已回复", h.tool("agent_reply", request=run["id"], text="第一次"), "the one comment's answer")
@@ -226,15 +343,14 @@ class DocCutOffReplyTest(unittest.TestCase):
         h = doc_make(self)
         mention(h)
         run = doc_run(h)
-        h = cut_and_restart(self, h, after_the_send, run["id"], "第一次")
+        h = cut_reply(self, h, after_the_send, run["id"], "第一次")
         self.assertEqual(len(h.world.doc_replies), 1)
-        cur = h.app.store.run_get(run["id"])
-        self.assertEqual((cur["reply_inflight"], cur["replies"]), (0, 1))
         for again in ("第一次", "换个说法回一次"):
             with self.assertRaises(HubSideError):
                 h.tool("agent_reply", request=run["id"], text=again)
         self.assertEqual(len(h.world.doc_replies), 1)
-
+        cur = h.app.store.run_get(run["id"])
+        self.assertEqual((cur["reply_inflight"], cur["replies"]), (0, 1))
 
 class SettleAtStartTest(unittest.TestCase):
     def test_each_hold_by_its_journal_and_an_unkeyed_count_left_alone(self):
@@ -252,7 +368,7 @@ class SettleAtStartTest(unittest.TestCase):
         st.run_put(dict(base, id=rid, request_id="m1", state="done", created=now, reply_inflight=4,
                         reply_holds={"h1": keys["a"], "h2": keys["b"], "h3": keys["c"]}))
         # one older than the journal's keep: no entry may mean pruned since, so it may have gone (kept by its 🤔)
-        st.run_put(dict(base, id=old, request_id="m2", state="done", created=now - 31 * 86400, reply_inflight=1,
+        st.run_put(dict(base, id=old, request_id="m2", state="done", created=now - 31 * DAY, reply_inflight=1,
                         awaiting="open", awaiting_since=now, reply_holds={"h4": "agent:%s:%s" % (old, "d" * 32)}))
         h = h.restart()
         h.wait_ok()
@@ -263,6 +379,30 @@ class SettleAtStartTest(unittest.TestCase):
         self.assertEqual((cur["reply_inflight"], cur["replies"], cur.get("reply_holds")), (0, 1, None))
         self.assertEqual(h.app.store.send_get(keys["b"])["state"], "uncertain")
         self.assertIsNone(h.app.store.send_get(keys["a"]), "nothing claimed for it, nothing sent")
+
+    def test_the_journal_is_pruned_after_settling_and_keeps_what_is_still_held(self):
+        # a run older than the journal's keep holds a place whose entry is just as old; its settling fails once at
+        # start: the prune that follows leaves that entry (and takes an unheld one as old), the retry finds it done
+        h = agent(self)
+        st = h.app.store
+        now, old = time.time(), time.time() - 31 * DAY
+        rid = "omr_" + "3" * 20
+        held, unheld = "agent:%s:%s" % (rid, "e" * 32), "agent:%s:%s" % ("omr_" + "4" * 20, "f" * 32)
+        for key, ref in ((held, "om_old"), (unheld, "om_gone")):
+            st.send_claim(key, "agent", now=old)
+            st.send_finish(key, "done", {"text": "已回复", "message_ref": ref}, now=old)
+        st.run_put({"id": rid, "chat_id": "chat_example_team", "request_id": "m3", "thread_key": "m3", "root_id": "",
+                    "state": "done", "created": old, "replies": 0, "reply_ids": [], "fallback": "",
+                    "reply_inflight": 1, "reply_holds": {"h5": held}, "awaiting": "open", "awaiting_since": now})
+        failed = []
+        with failing_once(held, failed):
+            h = h.restart()
+            h.wait_ok()
+        self.assertEqual(failed, [held])
+        self.assertIsNone(h.app.store.send_get(unheld), "the journal is pruned")
+        wait_until(lambda: h.app.store.run_get(rid)["reply_inflight"] == 0, what="settled on a later try")
+        cur = h.app.store.run_get(rid)
+        self.assertEqual((cur["replies"], cur["reply_ids"]), (1, ["om_old"]), "its entry was kept for it")
 
 
 if __name__ == "__main__":

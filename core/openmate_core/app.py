@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import tools as toolmod
 from . import views
-from .agent import AgentRunner
+from .agent import AgentRunner, held_keys, settle_cut_off
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
 from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected,
@@ -274,6 +274,7 @@ class ConnectorApp:
         self._names: Dict[str, str] = {}
         self.changed: Optional[Changed] = None
         self.agent: Optional[AgentRunner] = None
+        self.cut_off_left: List[dict] = []  # what a stop left held whose settling failed at start (agent.py)
         self.channel: Optional[ChannelBridge] = None  # Persona's 渠道 (channel.py), made at the start with the agent
         self.people: Optional[People] = None  # who is a bot (made at the start, with the store)
         self._avatars_by: Optional[threading.Thread] = None  # the round asking the service for chats' pictures
@@ -427,7 +428,18 @@ class ConnectorApp:
             cut = self.store.sends_interrupted()
             if cut:
                 log.warning("%d send(s) were cut off by a restart: marked uncertain", cut)
-            self.store.sends_prune(time.time() - SENDS_KEEP)
+            # what a stop left held in the middle of a send (a reply's place, a claimed fallback or timeout notice),
+            # settled by the send journal: before the journal is pruned, and before the live link or the runner can
+            # read a run (a /stop quoting a reply finds its run by the reply's message, recorded here). A run whose
+            # settling fails is left to the runner to try again, and the keys it holds are not pruned meanwhile
+            keep = None
+            try:
+                self.cut_off_left = settle_cut_off(self.store, self.timing.agent_keep)
+                keep = held_keys(self.store)
+            except Exception:
+                log.exception("what a stop left held could not be settled at start")
+            if keep is not None:  # (unknown which keys are still needed: nothing pruned this time)
+                self.store.sends_prune(time.time() - SENDS_KEEP, keep)
             self.changed = Changed(self._emit_changed, self.timing.debounce)
             try:
                 self.backend = self._make_backend(self.config, self.data_dir)

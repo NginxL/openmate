@@ -464,6 +464,118 @@ def _span(seconds: float) -> str:
     return "%d 秒" % max(1, int(seconds))
 
 
+# ---------------------------------------------------------------- what a stop cuts off in the middle of a send
+#
+# A reply holds its place before it goes (reply_inflight, its send journal key kept with the hold in reply_holds); the
+# fallback and the timeout notice are claimed on the run before theirs go ("claimed"). A stop in between leaves them
+# held. At the next start, right after the journal's cut-off sends were marked uncertain and before anything else reads
+# a run (the live link, the runner) or the journal is pruned, each place is settled by the send journal
+# (settle_cut_off: store work only).
+
+CUT_OFF_TRIES = 10  # a run whose settling failed at start is tried again this many rounds, then left for the next start
+
+_NO_HOLD = object()
+
+
+def _unhold(cur: dict, hold: str) -> bool:
+    """The hold given back in cur (the caller counts what it did, and writes cur); False when it is not there any
+    more (given back already, or never written: nothing to give back)."""
+    holds = dict(cur.get("reply_holds") or {})
+    if holds.pop(hold, _NO_HOLD) is _NO_HOLD:
+        return False
+    if holds:
+        cur["reply_holds"] = holds
+    else:
+        cur.pop("reply_holds", None)
+    cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
+    return True
+
+
+def _count_key(store, cur: dict, key: str, keep: float, certain: bool = False) -> str:
+    """What became of a reply sent under key for cur, by the send journal (in cur; the caller writes it): "released"
+    when no send was ever taken under it (surely not sent: the place is free again, for the same words or reworded
+    ones); "done" when it went (a reply, its
+    message kept with the run, as if it had come back); else it may have gone ("uncertain"): counted as a reply, so
+    nothing that takes the one reply goes after it. "Never taken" is told from "taken and pruned since" only for a run
+    within the journal's keep (Store.SENDS_KEEP), unless the caller knows (certain: in this process)."""
+    row = store.send_get(key) if key else None
+    result = (row or {}).get("result") or {}
+    if row is None and (certain or time.time() - float(cur.get("created") or 0) < SENDS_KEEP):
+        return "released"
+    cur["replies"] = int(cur.get("replies") or 0) + 1
+    if row is None or row["state"] != "done":
+        return "uncertain"
+    ref = str(result.get("message_ref") or "")
+    if ref and ref not in (cur.get("reply_ids") or []):
+        cur["reply_ids"] = (cur.get("reply_ids") or []) + [ref]
+    return "done"
+
+
+def count_held(store, cur: dict, hold: str, keep: float, certain: bool = False) -> str:
+    """A hold given back by what the send journal says of its key (_count_key); "" when it is not there any more."""
+    key = (cur.get("reply_holds") or {}).get(hold, _NO_HOLD)
+    if key is _NO_HOLD or not _unhold(cur, hold):
+        return ""
+    return _count_key(store, cur, key, keep, certain)
+
+
+def _cut_off(run: dict) -> Optional[dict]:
+    """What a stop left held on the run (its holds' tokens), or None."""
+    holds = sorted(run.get("reply_holds") or {})
+    if not holds:
+        return None
+    return {"run": run["id"], "holds": holds}
+
+
+def settle_plan(store, cur: dict, plan: dict, keep: float) -> Dict[str, int]:
+    """Settle in cur (the caller writes it) what a stop left held on it, as found at start (plan, _cut_off): only those
+    holds, so a place held since (a reply going out now) is never taken for one cut off."""
+    settled: Dict[str, int] = {}
+
+    def tell(how: str, n: int = 1) -> None:
+        if how:
+            settled[how] = settled.get(how, 0) + n
+
+    for hold in plan["holds"]:
+        tell(count_held(store, cur, hold, keep))
+    return settled
+
+
+def settle_cut_off(store, keep: float) -> List[dict]:
+    """At start: each run's places and claims a stop left held, settled by the send journal, one run at a time (one
+    that fails is the only one left: its plan is returned, for the runner to try again). Store work only."""
+    settled: Dict[str, int] = {}
+    left: List[dict] = []
+    for run in store.runs_cut_off():
+        plan = _cut_off(run)
+        if plan is None:
+            continue
+        try:
+            cur = store.run_get(run["id"])
+            if cur is None:
+                continue
+            for how, n in settle_plan(store, cur, plan, keep).items():
+                settled[how] = settled.get(how, 0) + n
+            store.run_put(cur)
+        except Exception as e:
+            log.warning("what a stop left held on an /agent request could not be settled at start (%s): tried again "
+                        "later", type(e).__name__)
+            left.append(plan)
+    if settled:
+        log.warning("reply places held when the extension stopped, settled by the send journal: %s",
+                    ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
+    return left
+
+
+def held_keys(store) -> List[str]:
+    """The journal keys still held by what a stop left (settling failed): pruning keeps them, so a later settling
+    still finds what they record."""
+    keys = set()
+    for run in store.runs_cut_off():
+        keys.update(k for k in (run.get("reply_holds") or {}).values() if k)
+    return sorted(keys)
+
+
 class AgentRunner:
     def __init__(self, app):
         self.app = app
@@ -564,6 +676,9 @@ class AgentRunner:
         except Exception:
             self._cut_off = None
         self._run_locks: Dict[str, threading.RLock] = {}
+        # what a stop left held whose settling failed at start (settle_cut_off): tried again by the loop, a few rounds
+        self._cut_off_left: List[dict] = list(getattr(app, "cut_off_left", None) or [])
+        self._cut_off_tries = 0
         self._placing: Dict[Tuple[str, str], list] = {}  # _place: one at a time per thread ([lock, users])
         self._placing_mu = threading.Lock()
         self._stop = threading.Event()
@@ -612,10 +727,7 @@ class AgentRunner:
             return lk
 
     def start(self) -> None:
-        try:
-            self._settle_cut_off_replies()  # first: the fallbacks, notices and prunes below read what runs answered
-        except Exception:
-            log.exception("the reply places held when the extension stopped could not be settled")
+        # (what a stop left held was settled by the app before the live link started: settle_cut_off)
         try:
             self.store.quota_backfill()
         except Exception:
@@ -3702,6 +3814,10 @@ class AgentRunner:
         """One round of _loop: the notes handed on, the requests waiting for their answers, each running request's
         conversation, the bound queues, then the pruning. One request's failure is its own; the rest raise."""
         try:
+            self._retry_cut_off()
+        except Exception:
+            log.exception("/agent: what a stop left held could not be tried again")
+        try:
             self._retry_notes()
         except Exception:
             log.exception("/agent: the notes of follow-ups handed on could not be tried again")
@@ -4854,78 +4970,52 @@ class AgentRunner:
         """Under the run's lock, before cur is written: a reply about to go out under the journal key `key` holds its
         place (reply_inflight: the fallback, the timeout notice and a second one-time reply wait for it), and the key
         is kept with the hold (reply_holds), so whatever cuts the reply short, a restart too, can tell from the send
-        journal what became of it (_count_held). Returns the hold's own token: two holds of one key are two."""
+        journal what became of it (count_held). Returns the hold's own token: two holds of one key are two."""
         hold = secrets.token_hex(8)
         cur["reply_holds"] = dict(cur.get("reply_holds") or {}, **{hold: key})
         cur["reply_inflight"] = int(cur.get("reply_inflight") or 0) + 1
         return hold
 
-    @staticmethod
-    def _unhold(cur: dict, hold: str) -> bool:
-        """The hold given back in cur (the caller counts what it did, and writes cur); False when it is not there any
-        more (given back already, or never written: nothing to give back)."""
-        holds = dict(cur.get("reply_holds") or {})
-        if holds.pop(hold, None) is None:
-            return False
-        if holds:
-            cur["reply_holds"] = holds
-        else:
-            cur.pop("reply_holds", None)
-        cur["reply_inflight"] = max(0, int(cur.get("reply_inflight") or 0) - 1)
-        return True
-
-    def _count_held(self, cur: dict, hold: str) -> str:
-        """A hold given back by what the send journal says of its key (under the run's lock; the caller writes cur):
-        "released" when no send was ever taken under it (surely not sent: the place is free again, for the same words
-        or reworded ones); "done" when it went (a reply, its message kept with the run, as if it had come back); else
-        it may have gone ("uncertain"): counted as a reply, so nothing that takes the one reply goes after it. Only a
-        run within the journal's keep (Store.SENDS_KEEP) can tell "never taken" from "taken and pruned since"."""
-        key = (cur.get("reply_holds") or {}).get(hold, "")
-        if not self._unhold(cur, hold):
-            return ""
-        row = self.store.send_get(key) if key else None
-        if row is None and time.time() - float(cur.get("created") or 0) < SENDS_KEEP:
-            return "released"
-        cur["replies"] = int(cur.get("replies") or 0) + 1
-        if row is None or row["state"] != "done":
-            return "uncertain"
-        ref = str((row.get("result") or {}).get("message_ref") or "")
-        if ref and ref not in (cur.get("reply_ids") or []):
-            cur["reply_ids"] = (cur.get("reply_ids") or []) + [ref]
-        return "done"
+    _unhold = staticmethod(_unhold)
 
     def _settle_reply(self, run_id: str, hold: str) -> None:
-        """A reply cut short in this process: its hold, if still there, settled by the journal (_count_held). Never
-        raises: what cut the reply short is what its caller hears (a hold left here is settled at the next start)."""
+        """A reply cut short in this process: its hold, if still there, settled by the journal (count_held; here "no
+        entry" surely means never sent). Never raises: what cut the reply short is what its caller hears (a hold left
+        here is settled at the next start)."""
         try:
             with self._lock(run_id):
                 cur = self.store.run_get(run_id)
-                if cur is not None and hold in (cur.get("reply_holds") or {}):
-                    how = self._count_held(cur, hold)
-                    self.store.run_put(cur)
-                    log.warning("an /agent reply was cut short: its place settled (%s)", how)
+                if cur is None or hold not in (cur.get("reply_holds") or {}):
+                    return
+                how = count_held(self.store, cur, hold, self.app.timing.agent_keep, certain=True)
+                self.store.run_put(cur)
+            log.warning("an /agent reply was cut short: its place settled (%s)", how)
         except Exception as e:
             log.warning("an /agent reply was cut short and its place could not be settled now (%s)", type(e).__name__)
 
-    def _settle_cut_off_replies(self) -> None:
-        """At start, before anything reads what a run answered: each reply place still held was cut off by the stop
-        (a crash, a restart in the middle of a reply) and is settled by the send journal (_count_held), whose sends cut
-        off are uncertain already (Store.sends_interrupted). Not cleared wholesale: one that may have gone keeps the
-        one reply taken. A count with no key (a version before this held it) stays as it is: nothing tells whether it
-        went."""
-        settled: Dict[str, int] = {}
-        for run in self.store.runs_holding_replies():
-            with self._lock(run["id"]):
-                cur = self.store.run_get(run["id"])
-                if cur is None:
-                    continue
-                for hold in list(cur.get("reply_holds") or {}):
-                    how = self._count_held(cur, hold)
-                    settled[how] = settled.get(how, 0) + 1
-                self.store.run_put(cur)
-        if settled:
-            log.warning("reply places held when the extension stopped, settled by the send journal: %s",
-                        ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
+    def _retry_cut_off(self) -> None:
+        """The runs whose settling failed at start (settle_cut_off), tried again: only what was found held then."""
+        if not self._cut_off_left:
+            return
+        self._cut_off_tries += 1
+        left = []
+        for plan in self._cut_off_left:
+            try:
+                with self._lock(plan["run"]):
+                    cur = self.store.run_get(plan["run"])
+                    if cur is None:
+                        continue
+                    settle_plan(self.store, cur, plan, self.app.timing.agent_keep)
+                    self.store.run_put(cur)
+            except Exception as e:
+                log.info("what a stop left held on an /agent request is still not settled (%s)", type(e).__name__)
+                left.append(plan)
+                continue
+            log.info("what a stop left held on an /agent request is settled now")
+        if left and self._cut_off_tries >= CUT_OFF_TRIES:
+            log.warning("%d /agent request(s) with what a stop left held are left for the next start", len(left))
+            left = []
+        self._cut_off_left = left
 
     def _deliver_reply(self, cur: dict, key: str, hold: str, text: str, me: tuple, asker: Optional[tuple],
                        pic: Optional[tuple], skipped: str, *, cleaned: bool = False, fulltext: str = "", ats=()) -> str:
