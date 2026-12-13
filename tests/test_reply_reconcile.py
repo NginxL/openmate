@@ -16,6 +16,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from harness import HubSideError, wait_until
 from test_agent import agent, ask, replies, running
@@ -170,6 +171,15 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         with self.assertRaises(HubSideError):
             h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
         end_turn(h, self.run)
+        self.assertEqual(len(h.sent()), self.before + 1)
+
+    def test_a_reply_cut_short_in_this_process_gives_its_place_back(self):
+        h = self.h
+        with patch.object(h.app.agent, "_marked", side_effect=RuntimeError("a bug before the send")):
+            with self.assertRaises(HubSideError):
+                h.tool("agent_reply", request=self.run["id"], text="一切正常。")
+        self.assertEqual(self.held(h), (0, 0, [], {}), "nothing in the journal: surely not sent")
+        h.tool("agent_reply", request=self.run["id"], text="一切正常，没有告警。")
         self.assertEqual(len(h.sent()), self.before + 1)
 
 

@@ -4813,6 +4813,16 @@ class AgentRunner:
                 cur["at_key"] = key
             hold = self._hold_reply(cur, key)
             self.store.run_put(cur)
+        try:
+            return self._reply_held(cur, key, hold, text, image, quiet, ats, asker, pic, skipped)
+        except BaseException:
+            # cut short by anything not handled on its way (each handled way gives the place back itself): the send
+            # journal tells whether it went (a restart that cuts it off is settled the same way, at start)
+            self._settle_reply(cur["id"], hold)
+            raise
+
+    def _reply_held(self, cur: dict, key: str, hold: str, text: str, image: str, quiet: bool, ats,
+                    asker: Optional[tuple], pic: Optional[tuple], skipped: str) -> str:
         # the place is held; the model is read once, and the answer is cleaned and marked with the same reading
         header = self.auto_header if cur.get("kind") in QUIET_KINDS else self.header
         me = self._model_of(cur, header) if header else ("", "")
@@ -4843,8 +4853,8 @@ class AgentRunner:
     def _hold_reply(self, cur: dict, key: str) -> str:
         """Under the run's lock, before cur is written: a reply about to go out under the journal key `key` holds its
         place (reply_inflight: the fallback, the timeout notice and a second one-time reply wait for it), and the key
-        is kept with the hold (reply_holds), so a restart that cuts the reply short can tell from the send journal
-        what became of it (_count_held). Returns the hold's own token: two holds of one key are two."""
+        is kept with the hold (reply_holds), so whatever cuts the reply short, a restart too, can tell from the send
+        journal what became of it (_count_held). Returns the hold's own token: two holds of one key are two."""
         hold = secrets.token_hex(8)
         cur["reply_holds"] = dict(cur.get("reply_holds") or {}, **{hold: key})
         cur["reply_inflight"] = int(cur.get("reply_inflight") or 0) + 1
@@ -4883,6 +4893,19 @@ class AgentRunner:
         if ref and ref not in (cur.get("reply_ids") or []):
             cur["reply_ids"] = (cur.get("reply_ids") or []) + [ref]
         return "done"
+
+    def _settle_reply(self, run_id: str, hold: str) -> None:
+        """A reply cut short in this process: its hold, if still there, settled by the journal (_count_held). Never
+        raises: what cut the reply short is what its caller hears (a hold left here is settled at the next start)."""
+        try:
+            with self._lock(run_id):
+                cur = self.store.run_get(run_id)
+                if cur is not None and hold in (cur.get("reply_holds") or {}):
+                    how = self._count_held(cur, hold)
+                    self.store.run_put(cur)
+                    log.warning("an /agent reply was cut short: its place settled (%s)", how)
+        except Exception as e:
+            log.warning("an /agent reply was cut short and its place could not be settled now (%s)", type(e).__name__)
 
     def _settle_cut_off_replies(self) -> None:
         """At start, before anything reads what a run answered: each reply place still held was cut off by the stop
