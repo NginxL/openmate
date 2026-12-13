@@ -10,8 +10,8 @@ import os
 import shutil
 import tempfile
 import threading
-import time
 import unittest
+from unittest.mock import patch
 
 from harness import wait_until  # noqa: F401
 from test_agent import ask, running
@@ -156,18 +156,29 @@ class SendTest(Pictures):
         h = wechat(self)
         h.world.images_ok = True
         run = running(h, ask(h, "/agent 画图"))
-        h.world.send_delay = 0.6
+        sending, release = threading.Event(), threading.Event()
+        real_send = h.app.backend.send
+
+        def send(chat_id, text, *args, **kw):
+            if "见图" in text:  # the answer's text, on its way: held there until the stop has landed
+                sending.set()
+                release.wait(10)
+            return real_send(chat_id, text, *args, **kw)
+
         out = []
-        t = threading.Thread(target=lambda: out.append(
-            h.tool("agent_reply", request=run["id"], text="见图", image=self.picture())), daemon=True)
-        t.start()
-        time.sleep(0.2)
-        agent = h.app.agent
-        with agent._lock(run["id"]):  # what /stop does (_stop_run), while the text is on its way
-            cur = h.app.store.run_get(run["id"])
-            cur["state"] = "stopped"
-            h.app.store.run_put(cur)
-        t.join(5)
+        with patch.object(h.app.backend, "send", send):
+            t = threading.Thread(target=lambda: out.append(
+                h.tool("agent_reply", request=run["id"], text="见图", image=self.picture())), daemon=True)
+            t.start()
+            self.assertTrue(sending.wait(5), "the text has begun")
+            agent = h.app.agent
+            with agent._lock(run["id"]):  # what /stop does (_stop_run), while the text is on its way
+                cur = h.app.store.run_get(run["id"])
+                cur["state"] = "stopped"
+                h.app.store.run_put(cur)
+            release.set()
+            t.join(5)
+        self.assertFalse(t.is_alive())
         self.assertEqual(h.sent()[-1]["text"].strip(), "见图", "the text had begun: it went")
         self.assertEqual(h.world.images, [], "the picture had not: it stays")
         self.assertIn("任务已经停止", out[0])

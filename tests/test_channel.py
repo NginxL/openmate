@@ -750,18 +750,29 @@ class AskTest(unittest.TestCase):
     def test_a_question_waits_for_a_line_being_handed_over(self):
         import threading
         h = channel(self)
-        started = threading.Event()
+        started, release, sent, order = threading.Event(), threading.Event(), threading.Event(), []
 
-        def slow(p):
+        def slow(p):  # the line being handed over, held there until the question has had its chance to go
             started.set()
-            time.sleep(0.6)
+            release.wait(10)
+            order.append("handed")
         h.hub.receive_answer = slow
+        self.addCleanup(release.set)
         say(h, "/agent 你好")
         self.assertTrue(started.wait(5))
-        t0 = time.monotonic()
         h.http.interactions = [waiting("ix_example_1")]
-        send(h, ref="ask:ix_example_1", text="Agent 想运行 make test。回复「允许」或「拒绝」。", kind="ask")
-        self.assertGreater(time.monotonic() - t0, 0.3, "sent after the hand-over, not between its check and it")
+
+        def question():
+            send(h, ref="ask:ix_example_1", text="Agent 想运行 make test。回复「允许」或「拒绝」。", kind="ask")
+            order.append("sent")
+            sent.set()
+
+        t = threading.Thread(target=question, daemon=True)
+        t.start()
+        self.assertFalse(sent.wait(0.3), "not sent while the line is being handed over")
+        release.set()
+        t.join(5)
+        self.assertEqual(order, ["handed", "sent"], "sent after the hand-over, not between its check and it")
 
     def test_an_answer_quoting_an_older_question_is_not_given_to_a_newer_one(self):
         h = channel(self)

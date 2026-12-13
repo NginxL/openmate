@@ -41,6 +41,10 @@ class FakeHub:
         self.fail_messages = 0  # this many GET /messages/{id} answer 503 first
         self.drop = 0  # bumped to end every open stream (a blip)
         self.stream_delay = 0.0  # a new stream answers this late (a slow handshake)
+        # set: a new stream answers only once it is set (a handshake held by the test); streams_held counts the ones
+        # that came to it
+        self.stream_gate: Optional[threading.Event] = None
+        self.streams_held = 0
         self.gone_members: set = set()  # members an @ of whom the hub refuses (no longer in the group)
         self.lookup_missing = False  # /sends/by-idempotency-key finds nothing (the request not in yet)
         self.lookup_missing_once = False  # only the next such lookup finds nothing
@@ -428,6 +432,11 @@ class FakeHub:
                     return self._err(410, "event_cursor_expired")
                 if hub.stream_delay:
                     time.sleep(hub.stream_delay)
+                gate = hub.stream_gate
+                if gate is not None:
+                    with hub.cv:
+                        hub.streams_held += 1
+                    gate.wait(10)
                 hub.streams += 1
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

@@ -295,11 +295,13 @@ class LiveTest(Base):
     def test_what_comes_while_the_stream_is_down_is_history(self):
         b = self.signed_in()
         got, *_ = self.listen(b)
-        self.hub.stream_delay = 1.5
+        self.hub.stream_gate = threading.Event()  # the next stream's handshake waits for the test
+        self.addCleanup(self.hub.stream_gate.set)
         n = self.hub.streams
         self.hub.drop += 1  # down
-        time.sleep(0.3)
+        self.assertTrue(wait_until(lambda: self.hub.streams_held), "down: the next stream asked for, not up yet")
         self.hub.message("wxid_friend", "/agent 断开时发的")
+        self.hub.stream_gate.set()
         self.assertTrue(wait_until(lambda: any(h.text == "/agent 断开时发的" for h in self.history), timeout=8))
         self.assertGreater(self.hub.streams, n)
         self.hub.message("wxid_friend", "连上之后")

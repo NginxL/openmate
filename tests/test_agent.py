@@ -970,11 +970,20 @@ class StopTest(unittest.TestCase):
         run1 = running(h, first)
         sid = run1["session_id"]
         gather = h.app.agent.build_prompt
-        h.app.agent.build_prompt = lambda *a, **kw: (time.sleep(0.6), gather(*a, **kw))[1]
+        gathering, release = threading.Event(), threading.Event()
+
+        def held(*a, **kw):  # b's context gathered only once the stop of a has gone to the conversation
+            gathering.set()
+            release.wait(10)
+            return gather(*a, **kw)
+
+        h.app.agent.build_prompt = held
+        self.addCleanup(release.set)
         second = ask(h, "/agent 接着来", root_id=first.id)
-        time.sleep(0.2)
+        self.assertTrue(gathering.wait(5), "b gathers its context")
         ask(h, "/stop", root_id=first.id, parent_id=first.id)
         wait_until(lambda: h.http.posts("/api/v1/assistant/conversations/%s/stop" % sid), what="the stop")
+        release.set()
         run2 = running(h, second)
         self.assertIn("已回复", h.tool("agent_reply", request=run2["id"], text="接着来的回答"))
 

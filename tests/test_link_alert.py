@@ -174,9 +174,22 @@ class LinkAlertTest(unittest.TestCase):
         h = self.signed_in(timing=timing(link_alert_stable=1.5))  # the moment up stays well short of it
         down(h)
         wait_until(lambda: alerts(h), what="the alert")
-        h.world.listen_error = None  # up a moment, down again at once (as the WeChat sign-ins did)
-        wait_until(lambda: h.app.link == "up", what="up a moment")
-        down(h)
+        busy = Busy(h)
+        seen = threading.Event()
+
+        def tick():
+            busy.tick()
+            if not seen.is_set() and h.app.link == "up":
+                # a look saw it up: the loop busy from here on, by this look itself, so the moment up is one look's
+                # (well short of link_alert_stable) however late this test's own thread comes to take it down again
+                busy.free.clear()
+                seen.set()
+
+        with patch.object(h.app.link_watch, "tick", side_effect=tick):
+            h.world.listen_error = None  # up a moment, down again at once (as the WeChat sign-ins did)
+            self.assertTrue(seen.wait(5), "up a moment, seen by a look")
+            down(h)
+            busy.end()
         time.sleep(0.7)  # down again past link_alert_after: still the one fault, told once
         self.assertEqual([a["title"] for a in alerts(h)], ["飞书连不上了"])
         up(h)
@@ -199,11 +212,16 @@ class LinkAlertTest(unittest.TestCase):
 
     def test_only_the_time_down_counts(self):
         h = self.signed_in(timing=timing(link_alert_after=1.2, link_alert_stable=30.0))
-        for _ in range(6):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
-            note(h, "down", "网络抖了一下")
-            time.sleep(0.04)
-            note(h, "up")
+        note(h, "down", "网络抖了一下")
+        wait_until(lambda: h.app.link_watch._fault, what="the fault, seen by a look")
+        note(h, "up")
+        for _ in range(5):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
             time.sleep(0.25)
+            with h.world.lock:  # down and up again in one go: its moment down is not this test's thread's pace
+                h.world.link_notes += [("down", "网络抖了一下"), ("up", "")]
+            wait_until(lambda: not h.world.link_notes, what="the blip")
+        time.sleep(0.25)
+        wait_until(lambda: h.app.link == "up", what="up")
         self.assertEqual(alerts(h), [], "down well under link_alert_after in all, up the rest of the time")
         f = h.app.link_watch._fault
         self.assertIsNotNone(f, "still the one fault")
@@ -217,10 +235,20 @@ class LinkAlertTest(unittest.TestCase):
         down(h)
         wait_until(lambda: alerts(h), what="the alert")
         busy = Busy(h)
-        with patch.object(h.app.link_watch, "tick", side_effect=busy.tick):
+        held = threading.Event()
+
+        def tick():
+            busy.tick()
+            if not held.is_set() and h.app.link_watch._up >= 0.4:
+                # up 0.4 s of the 0.6 by the looks (at most 0.55: one look adds 3 checks at most): the loop busy from
+                # here on, by this look itself, so no look can see it back for good before the blip, however late
+                # this test's own thread comes to it
+                busy.free.clear()
+                held.set()
+
+        with patch.object(h.app.link_watch, "tick", side_effect=tick):
             up(h)
-            time.sleep(0.4)  # up 0.4 s of the 0.6, looked at all along
-            busy.begin()
+            self.assertTrue(held.wait(5), "up 0.4 s of the 0.6, looked at all along")
             note(h, "down", "又断了一下")  # down and up again while the loop does something else
             note(h, "up")
             blip = time.monotonic()
@@ -569,10 +597,24 @@ class LinkAlertTest(unittest.TestCase):
         # Fable b 2: AgentWechat restarting says "not signed in" for a few seconds; a fault told at P1 is not made a
         # P0 by that: only once a reason only the user can mend lasted link_alert_user_after (60 s)
         h, hub = self.wechat_told_p1(user_after=1.5)
-        h.world.listen_error = BackendError(hub.SIGNED_OUT, "unreachable")
-        wait_until(lambda: h.app.link_reason == hub.SIGNED_OUT, what="not signed in, for a moment")
-        time.sleep(0.4)
-        up(h)
+        busy = Busy(h)
+        moment = threading.Event()
+
+        def tick():
+            busy.tick()
+            f = h.app.link_watch._fault
+            if not moment.is_set() and f is not None and f.get("need") == "user" and f.get("need_for", 0) >= 0.3:
+                # not signed in 0.3 s by the looks (at most 0.45: one look adds 3 checks at most): the loop busy from
+                # here on, by this look itself, so the moment stays well short of link_alert_user_after however late
+                # this test's own thread comes to sign it in again
+                busy.free.clear()
+                moment.set()
+
+        with patch.object(h.app.link_watch, "tick", side_effect=tick):
+            h.world.listen_error = BackendError(hub.SIGNED_OUT, "unreachable")
+            self.assertTrue(moment.wait(5), "not signed in, for a moment")
+            up(h)
+            busy.end()
         wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
         time.sleep(0.3)
         self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)],

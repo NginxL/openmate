@@ -62,19 +62,26 @@ class ChangedTest(unittest.TestCase):
         c = Changed(lambda s: got.append((time.monotonic(), s)), interval=0.2)
         self.addCleanup(c.stop)
         t0 = time.monotonic()
-        for _ in range(30):
+        for i in range(30):
+            if i == 29:
+                final = time.monotonic()  # the last marks are made after this: one emission after it tells them
             c.mark("inbox")
             c.mark("chats")
             time.sleep(0.01)
         last_mark = time.monotonic()
-        time.sleep(0.5)
+
+        def told(scope):  # (at most one interval after them, however late this thread or the emitter gets to it)
+            times = [t for t, s in list(got) if s == scope]
+            return len(times) >= 2 and times[-1] >= final
+
+        wait_until(lambda: told("inbox") and told("chats"), what="the last change told")
         for scope in ("inbox", "chats"):
             times = [t for t, s in got if s == scope]
             self.assertGreaterEqual(len(times), 2)
             self.assertLessEqual(len(times), int((last_mark - t0) / 0.2) + 2)
             for a, b in zip(times, times[1:]):
                 self.assertGreaterEqual(b - a, 0.19)
-            self.assertGreaterEqual(times[-1], last_mark - 0.21, "the last change was dropped")
+            self.assertGreaterEqual(times[-1], final, "the last change was dropped")
 
     def test_end_to_end_rate(self):
         h = Harness(self, timing=fast(debounce=0.3))
@@ -82,8 +89,9 @@ class ChangedTest(unittest.TestCase):
         time.sleep(0.4)
         n0 = len(h.hub.changed("inbox"))
         for i in range(20):
+            last = time.monotonic()  # the change of the last one is told after this (at once, or one interval later)
             h.world.push("chat_example_chatter", "user_example_a", "刷屏 %d" % i)
-        time.sleep(0.8)
+        wait_until(lambda: [e for e in h.hub.changed("inbox")[n0:] if e[0] >= last], what="the flood told")
         events = h.hub.changed("inbox")[n0:]
         self.assertGreaterEqual(len(events), 1)
         self.assertLessEqual(len(events), 4)
