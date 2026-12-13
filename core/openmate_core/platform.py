@@ -167,6 +167,9 @@ class Timing:
     link_alert_after: float = 600.0  # the live link not up this long (awake time) is told (linkwatch.py)…
     link_alert_stable: float = 120.0  # …and back once it stayed up this long without a break…
     link_alert_check: float = 30.0  # …looked at this often while it is not
+    # a reason only the user can mend (Platform.link_needs_user) is told urgently (P0) once it lasted this long down:
+    # AgentWechat restarting says "not signed in" for a few seconds, which is not one
+    link_alert_user_after: float = 60.0
     # a sign-in the service refused (SignInRefused) is restored again after each of these waits, then left expired
     signin_rechecks: Tuple[float, ...] = (60.0, 300.0, 900.0, 1800.0)
     initial_messages: int = 50

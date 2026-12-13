@@ -18,6 +18,7 @@ from harness import ROOT, Harness, fast, wait_until
 from openmate_core import linkwatch
 from openmate_core.backend import Account, BackendError
 from openmate_core.fixture import FixtureBackend, FixtureWorld
+from openmate_core.platform import Timing
 
 NOTIFY = ["agents.control", "agents.read", "assistant.ask", "kb.read", "notify"]
 OTHER = Account("user_example_other", "另一个示例用户")
@@ -41,6 +42,10 @@ def asking_for_notify(h):
 
 def timing(**kw):
     base = dict(link_alert_after=0.4, link_alert_stable=0.3, link_alert_check=0.05)
+    if "link_alert_user_after" in Timing.__dataclass_fields__:
+        base.update(link_alert_user_after=0.2)
+    else:  # older code has none: a reason only the user can mend is urgent at once there
+        kw.pop("link_alert_user_after", None)
     base.update(kw)
     return fast(**base)
 
@@ -524,6 +529,42 @@ class LinkAlertTest(unittest.TestCase):
             wait_until(lambda: alerts(h), what="the alert, once it can be written down")
             time.sleep(0.4)
         self.assertEqual(len(alerts(h)), 1)
+
+    def wechat_told_p1(self, user_after):
+        openmate_wechat, hub = wechat()
+        h = Harness(self, timing=timing(link_alert_user_after=user_after), platform=openmate_wechat.platform(),
+                    scopes=NOTIFY)
+        asking_for_notify(h)
+        h.sign_in()
+        down(h, "连不上 AgentWechat（refused）")
+        wait_until(lambda: alerts(h), what="the alert")
+        self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)], [("微信连不上了", "P1")])
+        return h, hub
+
+    def test_a_moment_not_signed_in_does_not_make_a_told_fault_urgent(self):
+        # Fable b 2: AgentWechat restarting says "not signed in" for a few seconds; a fault told at P1 is not made a
+        # P0 by that: only once a reason only the user can mend lasted link_alert_user_after (60 s)
+        h, hub = self.wechat_told_p1(user_after=1.5)
+        h.world.listen_error = BackendError(hub.SIGNED_OUT, "unreachable")
+        wait_until(lambda: h.app.link_reason == hub.SIGNED_OUT, what="not signed in, for a moment")
+        time.sleep(0.4)
+        up(h)
+        wait_until(lambda: len(alerts(h)) == 2, what="the recovery")
+        time.sleep(0.3)
+        self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)],
+                         [("微信连不上了", "P1"), ("微信已恢复连接", "P2")])
+
+    def test_not_signed_in_for_a_while_makes_a_told_fault_urgent(self):
+        h, hub = self.wechat_told_p1(user_after=0.6)
+        h.world.listen_error = BackendError(hub.SIGNED_OUT, "unreachable")
+        wait_until(lambda: h.app.link_reason == hub.SIGNED_OUT, what="not signed in")
+        since = time.monotonic()
+        wait_until(lambda: len(alerts(h)) == 2, what="the urgent alert")
+        self.assertGreaterEqual(time.monotonic() - since, 0.5, "only once it lasted link_alert_user_after")
+        first, second = alerts(h)
+        self.assertEqual((second["title"], second["push_level"]), ("微信需要你处理一下", "P0"))
+        self.assertEqual(second["id"], first["id"])
+        h.world.listen_error = None
 
 
 if __name__ == "__main__":

@@ -10,9 +10,11 @@ not hours down, and the moments up inside a fault are not down either.
 - Expired with nothing that will try it again (the user has to sign in again): the alert goes at once; a refused
   sign-in the link will restore again later (SignInRefused) waits as a link down does, and is said as one.
 - How urgent (the user's call, 2026-12-13): P0 for what only the user can mend (an expired sign-in nothing tries
-  again; a reason the platform names in link_needs_user: WeChat not signed in in AgentWechat, another account there, a
-  message stuck there), P1 for a link that mends itself (the network, the service, a sign-in re-check still to come).
-  A fault told at P1 that comes to need the user is told once more, at P0.
+  again, at once; a reason the platform names in link_needs_user once it lasted link_alert_user_after down: WeChat not
+  signed in in AgentWechat, another account there, a message stuck there), P1 for a link that mends itself (the
+  network, the service, a sign-in re-check still to come) and for such a reason that has not lasted yet (AgentWechat
+  restarting says "not signed in" for a few seconds). A fault told at P1 that comes to need the user is told once
+  more, at P0.
 - Once an alert reached the user (sent, or held by the hub's push grading for the user's digest), the link back up for
   good is said once (P2), with how long it was down.
 - The fault is kept in the store's meta (its account, start, time down, whether it was told), so a restart neither
@@ -225,26 +227,35 @@ class LinkWatch:
                 if f is None:
                     f = self._fault = {"account": owner, "since": wall, "down": down_dt, "kind": state,
                                        "reason": reason, "need": need, "told": UNTOLD, "level": "", "tries": 0,
-                                       "retry_at": 0.0, "session": self._session, "recheck_at": recheck_at or 0.0}
+                                       "retry_at": 0.0, "session": self._session, "recheck_at": recheck_at or 0.0,
+                                       "need_for": 0.0}
                     self._epoch, self._noted_quiet = epoch, False
                     self._saved_down = 0.0
                     save = "fault"
                 else:
                     f["down"] += down_dt
+                    # time down with a reason only the user can mend, since it was first seen (one seen anew at this
+                    # look counts from here: the time before it was another reason's)
+                    f["need_for"] = float(f.get("need_for") or 0.0) + down_dt if need == f["need"] == "user" else 0.0
                     f["kind"], f["reason"], f["need"] = state, reason, need
                     f["recheck_at"] = recheck_at or 0.0
                     if f["down"] - self._saved_down >= SAVE_EVERY:
                         save = "fault"
-                    if need and f["told"] != UNTOLD and f["level"] == "P1":
-                        # told (or tried) as a link that mends itself, it needs the user now: told again, urgently
-                        f.update(told=UNTOLD, tries=0, retry_at=0.0)
-                        save = "fault"
                 self._up = 0.0
+                user_after = max(0.0, t.link_alert_user_after)
+                urgent = need == "signin" or (need == "user" and f["need_for"] >= user_after)
+                if urgent and f["told"] != UNTOLD and f["level"] == "P1":
+                    # told (or tried) as a link that mends itself, it needs the user now: told again, urgently
+                    f.update(told=UNTOLD, tries=0, retry_at=0.0)
+                    save = "fault"
                 wait = 0.0 if expired_final else t.link_alert_after
                 if f["told"] == UNTOLD and f["down"] >= max(wait, f["retry_at"]):
-                    f["level"] = "P0" if need else "P1"
+                    f["level"] = "P0" if urgent else "P1"
                     send = ("down", f)
-                self._due = now + t.link_alert_check
+                nxt = t.link_alert_check
+                if need == "user" and not urgent:  # looked at again as it comes to have lasted
+                    nxt = min(nxt, max(0.01, user_after - f["need_for"]))
+                self._due = now + nxt
         if send is not None:
             kind, f = send
             if kind == "down":
@@ -421,7 +432,9 @@ class LinkWatch:
                                # asked of the hub when the run before ended: it may have reached the user
                                "need": str(f.get("need") or ""), "told": TOLD if f["told"] == SENDING else f["told"],
                                "level": str(f.get("level") or ""), "tries": int(f.get("tries") or 0),
-                               "retry_at": float(f.get("retry_at") or 0.0), "session": None}
+                               "retry_at": float(f.get("retry_at") or 0.0), "session": None,
+                               "recheck_at": float(f.get("recheck_at") or 0.0),
+                               "need_for": float(f.get("need_for") or 0.0)}
                 self._saved_down = self._fault["down"]
 
     def _save(self) -> bool:
