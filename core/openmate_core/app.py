@@ -998,96 +998,126 @@ class ConnectorApp:
         backoff = t.backoff_min
         rechecks = 0  # restores after a refused sign-in (SignInRefused), since the link was last up
         recheck: Optional[Tuple[str, int]] = None  # the account and generation such a restore must find
-        while not stop.is_set() and gen == self._gen:
-            kind, reason = "down", "连接断开了"
-            if restore:
-                try:
-                    acct = self.backend.restore(dict(self._credentials or {}))
-                    # checked and kept at once, never between a sign-in's (or a logout's) steps: one that came while
-                    # this restore asked the service starts its own link (gen), and this one leaves the store alone
-                    with self._login_lock:
-                        if stop.is_set() or gen != self._gen:
-                            return  # signed out or in again meanwhile: this restore is not the account's any more
-                        if recheck is not None and (acct.id != recheck[0] or self._account_epoch != recheck[1]):
-                            # the saved sign-in tried again is not the account the link was for: never taken
-                            log.warning("a refused sign-in tried again came back as another account: left expired")
-                            self._set_link(gen, "expired", CredentialsExpired().message)
+        # the signin_recheck_at of the restore a refused sign-in waited for: it stays until that restore has a result
+        # (taken, refused again or for good, failed otherwise, or this link's end), so the link's watch never takes
+        # the moments the restore is out for a sign-in nothing tries again
+        marker: Optional[float] = None
+        try:
+            while not stop.is_set() and gen == self._gen:
+                kind, reason = "down", "连接断开了"
+                if restore:
+                    try:
+                        acct = self.backend.restore(dict(self._credentials or {}))
+                        # checked and kept at once, never between a sign-in's (or a logout's) steps: one that came
+                        # while this restore asked the service starts its own link (gen), and this one leaves the
+                        # store alone
+                        with self._login_lock:
+                            if stop.is_set() or gen != self._gen:
+                                return  # signed out or in again meanwhile: this restore is not the account's any more
+                            if recheck is not None and (acct.id != recheck[0] or self._account_epoch != recheck[1]):
+                                # the saved sign-in tried again is not the account the link was for: never taken
+                                log.warning("a refused sign-in tried again came back as another account: left expired")
+                                self._set_link(gen, "expired", CredentialsExpired().message)
+                                return
+                            self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
+                            self._remember_account(acct)
+                        if recheck is not None:
+                            log.info("a refused sign-in was taken again after %d check(s)", rechecks)
+                        restore, recheck = False, None
+                    except CredentialsExpired as e:
+                        nxt = self._sign_in_recheck(gen, stop, e, rechecks)  # the next wait's marker, or expired for good
+                        self._recheck_over(marker)  # (after the link says which)
+                        marker = None
+                        if nxt is None:
                             return
-                        self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
-                        self._remember_account(acct)
-                    if recheck is not None:
-                        log.info("a refused sign-in was taken again after %d check(s)", rechecks)
-                    restore, recheck = False, None
-                except CredentialsExpired as e:
-                    recheck = self._sign_in_recheck(gen, stop, e, rechecks)
-                    if recheck is None:
+                        recheck, marker = nxt[:2], nxt[2]
+                        rechecks += 1
+                        continue
+                    except BackendError as e:
+                        kind = "error" if e.kind in ("proxy", "config") else "down"
+                        self._set_link(gen, kind, e.message)
+                        self._recheck_over(marker)  # a link down now; the next restore still checks the account
+                        marker = None
+                        stop.wait(backoff)
+                        backoff = min(backoff * 2, t.backoff_max)
+                        continue
+                    except Exception:
+                        log.exception("restore failed")
+                        self._set_link(gen, "down", "恢复登录时出错")
+                        self._recheck_over(marker)
+                        marker = None
+                        stop.wait(backoff)
+                        backoff = min(backoff * 2, t.backoff_max)
+                        continue
+                self._set_link(gen, "connecting")
+                self._recheck_over(marker)  # the restore it waited for was taken
+                marker = None
+                up_at = [0.0]
+                epoch = self.account_epoch()  # whose this connection is: what it hears is kept for that account only
+
+                def on_link(state: str, why: str = "") -> None:
+                    nonlocal rechecks
+                    if gen != self._gen:
                         return
+                    if state == "up":
+                        up_at[0] = time.monotonic()
+                        rechecks = 0
+                        self._set_link(gen, "up")
+                        self._request_catch_up(gen)
+                    elif state == "expired":
+                        self._set_link(gen, "expired", why or CredentialsExpired().message)
+                    else:
+                        self._set_link(gen, "down", why or "连接断开了")
+
+                try:
+                    self.backend.listen_with_recall(
+                        lambda m, epoch=epoch: self._on_live(gen, m, epoch), on_link, stop,
+                        lambda chat, mid, epoch=epoch: self._on_live_recalled(gen, chat, mid, epoch))
+                except CredentialsExpired as e:
+                    nxt = self._sign_in_recheck(gen, stop, e, rechecks)
+                    if nxt is None:
+                        return
+                    recheck, marker = nxt[:2], nxt[2]
                     rechecks += 1
+                    restore = True  # the saved sign-in, once more
                     continue
                 except BackendError as e:
-                    kind = "error" if e.kind in ("proxy", "config") else "down"
-                    self._set_link(gen, kind, e.message)
-                    stop.wait(backoff)
-                    backoff = min(backoff * 2, t.backoff_max)
-                    continue
+                    kind, reason = ("error" if e.kind in ("proxy", "config") else "down"), e.message
                 except Exception:
-                    log.exception("restore failed")
-                    self._set_link(gen, "down", "恢复登录时出错")
-                    stop.wait(backoff)
-                    backoff = min(backoff * 2, t.backoff_max)
-                    continue
-            self._set_link(gen, "connecting")
-            up_at = [0.0]
-            epoch = self.account_epoch()  # whose this connection is: what it hears is kept for that account only
-
-            def on_link(state: str, why: str = "") -> None:
-                nonlocal rechecks
-                if gen != self._gen:
+                    log.exception("listen failed")
+                    reason = "连接出错了"
+                if stop.is_set() or gen != self._gen:
                     return
-                if state == "up":
-                    up_at[0] = time.monotonic()
-                    rechecks = 0
-                    self._set_link(gen, "up")
-                    self._request_catch_up(gen)
-                elif state == "expired":
-                    self._set_link(gen, "expired", why or CredentialsExpired().message)
-                else:
-                    self._set_link(gen, "down", why or "连接断开了")
-
-            try:
-                self.backend.listen_with_recall(
-                    lambda m, epoch=epoch: self._on_live(gen, m, epoch), on_link, stop,
-                    lambda chat, mid, epoch=epoch: self._on_live_recalled(gen, chat, mid, epoch))
-            except CredentialsExpired as e:
-                recheck = self._sign_in_recheck(gen, stop, e, rechecks)
-                if recheck is None:
+                if up_at[0] and time.monotonic() - up_at[0] >= t.stable_after:
+                    backoff = t.backoff_min  # it was stable: start over
+                with self.lock:
+                    expired = self.link == "expired" and gen == self._gen
+                if expired:
                     return
-                rechecks += 1
-                restore = True  # the saved sign-in, once more
-                continue
-            except BackendError as e:
-                kind, reason = ("error" if e.kind in ("proxy", "config") else "down"), e.message
-            except Exception:
-                log.exception("listen failed")
-                reason = "连接出错了"
-            if stop.is_set() or gen != self._gen:
+                self._set_link(gen, kind, reason)
+                stop.wait(backoff)
+                backoff = min(backoff * 2, t.backoff_max)
+        finally:
+            self._recheck_over(marker)
+
+    def _recheck_over(self, at: Optional[float]) -> None:
+        """The restore a refused sign-in waited for (signin_recheck_at, at) has its result: the mark goes, unless a newer
+        wait's took its place; the link's watch looks again."""
+        if at is None:
+            return
+        with self.lock:
+            if self.signin_recheck_at != at:
                 return
-            if up_at[0] and time.monotonic() - up_at[0] >= t.stable_after:
-                backoff = t.backoff_min  # it was stable: start over
-            with self.lock:
-                expired = self.link == "expired" and gen == self._gen
-            if expired:
-                return
-            self._set_link(gen, kind, reason)
-            stop.wait(backoff)
-            backoff = min(backoff * 2, t.backoff_max)
+            self.signin_recheck_at = None
+        self._done_wake.set()
 
     def _sign_in_recheck(self, gen: int, stop: threading.Event, e: CredentialsExpired,
-                         done: int) -> Optional[Tuple[str, int]]:
+                         done: int) -> Optional[Tuple[str, int, float]]:
         """The link's sign-in expired (e). A refusal (SignInRefused) of an account the store is bound to, with a check
         left in Timing.signin_rechecks: shown as expired, waited for here (a logout, a sign-in or the extension's end
-        cancels the wait), then (account, generation) the next restore must find. Anything else: expired for good
-        (None), until the user signs in again."""
+        cancels the wait), then (account, generation) the next restore must find, and the signin_recheck_at it set,
+        which stays until that restore has a result (_recheck_over). Anything else: expired for good (None), until
+        the user signs in again."""
         waits = self.timing.signin_rechecks
         with self.lock:
             owner, epoch = self._owner, self._account_epoch
@@ -1103,15 +1133,10 @@ class ConnectorApp:
             self.signin_recheck_at = at = time.time() + wait
         self._set_link(gen, "expired", "%s（%d 分钟后自动再确认一次；也可以退出后重新扫码）" % (e.message, max(1, round(wait / 60))))
         log.info("the sign-in was refused: checked again in %gs (%d of %d)", wait, done + 1, len(waits))
-        try:
-            stopped = stop.wait(wait)
-        finally:
-            with self.lock:
-                if self.signin_recheck_at == at:  # (a sign-in meanwhile may have its own by now)
-                    self.signin_recheck_at = None
-        if stopped or gen != self._gen:
+        if stop.wait(wait) or gen != self._gen:
+            self._recheck_over(at)  # cancelled: signed out or in here, or the extension's end
             return None
-        return owner, epoch
+        return owner, epoch, at
 
     # ------------------------------------------------------------------ whose the store is
 

@@ -26,6 +26,8 @@ class Refusing(FixtureBackend):
         world.refuse_listen = 0  # the next this many connections are refused (SignInRefused)
         world.refuse_restore = 0  # the next this many restores are
         world.restores = 0  # restores asked for
+        world.restore_takes = 0.0  # each restore asks the service this long (Feishu's: a round trip, 2 s refused)
+        world.restore_seen = None  # called as each restore begins and as it ends (before its answer is given)
 
     def restore(self, credentials):
         w = self.world
@@ -34,6 +36,11 @@ class Refusing(FixtureBackend):
             refused = w.refuse_restore > 0
             if refused:
                 w.refuse_restore -= 1
+        if w.restore_seen is not None:
+            w.restore_seen("begin")
+        time.sleep(w.restore_takes)
+        if w.restore_seen is not None:
+            w.restore_seen("end")
         if refused:
             raise SignInRefused()
         return super().restore(credentials)
@@ -158,6 +165,46 @@ class SignInRecheckTest(unittest.TestCase):
         self.assertEqual(alert["title"], "飞书需要重新登录")
         self.assertEqual(alert["push_level"], "P0")
         self.assertEqual(h.world.restores, before + 2)
+
+    def told_while_restoring(self, h, alerts):
+        """What had been told as each restore began and as it ended (its answer not given yet)."""
+        seen = []
+        h.world.restore_seen = lambda stage: seen.append((stage, len(alerts())))
+        return seen
+
+    def test_nothing_is_told_while_a_checks_restore_is_out_and_then_takes(self):
+        h = self.make(scopes=NOTIFY, timing=fast(signin_rechecks=(0.3,), link_alert_after=30.0, link_alert_stable=0.3,
+                                                 link_alert_check=0.05))
+
+        def alerts():
+            with h.http.lock:
+                return [r["body"] for r in h.http.requests if r["path"] == "/api/v1/notify"]
+
+        h.world.restore_takes = 0.6  # the service's answer takes a while (the look every 0.05 s goes on meanwhile)
+        seen = self.told_while_restoring(h, alerts)
+        self.refuse(h, 1)  # refused once: the check's restore works, slowly
+        h.wait_ok()
+        time.sleep(0.6)  # up for good meanwhile
+        self.assertEqual(seen, [("begin", 0), ("end", 0)])
+        self.assertEqual(alerts(), [], "a refusal that passed by itself is never told, nor its recovery")
+
+    def test_nothing_is_told_before_the_last_checks_restore_is_refused(self):
+        h = self.make(scopes=NOTIFY, timing=fast(signin_rechecks=(0.3, 0.3), link_alert_after=30.0,
+                                                 link_alert_stable=0.3, link_alert_check=0.05))
+
+        def alerts():
+            with h.http.lock:
+                return [r["body"] for r in h.http.requests if r["path"] == "/api/v1/notify"]
+
+        h.world.restore_takes = 0.5
+        seen = self.told_while_restoring(h, alerts)
+        before = self.refuse(h, 1, restores=100)
+        wait_until(lambda: alerts(), timeout=8, what="the alert after the last check")
+        self.assertEqual(h.world.restores, before + 2)
+        self.assertEqual(seen, [("begin", 0), ("end", 0)] * 2, "nothing while a check's restore was out")
+        time.sleep(0.3)
+        alert, = alerts()
+        self.assertEqual((alert["title"], alert["push_level"]), ("飞书需要重新登录", "P0"))
 
     def test_down_long_with_a_check_still_to_come_is_told_as_a_link_down(self):
         h = self.make(scopes=NOTIFY, timing=fast(signin_rechecks=(30.0,), link_alert_after=0.4, link_alert_stable=0.3,
