@@ -175,6 +175,31 @@ def before_the_bookkeeping(h, stop):
     h.app.store.send_finish = send_finish
 
 
+def after_its_send(what):
+    """Right after the journal recorded the run's fallback or timeout notice (what) done, before the run was told."""
+    def arm(h, stop):
+        finish = h.app.store.send_finish
+
+        def send_finish(key, state, result, now=None):
+            finish(key, state, result, now)
+            if state == "done" and key.endswith(":" + what):
+                stop()
+
+        h.app.store.send_finish = send_finish
+
+    return arm
+
+
+def clock_ahead(days=31):
+    """A start whose clock is days ahead, as its journal prune sees it."""
+    real = Store.sends_prune
+
+    def ahead(store, before, *a, **kw):
+        return real(store, before + days * DAY, *a, **kw)
+
+    return patch.object(Store, "sends_prune", ahead)
+
+
 def after_the_claim(field):
     """Right after the run claimed its fallback or its timeout notice (field), before its send was taken."""
     def arm(h, stop):
@@ -235,6 +260,15 @@ class WeChatCutOffReplyTest(unittest.TestCase):
     def held(self, h):
         cur = h.app.store.run_get(self.run["id"])
         return cur["reply_inflight"], cur["replies"], cur.get("reply_ids") or [], cur.get("reply_holds") or {}
+
+    def answered_once(self, h, text):
+        """text asked again: what the request got (the reply's own result, or "one reply" refused), nothing sent."""
+        n = len(h.sent())
+        try:
+            self.assertIn("已回复", h.tool("agent_reply", request=self.run["id"], text=text))
+        except HubSideError as e:
+            self.assertIn("只回复一次", e.message)
+        self.assertEqual(len(h.sent()), n, "asked again: nothing more went out")
 
     def refused(self, h, *texts):
         for text in texts:
@@ -425,7 +459,8 @@ class WeChatCutOffReplyTest(unittest.TestCase):
             h = restart_on(self, self.h, snapshot)
         h = h.restart(platform=h.platform)
         h.wait_ok()
-        self.refused(h, "一切正常。", "一切正常，没有告警。")
+        self.answered_once(h, "一切正常。")
+        self.refused(h, "一切正常，没有告警。")
         self.assertEqual(len(h.sent()), self.before + 1, "the reply that went is never sent again")
 
     def test_a_stop_while_the_end_is_decided_again_posts_no_answer(self):
@@ -531,6 +566,39 @@ class WeChatCutOffReplyTest(unittest.TestCase):
         self.assertEqual(len(h.sent()), self.before, "nothing posted that late")
         h.tool("agent_reply", request=run["id"], text="一切正常。")
         self.assertEqual(len(h.sent()), self.before + 1, "a reply now goes, once")
+
+    def test_a_fallback_that_went_and_a_pruned_journal_keep_the_one_reply(self):
+        # the fallback went (its journal done, the run still "claimed"); the next start had the clock 31 days ahead
+        h, run = self.h, self.run
+
+        def act():
+            h.http.add(run["session_id"], "assistant", "text", "一切正常，没有告警。")
+            h.http.end_turn(run["session_id"])
+
+        snapshot = cut(self, h, after_its_send("fallback"), act)
+        with clock_ahead():
+            h = restart_on(self, h, snapshot)
+        h = h.restart(platform=h.platform)
+        h.wait_ok()
+        self.answered_once(h, "一切正常。")
+        self.assertEqual(len(h.sent()), self.before + 1, "the fallback, and nothing after it")
+
+    def test_a_timeout_notice_that_went_and_a_pruned_journal_keep_the_one_reply(self):
+        h, rid = self.h, self.run["id"]
+
+        def act():
+            try:
+                h.app.agent._timeout(rid)
+            except Cut:
+                pass
+
+        snapshot = cut(self, h, after_its_send("timeout"), act)
+        with clock_ahead():
+            h = restart_on(self, h, snapshot)
+        h = h.restart(platform=h.platform)
+        h.wait_ok()
+        self.answered_once(h, "终于好了")
+        self.assertEqual(len(h.sent()), self.before + 1, "the notice, and nothing after it")
 
     def test_one_run_failing_to_settle_leaves_the_others_settled_and_is_tried_again(self):
         h = self.h

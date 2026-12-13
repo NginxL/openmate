@@ -1293,13 +1293,18 @@ class Store:
     def sends_prune(self, before: float, keep: Iterable[str] = ()) -> None:
         # an outbound send's key (outbound.py, "outbound:<request_key>") is the hub's and may come again any time: it
         # stays, so a late repeat is answered from here and never sent a second time (a platform without outbound
-        # sends has none). keep: keys something still to be settled refers to (agent.py, held_keys): they stay too
+        # sends has none). An /agent request's sends ("agent:<run id>:…") stay while the request is kept: what it sent
+        # (a reply, its fallback, its timeout notice) is how a later reply knows it was answered, whatever the clock
+        # said when this ran. keep: keys something still to be settled refers to (agent.py, held_keys): they stay too
         keep = sorted(set(keep))
         if len(keep) > 500:
             return  # (never so many: nothing pruned this time rather than a statement too long)
         but = " AND key NOT IN (%s)" % ",".join("?" * len(keep)) if keep else ""
-        self._tx(lambda db: db.execute("DELETE FROM sends WHERE updated < ? AND state != 'sending' "
-                                       "AND key NOT LIKE 'outbound:%'" + but, (before, *keep)), count=False)
+        self._tx(lambda db: db.execute(
+            "DELETE FROM sends WHERE updated < ? AND state != 'sending' AND key NOT LIKE 'outbound:%' "
+            "AND NOT (substr(key, 1, 6) = 'agent:' "
+            "AND substr(key, 7, instr(substr(key, 7), ':') - 1) IN (SELECT id FROM runs))" + but,
+            (before, *keep)), count=False)
 
     def sent_message(self, msg_id: str, kind: str) -> bool:
         """Whether a completed send of this kind returned the service's message ID."""

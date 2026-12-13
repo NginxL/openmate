@@ -5060,15 +5060,17 @@ class AgentRunner:
             if named == cur["id"] and request != self._ref(cur):
                 raise RPCError("这个 /agent 请求已经交给另一个会话处理了，这里不用再回复")
             self._check_reply_state(cur)
-            # what took the one reply: a reply, a fallback being sent, or a fallback / timeout notice in the send
-            # journal (sent or uncertain; one that surely failed is released, a quiet run's is never posted)
+            # what took the one reply: a reply, a fallback being sent or sent, a timeout notice sent, or a fallback /
+            # timeout notice in the send journal (sent or uncertain; one that surely failed is released, a quiet run's
+            # is never posted)
             posted = lambda what: self.store.send_get("agent:%s:%s" % (cur["id"], what)) is not None  # noqa: E731
             quiet = cur.get("kind") in QUIET_KINDS  # a run that never posts a fallback or a timeout notice
             # answered more than once here: never the same words twice (the text again, its picture on its own)
             reused = self._fallback_said(cur, text) if self._can_edit() and not quiet else None
             if reused is None:
                 answered = int(cur.get("replies") or 0) + int(cur.get("reply_inflight") or 0) > 0 \
-                    or (not quiet and (cur.get("fallback") == "claimed" or cur.get("timeout_notice") == "claimed")) \
+                    or (not quiet and (cur.get("fallback") in ("claimed", "sent") or cur.get("notice_id")
+                                       or cur.get("timeout_notice") == "claimed")) \
                     or posted("fallback") or posted("timeout")
                 if (not self._can_edit() or cur.get("kind") == "doc") and answered:
                     done = self.store.send_get(key)
