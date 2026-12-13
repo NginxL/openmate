@@ -36,6 +36,7 @@ to the group. An ended turn without a reply gets a fixed notice, and /stop stops
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -476,7 +477,8 @@ def _span(seconds: float) -> str:
 # only while that end is fresh (agent_fresh since it ended: ended_at): later, the place or claim is only given back and
 # recorded, never posted (an answer or a "不再等待" coming long after the request visibly ended is a stray message).
 
-CUT_OFF_TRIES = 10  # a run whose settling failed at start is tried again this many rounds, then left for the next start
+CUT_OFF_WAITS = (0.05, 0.2, 0.5, 1.0)  # at start, before the live link: a run whose settling failed is tried again
+CUT_OFF_TRIES = 10  # then by the runner this many rounds, then left for the next start
 
 _NO_HOLD = object()
 
@@ -624,29 +626,46 @@ def settle_plan(store, cur: dict, plan: dict, fresh: float) -> Dict[str, int]:
     return settled
 
 
-def settle_cut_off(store, fresh: float) -> List[dict]:
-    """At start: each run's places and claims a stop left held, settled by the send journal, one run at a time (one
-    that fails is the only one left: its plan is returned, for the runner to try again). Store work only."""
-    settled: Dict[str, int] = {}
+def settle_plans(store, plans: List[dict], fresh: float, lock=None, settled: Optional[Dict[str, int]] = None) -> tuple:
+    """Each plan (_cut_off) settled, one run at a time (lock: the run's lock, when others may be at the runs): (the
+    plans that failed, the runs marked to have their end decided again). Store work only."""
     left: List[dict] = []
-    for run in store.runs_cut_off():
-        plan = _cut_off(run)
-        if plan is None:
-            continue
+    again: List[str] = []
+    for plan in plans:
         try:
-            cur = store.run_get(run["id"])
-            if cur is None:
-                continue
-            for how, n in settle_plan(store, cur, plan, fresh).items():
-                settled[how] = settled.get(how, 0) + n
-            store.run_put(cur)
+            with lock(plan["run"]) if lock is not None else contextlib.nullcontext():
+                cur = store.run_get(plan["run"])
+                if cur is None:
+                    continue
+                for how, n in settle_plan(store, cur, plan, fresh).items():
+                    if settled is not None:
+                        settled[how] = settled.get(how, 0) + n
+                store.run_put(cur)
+            if cur.get("end_again"):
+                again.append(cur["id"])
         except Exception as e:
-            log.warning("what a stop left held on an /agent request could not be settled at start (%s): tried again "
-                        "later", type(e).__name__)
+            log.info("what a stop left held on an /agent request could not be settled (%s)", type(e).__name__)
             left.append(plan)
+    return left, again
+
+
+def settle_cut_off(store, fresh: float, waits=CUT_OFF_WAITS) -> List[dict]:
+    """At start: each run's places and claims a stop left held, settled by the send journal, one run at a time; one
+    that fails is tried again a few times right here (waits), since the live link starts only after this: a message
+    quoting a reply finds its run by what is recorded here. What still fails is returned, for the runner to try."""
+    settled: Dict[str, int] = {}
+    left, _ = settle_plans(store, [p for p in (_cut_off(r) for r in store.runs_cut_off()) if p], fresh, settled=settled)
+    for wait in waits:
+        if not left:
+            break
+        time.sleep(wait)
+        left, _ = settle_plans(store, left, fresh, settled=settled)
     if settled:
         log.warning("reply places and claims held when the extension stopped, settled by the send journal: %s",
                     ", ".join("%d %s" % (n, how) for how, n in sorted(settled.items())))
+    if left:
+        log.warning("%d /agent request(s) with what a stop left held could not be settled at start: tried again "
+                    "later", len(left))
     return left
 
 
@@ -5138,23 +5157,12 @@ class AgentRunner:
         if not self._cut_off_left:
             return
         self._cut_off_tries += 1
-        left = []
-        for plan in self._cut_off_left:
-            try:
-                with self._lock(plan["run"]):
-                    cur = self.store.run_get(plan["run"])
-                    if cur is None:
-                        continue
-                    settle_plan(self.store, cur, plan, self.app.timing.agent_fresh)
-                    self.store.run_put(cur)
-                    again = bool(cur.get("end_again"))
-            except Exception as e:
-                log.info("what a stop left held on an /agent request is still not settled (%s)", type(e).__name__)
-                left.append(plan)
-                continue
-            log.info("what a stop left held on an /agent request is settled now")
-            if again:
-                self._end_again_soon(plan["run"])
+        left, again = settle_plans(self.store, self._cut_off_left, self.app.timing.agent_fresh, lock=self._lock)
+        if len(left) < len(self._cut_off_left):
+            log.info("what a stop left held on %d /agent request(s) is settled now",
+                     len(self._cut_off_left) - len(left))
+        for run_id in again:
+            self._end_again_soon(run_id)
         if left and self._cut_off_tries >= CUT_OFF_TRIES:
             log.warning("%d /agent request(s) with what a stop left held are left for the next start", len(left))
             left = []

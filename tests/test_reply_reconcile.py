@@ -12,6 +12,7 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import hashlib
 import json
 import os
 import shutil
@@ -625,6 +626,31 @@ class FeishuCutOffReplyTest(unittest.TestCase):
         fallback_sent(h, run)
         self.assertEqual(len(replies(h)), 1)
 
+
+    def test_a_stop_quoting_the_reply_finds_its_request_after_a_failed_first_settling(self):
+        # as below, with the first settling of the request failing once at start: the live link starts only after
+        # it is settled
+        dm = "chat_example_dm_a"
+        h = agent(self)
+        run = running(h, ask(h, "/agent 状态", chat=dm))
+        key = "agent:%s:%s" % (run["id"], hashlib.sha256("一切正常。".encode("utf-8")).hexdigest()[:32])
+        snapshot = cut(self, h, before_the_bookkeeping, reply(self, h, run["id"], "一切正常。"))
+        mid = h.sent()[-1]["id"]
+        real_start = AgentRunner.start
+
+        def start(runner):
+            wait_until(lambda: h.world.listener is not None, what="the live link")
+            m = h.world.push(dm, "me", "/stop", parent_id=mid)
+            wait_until(lambda: runner.store.seen_has("stop:%s:%s" % (dm, m.id)), what="the /stop taken")
+            wait_until(lambda: not any(t.name == "openmate-agent-stop" for t in threading.enumerate()),
+                       what="the /stop handled")
+            real_start(runner)
+
+        failed = []
+        with failing_once(key, failed), patch.object(AgentRunner, "start", start):
+            h = restart_on(self, h, snapshot)
+        self.assertEqual(failed, [key], "its first settling failed")
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="its request stopped")
 
     def test_a_request_handed_to_a_newer_one_is_never_answered_again_at_start(self):
         # A's turn goes on as B's (B asked in the same conversation): A is done and never posts its own end. A reply
