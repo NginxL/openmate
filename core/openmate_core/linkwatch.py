@@ -6,7 +6,8 @@ the link has stayed up for Timing.link_alert_stable without a break: a link that
 this computer is awake: each look adds at most a few check periods, so a lid closed for hours is not hours down.
 
 - Not up for link_alert_after (10 minutes) of that time, and not up now: one alert (POST /api/v1/notify, scope notify).
-- Expired with nothing that will try it again (the user has to sign in again): the alert goes at once.
+- Expired with nothing that will try it again (the user has to sign in again): the alert goes at once; a refused
+  sign-in the link will restore again later (SignInRefused) waits as a link down does.
 - Once an alert reached the user, the link back up for good is said once, with how long it was down.
 - The fault is kept in the store's meta (its account, start, time down, whether it was told), so a restart neither
   starts the clock again nor tells it twice. Another account signed in here, or signing out here, ends it untold.
@@ -106,7 +107,7 @@ class LinkWatch:
             state, reason = app.link, app.link_reason
             active = app.signed_in and app.connector_on and state != "idle" and bool(app._owner)
             owner, epoch = app._owner, app._account_epoch
-            expired_final = state == "expired"  # nothing tries a sign-in that expired again
+            expired_final = state == "expired" and app.signin_recheck_at is None  # nothing will try it again
         if not self._loaded:
             self._load(owner)
         now, wall = time.monotonic(), time.time()

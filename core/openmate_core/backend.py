@@ -203,6 +203,13 @@ class CredentialsExpired(BackendError):
         super().__init__(message, "expired")
 
 
+class SignInRefused(CredentialsExpired):
+    """The service refused the sign-in's ticket several times in a row. Most likely gone for good, but a refusal can
+    also be the service's passing trouble: the core shows it as expired and, a few times and later on
+    (Timing.signin_rechecks), restores the saved sign-in again, only ever as the same account. Every other
+    CredentialsExpired (nothing saved, another region, signed out here) is final: nothing tries it again."""
+
+
 class SendRejected(BackendError):
     """A send that certainly did not go out (refused before anything was transmitted, or refused by the service). Any
     other exception from send() is taken as "it may have gone out", and the core will never send it again."""

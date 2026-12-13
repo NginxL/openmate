@@ -24,7 +24,7 @@ for p in (os.path.join(ROOT, "core"), EXT_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from openmate_core.backend import BackendError, Chat, CredentialsExpired, SendRejected  # noqa: E402
+from openmate_core.backend import BackendError, Chat, CredentialsExpired, SendRejected, SignInRefused  # noqa: E402
 from openmate_feishu import larkagentx, launch  # noqa: E402
 
 FAKES = os.path.join(HERE, "fakelarkx")
@@ -723,7 +723,7 @@ class RestoreTest(Base):
     def test_expired_only_when_refused_twice(self):
         b = self.backend()
         S.tickets = ["expired", "expired"]
-        with self.assertRaises(CredentialsExpired):
+        with self.assertRaises(SignInRefused):  # a refusal: the core may try it again later
             b.restore(dict(CREDS))
         S.reset()
         S.tickets = ["expired", "ok"]
@@ -746,11 +746,13 @@ class RestoreTest(Base):
     def test_bad_credentials(self):
         b = self.backend()
         for c in ({}, {"cookies": {}}, dict(CREDS, user_id=""), "nope"):
-            with self.assertRaises(CredentialsExpired):
+            with self.assertRaises(CredentialsExpired) as e:
                 b.restore(c)
+            self.assertNotIsInstance(e.exception, SignInRefused, "nothing to try again: final")
         with self.assertRaises(CredentialsExpired) as e:
             self.backend("lark").restore(dict(CREDS))
         self.assertIn("区域", e.exception.message)
+        self.assertNotIsInstance(e.exception, SignInRefused, "another region: final")
 
     def test_logout_forgets(self):
         b = self.signed_in()
@@ -3338,12 +3340,13 @@ class ListenTest(Base):
     def test_no_ticket(self):
         S.tickets = ["expired", "expired", "expired"]
         self.start().join(5)
-        self.assertIsInstance(self.error[0], CredentialsExpired)
+        self.assertIsInstance(self.error[0], SignInRefused)
 
     def test_not_signed_in(self):
         self.b.logout()
         self.start().join(5)
         self.assertIsInstance(self.error[0], CredentialsExpired)
+        self.assertNotIsInstance(self.error[0], SignInRefused, "signed out here: final")
 
     def test_stop_before_connected(self):
         self.stop.set()

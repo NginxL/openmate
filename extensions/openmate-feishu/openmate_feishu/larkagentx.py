@@ -41,7 +41,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 from openmate_core.backend import (Account, Backend, BackendError, Chat, CredentialsExpired, DocMention, LoginDone, LoginQR,
-                                   Media, Message, Person, RecentChatsPage, SendRejected)
+                                   Media, Message, Person, RecentChatsPage, SendRejected, SignInRefused)
 from openmate_core import markup
 from openmate_core.textutil import mention_spans, span_pieces
 
@@ -1368,8 +1368,9 @@ class LarkXBackend(Backend):
                 log.exception("handing over refreshed credentials failed")
 
     def _check_ticket(self, auth) -> None:
-        """Raise CredentialsExpired when the service no longer gives this session a ticket (refused expiry_checks times
-        in a row), BackendError when it cannot be asked."""
+        """Raise SignInRefused (a CredentialsExpired) when the service no longer gives this session a ticket (refused
+        expiry_checks times in a row: the core restores it again a few times later on, as a refusal can be passing),
+        BackendError when it cannot be asked."""
         for attempt in range(max(1, self.expiry_checks)):
             try:
                 auth.get_ticket()
@@ -1379,7 +1380,7 @@ class LarkXBackend(Backend):
                     time.sleep(self.expiry_wait)
             except Exception as e:
                 raise self._net(e, "检查登录")
-        raise CredentialsExpired()
+        raise SignInRefused()
 
     def _new_client(self, auth):
         try:
