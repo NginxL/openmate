@@ -87,6 +87,9 @@ class LinkWatch:
         self._not_up = 0.0  # time not up in spans that ended since the last look
         self._session = 0  # sign-outs and sign-ins here in this run: a fault begun before one of them is over
         self._ended = False  # a fault session_over ended: its end is written at the next look
+        # a sign-in here: the app's link generation then (the link before it, still showing what it last said); no
+        # fault begins while it is the app's, only once the sign-in's own link starts (or anything else moves it on)
+        self._hold: Optional[int] = None
 
     # ---------------------------------------------------------------- what the app says
 
@@ -105,13 +108,18 @@ class LinkWatch:
             self._not_up += max(0.0, now - (self._edge if self._last is None else max(self._edge, self._last)))
         self._up_now, self._edge = up, now
 
-    def session_over(self) -> None:
+    def session_over(self, hold: Optional[int] = None) -> None:
         """Signed out here, or signed in here (again): the fault going on, if any, is over untold, at once, and nothing
         counted before now counts in the next one: its time down begins now (the next look adds nothing of the time
-        signed out, nor of anything before it). A fault kept from the run before, not read yet, is over too."""
+        signed out, nor of anything before it). A fault kept from the run before, not read yet, is over too.
+
+        hold: a sign-in's, the app's link generation as it begins. Until the sign-in's own link starts (the generation
+        moves on), the link still shows what the one before it last said (an expired sign-in, say): nothing of it is
+        taken for a new fault, which would tell the user to sign in again while they are doing just that."""
         now = time.monotonic()
         with self._mu:
             self._session += 1
+            self._hold = hold
             if self._fault is not None:
                 self._fault = None
                 self._ended = True
@@ -159,6 +167,7 @@ class LinkWatch:
             state, reason = app.link, app.link_reason
             active = app.signed_in and app.connector_on and state != "idle" and bool(app._owner)
             owner, epoch = app._owner, app._account_epoch
+            link_gen = app._gen
             expired_final = state == "expired" and app.signin_recheck_at is None  # nothing will try it again
             needs = tuple(n for n in (getattr(app.platform, "link_needs_user", ()) or ()) if n)
         # what mends it: the user signing in again, the user otherwise, or the link itself (the network, a re-check)
@@ -180,6 +189,10 @@ class LinkWatch:
             if self._ended:  # ended by a sign-out or a sign-in here since the last look
                 self._ended = False
                 save = "end"
+            if self._hold is not None and self._hold != link_gen:
+                self._hold = None  # the sign-in's own link started (or a logout, a sign-in let go, moved it on)
+            if self._hold is not None:
+                active = False  # what the link shows is the one before the sign-in's: no fault of this session
             f = self._fault
             if f is not None and self._epoch is None:
                 self._epoch = epoch  # kept from the run before: this run's generation from now on

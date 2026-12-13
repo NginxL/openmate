@@ -2300,7 +2300,11 @@ class ConnectorApp:
         nothing read meanwhile is kept for the account before; an account's work waits until it is bound (settle)
         and goes on only if it is still its store. A sign-in voided or not sealed leaves the store the new account's:
         it is signed out here then, and the next sign-in or restore binds again."""
-        self.link_watch.session_over()  # signed in here (again): a fault of the link before it is over, untold
+        # signed in here (again): a fault of the link before it is over, untold; until this sign-in's link starts (a new
+        # _gen), the link before it, still showing expired say, begins no new one
+        with self.lock:
+            link_gen = self._gen
+        self.link_watch.session_over(hold=link_gen)
         with self._creds_cv:
             self._creds_hold = True  # until this sign-in is sealed (or not): background rotations wait
         try:

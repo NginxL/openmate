@@ -459,5 +459,25 @@ class LinkAlertTest(unittest.TestCase):
         self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)], [("飞书连不上了", "P1")])
 
 
+    def test_scanning_again_after_an_expired_sign_in_is_not_told_twice(self):
+        # astra b, new: the sign-in expired (told at once, P0); the user scans again, and while the new sign-in is
+        # saved (before its link starts) the old link still says expired: never a second "sign in again"
+        h = self.signed_in(timing=timing(link_alert_after=30.0))
+        h.world.expired = True
+        wait_until(lambda: alerts(h), timeout=3, what="the alert")
+        h.world.expired = False
+        real = h.app._save_credentials
+
+        def slow(creds):
+            time.sleep(0.6)  # the hub's secrets take a while (the watch looks every 0.05 s meanwhile)
+            return real(creds)
+
+        with patch.object(h.app, "_save_credentials", side_effect=slow):
+            h.sign_in()
+        time.sleep(0.6)  # up for good since
+        self.assertEqual([(a["title"], a["push_level"]) for a in alerts(h)], [("飞书需要重新登录", "P0")],
+                         "the old sign-in's expired, still shown while the new one is saved, is no new fault")
+        self.assertIsNone(h.app.link_watch._fault)
+
 if __name__ == "__main__":
     unittest.main()
