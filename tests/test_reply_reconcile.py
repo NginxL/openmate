@@ -27,7 +27,7 @@ from harness import Harness, HubSideError, fast, wait_until
 from openmate_core.agent import AgentRunner
 from openmate_core.backend import BackendError, SendRejected
 from openmate_core.store import Store
-from test_agent import agent, ask, replies, running
+from test_agent import SUFFIX, agent, ask, replies, running
 from test_agent_forward import dispatched, forwarded, went_to_the_assistant
 from test_docreply import doc_run, make as doc_make, mention
 from test_wechat_platform import TEAM, wechat
@@ -921,6 +921,24 @@ class FeishuCutOffReplyTest(unittest.TestCase):
         self.assertEqual(len(notes), 1, "told once")
         self.assertIn("还没启动完", notes[0]["body"]["title"])
         self.assertEqual(h.app.store.run_get(run["id"])["reply_inflight"], 0, "settled, then started")
+
+    def test_the_fallbacks_words_with_its_mark_and_the_picture_send_the_picture_once(self):
+        # the same picture asked again with the fallback's words as it rendered them (its mark written back in): the
+        # same answer, so the same picture, never a second one
+        h = agent(self)
+        h.world.images_ok = True
+        where = os.path.realpath(tempfile.mkdtemp(prefix="openmate-image-test-"))
+        self.addCleanup(shutil.rmtree, where, True)
+        path = os.path.join(where, "flow.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        run = running(h, ask(h, "/agent 画个流程"))
+        h = cut_reply(self, h, after_the_hold, run["id"], "流程见图", image=path)
+        h.world.images_ok = True
+        end_turn(h, run, "流程见图")
+        for words in ("流程见图", "流程见图", "流程见图\n\n" + SUFFIX):
+            self.assertIn("已回复", h.tool("agent_reply", request=run["id"], text=words, image=path))
+        self.assertEqual((len(replies(h)), len(h.world.images)), (1, 1), "(answers, pictures)")
 
     def test_a_follow_ups_answer_asked_again_is_never_recorded_for_another_request(self):
         # B: a follow-up handed to the task's Agent; C: a request asked after it, already answered and ended. The

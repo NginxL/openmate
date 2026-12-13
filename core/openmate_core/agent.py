@@ -4949,7 +4949,7 @@ class AgentRunner:
                 asked = self.store.run_get(named)
                 reused = self._fallback_said(asked, text) if asked and asked.get("kind") not in QUIET_KINDS else None
             if reused is not None:
-                return reused + (self._send_image(asked, pic, key) if pic is not None else "")
+                return reused + (self._fallback_picture(asked, pic) if pic is not None else "")
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is None:  # wiped by another account's sign-in meanwhile
@@ -4987,7 +4987,7 @@ class AgentRunner:
                     self._settle_reply(cur["id"], hold)  # written or not: its token tells
                     raise
         if reused is not None:
-            return reused + (self._send_image(cur, pic, key) if pic is not None else "")
+            return reused + (self._fallback_picture(cur, pic) if pic is not None else "")
         try:
             return self._reply_held(cur, key, hold, text, image, quiet, ats, asker, pic, skipped)
         except BaseException:
@@ -5073,6 +5073,11 @@ class AgentRunner:
             return None
         raise RPCError("这段话已经作为这次请求的回复发出了（或者正在发出、结果还不确定），"
                        "不要再发")
+
+    def _fallback_picture(self, run: dict, pic: tuple) -> str:
+        """The picture asked for with words that are the run's fallback: once with that answer, whatever the words it
+        was asked with looked like (keyed by the fallback's own send, never by those words: _send_image)."""
+        return self._send_image(run, pic, "agent:%s:fallback" % run["id"])
 
     def _replayed(self, run: dict, key: str, done: dict, pic: Optional[tuple], skipped: str) -> str:
         """The same reply asked again after it went (its journal entry is done): what it got, never sent or counted a
