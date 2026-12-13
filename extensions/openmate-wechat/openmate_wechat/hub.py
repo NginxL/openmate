@@ -54,6 +54,8 @@ LINE_MOST = 4 << 20
 STREAM_IDLE = 60.0  # the hub writes a keepalive every 15 s: this long without a byte is a dead stream
 SOFT_DOWN_RETRY = 60.0  # after this long without another tick failure, let the hub decide the next send
 SIGNED_OUT_POLL = 5.0  # while the account is not signed in there, whether it is is asked at least this often
+STUCK_AFTER = 3  # the same event failing this many times in a row is said (the link's reason, the log)…
+STUCK_NOTE_EVERY = 10  # …and the log says it again every this many failures more
 TAKEN_SLACK = 0.0  # one clock on this computer: committed before the stream was taken is before it
 OWN_WAIT = 20.0  # a send to the chat still in flight is waited for this long before an outgoing message is judged
 PENDING_KEEP = 30 * 86400.0  # how long a send with no known outcome is asked about (as long as the core keeps it)
@@ -1227,13 +1229,22 @@ class HubLink:
     def _listen(self, gen: int, saved: str, li: _Listen) -> None:
         """The log, from the kept cursor. Live is what the hub committed after the stream this event came on was taken
         (its createdAt against that moment, one clock on this computer): what it kept meanwhile is caught up, history
-        only, as the program's first sync after a reconnect is."""
+        only, as the program's first sync after a reconnect is.
+
+        An event that fails each time it is read (the hub answers the read of its message with an error of its own,
+        not a refusal of the token or the sign-in; or handling it fails unexpectedly) keeps the cursor before it: it is
+        never skipped, since what comes after it may be a recall, a newer state of the same message, or a request that
+        would then be read as if nothing were missing. After STUCK_AFTER failures in a row the link says so (STUCK,
+        which the core's status and link alert carry) and the log says which cursor; once it goes through, so does
+        the log."""
         stop = li.stop
         after = self.cursor_of(saved)
         backoff = 1.0
         caught_up = -1e9
+        stuck_at, stuck = "", 0  # the event that failed the last time it was read, and how many times in a row
         while not stop.is_set() and self._alive:
             reason = "连接断开，正在重连"
+            handling = failed_on = ""  # the event being handled now; the one this round failed on
             try:
                 self._check_account()
                 head, _ = self._head()
@@ -1269,6 +1280,7 @@ class HubLink:
                     cur = str(ev.get("cursor") or eid or "") if isinstance(ev, dict) else ""
                     if not cur.isdigit():
                         continue
+                    handling = cur
                     # committed before this stream was taken: kept while not listening, history only
                     replay = stamp(ev.get("createdAt")) < taken - TAKEN_SLACK
                     signal = self._on_event(gen, ev, stop, replay=replay)
@@ -1288,6 +1300,11 @@ class HubLink:
                         self._emit(gen, {"event": "link", "up": True})
                     after = int(cur)
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
+                    handling = ""
+                    if stuck_at and after >= int(stuck_at):
+                        if stuck >= STUCK_AFTER:
+                            log.warning("the event at cursor %s went through after %d failures in a row", stuck_at, stuck)
+                        stuck_at, stuck = "", 0
                     if signal == "signed_out" and not (replay and self._signed_out_before()):
                         raise _SignedOut()  # after its cursor: a reconnect never reads this event again
                     if time.monotonic() - began > 60:
@@ -1312,12 +1329,22 @@ class HubLink:
                     reason = SIGNED_OUT
                 else:
                     reason = "AgentWechat 出错了：%s" % e.code
+                    failed_on = handling  # the hub answered an event's read with an error of its own
             except HubDown as e:
                 reason = "连不上 AgentWechat（%s）" % e
             except Exception:
                 log.exception("the AgentWechat stream failed")
+                failed_on = handling  # handling an event failed unexpectedly: counted as one too
             if stop.is_set():
                 return
+            if failed_on:
+                stuck = stuck + 1 if failed_on == stuck_at else 1
+                stuck_at = failed_on
+                if stuck >= STUCK_AFTER:
+                    reason = STUCK
+                    if stuck == STUCK_AFTER or stuck % STUCK_NOTE_EVERY == 0:
+                        log.warning("the event at cursor %s failed %d times in a row: the cursor stays before it "
+                                    "(never skipped)", stuck_at, stuck)
             self._emit(gen, {"event": "link", "up": False, "why": reason})
             # signed out there: asked again every few seconds at most, so a sign-in there is seen soon (a request to
             # the hub on this computer each time); a hub that is down, another account or an error backs off as ever
@@ -1622,6 +1649,7 @@ class HubLink:
         return media
 
 
+STUCK = "AgentWechat 里有一条消息一直读不出来：停在这条等它恢复（不跳过，后面的消息也先等着）"
 SIGNED_OUT = "AgentWechat 里的微信还没登录：在 AgentWechat 桌面端扫码登录后，这里会自动连上"
 OTHER_ACCOUNT = ("AgentWechat 里登录的是另一个微信号：这里只服务原来那个号，换回原来的号会自动连上（要改用新号，"
                  "先在 Persona 里清掉这个扩展的数据）")

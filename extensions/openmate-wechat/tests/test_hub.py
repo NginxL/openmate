@@ -474,6 +474,46 @@ class ReconnectWaitTest(Base):
                 stop.set()
         self.assertEqual(waits[:7], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
 
+    def test_an_event_that_keeps_failing_is_said_and_never_skipped(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits), self.assertLogs("openmate.wechat.hub", "WARNING") as logs:
+            got, links, stop, _ = self.listen(b)
+            self.hub.push("noise", {})
+            before = "account-1:%d" % self.hub.cursor()
+            self.assertTrue(wait_until(lambda: b.store.get("hub_cursor") == before))
+            self.hub.fail_messages = 3 * (wh.STUCK_AFTER + 2)  # its message answers 503 each time it is read, a while
+            self.hub.message("wxid_friend", "一直读不出来的那条")
+            self.assertTrue(wait_until(lambda: ("down", wh.STUCK) in links, timeout=15), links)
+            self.assertEqual(b.store.get("hub_cursor"), before, "the cursor stays before it: never skipped")
+            self.assertEqual(got, [])
+            # the hub can read it again: it comes (as history: it came while the stream was down), then what follows
+            self.assertTrue(wait_until(lambda: any(h.text == "一直读不出来的那条" for h in self.history), timeout=15))
+            self.hub.message("wxid_friend", "之后的")
+            self.assertTrue(wait_until(lambda: any(g.text == "之后的" for g in got), timeout=5))
+            stop.set()
+        said = [line for line in logs.output if "failed %d times in a row" % wh.STUCK_AFTER in line]
+        self.assertEqual(len(said), 1, logs.output)
+        self.assertTrue(any("went through after %d failures" % (wh.STUCK_AFTER + 2) in line for line in logs.output))
+        self.assertEqual(links.count(("down", wh.STUCK)), 3, "said from the third failure on, while it lasts")
+
+    def test_a_refused_token_on_an_events_read_is_said_as_itself(self):
+        b = self.signed_in()
+        waits = []
+        with self.recorded(waits):
+            got, links, stop, _ = self.listen(b)
+
+            def refused(mid):
+                raise wh.HubError(401, "unauthorized")  # the token, not the event: never "one event stuck"
+
+            refusal = ("down", "AgentWechat 不认这个访问密钥（填错了，或已被收回）")
+            with patch.object(b._native, "_message", side_effect=refused):
+                self.hub.message("wxid_friend", "读的时候密钥被拒")
+                # failed past STUCK_AFTER, each time said as the refusal it is (as the backend hands them over)
+                self.assertTrue(wait_until(lambda: links.count(refusal) >= wh.STUCK_AFTER + 2), (waits, links))
+                stop.set()
+        self.assertNotIn(("down", wh.STUCK), links)
+
 
 class SignOutReplayTest(Base):
     """One sign-out on AgentWechat writes several events at one moment; the stream stops after the first that says
