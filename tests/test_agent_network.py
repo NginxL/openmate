@@ -1,6 +1,8 @@
 """Lost replies and disconnects around /agent writes, through the scoped HTTP client."""
 
+import functools
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -18,13 +20,39 @@ from test_agent import agent, ask, replies, run_of, running, started
 from test_agent_forward import FORWARDED, dispatched, follow_up, forwarded
 
 
-def timing(**overrides):
+def timing(scale=1.0, **overrides):
     options = dict(agent_hub_wait=0.8, agent_hub_probe=0.035, agent_doubt_age=0.24, agent_doubt_stable=0.12,
                    agent_doubt_lookup=0.10, agent_doubt_cleanup=0.9, agent_send_wait=0.4)
     options.update(overrides)
     # The same tests run against origin/main, whose Timing doesn't have these fields yet.
     available = {f.name for f in fields(fast())}
-    return fast(**{k: v for k, v in options.items() if k in available})
+    return fast(**{k: v * scale for k, v in options.items() if k in available})
+
+
+@functools.lru_cache(maxsize=None)
+def unit() -> float:
+    """How many of timing()'s seconds make one here: at least 2, more where a timed wait wakes late.
+
+    The start reconciliation takes a probe as continuous with the one before only when it comes within two probe
+    periods, and a lookup as current only when it takes under one (10 s and 5 s in production). At timing()'s 35 ms
+    period that leaves 35 ms for all that delays a probe: how late its wait wakes, the step's own work, and any moment
+    the thread is kept off the CPU. GitHub's macOS VMs coalesce timers and woke 35 ms waits 50 to 150 ms late
+    (2026-12-14; Linux under 1 ms, a Mac at normal priority about 10 ms): there the clear and re-open tests failed every
+    run, and the negative ones passed without testing anything. And on a Mac running a second suite alongside, 35 ms
+    was once too little for test_clear_lookups_reopen_once_even_after_original_wait (a 0.38 s window). So
+    StartNetworkTest's real-clock tests stretch every timing, and every bound they wait for, by this one factor: two at
+    least, more where half a probe period would not cover the latest of a few waits measured here plus the step's few
+    milliseconds. Each timing's relation to the others stays as it is."""
+    stop, late = threading.Event(), 0.0
+    for _ in range(12):
+        began = time.monotonic()
+        stop.wait(0.035)
+        late = max(late, time.monotonic() - began - 0.035)
+    factor = max(2.0, 2 * (late + 0.005) / 0.035)
+    if factor > 2:
+        print("test_agent_network: timed waits wake up to %.0f ms late here; StartNetworkTest's timings x%.1f"
+              % (late * 1000, factor), file=sys.stderr)
+    return factor
 
 
 def settle(h, msg, state):
@@ -32,7 +60,7 @@ def settle(h, msg, state):
         run = run_of(h, msg)
         return run if run["state"] == state else None
     try:
-        run = wait_until(matches, timeout=2.5, what=state)
+        run = wait_until(matches, timeout=2.5 * unit(), what=state)
         if state == "failed" and run.get("error"):
             wait_until(lambda: any(run["error"] in sent["text"] for sent in replies(h)), what="failure notice")
         return run
@@ -227,8 +255,12 @@ class RestartWriteTest(unittest.TestCase):
 
 
 class StartNetworkTest(unittest.TestCase):
+    @staticmethod
+    def timing(**overrides):
+        return timing(unit(), **overrides)
+
     def test_in_doubt_adopts_reporter_and_delivers_answer(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.list_sessions = False
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 这一单的状态")
@@ -240,7 +272,7 @@ class StartNetworkTest(unittest.TestCase):
     def test_unknown_and_reused_receipts_adopt_from_hidden_session_list(self):
         for code in ("unknown", "op_id_reused"):
             with self.subTest(code=code):
-                h = agent(self, timing=timing())
+                h = agent(self, timing=self.timing())
                 h.http.probe_status = 503
                 h.http.list_reporters = False
                 if code == "unknown":
@@ -258,7 +290,7 @@ class StartNetworkTest(unittest.TestCase):
                 self.assertTrue(all("cursor" not in p["query"] for p in list_lookups(h)))
 
     def test_clear_lookups_reopen_once_even_after_original_wait(self):
-        h = agent(self, timing=timing(agent_hub_wait=0.38, agent_doubt_age=0.22))
+        h = agent(self, timing=self.timing(agent_hub_wait=0.38, agent_doubt_age=0.22))
         h.http.lost_starts = 1000
         msg = ask(h, "/agent 等回执")
         first = started(h)
@@ -276,7 +308,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertGreaterEqual(len(list_lookups(h)), 2)
 
     def test_second_lookup_discovers_the_original(self):
-        h = agent(self, timing=timing(agent_doubt_lookup=0.18))
+        h = agent(self, timing=self.timing(agent_doubt_lookup=0.18))
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 会话晚一点登记")
         post = started(h)
@@ -288,7 +320,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_first_item_pending_disqualifies_negative_lookups(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.hide_first_item = True
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 会话已有，首条未到")
@@ -297,7 +329,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_health_without_bus_never_counts_as_clear(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent bus 掉线")
@@ -308,7 +340,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_stability_gate_prevents_reopen(self):
-        h = agent(self, timing=timing(agent_doubt_stable=3))
+        h = agent(self, timing=self.timing(agent_doubt_stable=3))
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent bus 刚通")
         self.assertIn("还没法确认", settle(h, msg, "failed")["error"])
@@ -316,7 +348,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_truncated_first_page_cannot_establish_absence(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.start_doubts = [("assistant_in_doubt", False)]
         h.http.list_more = True
         h.http.add_conversation({"prompt": "无关的首条消息"})
@@ -326,7 +358,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_ignores_tool_result_and_later_user_text(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.list_reporters = False
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
@@ -344,7 +376,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 1)
 
     def test_clipped_first_text_with_image_matches(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.start_doubts = [("assistant_in_doubt", True)]
         h.http.clip_start = 2400
         h.app.agent._request_images = lambda run, row: [{"mime": "image/png", "data": "aW1hZ2U="}]
@@ -356,7 +388,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertGreater(len(run["start_prompt"]), len(h.http.sessions["sess-1"]["items"][0]["text"]))
 
     def test_reopened_op_rejects_old_reply_and_stops_late_original(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 原请求后来才到")
         original = started(h)
@@ -457,7 +489,7 @@ class StartNetworkTest(unittest.TestCase):
                          "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
 
     def test_only_marked_start_401_is_retried(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.start_auth = [True]
         msg = ask(h, "/agent hub 拒绝令牌")
         run = running(h, msg)
@@ -469,7 +501,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(len(h.http.starts()), 3)
 
     def test_same_op_survives_three_relay_eofs(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.lost_starts = 3
         msg = ask(h, "/agent 回包丢三次")
         run = resolve(h, msg)
@@ -477,7 +509,7 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual({p["op"] for p in h.http.starts()}, {run["start_op"]})
 
     def test_pending_at_deadline_adopts_the_session(self):
-        h = agent(self, timing=timing(agent_hub_wait=0.28))
+        h = agent(self, timing=self.timing(agent_hub_wait=0.28))
         h.http.start_pending = 1000
         msg = ask(h, "/agent 期限到还在 pending")
         run = resolve(h, msg)
@@ -485,11 +517,12 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual({p["op"] for p in h.http.starts()}, {run["start_op"]})
 
     def test_restart_resumes_lookup_without_posting_old_op(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 对账时重启")
-        first = wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="persisted doubt")
+        first = wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(),
+                           what="persisted doubt")
         h2 = h.restart()
         h2.wait_ok()
         h.http.probe_status = 200
@@ -500,13 +533,13 @@ class StartNetworkTest(unittest.TestCase):
     def test_overnight_resume_adopts_or_reports_absence_without_reopening(self):
         for opened in (True, False):
             with self.subTest(opened=opened):
-                h = agent(self, timing=timing())
+                h = agent(self, timing=self.timing())
                 h.http.probe_status = 503
                 h.http.start_doubts = [("assistant_in_doubt", opened)]
                 msg = ask(h, "/agent 隔夜恢复")
                 started(h)
                 rid = run_of(h, msg)["id"]
-                wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
+                wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
                 h.app.store._tx(lambda db: db.execute("UPDATE runs SET created = ? WHERE id = ?",
                                                       (time.time() - 86400, rid)))
                 cur = run_of(h, msg)
@@ -522,12 +555,12 @@ class StartNetworkTest(unittest.TestCase):
                 self.assertEqual(len(h.http.starts()), 1)
 
     def test_stop_during_lookup_stops_late_session(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 一会停掉")
         first = started(h)
-        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
+        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
         ask(h, "/stop", root_id=msg.id, parent_id=msg.id, placement="thread")
         settle(h, msg, "stopped")
         sid = h.http.add_conversation(first["body"])
@@ -535,12 +568,12 @@ class StartNetworkTest(unittest.TestCase):
         wait_until(lambda: h.http.sessions[sid]["stopped"], what="late original stopped")
 
     def test_wiped_run_stops_late_session_without_chat_message(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 换账号以后要停")
         first = started(h)
-        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
+        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
         h.app.store.wipe_account_data()
         sid = h.http.add_conversation(first["body"])
         h.http.probe_status = 200
@@ -550,7 +583,7 @@ class StartNetworkTest(unittest.TestCase):
     def test_quiet_guest_and_document_doubts_fail_silently(self):
         for kind, opened in (("auto", True), ("doc", True), ("auto", False), ("doc", False)):
             with self.subTest(kind=kind, opened=opened):
-                h = agent(self, timing=timing(), auto_reply_full=False)
+                h = agent(self, timing=self.timing(), auto_reply_full=False)
                 h.http.start_doubts = [("assistant_in_doubt", opened)]
                 row = {"id": "message", "chat_id": "chat_example_team", "text": "请代答", "position": 0}
                 if kind == "doc":
@@ -569,15 +602,15 @@ class StartNetworkTest(unittest.TestCase):
                 self.assertFalse(h.sent())
 
     def test_topic_followup_waits_then_continues_in_recovered_session(self):
-        h = agent(self, timing=timing())
+        h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", True)]
         first = ask(h, "/agent 话题里的首条")
         started(h)
-        wait_until(lambda: run_of(h, first).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
+        wait_until(lambda: run_of(h, first).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
         second = follow_up(h, first, "/agent 问助手 接着说")
         run_of(h, second)
-        time.sleep(0.08)
+        time.sleep(0.08 * unit())
         self.assertEqual(len(h.http.starts()), 1)
         h.http.probe_status = 200
         run = running(h, second)
