@@ -47,7 +47,8 @@ _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?![\w.])")
 _IPV6 = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
 # a host name: labels joined by dots, the last one letters only ("mbp.local", "host.example.com"); a model id's dots
 # sit between digits ("gpt-6.2-sol"), which this leaves alone
-_HOST = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?![\w.-])")
+# (labels may carry "_" and letters of any script: "dev_mac.local", "mac.本地")
+_HOST = re.compile(r"(?<![\w.-])(?:\w(?:[\w-]*\w)?\.)+[^\W\d_]{2,}(?![\w.-])")
 _MARKDOWN = re.compile(r"[`*_~#>|\[\](){}<>!\\]")
 
 

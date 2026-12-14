@@ -46,6 +46,7 @@ class PlainNameTest(unittest.TestCase):
                           ("studio.example.com", ""), ("mac-mini.local", ""), ("10.1.2.3 书房电脑", "书房电脑"),
                           ("看 https://example.com/x?y=1 这里", "看 这里"), ("**粗体** `code` @someone", "粗体 code someone"),
                           ("[链接](http://example.com/a)", "链接"), ("fe80::1ff:fe23:4567:890a 机器", "机器"),
+                          ("dev_mac.local", ""), ("mac.本地", ""), ("书房 studio_2.example.org", "书房"),
                           (None, ""), ("a\nb", "a b")):
             self.assertEqual(routing.plain_name(raw), name, raw)
         self.assertEqual(len(routing.plain_name("长" * 100)), 40)
@@ -260,6 +261,27 @@ class FailoverTest(unittest.TestCase):
         self.assertIn(run["session_id"], sent[0]["path"], "the conversation the fallback started")
         self.assertEqual(len(h.http.starts()), 2)
 
+    def test_another_alias_in_the_thread_starts_on_its_own_model(self):
+        h = agent(self, agent_models=["opus=claude-opus-5-5 fallback=sonnet", "fast=claude-haiku-5-5 fallback=sonnet",
+                                      "sonnet=claude-sonnet-5-5"])
+        h.http.start_script = [refuse("model_not_offered", model="claude-opus-5-5")]
+        m = ask(h, "/agent opus 帮我看看")
+        run = running(h, m)
+        h.tool("agent_reply", request=run["id"], text="答")
+        running(h, ask(h, "/agent fast 换个模型看", root_id=m.id, thread_id=m.id))
+        self.assertEqual([s["body"].get("model") for s in h.http.starts()],
+                         ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
+        self.assertEqual(len(said(h, "自动降级")), 1, "the other alias did not fall back")
+
+    def test_retry_after_as_a_date_is_the_time_until_then(self):
+        from email.utils import formatdate
+        from openmate_core.hub import _date_wait
+        now = 1_800_000_000.0
+        self.assertAlmostEqual(_date_wait(formatdate(now + 12, usegmt=True), now), 12.0, places=3)
+        self.assertEqual(_date_wait(formatdate(now - 60, usegmt=True), now), 0.0)
+        for bad in ("soon", "", None):
+            self.assertEqual(_date_wait(bad, now), 0.0)
+
     def test_the_labels_are_bare_names(self):
         h = agent(self, agent_routes=["/c launcher=/Users/someone/bin/L1 fallback=fast", "/d launcher=L2"],
                   agent_models=["fast=claude-sonnet-5-5 high launcher=https://example.com/x"])
@@ -396,6 +418,15 @@ class ConversationTest(unittest.TestCase):
         running(h, m2)
         self.assertEqual(len(said(h, "收到，这就看")), 1, "one that could not be sent: the request is handed over all the same")
         self.assertEqual(len(h.http.starts()), 2)
+
+    def test_no_acknowledgement_under_a_request_taken_back(self):
+        from unittest.mock import patch
+        h = agent(self, agent_routes=["/w launcher=L1 ack=收到，这就看"])
+        with patch.object(h.app.backend, "message_gone", return_value=True, create=True):
+            m = ask(h, "/w 第一件")
+            wait_until(lambda: (run_of(h, m) or {}).get("state") not in (None, "starting"), what="the run ended")
+        time.sleep(0.2)
+        self.assertEqual(said(h, "收到，这就看"), [])
 
     def test_another_account_forgets_the_conversations(self):
         h = agent(self, agent_routes=["/w conv=global"])

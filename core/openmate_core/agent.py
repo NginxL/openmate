@@ -2019,6 +2019,8 @@ class AgentRunner:
             self._start_placed(run, row, epoch, alternate, waited)
 
     def _start_placed(self, run: dict, row: dict, epoch: Optional[int], alternate: bool, waited: bool) -> None:
+        if run.get("conv_key") and self._state(run["id"]) != "starting":
+            return  # stopped (or wiped) while it waited for its shared conversation's turn
         # one with an operation, or one whose conversation was deleted (_restart_gone): a new conversation
         prev = None if run.get("start_op") or run.get("gone_restart") else self._previous(run)
         if prev is None and run.get("waiting_start"):
@@ -3294,7 +3296,8 @@ class AgentRunner:
             for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):  # the newest first
                 used = r.get("fo_used")
                 if (r["id"] != run["id"] and used and r.get("state") != "failed"
-                        and (r.get("route") or "") == (run.get("route") or "")):
+                        and (r.get("route") or "") == (run.get("route") or "")
+                        and (r.get("model_alias") or "") == (run.get("model_alias") or "")):
                     first = next((i for i, c in enumerate(cands) if list(self._cand_key(c)) == list(used)), 0)
                     break
         except Exception:
@@ -3434,7 +3437,13 @@ class AgentRunner:
                     return
             if self._state(run["id"]) != "starting":
                 return
+            # as an answer is: nothing is said under a request that was taken back meanwhile
+            self._check_final_request(run["chat_id"], run["request_id"],
+                                      self.app.account_epoch() if epoch is None else epoch)
             self._post_once(run, "agent:%s:route-ack" % run["id"], words, model_effort=("", ""), **self._where(run))
+        except RPCError as e:
+            if e.code != "request_recalled":
+                log.warning("/agent: a route's acknowledgement was not sent: %s", e.code or "error")
         except Exception:
             log.exception("/agent: a route's acknowledgement could not be sent")
 

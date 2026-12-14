@@ -30,10 +30,12 @@ import http.client
 import re
 import json
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -65,6 +67,17 @@ def hub_time(v: Any) -> float:
 
 def session_busy(row: dict) -> bool:
     return row.get("status") == "working" or (row.get("state") == "working" and not row.get("background_working"))
+
+
+def _date_wait(v, now: Optional[float] = None) -> float:
+    """Retry-After given as an HTTP date: the seconds from now until then; 0 when it is not one or already past."""
+    try:
+        when = parsedate_to_datetime(str(v or ""))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, when.timestamp() - (time.time() if now is None else now))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 class HubError(Exception):
@@ -160,7 +173,7 @@ class HubAPI:
             try:
                 after = max(0.0, float(e.headers.get("Retry-After") or 0))
             except (TypeError, ValueError):
-                after = 0.0  # (an HTTP date: not read)
+                after = _date_wait(e.headers.get("Retry-After"))
             try:
                 doc = json.loads(raw or b"{}")
                 if isinstance(doc, dict):
