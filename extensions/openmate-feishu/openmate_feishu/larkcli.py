@@ -29,6 +29,11 @@ _AUTH_MESSAGE = re.compile(
     r"\b(?:missing (?:required )?scopes?|(?:invalid|expired) (?:(?:access|refresh) )?token|"
     r"token (?:is |has )?(?:invalid|expired)|not (?:logged in|signed in|authenticated)|(?:log ?in|sign ?in) required)\b"
 )
+# A paging token or cursor gone stale ("page token is invalid", "invalid page_token", "cursor expired") says nothing
+# about the sign-in: such a message never reads as auth, even when it also says "token is invalid".
+_PAGING_MESSAGE = re.compile(r"page[ _-]?token|\bcursor\b")
+WAKE_JUMP = 30.0  # the wall clock ran this much further than the monotonic one since the last look: this computer slept
+WAKE_QUIET = 30.0  # …and no lark-cli process starts for this long after that is noticed
 # Only these shortcuts return individually identifiable results in a failed envelope.
 _BATCH_RESULTS = {"minutes +detail": ("minutes", "minute_token"), "vc +detail": ("meetings", "meeting_id"),
                   "mail +messages": ("messages", "message_id")}
@@ -78,6 +83,43 @@ class CallStats:
 
 
 _STATS = CallStats()
+
+
+class Wake:
+    """Whether this computer has just woken. The monotonic clock stands still while it sleeps (mach_absolute_time on
+    macOS, CLOCK_MONOTONIC on Linux) and the wall clock does not, so their difference jumps by the time asleep.
+
+    On 2026-12-10 a lark-cli started right after a wake was killed by a timeout while the network was still coming
+    back; 19 seconds later the profile's token refresh was refused (HTTP 400) and lark-cli cleared the user sign-in.
+    So for WAKE_QUIET after a wake is noticed, no lark-cli process starts: call() answers "timeout" (refused: nothing
+    ran) and the callers try again on their next round. The sync loops look every 15 seconds (look()), so a wake is
+    noticed within about that long, and a call notices it itself too."""
+
+    def __init__(self, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic):
+        self.wall, self.mono = wall, mono
+        self.lock = threading.Lock()
+        self.offset: Optional[float] = None
+        self.quiet_until = float("-inf")
+
+    def look(self) -> bool:
+        """True while lark-cli should not start (within WAKE_QUIET of a noticed wake)."""
+        with self.lock:
+            mono = self.mono()
+            offset = self.wall() - mono
+            if self.offset is not None and offset - self.offset > WAKE_JUMP:
+                self.quiet_until = mono + WAKE_QUIET
+                log.info("this computer woke (about %ds asleep): no lark-cli for %ds", int(offset - self.offset),
+                         int(WAKE_QUIET))
+            self.offset = offset
+            return mono < self.quiet_until
+
+
+_WAKE = Wake()
+
+
+def look_awake() -> None:
+    """A cheap look for a wake (no process): the sync loops call it on each of their turns."""
+    _WAKE.look()
 
 
 def _json_object(output):
@@ -184,7 +226,8 @@ class LarkCLI:
                 phrase in message for phrase in ("lacks permission", "no permission", "no read permission")):
             return CalendarError("lark-cli 没有读取权限", "permission", refused=True)
         missing = err.get("missing_scopes") or data.get("missing_scopes")
-        if missing or reasons & _AUTH_REASONS or _AUTH_MESSAGE.search(message):
+        signed_out = bool(_AUTH_MESSAGE.search(message)) and not _PAGING_MESSAGE.search(message)
+        if missing or reasons & _AUTH_REASONS or signed_out:
             scope = " ".join(dict.fromkeys(_SCOPE.findall(str(missing or err.get("hint") or err.get("message") or ""))))
             return CalendarError("还没授权：在这台电脑上运行 %s，按提示在飞书里确认" % self.login_hint(scope),
                                  "auth", refused=True, scope=scope)
@@ -199,6 +242,8 @@ class LarkCLI:
 
     def call(self, args, timeout: float = TIMEOUT):
         """Return data from the CLI envelope, or the top-level auth status object."""
+        if _WAKE.look():
+            raise CalendarError("电脑刚唤醒，lark-cli 稍后再试", "timeout", refused=True)
         began = time.monotonic()
         deadline = began + timeout
         command = " ".join(args[:_command_size(args)])

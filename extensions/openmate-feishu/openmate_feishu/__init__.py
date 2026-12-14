@@ -105,6 +105,7 @@ def _start_services(app):
     from openmate_core.fixture import FixtureBackend
 
     from .approvals import Approvals
+    from .cli_watch import CliWatch
     from .mail import Mail
     from .meetings import Meetings
     from .today import CARD, PAGE
@@ -119,6 +120,8 @@ def _start_services(app):
                         pass
         return notify
 
+    # the three readers' identity checks tell it when lark-cli's user sign-in is gone, and back (cli_watch.py)
+    app.cli_watch = CliWatch(app)
     for name, service_class, pages in (
         ("meetings", Meetings, (PAGE, "calendar")),
         ("approvals", Approvals, (PAGE, CARD)),

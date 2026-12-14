@@ -68,6 +68,66 @@ class ExecutorTest(unittest.TestCase):
                     cli.call(["auth", "status"])
                 self.assertEqual(result.exception.kind, kind)
 
+    def test_a_paging_token_message_is_never_the_sign_in(self):
+        for message, kind in (
+            ("page token is invalid", "failed"),
+            ("the page_token has expired, list again", "failed"),
+            ("invalid page token", "failed"),
+            ("cursor expired: token is invalid", "failed"),
+            ("access token is invalid", "auth"),
+            ("the refresh token has expired", "auth"),
+        ):
+            with self.subTest(message=message):
+                reply = rejected({"error": {"type": "api_error", "message": message}})
+                cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=Mock(return_value=reply))
+                with self.assertRaises(larkcli.CalendarError) as result:
+                    cli.call(["im", "+chat-messages-list"])
+                self.assertEqual(result.exception.kind, kind)
+
+    def test_no_lark_cli_starts_within_thirty_seconds_of_a_wake(self):
+        wall, mono = [1000.0], [50.0]
+        wake = larkcli.Wake(wall=lambda: wall[0], mono=lambda: mono[0])
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, '{"ok":true,"data":{"items":[]}}', ""))
+        cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=run)
+        with patch.object(larkcli, "_WAKE", wake):
+            self.assertEqual(cli.call(["vc", "+search"]), {"items": []})  # the first look only notes the clocks
+            wall[0] += 3600  # asleep for an hour: the monotonic clock stood still
+            mono[0] += 5
+            larkcli.look_awake()  # the sync loops' look notices it, no process
+            self.assertEqual(run.call_count, 1)
+            for step in (0, 10, 14.5):
+                wall[0] += step
+                mono[0] += step
+                with self.assertRaises(larkcli.CalendarError) as error:
+                    cli.call(["vc", "+search"])
+                self.assertEqual((error.exception.kind, error.exception.refused), ("timeout", True))
+            self.assertEqual(run.call_count, 1, "no lark-cli within 30 s of the wake")
+            wall[0] += 6
+            mono[0] += 6
+            self.assertEqual(cli.call(["vc", "+search"]), {"items": []})
+            self.assertEqual(run.call_count, 2)
+            wall[0] += 20  # awake time passes on both clocks: no wake
+            mono[0] += 20
+            self.assertEqual(cli.call(["vc", "+search"]), {"items": []})
+            self.assertEqual(run.call_count, 3)
+
+    def test_a_wake_noticed_by_a_call_holds_that_call_too(self):
+        wall, mono = [1000.0], [50.0]
+        wake = larkcli.Wake(wall=lambda: wall[0], mono=lambda: mono[0])
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, '{"identities":{"user":{"available":true}}}', ""))
+        cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=run)
+        with patch.object(larkcli, "_WAKE", wake):
+            cli.call(["auth", "status"])
+            wall[0] += 31
+            mono[0] += 0.5
+            with self.assertRaises(larkcli.CalendarError):
+                cli.call(["auth", "status"])
+            self.assertEqual(run.call_count, 1)
+            wall[0] -= 120  # the wall clock set back: not a wake, and the quiet time still runs on the monotonic one
+            mono[0] += 31
+            cli.call(["auth", "status"])
+            self.assertEqual(run.call_count, 2)
+
     def test_reply_permission_denial_is_a_definite_failure(self):
         run = Mock(return_value=rejected({"error": RESOURCE_DENIAL}, on_stderr=True))
         cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=run)

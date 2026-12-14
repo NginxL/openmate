@@ -334,6 +334,27 @@ class MeetingsTest(unittest.TestCase):
         self.service.sync()
         self.assertEqual(self.row()["state"], "ready")
 
+    def test_a_pause_is_logged_once_per_reason_and_auth_too(self):
+        self.cli.owner = ""
+        with self.assertLogs("openmate.meetings", "INFO") as logs:
+            for _ in range(4):
+                self.service.sync()
+                self.now += ACTIVE
+            self.cli.owner = "ou_example"
+            self.cli.errors["vc +search"] = {"type": "api_error", "message": "request timed out"}
+            for _ in range(3):
+                self.service.sync()
+                self.now += ACTIVE * 2
+                self.service.check_identity()  # the sign-in is fine meanwhile: the timeout is not logged again
+            del self.cli.errors["vc +search"]
+            self.service.sync()
+            self.cli.owner = ""
+            self.now += ACTIVE * 2  # the identity is checked again a quarter of an hour on
+            self.service.check_identity()
+        self.assertEqual([line.rpartition(":")[2] for line in logs.output], [
+            "meeting synchronization paused (auth)", "meeting synchronization paused (timeout)",
+            "meeting synchronization paused (auth)"])
+
     def test_failed_reads_stop_after_six_attempts(self):
         self.cli.errors["vc +detail"] = subprocess.TimeoutExpired("lark-cli", 25)
         for tries in range(1, 7):

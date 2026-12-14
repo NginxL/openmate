@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 from openmate_core.ui import empty, row
 from openmate_core.views import rfc3339
 
-from .larkcli import CalendarError, LarkCLI
+from . import cli_watch
+from .larkcli import CalendarError, LarkCLI, look_awake
 from .meeting_store import MeetingStore
 from .meeting_text import parse_note, plain_text, transcript_turns
 
@@ -124,6 +125,7 @@ class Meetings:
         self._notice = ""
         self._titles = {}  # keyed by verified identity, kind, token
         self._round = threading.Lock()
+        self._paused = None  # why the last round paused (an error kind): logged once, when it begins
 
     @property
     def enabled(self):
@@ -145,6 +147,7 @@ class Meetings:
         last = float("-inf")
         identity_due = self.clock() + IDLE / 2
         while not stop.is_set():
+            look_awake()
             now = self.clock()
             interval = ACTIVE if now - self.looked < IDLE else IDLE
             try:
@@ -175,11 +178,14 @@ class Meetings:
     def _set_identity(self, now):
         try:
             owner = self.cli.user_open_id(refresh=True)
-        except CalendarError:
+        except CalendarError as error:
+            if error.kind == "auth":
+                cli_watch.report(self.app, False, self.cli)
             self._identity = ("", "")
             self._identity_at = float("-inf")
             self._synced = False
             raise
+        cli_watch.report(self.app, bool(owner), self.cli)
         if owner != self._identity[0]:
             self._titles.clear()
             self._synced = False
@@ -196,17 +202,23 @@ class Meetings:
     def check_identity(self):
         now = self.clock()
         if now - self._identity_at >= IDLE / 2:
-            self._background(lambda: self._set_identity(now))
+            self._background(lambda: self._set_identity(now), probe=True)
 
-    def _background(self, work):
+    def _background(self, work, probe=False):
         if not self._running() or not self._round.acquire(blocking=False):
             return
         previous = self._identity, self._synced, self._notice
+        # a round that did not pause clears the reason; an identity check alone says nothing of the reads (a scope
+        # missing for one of them is "auth" too): it keeps it
+        paused = self._paused if probe else None
         try:
             work()
         except SyncStopped:
-            pass
+            paused = self._paused  # stopped midway: says nothing either way
         except CalendarError as e:
+            paused = e.kind
+            if paused != self._paused:  # once per reason (it was every round, and nothing at all for auth)
+                log.info("meeting synchronization paused (%s)", e.kind)
             if e.kind == "auth":
                 self._identity = ("", "")
                 self._identity_at = float("-inf")
@@ -219,9 +231,11 @@ class Meetings:
                 self._identity_at = float("-inf")
                 self._synced = False
                 self._notice = e.message
-            else:
-                log.info("meeting synchronization paused (%s)", e.kind)
+        except BaseException:
+            paused = self._paused  # (logged by the loop)
+            raise
         finally:
+            self._paused = paused
             self._round.release()
         if not self.app.closing.is_set() and previous != (self._identity, self._synced, self._notice):
             self.on_change()

@@ -4,7 +4,8 @@ import logging
 import threading
 import time
 
-from .larkcli import CalendarError, LarkCLI
+from . import cli_watch
+from .larkcli import CalendarError, LarkCLI, look_awake
 
 ACTIVE = 300
 IDLE = 900
@@ -26,6 +27,8 @@ class SyncWorker:
         self.owner = app.store.meta_get(OWNER_KEY)
         self._identity_at = float("-inf")
         self._round = threading.Lock()
+        self._paused = frozenset()  # why the last round paused (error kinds): each is logged once, when it begins
+        self._round_errors = set()
 
     @property
     def current_owner(self):
@@ -50,21 +53,23 @@ class SyncWorker:
     def _loop(self):
         last = float("-inf")
         while not self.app.closing.is_set():
+            look_awake()
             now = self.clock()
             interval = ACTIVE if now - self.looked < IDLE else IDLE
             if self.enabled and now - last >= interval:
                 last = now
                 self.sync()
             elif self.enabled and now - self._identity_at >= IDLE:
-                self._background(self.refresh_owner)
+                self._background(self.refresh_owner, probe=True)
             self.app.closing.wait(15)
 
     def sync(self):
         self._background(self._sync)
 
-    def _background(self, work):
+    def _background(self, work, probe=False):
         if not self.running() or not self._round.acquire(blocking=False):
             return
+        self._round_errors = set()
         try:
             work()
         except Stopped:
@@ -76,6 +81,9 @@ class SyncWorker:
             if self.running():
                 log.warning("%s synchronization failed (%s)", self.setting, type(error).__name__)
         finally:
+            # a round that did not pause clears them; an identity check alone says nothing of the reads (a scope
+            # missing for one of them is "auth" too): it only adds what it found
+            self._paused = self._paused | self._round_errors if probe else frozenset(self._round_errors)
             self._round.release()
 
     def read(self, args):
@@ -90,9 +98,12 @@ class SyncWorker:
         try:
             owner = self.cli.user_open_id(refresh=True)
         except CalendarError as error:
+            if error.kind == "auth":
+                cli_watch.report(self.app, False, self.cli)
             if error.kind in ("auth", "missing"):
                 self.set_owner("")
             raise
+        cli_watch.report(self.app, bool(owner), self.cli)
         self.set_owner(owner)
         if not owner:
             raise CalendarError("还没授权：在这台电脑上运行 %s，按提示在飞书里确认" %
@@ -111,4 +122,9 @@ class SyncWorker:
         self.on_change()
 
     def on_error(self, error):
-        log.info("%s synchronization paused (%s)", self.setting, error.kind)
+        # once per reason: a sign-in gone for days logged this every round (97 lines a day for each of mail and
+        # approvals); a reason that clears for a round and comes back is logged again
+        fresh = error.kind not in self._paused and error.kind not in self._round_errors
+        self._round_errors.add(error.kind)
+        if fresh:
+            log.info("%s synchronization paused (%s)", self.setting, error.kind)

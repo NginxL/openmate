@@ -186,6 +186,33 @@ class ApprovalsTest(unittest.TestCase):
         self.worker.sync()
         self.assertEqual(self.worker.counts(self.worker.view()), (0, 0))
 
+    def test_a_pause_is_logged_once_per_reason(self):
+        self.error = {"error": {"type": "authorization", "subtype": "missing_scope",
+                                "missing_scopes": ["approval:task:read"]}}
+        with self.assertLogs("openmate.feishu.sync", "INFO") as logs:
+            for _ in range(5):
+                self.worker.sync()
+                self.worker._background(self.worker.refresh_owner, probe=True)  # the sign-in is fine meanwhile
+            self.error = {"error": {"type": "api_error", "message": "request timed out"}}
+            self.worker.sync()
+            self.worker.sync()
+            self.error = None
+            self.worker.sync()  # a round that did not pause
+            self.error = {"error": {"type": "api_error", "message": "request timed out"}}
+            self.worker.sync()
+        self.assertEqual([line.rpartition(":")[2] for line in logs.output], [
+            "approvals synchronization paused (auth)", "approvals synchronization paused (timeout)",
+            "approvals synchronization paused (timeout)"])
+
+    def test_a_sign_in_gone_for_days_is_logged_once(self):
+        self.owner = ""
+        with self.assertLogs("openmate.feishu.sync", "INFO") as logs:
+            for _ in range(5):
+                self.worker.sync()
+                self.now += IDLE
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("approvals synchronization paused (auth)", logs.output[0])
+
     def test_missing_cli_shows_one_reason_without_reading(self):
         self.app.config["lark_cli"] = "/nonexistent/example-lark-cli"
         self.worker = self.create_worker()
