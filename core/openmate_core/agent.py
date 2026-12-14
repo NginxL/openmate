@@ -48,7 +48,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from . import cards, images, modelimages, placement, tone, views
@@ -4968,7 +4968,7 @@ class AgentRunner:
             raise RPCError("现在的设置下回复不会带“AI 代答”标记或不会 @ 这个机器人，不再回复它；留给我处理")
         if progress and run.get("kind") == "doc":
             return "文档评论不发进度；做完后不带 progress 回复一次最终结果"
-        if progress and run.get("kind") == "auto" and not run.get("guest", True):
+        if progress and run.get("kind") == "auto":  # guest or not: a progress is one more message to that @
             return "自动代答不发进度。做完后不带 progress 回复一次最终结果。"
         if not progress and not self._clean_answer(text, run).strip():
             raise RPCError("回复里只有 AI 标记，没有正文：请把答案本身写进 text")
@@ -5084,7 +5084,32 @@ class AgentRunner:
             log.info("自动代答: the hold on an answer that did not go could not be given back (%s)", type(e).__name__)
 
     def _draftable(self, chat_id: str, request_id: str) -> bool:
-        return bool(request_id) and any(self._can_have_draft(r) for r in self.store.runs_for_request(chat_id, request_id))
+        """An automatic reply's request (one that may draft), as a card or a send meets it: one whose answer is held
+        already (auto_answers: kept even after its run is pruned), else one with such a run."""
+        if not request_id:
+            return False
+        if self.store.answer_holder(chat_id, request_id) is not None:
+            return True
+        return any(self._can_have_draft(r) for r in self.store.runs_for_request(chat_id, request_id))
+
+    def auto_card_check(self, chat_id: str, reply_to: str, conversation: str, at_ids: Sequence[str]) -> None:
+        """A confirmation card (_send) an automatic reply drafts must quote that reply's request: one that quotes
+        nothing, or another message, is refused, saying which to quote, so the run's own answer and the card's never
+        both go out (a card bound to the request is one answer with the run's: auto_answer_card). Whose card it is:
+        the run whose conversation asks for it (the hub's call context, conversation_id: the run's session), else one
+        under way in that chat whose asker the card @s. Any other send (the user's own conversation, another @, a
+        direct chat) is not touched."""
+        at = {str(x) for x in at_ids or ()}
+        mine = set()
+        for r in self.store.runs_in_state(ACTIVE + ("done",)):
+            if r["chat_id"] != chat_id or not self._can_have_draft(r):
+                continue
+            if (conversation and r.get("session_id") == conversation) or (
+                    r["state"] in ACTIVE and r.get("asker_id") and r["asker_id"] in at):
+                mine.add(r["request_id"])
+        if mine and reply_to not in mine:
+            raise RPCError("这是自动代答起草的回复：reply_to 要填原来那条请求的 id（%s），不能省略，也不能填别的消息"
+                           % "、".join(sorted(mine)))
 
     def auto_answer_card(self, chat_id: str, request_id: str) -> None:
         """A confirmation card (an /agent tool's _send) quoting the request of an automatic reply that may draft: that
@@ -5098,9 +5123,10 @@ class AgentRunner:
             raise RPCError(self._answered_words(held) + "，这张确认卡片不再发")
 
     def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> bool:
-        """An approved card about to send as the user (holder "sent:<its journal key>"): it takes the request's one
-        answer from the draft (or from nobody: a card from before this version); refused when a reply of the run or
-        another approved card has it. True when it took it (an automatic reply's request)."""
+        """A send about to answer an automatic reply's request as the user (an approved card, "sent:<its journal
+        key>"; Persona's outbound send quoting it, "sent:outbound:<key>"): it takes the request's one answer from the
+        draft (or from nobody: a card from before this version); refused when a reply of the run or another approved
+        send has it, whether or not the run is still kept. True when it took it."""
         if not self._draftable(chat_id, request_id):
             return False
         held = self.store.answer_take(chat_id, request_id, holder, over=("draft",))

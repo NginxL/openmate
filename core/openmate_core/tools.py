@@ -802,8 +802,10 @@ def describe(app, params: dict) -> dict:
         if pic is not None:
             summary += "\n——\n" + _image_line(pic)
         if app.agent is not None:
+            # an automatic reply's draft quotes its request (auto_card_check), and its run replies no more itself
+            app.agent.auto_card_check(chat_id, reply_to, _conversation(params), a.get("at") or ())
             app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=True)
-            app.agent.auto_answer_card(chat_id, reply_to)  # an automatic reply's draft: its run replies no more itself
+            app.agent.auto_answer_card(chat_id, reply_to)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     if name == c + "_send_dm":
         _, _, visible, summary, _ = _dm_card(app, a)
@@ -816,6 +818,11 @@ def describe(app, params: dict) -> dict:
         visible, summary = extra[1](a)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     raise RPCError("没有这个写操作：%s" % name)
+
+
+def _conversation(params: dict) -> str:
+    """The calling conversation, as the hub's call context says it (conversation_id; "" when it does not)."""
+    return str(params.get("conversation_id") or "").strip()
 
 
 def do(app, params: dict) -> dict:
@@ -856,6 +863,7 @@ def do(app, params: dict) -> dict:
             pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
             taken = False
             if app.agent is not None:
+                app.agent.auto_card_check(chat_id, reply_to, _conversation(params), a.get("at") or ())
                 app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=False)
                 # an automatic reply's request is answered once, whichever way (its run's reply, or one card)
                 taken = app.agent.auto_answer_send(chat_id, reply_to, "sent:" + key)

@@ -640,6 +640,16 @@ class AutoReplyAtTest(unittest.TestCase):
         h.tool("agent_reply", request=run["id"], text="接口周五前上线，文档同步更新。")
         self.assertEqual(h.sent()[-1]["mentions"], [("user_example_b", "示例同事乙", 0)])
 
+    def test_a_guest_answer_sends_no_progress_after_it(self):
+        h = make(self, auto_reply_full=False)
+        h.app.store.autoreply_set(TEAM, True)
+        msg = at_me(h)
+        run = running(h, msg)
+        h.tool("agent_reply", request=run["id"], text="接口周五前上线。")
+        said = h.tool("agent_reply", request=run["id"], text="接口周五前上线。", progress=True)
+        self.assertIn("自动代答不发进度", said)
+        self.assertEqual(len([x for x in h.sent() if x["chat"] == TEAM and x["reply_to"] == msg.id]), 1)
+
     def test_an_answer_that_may_have_gone_keeps_the_at_its_own(self):
         h = make(self)
         h.app.store.autoreply_set(TEAM, True)

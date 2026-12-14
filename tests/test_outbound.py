@@ -52,6 +52,43 @@ def send(h: Harness, **p) -> dict:
     return h.c("outbound.send", **p)
 
 
+class AutoAnswerTest(unittest.TestCase):
+    """Persona's outbound send quoting an automatic reply's request: one answer to that @, whichever way (r17 #2)."""
+
+    def setUp(self):
+        from test_agent import running
+
+        self.h = h = signed(self, config={"agent": True})
+        h.app.store.autoreply_set(TEAM, True)
+        self.msg = h.world.push(TEAM, "user_example_b", "@示例用户 能承诺周五上线吗？", at_me=True)
+        self.run = running(h, self.msg)
+
+    def answers(self):
+        return [x for x in self.h.sent() if x["chat"] == TEAM and (
+            x["reply_to"] == self.msg.id or "周五" in x["text"])]
+
+    def test_after_the_runs_own_answer_an_outbound_reply_to_it_is_refused_and_others_go(self):
+        h = self.h
+        h.tool("agent_reply", request=self.run["id"], text="周五可以上线。")
+        out = send(h, target=TEAM_OC, reply_to=self.msg.id, text="周五没问题。", request_key="req-quote")
+        self.assertEqual(out["outcome"], "refused", out)
+        self.assertEqual(len(self.answers()), 1)
+        other = h.world.history[TEAM][-3]
+        for key, extra in (("req-plain", {}), ("req-other", {"reply_to": other.id})):  # not that @: as before
+            self.assertEqual(send(h, target=TEAM_OC, text="周会改到四点", request_key=key, **extra)["outcome"], "sent")
+
+    def test_an_outbound_reply_takes_the_answer_from_the_run_and_a_draft(self):
+        h = self.h
+        args = {"chat": TEAM, "reply_to": self.msg.id, "text": "周五可以上线。"}
+        h.c("actions.describe", name=CID + "_send", args=args)  # a draft waiting for its card
+        self.assertEqual(send(h, target=TEAM_OC, reply_to=self.msg.id, text="周五没问题。")["outcome"], "sent")
+        with self.assertRaisesRegex(HubSideError, "已经批准发出"):
+            h.tool("agent_reply", request=self.run["id"], text="周五可以上线。")
+        with self.assertRaisesRegex(HubSideError, "已经批准发出"):
+            h.c("actions.do", name=CID + "_send", request_id="card-1", args=args)
+        self.assertEqual(len(self.answers()), 1)
+
+
 class PrepareTest(unittest.TestCase):
     def setUp(self):
         self.h = signed(self)

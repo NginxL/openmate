@@ -2735,6 +2735,7 @@ class LarkXBackend(Backend):
             else:
                 cut = body
         markdown, title = "", ""
+        has_body = True  # (a card's reading may lack its body: then what it says is not this reading's own)
         if mt == CARD and data is not None:
             extras = marks.get("card") if isinstance(marks.get("card"), dict) else d.get("_card")
             if isinstance(extras, dict) and extras:
@@ -2745,12 +2746,13 @@ class LarkXBackend(Backend):
                 self._card_keep(msg_id, text, mentions)
             else:
                 # a reading without its body (an edit pushed in its wait, a reading the service gave less) never shows
-                # less than one before did: the text and @s of the last reading with its body, until a newer one comes
+                # less than one before did: the text of the last reading with its body, until a newer one comes. For
+                # the eye only: its @s are not this reading's (the store keeps the earlier reading's at_me), and the
+                # reading is unreadable (自动代答 weighs only what a reading itself says)
                 with self._lock:
                     kept = self._card_kept.get(msg_id)
                 if kept is not None:
                     text = kept[0]
-                    mentions |= set(kept[1])
             if not has_body:  # its content is kept apart: asked for by its message id (_fill_cards)
                 header = data.get("cardHeader") or {}
                 with self._lock:
@@ -2791,7 +2793,8 @@ class LarkXBackend(Backend):
             media=media, placement=placement, same_as=same_as, markdown=markdown, title=title,
             text_after_mentions=cut, mention_ids=sorted(mentions - {"all"}),
             edited=marks["edited"] if "edited" in marks else None,  # None: not known
-            unreadable=data is None)  # not decoded: never answered by 自动代答, whatever it reads as
+            # not decoded, or a card without its body (what it shows is an earlier reading's): never answered by 自动代答
+            unreadable=data is None or (mt == CARD and not has_body))
 
     def _placement(self, d: dict, chat_id: str, msg_id: str, in_thread: bool, topic_root: bool, mine: bool,
                    client) -> str:
@@ -3030,6 +3033,7 @@ class LarkXBackend(Backend):
                             sorted(k for k, v in (ans or {}).items() if v)) or "empty")))
                     continue
                 m.text = clip_lines(h["head"] + words, CARD_TEXT_MOST)
+                m.unreadable = False  # its body, read just now: this reading's own
                 got = set(sorted(u for u in ats if u.isdigit())[:MENTIONS_MOST]) | ({"all"} & set(ats))
                 self._card_keep(m.id, m.text, got)
                 if "all" in got:
@@ -3106,6 +3110,7 @@ class LarkXBackend(Backend):
                 with self._lock:
                     self._card_reread.pop(m.id, None)
                 m.text = fresh.text
+                m.unreadable = fresh.unreadable  # read again with its body: this reading's own
                 m.mention_ids = sorted(set(m.mention_ids or []) | set(fresh.mention_ids or []))
                 m.at_all = m.at_all or fresh.at_all
                 m.at_me = (m.at_me or fresh.at_me) and not m.mine

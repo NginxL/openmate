@@ -128,7 +128,7 @@ class WeChatPlatformTest(unittest.TestCase):
         run = running(h, msg)
         self.assertEqual(run["kind"], "auto")
         self.assertEqual(h.http.starts()[-1]["body"]["guest"], {"tools": [CID + "_agent_reply"]})
-        self.assertIn("不能编辑消息", h.tool("agent_reply", request=run["id"], text="进度", progress=True))
+        self.assertIn("自动代答不发进度", h.tool("agent_reply", request=run["id"], text="进度", progress=True))
         first = h.tool("agent_reply", request=run["id"], text="周五前上线。")
         n = len(h.sent())
         self.assertEqual(h.tool("agent_reply", request=run["id"], text="周五前上线。"), first,

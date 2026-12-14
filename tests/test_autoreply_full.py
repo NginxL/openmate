@@ -323,6 +323,46 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
             h2.tool("agent_reply", request=run["id"], text="周五可以上线。")
         self.assertEqual(len(self.answers(h2, msg)), 1)
 
+    def to_the_at(self, h, msg):
+        """What went out answering that @: quoting it, or @-ing its asker (the send recorder's count, r17 #2)."""
+        return [x for x in h.sent() if x["chat"] == TEAM and (
+            x["reply_to"] == msg.id or any(m[0] == "user_example_b" for m in x["mentions"] or []))]
+
+    def test_a_card_of_the_runs_conversation_must_quote_its_request(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        other = h.world.history[TEAM][-2]
+        unquoted = {"chat": TEAM, "at": ["user_example_b"], "text": "包含甲。"}
+        for i, (args, ctx) in enumerate((
+                (unquoted, {"conversation_id": run["session_id"]}),  # its conversation, as the hub says it
+                (unquoted, {}),  # the hub does not say: a card @-ing its asker while it is under way
+                (dict(unquoted, reply_to=other.id), {"conversation_id": run["session_id"]}))):  # another message
+            with self.subTest(i=i):
+                with self.assertRaisesRegex(HubSideError, "reply_to 要填原来那条请求的 id（%s）" % msg.id):
+                    h.c("actions.describe", name=CID + "_send", args=args, **ctx)
+                with self.assertRaisesRegex(HubSideError, "reply_to 要填原来那条请求的 id"):
+                    h.c("actions.do", name=CID + "_send", request_id="unquoted-%d" % i, args=args, **ctx)
+        h.tool("agent_reply", request=run["id"], text="包含甲。")
+        self.assertEqual(len(self.to_the_at(h, msg)), 1)
+        # the user's own conversation, @-ing someone else in that group: untouched
+        h.c("actions.do", name=CID + "_send", request_id="mine", conversation_id="conversation_example_mine",
+            args={"chat": TEAM, "at": ["user_example_a"], "text": "周会改到四点。"})
+        self.assertIn("周会改到四点。", h.sent()[-1]["text"])
+        self.assertEqual(len(self.to_the_at(h, msg)), 1)
+
+    def test_a_card_approved_after_its_run_was_pruned_still_finds_the_at_answered(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        first = {"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"}
+        second = {"chat": TEAM, "reply_to": msg.id, "text": "周五上线没问题。"}
+        h.c("actions.describe", name=CID + "_send", args=first)
+        h.c("actions.describe", name=CID + "_send", args=second)
+        h.c("actions.do", name=CID + "_send", request_id="card-1", args=first)
+        h.app.store._tx(lambda db: db.execute("DELETE FROM runs"), count=False)  # pruned (the 200 kept at most)
+        with self.assertRaisesRegex(HubSideError, "起草的回复已经批准发出"):
+            h.c("actions.do", name=CID + "_send", request_id="card-2", args=second)
+        self.assertEqual(len(self.to_the_at(h, msg)), 1)
+
     def test_agent_reply_echo_does_not_interrupt_auto(self):
         h = make(self)
         msg, run = self.auto(h)

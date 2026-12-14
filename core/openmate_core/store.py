@@ -1279,6 +1279,11 @@ class Store:
 
         return self._tx(run, count=False)
 
+    def answer_holder(self, chat_id: str, request_id: str) -> Optional[str]:
+        """Who holds the one answer of an automatic reply's request (answer_take), None when nobody does."""
+        r = self._one("SELECT holder FROM auto_answers WHERE chat_id = ? AND request_id = ?", (chat_id, request_id))
+        return r["holder"] if r else None
+
     def answer_give(self, chat_id: str, request_id: str, holder: str, back: Optional[str] = None) -> None:
         """holder's answer given up (it surely did not go out): to back, or to nobody (None)."""
         def run(db):

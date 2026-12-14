@@ -1568,6 +1568,21 @@ class DefaultGapTest(unittest.TestCase):
         ids = set(stored(h2, dm))
         self.assertEqual([m.id for m in made if m.id not in ids], [])
 
+    def test_a_catch_up_a_drop_cut_short_owes_what_it_read_part_way(self):
+        # astra r17 #3: 901 to read, a drop after its first round, and the next connection's feed says no times (one
+        # page a chat): the rest is owed from where the first stopped, never taken as read
+        h = Harness(self, timing=fast(catchup_retry_min=60.0))
+        h.sign_in()
+        dm = "chat_example_dm_a"
+        made, while_down = self.flood(h, dm, 901)
+        away(h, while_down)
+        self.assertIsNotNone(h.app._catchup_timer, "its next round a minute away")
+        with h.world.lock:
+            h.world.recent_times = False
+        h.app.timing.catchup_retry_min = 0.05  # (what is owed is read on in short rounds from here)
+        away(h, lambda: None)
+        wait_until(lambda: all(h.app.store.message(dm, m.id) for m in made), timeout=20, what="all of it")
+
     def test_a_gap_not_written_down_as_owed_is_not_taken_as_read(self):
         # astra #4: the rest of a busy group could not be written down (the store locked a moment): the catch-up keeps
         # it as a debt, so a restart right after still reads it
@@ -1618,10 +1633,32 @@ class OwedMergeTest(unittest.TestCase):
                 self.assertEqual(app._owed[chat][0], 1)
                 self.assertEqual(app._owed[chat][5], floor, "the gap's floor is never lifted")
                 self.assertEqual(json.loads(app.store.meta_get("catchup_owed"))[chat][4], floor)
-        lost = "chat_example_owes_old"
-        app._owe_at(lost, 50, floor - 600, epoch)  # a live message lost before the gap's floor…
-        app._owe_at(lost, 1, floor, epoch, start=400, floor=floor, kind=app_module.OWED_GAP)
-        self.assertEqual(app._owed[lost][5], floor - 601, "…stays reachable")
+        for at in (floor - 600, 0.0):  # a live message lost before the gap's floor, or with no time known…
+            lost = "chat_example_owes_at_%d" % int(at)
+            app._owe_at(lost, 50, at, epoch)
+            app._owe_at(lost, 1, floor, epoch, start=400, floor=floor, kind=app_module.OWED_GAP)
+            with self.subTest(at=at):
+                self.assertEqual(app._owed[lost][5], floor, "the floor is never lifted")
+                self.assertEqual(app._owed[lost][7], 50, "…and the lost one is read to by its place")
+                self.assertEqual(json.loads(app.store.meta_get("catchup_owed"))[lost][4:7], [floor, 0, 50])
+
+    def test_a_lost_message_with_no_time_reads_no_history_past_the_floor(self):
+        from openmate_core import app as app_module
+
+        h, app = self.h, self.h.app
+        group = "chat_example_chatter"
+        old = [h.world.make(group, "user_example_a", "十天前的第 %d 条" % i, ago=10 * 86400) for i in range(120)]
+        recent = [h.world.make(group, "user_example_a", "最近的第 %d 条" % i, ago=600 - i) for i in range(90)]
+        floor, epoch = time.time() - 3600, app.account_epoch()
+        app._owe_at(group, 1, floor, epoch, start=0, floor=floor, kind=app_module.OWED_GAP)
+        app._owe_at(group, recent[40].position, 0.0, epoch)  # a live message lost, its time not known
+        for _ in range(10):
+            app._settle_owed()
+            if not app._owed:
+                break
+        self.assertEqual(app._owed, {})
+        self.assertTrue(all(app.store.message(group, m.id) for m in recent), "the gap and the lost one read")
+        self.assertEqual([m.id for m in old if app.store.message(group, m.id)], [], "nothing from before the floor")
 
     def test_the_cap_holds_after_the_stores_are_merged_and_a_page_before_goes_first(self):
         from openmate_core import app as app_module
@@ -1639,7 +1676,44 @@ class OwedMergeTest(unittest.TestCase):
         self.assertIn("chat_example_lost_000", owed, "a lost live message is kept over it")
 
 
+    def test_a_gap_dropped_when_the_stores_are_merged_is_not_said_to_be_kept(self):
+        from openmate_core import app as app_module
+
+        app, epoch, now = self.h.app, self.h.app.account_epoch(), time.time()
+        kept = {"chat_example_lost_%03d" % i: [100 + i, now - 60, now - 1000 + i, 0] for i in range(app_module.OWED_MOST)}
+        app.store.meta_set("catchup_owed", json.dumps(kept))
+        app._owed, app._owed_synced = {}, -1  # (the run before's 500, not merged yet)
+        n, written = app._owe_at("chat_example_gap", 1, now - 3600, epoch, start=400, floor=now - 3600,
+                                 kind=app_module.OWED_GAP)
+        self.assertEqual((n, written), (None, False), "dropped at the cap: not owed, so the catch-up keeps its debt")
+        self.assertNotIn("chat_example_gap", json.loads(app.store.meta_get("catchup_owed")))
+
+
 class OwedRoundTest(unittest.TestCase):
+    def test_failed_reads_count_against_the_rounds_requests_and_a_page_takes_what_is_left(self):
+        h = Harness(self, timing=fast(catchup_budget=45, catchup_messages=30, catchup_retry_min=60.0))
+        h.sign_in()
+        caught_up(h)
+        epoch = h.app.account_epoch()
+        with patch.object(h.app, "_owed_soon"):
+            for i in range(10):
+                h.app._owe_at("chat_example_failing_%d" % i, 1, 0.0, epoch)
+        calls = []
+        with patch.object(h.app.backend, "history", side_effect=lambda c, b, n: calls.append(n) or (_ for _ in ()).throw(
+                BackendError("网络不通", "unreachable"))):
+            h.app._settle_owed()
+        self.assertEqual(len(calls), 2, "45 messages a round: two requests, failed or not (%s)" % calls)
+        for i in range(10):
+            h.app._owed.pop("chat_example_failing_%d" % i, None)
+        group = "chat_example_chatter"
+        for i in range(90):
+            h.world.make(group, "user_example_a", "欠着的第 %d 条" % i)
+        with patch.object(h.app, "_owed_soon"):
+            h.app._owe_at(group, 1, 0.0, epoch)
+        h.world.history_calls.clear()
+        h.app._settle_owed()
+        self.assertEqual([n for _, _, n in reads_of(h, group)], [30, 15], "the second page takes what is left")
+
     def test_a_round_reads_within_its_budget_and_a_gone_chat_is_owed_no_more(self):
         h = Harness(self, timing=fast(catchup_budget=60, catchup_messages=30, catchup_retry_min=60.0))
         h.sign_in()
@@ -1781,6 +1855,42 @@ class TailSweepTest(unittest.TestCase):
         h.app.store.add_messages([reply], from_history=False)
         wait_until(lambda: h.app.store.message(TEAM, card.id) is not None, timeout=5, what="the card read all the same")
 
+    def test_a_second_page_that_fails_once_leaves_nothing_behind(self):
+        for broken in ("read", "store"):
+            with self.subTest(broken=broken):
+                h = Harness(self, timing=fast(tail_sweep=0.1))
+                h.sign_in()
+                caught_up(h)
+                group = "chat_example_chatter"
+                missed = [h.world.make(group, "user_example_c", "没推送的第 %d 条" % i) for i in range(70)]
+                real_history, real_ingest, failed = h.app.backend.history, h.app.ingest, []
+
+                def history(chat_id, before, limit):
+                    if broken == "read" and chat_id == group and before is not None and not failed:
+                        failed.append(1)
+                        raise BackendError("网络不通", "unreachable")
+                    return real_history(chat_id, before, limit)
+
+                def ingest(msgs, live, *a, **kw):
+                    if broken == "store" and not live and len(msgs) > 30 and not failed:
+                        failed.append(1)
+                        raise sqlite3.OperationalError("database is locked")
+                    return real_ingest(msgs, live, *a, **kw)
+
+                with patch.object(h.app.backend, "history", side_effect=history), \
+                        patch.object(h.app, "ingest", side_effect=ingest), \
+                        patch("openmate_core.app.TAIL_SWEEP_WAIT", 0.0):  # (its wait after the failure: none here)
+                    wait_until(lambda: failed and all(h.app.store.message(group, m.id) for m in missed), timeout=5,
+                               what="all seventy at a later sweep")
+
+    def test_a_chat_further_behind_than_three_pages_owes_the_rest(self):
+        h = Harness(self, timing=fast(tail_sweep=0.1, catchup_retry_min=0.05))
+        h.sign_in()
+        caught_up(h)
+        group = "chat_example_chatter"
+        missed = [h.world.make(group, "user_example_c", "没推送的第 %d 条" % i) for i in range(130)]
+        wait_until(lambda: all(h.app.store.message(group, m.id) for m in missed), timeout=10, what="all of them")
+
     def test_a_chat_that_missed_more_than_a_page_is_read_back_to_what_was_stored(self):
         h = Harness(self, timing=fast(tail_sweep=0.1))
         h.sign_in()
@@ -1921,6 +2031,27 @@ class MissedAtTest(unittest.TestCase):
         self.h = h
         wait_until(lambda: self.notices(), timeout=10, what="the notice")
         self.assertIn("有 1 条 @ 没有自动代答", self.notices()[0]["title"])
+
+    def test_an_at_in_a_gap_merged_with_a_lost_live_message_is_still_told(self):
+        # astra r17 #8: a gap's read back merged with a live message the store did not take is still a gap's
+        from openmate_core import app as app_module
+
+        h = self.h
+        group = "chat_example_chatter"
+        h.app.store.autoreply_set(group, True)
+        h.app.store.set_people_kinds({"user_example_c": "user"})
+        early = h.world.make(group, "user_example_c", "@示例用户 很早就问的", at_me=True, ago=2000)
+        busy = [h.world.make(group, "user_example_a", "刷屏第 %d 条" % i, ago=1900 - i) for i in range(80)]
+        epoch, floor = h.app.account_epoch(), time.time() - 3 * 86400
+        with patch.object(h.app, "_owed_soon"):
+            h.app._owe_at(group, 1, floor, epoch, start=busy[40].position, floor=floor, kind=app_module.OWED_GAP)
+            h.app._owe_at(group, busy[-1].position, busy[-1].at, epoch)  # a live message not stored, meanwhile
+            self.assertEqual(h.app._owed[group][6], app_module.OWED_LIVE, "kept as long as a lost live message")
+            for _ in range(5):
+                h.app._settle_owed()
+        self.assertIsNotNone(h.app.store.message(group, early.id))
+        h.app._missed_flush()
+        self.assertEqual(len(self.notices()), 1)
 
     def test_a_notice_not_delivered_costs_no_hour_and_each_batch_has_its_own_id(self):
         h = self.h

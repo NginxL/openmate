@@ -88,6 +88,7 @@ class _CatchUp:
     failures: int = 0  # of them, those after a round that failed or added nothing: they alone back off
     complete: bool = False
     bounds: Dict[str, Tuple[Optional[int], float]] = field(default_factory=dict)  # chat → (stored position, cutoff)
+    owed_out: bool = False  # its chats read part way are owed their rest already (_owe_unfinished)
 
 
 @dataclass
@@ -137,20 +138,20 @@ MISSED_MOST = 200  # kept at most
 MISSED_TRIES = 3  # a notice the hub did not deliver is tried this many times, then let go
 
 
-def _floor_of(floor: float, at: float) -> float:
-    """The time a read back owed stops at: its floor, or for one with none (a live message lost) just before that
-    message (0: none known)."""
-    return floor or (at - 1.0 if at > 0 else 0.0)
+def _owed_merge(cur: list, new: list) -> None:
+    """Two read backs owed by one chat made one (cur takes new in): the earliest place; the earlier of their floors
+    (one without a floor never lifts the other's); every position one without a floor must reach (reach: a lost live
+    message or a new chat's page is read to by its place, never cut short by the other's floor, whatever its time,
+    known or not); the kind that is kept longest (_OWED_RANK); and whether a catch-up's gap is in it (gap: its @s are
+    noted, _missed_note), apart from that kind. Read from the newest again."""
+    if new[0] < cur[0]:  # each chat's earliest: what is read back to it covers the later ones too
+        cur[0], cur[1] = new[0], new[1]
+    cur[5] = min(f for f in (cur[5], new[5]) if f) if (cur[5] or new[5]) else 0.0
+    cur[7] = max(cur[7], new[7])
+    cur[6] = max((cur[6], new[6]), key=lambda k: _OWED_RANK.get(k, 0))
+    cur[8] = int(bool(cur[8] or new[8]))
+    cur[3] = 0  # one newer than any read back so far: the next read back begins at the newest again
 
-
-def _merged_floor(f1: float, at1: float, f2: float, at2: float) -> float:
-    """Two read backs owed by one chat made one: none when neither had a floor (each read to its place, as ever); else
-    the earlier of their floors, one with none taking its message's time (a gap's floor is never lifted by a lost live
-    message, which is newer than it anyway, and the lost one is still reached)."""
-    if not f1 and not f2:
-        return 0.0
-    e1, e2 = _floor_of(f1, at1), _floor_of(f2, at2)
-    return min(e1, e2) if e1 and e2 else 0.0
 
 PROTOCOL = 1
 THREAD_MOST = 50
@@ -1381,33 +1382,34 @@ class ConnectorApp:
                         "(%d chat(s) owed)", n)
 
     def _owe_at(self, chat_id: str, pos: int, at: float, epoch: Optional[int], start: int = 0,
-                floor: float = 0.0, kind: int = OWED_LIVE) -> Tuple[Optional[int], bool]:
+                floor: float = 0.0, kind: int = OWED_LIVE, gap: Optional[bool] = None) -> Tuple[Optional[int], bool]:
         """The chat owes a read back to pos (its message at that time), from before start (0: from the newest), never
-        past floor (a time; 0: none), for kind (OWED_LIVE, OWED_PAGE, OWED_GAP): kept (in memory and the store's meta)
-        and read soon. A chat owed already keeps its earliest place and the earlier floor (_merged_floor), and is read
-        from the newest again. (the chats owed now, None when not owed: another account's by now; whether it is
-        written down in the store, which a catch-up waits for before it takes the chat as read)."""
+        past floor (a time; 0: none) once pos is passed, for kind (OWED_LIVE, OWED_PAGE, OWED_GAP): kept (in memory and
+        the store's meta) and read soon; gap: a catch-up's (its @s noted: _missed_note; by default a gap's kind is). A
+        chat owed already takes it in (_owed_merge). (the chats owed now, None when
+        not owed: another account's by now, or dropped at the cap; whether it is written down in the store as owed,
+        merged and capped, which a catch-up waits for before it takes the chat as read)."""
         with self.lock:
             now_epoch, now_gen = self._account_epoch, self._gen
             if epoch is not None and epoch != now_epoch:
                 return None, False  # another account's by now
             if self._owed_epoch != now_epoch:
                 self._owed, self._owed_epoch, self._owed_wait = {}, now_epoch, {}
+            entry = [int(pos), float(at), 0.0, int(start), 0, float(floor), int(kind),
+                     0 if floor else int(pos), int(kind == OWED_GAP if gap is None else gap)]
             cur = self._owed.get(chat_id)
             if cur is None:
-                cur = self._owed[chat_id] = [int(pos), float(at), 0.0, int(start), 0, float(floor), int(kind)]
+                cur = self._owed[chat_id] = entry
             else:
-                cur[5] = _merged_floor(cur[5], cur[1], float(floor), float(at))
-                if pos < cur[0]:  # each chat's earliest: what is read back to it covers the later ones too
-                    cur[0], cur[1] = int(pos), float(at)
-                cur[3] = 0  # one newer than any read back so far: the next read back begins at the newest again
-                cur[6] = max((cur[6], int(kind)), key=lambda k: _OWED_RANK.get(k, 0))
+                _owed_merge(cur, entry)
             cur[2] = time.time()
             self._owed_n += 1
             cur[4] = self._owed_n  # a read back under way, from a snapshot before it, writes nothing off
             self._owed_prune()
-            n, here = len(self._owed), chat_id in self._owed
-        kept = self._owed_keep(now_epoch)
+        kept = self._owed_keep(now_epoch)  # (merged with the store's and capped there too)
+        with self.lock:  # still owed once merged and capped: written down so (kept), or kept in memory meanwhile
+            here = self._owed_epoch == now_epoch and chat_id in self._owed
+            n = len(self._owed)
         self._owed_soon(now_gen, self.timing.catchup_retry_min)
         return (n if here else None), kept and here
 
@@ -1460,7 +1462,7 @@ class ConnectorApp:
             with self.lock:
                 if epoch != self._account_epoch:
                     return False
-                owed = {c: v[:4] if not v[5] and v[6] == OWED_LIVE else v[:4] + [v[5], v[6]]
+                owed = {c: v[:4] if not v[5] and v[6] == OWED_LIVE and not v[8] else v[:4] + [v[5], v[6], v[7], v[8]]
                         for c, v in self._owed.items()}
             try:
                 with self.owned(epoch) as ok:
@@ -1492,13 +1494,15 @@ class ConnectorApp:
             doc = json.loads(raw) if raw else {}
             if isinstance(doc, dict):
                 for c, v in doc.items():
-                    if (isinstance(v, list) and 3 <= len(v) <= 6 and all(isinstance(x, (int, float)) for x in v)
+                    if (isinstance(v, list) and 3 <= len(v) <= 8 and all(isinstance(x, (int, float)) for x in v)
                             and int(v[0]) > 0):
                         floor = float(v[4]) if len(v) >= 5 else 0.0
-                        kind = int(v[5]) if len(v) == 6 and int(v[5]) in _OWED_RANK else (
+                        kind = int(v[5]) if len(v) >= 6 and int(v[5]) in _OWED_RANK else (
                             OWED_GAP if floor else OWED_LIVE)
+                        reach = int(v[6]) if len(v) >= 7 else (0 if floor else int(v[0]))
+                        gap = int(bool(v[7])) if len(v) >= 8 else int(kind == OWED_GAP)
                         kept[str(c)] = [int(v[0]), float(v[1]), float(v[2]), int(v[3]) if len(v) >= 4 else 0, 0,
-                                        floor, kind]
+                                        floor, kind, reach, gap]
         except Exception as e:
             log.info("the chats owed a read again could not be read from the store (%s)", type(e).__name__)
             return False
@@ -1515,12 +1519,8 @@ class ConnectorApp:
                         v[4] = self._owed_n
                         self._owed[c] = v
                         continue
-                    cur[5] = _merged_floor(cur[5], cur[1], v[5], v[1])
-                    if v[0] < cur[0]:
-                        cur[0], cur[1] = v[0], v[1]
-                    cur[6] = max((cur[6], v[6]), key=lambda k: _OWED_RANK.get(k, 0))
+                    _owed_merge(cur, v)  # (failed again in this run: read back from the newest)
                     cur[2] = max(cur[2], v[2])
-                    cur[3] = 0  # failed again in this run: read back from the newest
                     cur[4] = self._owed_n  # a read back from a snapshot before this merge writes nothing off
                 self._owed_prune()  # the store's and this run's together, then the cap
                 self._owed_synced = epoch
@@ -1581,13 +1581,14 @@ class ConnectorApp:
         t = self.timing
         failed = 0
         short = False  # a chat read back as far as one read (or the round's budget) goes, not to its place yet
-        budget = [max(1, t.catchup_budget)]
-        for chat_id, (pos, _, _, start, mark, floor, kind) in owed.items():
+        # a round's messages, and its requests apart (one that fails counts too): catchup_budget, a page a request
+        budget = [max(1, t.catchup_budget), max(1, -(-t.catchup_budget // max(1, t.catchup_messages)))]
+        for chat_id, (pos, _, _, start, mark, floor, kind, reach, gap) in owed.items():
             with self.lock:
                 if gen != self._gen or epoch != self._account_epoch or self.link != "up" or self.closing.is_set():
                     return
                 wait = self._owed_wait.get(chat_id)
-            if budget[0] <= 0:
+            if budget[0] <= 0 or budget[1] <= 0:
                 short = True  # the round's budget is spent: the rest in the next round
                 break
             if wait is not None and wait[2] == gen and wait[0] >= 2 and wait[1] > time.monotonic():
@@ -1596,7 +1597,7 @@ class ConnectorApp:
                 failed += 1
                 continue
             try:
-                got = self._read_owed(chat_id, pos, start, gen, epoch, floor, budget, kind)
+                got = self._read_owed(chat_id, pos, start, gen, epoch, floor, budget, reach, gap)
             except CredentialsExpired:
                 return
             except BackendError as e:
@@ -1654,36 +1655,42 @@ class ConnectorApp:
             self._owed_soon(gen, min(t.catchup_retry_min * 2 ** (tries - 1), t.catchup_retry_max))
 
     def _read_owed(self, chat_id: str, pos: int, start: int, gen: int, epoch: int, floor: float = 0.0,
-                   budget: Optional[List[int]] = None, kind: int = OWED_LIVE) -> Optional[Tuple[bool, int]]:
+                   budget: Optional[List[int]] = None, reach: int = 0, gap: int = 0) -> Optional[Tuple[bool, int]]:
         """Read back from before start (0: the newest) toward pos, catchup_max_pages pages at most and while budget
-        (messages, spent here) lasts: (True, _) once pos was reached (or nothing is older, or a page reached floor, a
-        time: a catch-up's gap), (False, the oldest position read) at the page limit or the budget's end, None when
-        the link or the account changed meanwhile. A catch-up's gap notes the @s it reads in (_missed_note)."""
+        ([messages, requests], spent here; a page takes at most the messages left) lasts: (True, _) once pos was
+        reached (or nothing is older, or a page past reach reached floor, a time: a catch-up's gap), (False, the
+        oldest position read) at the page limit or the budget's end, None when the link or the account changed
+        meanwhile. Nothing from before floor is kept, but at reach or above (a lost message whose time may be
+        unknown). One with a catch-up's gap in it (gap) notes the @s it reads in (_missed_note)."""
         t = self.timing
         before: Optional[int] = start if start > 0 else None
         for _ in range(max(1, t.catchup_max_pages)):
-            got = self.backend.history(chat_id, before, t.catchup_messages)
+            limit = t.catchup_messages
+            if budget is not None:
+                if budget[0] <= 0 or budget[1] <= 0:
+                    break  # the round's budget is spent: on from here in the next
+                limit = max(1, min(limit, budget[0]))
+                budget[1] -= 1  # (a request, whatever comes of it)
+            got = self.backend.history(chat_id, before, limit)
             if gen != self._gen or epoch != self._account_epoch:
                 return None
             if budget is not None:
                 budget[0] -= max(1, len(got))
             # a catch-up's gap keeps nothing from before its floor (as the catch-up itself would not have)
-            added = self.ingest([m for m in got if not 0 < m.at < floor] if floor else got, live=False, epoch=epoch,
-                                catchup=True)
-            if kind == OWED_GAP:
+            keep = [m for m in got if not 0 < m.at < floor or (reach and m.position >= reach)] if floor else got
+            added = self.ingest(keep, live=False, epoch=epoch, catchup=True)
+            if gap:
                 self._missed_note(added, time.time(), epoch)  # (all said before this read: none came live)
             if not got:
                 return True, 0
             oldest = min(m.position for m in got)
             if oldest <= pos:
                 return True, 0
-            if floor and any(0 < m.at < floor for m in got):
-                return True, 0  # a gap read back as far as its catch-up would have
+            if floor and (not reach or oldest <= reach) and any(0 < m.at < floor for m in got):
+                return True, 0  # a gap read back as far as its catch-up would have (past what must be reached)
             if before is not None and oldest >= before:
                 raise BackendError("历史消息的游标没有前进", "unreachable")
             before = oldest
-            if budget is not None and budget[0] <= 0:
-                break  # the round's budget is spent: on from here in the next
         return False, int(before or 0)
 
     def _record_live_receipt(self, gen: int, at: float, sent_at: float) -> None:
@@ -1997,6 +2004,9 @@ class ConnectorApp:
         expired = False
         try:
             if cycle is None:
+                old = self._catchup_work
+                if old is not None and not old.complete and not old.first and old.epoch == self._account_epoch:
+                    self._owe_unfinished(old)  # a new list now: what the one before read part way, owed from there
                 cycle = self._new_catch_up(gen, link)
             self._check_catch_up_link(cycle)
             self._catchup_work = cycle
@@ -2093,6 +2103,8 @@ class ConnectorApp:
                 log.exception("history catch-up failed")
         finally:
             retry_at = self._schedule_catch_up_retry(cycle, attempt) if cycle is not None and not expired else "none"
+            if cycle is not None and not expired and not cycle.complete and not cycle.first and retry_at == "on reconnect":
+                self._owe_unfinished(cycle)
             if cycle is not None and not expired and cycle.complete:
                 self._missed_flush()  # read through: the @s it read in that 自动代答 never saw, told (a round cut short
                 # keeps them for the one that reads through)
@@ -2272,6 +2284,21 @@ class ConnectorApp:
         if not cycle.first:
             attempt.reasons.add("budget" if attempt.budget <= 0 else "cap")
         return cycle.first
+
+    def _owe_unfinished(self, cycle: _CatchUp) -> None:
+        """A catch-up the link's drop ended before it read through: each chat it read part way (a cursor) is owed the
+        rest from there (_owe_rest), so the next connection's catch-up, which starts a new list (its feed may say no
+        times: one page a chat then), never takes such a chat as read with its gap still behind. Once a cycle."""
+        if cycle.owed_out:
+            return
+        cycle.owed_out = True
+        for chat_id, cursor in list(cycle.pending.items()):
+            bounds = cycle.bounds.get(chat_id)
+            if cursor is not None and bounds is not None:
+                try:
+                    self._owe_rest(chat_id, cycle, bounds[0], bounds[1], cursor, "the connection dropped")
+                except Exception as e:  # noqa: BLE001 (the next catch-up reads it from the newest as before)
+                    log.info("catch-up: a chat read part way could not be owed its rest (%s)", type(e).__name__)
 
     def _owe_rest(self, chat_id: str, cycle: _CatchUp, known: Optional[int], since: float, before: int,
                   why: str) -> bool:
@@ -2560,8 +2587,10 @@ class ConnectorApp:
 
     def _tail_read(self, chat: Chat, newest: Optional[int], epoch: int) -> Optional[int]:
         """A chat the tail sweep found behind: read from its newest back to newest (the store's main-stream newest; a
-        chat new to the store, one page), TAIL_SWEEP_PAGES pages at most, as history. The messages stored, None when
-        the link or the account changed meanwhile."""
+        chat new to the store, one page), TAIL_SWEEP_PAGES pages at most, all read before any is stored (a read or a
+        store that fails part way leaves the store's newest where it was, so the next sweep reads it all again); what
+        three pages do not reach is owed (a catch-up's gap, _owe_at). The messages stored, None when the link or the
+        account changed meanwhile."""
         t = self.timing
         with self.owned(epoch) as ok:
             if not ok:
@@ -2569,18 +2598,28 @@ class ConnectorApp:
             if self.store.get_chat(chat.id) is None:
                 self.store.upsert_chat(chat)
         before: Optional[int] = None
-        added = 0
+        got_all: List[Message] = []
+        reached = newest is None
         for _ in range(TAIL_SWEEP_PAGES):
             got = self.backend.history(chat.id, before, max(1, t.catchup_messages))
             if epoch != self.account_epoch():
                 return None
-            added += len(self.ingest(got, live=False, epoch=epoch, catchup=True))
+            got_all += got
             if not got or newest is None:
+                reached = True
                 break
             oldest = min(m.position for m in got)
             if oldest <= newest or (before is not None and oldest >= before):
+                reached = True
                 break
             before = oldest
+        added = len(self.ingest(got_all, live=False, epoch=epoch, catchup=True))
+        if not reached and before is not None:
+            n, _ = self._owe_at(chat.id, int(newest), time.time() - t.inbox_window, epoch, start=before,
+                                floor=time.time() - t.inbox_window, kind=OWED_GAP, gap=False)  # (not an outage's)
+            if n is not None:
+                log.info("tail sweep: a chat is further behind than %d pages: the rest is read on as history soon",
+                         TAIL_SWEEP_PAGES)
         return added
 
     # ------------------------------------------------------------------ storing messages

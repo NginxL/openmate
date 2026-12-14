@@ -292,6 +292,15 @@ class MappingTest(Base):
         self.assertEqual(self.m(msg_type=15, content_data={"key": "file_v3_v", "name": "a.mp4", "size": 9}).type, "VIDEO")
         self.assertIsNone(self.m(msg_id=""))
 
+    def test_a_card_read_without_its_body_shows_the_last_text_but_says_nothing_of_its_own(self):
+        self.b._card_kept["101"] = ("审批\n@我 请确认验收范围", (ME,))  # an earlier reading, with its body and an @ of me
+        card = self.m(msg_type=14, content_data={"cardHeader": {"title": "审批"}})  # this one: no body
+        self.assertEqual(card.text, "审批\n@我 请确认验收范围", "the earlier text, for the eye")
+        self.assertEqual((card.at_me, card.unreadable), (False, True), "never 自动代答's: not this reading's words")
+        self.assertNotIn(ME, card.mention_ids)
+        whole = self.m(msg_type=14, content_data={"cardHeader": {"title": "审批"}, "cardDesc": "已通过"})
+        self.assertFalse(whole.unreadable)
+
     def test_card_body_and_not_its_buttons(self):
         import json as _json
 
@@ -4358,7 +4367,10 @@ class CardKeptTest(Base):
                        _placement={"card": at})
         self.assertEqual((whole.text, whole.at_me), (ANSWER_TEXT, True))
         bare = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
-        self.assertEqual((bare.text, bare.at_me, bare.mention_ids), (ANSWER_TEXT, True, [ME]), "never less than before")
+        self.assertEqual(bare.text, ANSWER_TEXT, "never less than before, for the eye")
+        # its @s are the earlier reading's, not this one's (the store keeps that reading's at_me): 自动代答 weighs
+        # what a reading itself says, and this one says nothing (r17 astra #1)
+        self.assertEqual((bare.at_me, bare.mention_ids, bare.unreadable), (False, [], True))
         self.assertIn("101", self.b._card_holes, "still read again for a newer body")
         other = self.m(msg_id="102", msg_type=14, content_data={"cardHeader": {"title": "示例答复"}})
         self.assertEqual(other.text, "示例答复", "another card: its own")

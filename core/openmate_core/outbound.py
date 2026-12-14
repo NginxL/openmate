@@ -248,9 +248,17 @@ class Outbound:
                 raise SendRejected("刚换了%s账号，没有发出" % app.platform.name)
             if app.agent is not None and place["reply_to"]:
                 app.agent.check_auto_draft(chat_id, place["reply_to"], epoch, lookup=False)
-            mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
-                                   mentions=spans or None, rich=False, account=account,
-                                   in_thread=place["in_thread"])
+            answers = place.get("answers") or ""
+            # quoting an automatic reply's request: one answer to that @, whichever way it goes (agent.auto_answer_send)
+            taken = bool(app.agent is not None and answers and app.agent.auto_answer_send(chat_id, answers, "sent:" + key))
+            try:
+                mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
+                                       mentions=spans or None, rich=False, account=account,
+                                       in_thread=place["in_thread"])
+            except (SendRejected, RPCError):
+                if taken:  # surely not sent: back to the draft (or to nobody) it was
+                    app.agent.auto_answer_unsent(chat_id, answers, "sent:" + key)
+                raise
         except (SendRejected, RPCError) as e:
             app.store.send_release(key)  # surely not sent: the same request may try again
             status = getattr(e, "status", 0) or 0
@@ -605,10 +613,13 @@ class Outbound:
             hint = ""
             if root and root != quoted["id"] and getattr(app.backend, "thread_reply_quotes_root", False):
                 hint = "会回到那条消息所在的话题里（%s只能引用话题的第一条）" % p
-            return {"reply_to": quoted["id"], "root": root or quoted["id"], "in_thread": True, "hint": hint}
+            return {"reply_to": quoted["id"], "root": root or quoted["id"], "in_thread": True, "hint": hint,
+                    "answers": quoted["id"]}
         if reply_to:
             # A plain quote: always a new message in the chat, never a quote. The hub hands another connector's reply_to
             # to no other connector (it drops it when this one is chosen), so what the option says is what happens.
+            # It still answers that message: one an automatic reply answers once (answers: auto_answer_send)
             return {"reply_to": "", "root": "", "in_thread": False,
-                    "hint": "以你本人身份发时不引用原消息：会作为一条新消息发到这个会话"}
-        return {"reply_to": "", "root": "", "in_thread": False, "hint": ""}
+                    "hint": "以你本人身份发时不引用原消息：会作为一条新消息发到这个会话",
+                    "answers": str((quoted or {}).get("id") or "")}
+        return {"reply_to": "", "root": "", "in_thread": False, "hint": "", "answers": ""}
