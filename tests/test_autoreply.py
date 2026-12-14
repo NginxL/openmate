@@ -6,13 +6,14 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import dataclasses
 import os
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
-from harness import ConnectorApp, FixtureBackend, FixtureWorld, Harness, openmate_feishu, wait_until
+from harness import ConnectorApp, FixtureBackend, FixtureWorld, Harness, HubSideError, openmate_feishu, wait_until
 from openmate_core import agent as agent_module
 from openmate_core.agent import BOT_QUOTA, AgentRunner
 from openmate_core.people import People
@@ -195,30 +196,82 @@ class AutoReplyPresenceTest(unittest.TestCase):
                 self.assertNotIn(agent_module.CONFIRM_HINT, prompt, "a question of one fact: no hint")
 
     def test_confirmation_hint(self):
+        strong, weak = agent_module.CONFIRM_HINT, agent_module.CONFIRM_WEAK_HINT
         self.agent.auto_full = True
-        for text, at_others, hinted in (
-            ("想确认下这期验收要不要包含 X？", True, True),
-            ("想确认下这期验收要不要包含 X？", False, True),
-            ("X 的接口地址是哪个？", False, False),
-            ("X 的接口地址是哪个？", True, True),  # each one @-ed answers for themselves
-            ("帮忙确认下排期", False, True),
-            ("这个方案你同意吗？", False, True),
-            ("确认下这个命令能用吗：`make 上线`", False, False),  # read without its code
-            ("排期表在哪？", False, False),
+        for text, at_others, hint in (
+            # (all made up) a conclusion to confirm or decide: the strong line, others @-ed or not
+            ("想确认下这期验收要不要包含 X？", True, strong),
+            ("想确认下这期验收要不要包含 X？", False, strong),
+            ("帮忙确认下排期", False, strong),
+            ("请确认验收范围", False, strong),
+            ("这个方案你同意吗？", False, strong),
+            ("这期要不要带上 X？", False, strong),
+            ("周五发可以吗", False, strong),
+            ("看下这样拆行不行", False, strong),
+            # a question of fact, whatever words of a conclusion it has: no line, or the weak one when others are @-ed
+            ("X 的接口地址是哪个？", False, None),
+            ("X 的接口地址是哪个？", True, weak),
+            ("是否已经上线？", False, None),
+            ("请确认排期表的链接在哪里？", False, None),
+            ("验收报告是否已经归档？", False, None),
+            ("帮忙确认下昨晚那个修复上线了没？", False, None),
+            ("这个接口是否需要鉴权？资源 ID 在哪看", False, None),
+            ("麻烦确认下排期表的链接", False, None),
+            ("方案文档是否已经发群里了", True, weak),
+            ("同意，另外问下预算系统的入口在哪", False, None),
+            ("确认下这个命令能用吗：`make 上线`", False, None),  # read without its code
+            ("排期表在哪？", False, None),
         ):
             row = self.record("user_example_b", "@示例用户 " + text, at_me=True)
             run = self.agent._new_run(row, text, self.now)
             run.update(kind="auto", at_others=at_others)
             with self.subTest(text=text, at_others=at_others):
                 lines = self.agent._instructions(run).splitlines()
-                self.assertEqual(agent_module.CONFIRM_HINT in lines, hinted)
-                if hinted:
-                    self.assertEqual(lines.index(agent_module.CONFIRM_HINT), 2, "right after what happened")
+                self.assertEqual([x for x in (strong, weak) if x in lines], [hint] if hint else [])
+                if hint:
+                    self.assertEqual(lines.index(hint), 2, "right after what happened")
         run.update(asker_kind="bot", at_others=True, request_text="请确认这期验收范围")
-        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(run), "not for a bot")
+        prompt = self.agent._instructions(run)
+        self.assertNotIn(strong, prompt, "not for a bot")
+        self.assertNotIn("即使查到了依据也先起草", prompt, "a bot's question keeps its own rules")
         self.agent.auto_full = False
         run.pop("asker_kind")
-        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(run), "not for a guest")
+        self.assertNotIn(strong, self.agent._instructions(run), "not for a guest")
+
+    def test_the_request_is_cut_where_feishus_at_elements_end(self):
+        self.app._owner = "user_example_me"
+        self.agent.auto_full = True
+        row = self.record("user_example_b", "@示例用户请确认验收范围", at_me=True, mention_ids=["user_example_me"],
+                          text_after_mentions="请确认验收范围")
+        self.agent._auto_start(row, row["text"], self.now)
+        run = self.store.runs_for_request(TEAM, row["id"])[0]
+        self.assertEqual(run["request_text"], "请确认验收范围", "the words after the @, not nothing")
+        self.assertIn(agent_module.CONFIRM_HINT, self.agent._instructions(run))
+
+    def test_an_edit_that_took_the_at_away_or_emptied_it_is_not_answered(self):
+        self.store.autoreply_set(TEAM, True)
+        for words, at in (("改问别人，接口文档在哪？", False), ("", True)):
+            with self.subTest(words=words):
+                first = self.world.make(TEAM, "user_example_b", "@示例用户 原来的问题", at=self.now, at_me=True)
+                self.store.add_messages([first], from_history=True, now=self.now)  # a sweep read it first
+                edit = dataclasses.replace(first, text=words, at_me=at, edited=True)
+                [row] = self.store.add_messages([edit], from_history=False, now=self.now)  # its first live delivery
+                self.agent.on_message(row)
+                self.assertTrue(self.store.seen_add("auto:%s:%s" % (TEAM, first.id)), "never taken")
+        self.assertEqual(self.store.run_count(), 0)
+        self.assertEqual(self.agent.auto_used(TEAM, self.now), 0)
+        self.start_run.assert_not_called()
+
+    def test_a_message_not_decoded_is_not_answered(self):
+        self.store.autoreply_set(TEAM, True)
+        for kind, words in (("CARD", "[不支持的消息：CARD]"), ("TEXT", "")):
+            with self.subTest(kind=kind):
+                message = self.world.make(TEAM, "user_example_b", words, at=self.now, at_me=True, type=kind,
+                                          unreadable=True)
+                [row] = self.store.add_messages([message], from_history=False, now=self.now)
+                self.agent.on_message(row)
+                self.assertTrue(self.store.seen_add("auto:%s:%s" % (TEAM, message.id)), "never taken")
+        self.assertEqual(self.store.run_count(), 0)
 
     def test_a_run_knows_whether_others_were_at_too(self):
         self.app._owner = "user_example_me"
@@ -464,10 +517,10 @@ class AutoReplyAtTest(unittest.TestCase):
         h = make(self)
         h.app.store.autoreply_set(TEAM, True)
         run, first = self.answer(h, "接口周五前上线。")
-        h.tool("agent_reply", request=run["id"], text="补充：文档也一起更新。")
-        second = h.sent()[-1]
+        with self.assertRaisesRegex(HubSideError, "只回复一次"):  # one @, one answer as the user (r17 #2)
+            h.tool("agent_reply", request=run["id"], text="补充：文档也一起更新。")
         self.assertEqual(len(first["mentions"]), 1)
-        self.assertEqual((second["text"].split("\n")[0], second["mentions"]), ("补充：文档也一起更新。", []))
+        self.assertEqual(h.sent()[-1], first)
 
     def test_my_own_agent_request_never_ats(self):
         h = make(self)
@@ -594,8 +647,10 @@ class AutoReplyAtTest(unittest.TestCase):
         h.world.send_fail = "uncertain"
         with self.assertRaises(Exception):
             h.tool("agent_reply", request=run["id"], text="接口周五前上线。")
-        h.tool("agent_reply", request=run["id"], text="补充：文档也一起更新。")
-        self.assertEqual(h.sent()[-1]["mentions"], [], "the first may have @-ed them already")
+        before = len(h.sent())
+        with self.assertRaisesRegex(HubSideError, "结果还不确定"):  # the first may have gone: never a second
+            h.tool("agent_reply", request=run["id"], text="补充：文档也一起更新。")
+        self.assertEqual(len(h.sent()), before)
 
     def test_a_restart_before_the_send_still_ats(self):
         # the answer's place was held (reply_inflight) and the extension stopped before its journal entry was taken
@@ -630,7 +685,7 @@ class AutoReplyAtTest(unittest.TestCase):
         sent = [x for x in h.sent() if x["chat"] == TEAM and x["text"].endswith("Opus 5.5")]
         self.assertEqual(len(sent), 1, (sent, errors))
         self.assertEqual(sent[0]["mentions"], [("user_example_b", "示例同事乙", 0)])
-        # two different answers at once: both go, one @
+        # two different answers at once: one goes (one @ gets one answer as the user), the other is refused
         h = make(self)
         h.app.store.autoreply_set(TEAM, True)
         run = running(h, at_me(h))
@@ -641,8 +696,9 @@ class AutoReplyAtTest(unittest.TestCase):
         for t in ts:
             t.join(10)
         sent = [x for x in h.sent() if x["chat"] == TEAM and x["text"].endswith("Opus 5.5")]
-        self.assertEqual((len(sent), errors), (2, []))
-        self.assertEqual(sorted(len(x["mentions"]) for x in sent), [0, 1])
+        self.assertEqual((len(sent), len(errors)), (1, 1), (sent, errors))
+        self.assertIn("只回复一次", str(errors[0]))
+        self.assertEqual(len(sent[0]["mentions"]), 1)
 
     def test_an_old_run_or_the_account_itself_is_never_at(self):
         h = make(self)

@@ -2790,7 +2790,8 @@ class LarkXBackend(Backend):
             root_id=root if in_thread else "", thread_id=thread_id, parent_id=parent, at_me=at_me, at_all=at_all,
             media=media, placement=placement, same_as=same_as, markdown=markdown, title=title,
             text_after_mentions=cut, mention_ids=sorted(mentions - {"all"}),
-            edited=marks["edited"] if "edited" in marks else None)  # None: not known
+            edited=marks["edited"] if "edited" in marks else None,  # None: not known
+            unreadable=data is None)  # not decoded: never answered by 自动代答, whatever it reads as
 
     def _placement(self, d: dict, chat_id: str, msg_id: str, in_thread: bool, topic_root: bool, mine: bool,
                    client) -> str:
@@ -3282,10 +3283,11 @@ class LarkXBackend(Backend):
 
     def _text(self, mt: int, name: str, data: Optional[dict], summary: str, names=None) -> str:
         if data is None:
-            # not decoded: LarkAgentX's line is a placeholder or a decoding error; say what it is, nothing more
+            # not decoded: LarkAgentX's line is a placeholder or a decoding error; say what it is, nothing more. A text
+            # or a rich text reads as empty (a body not read: re-read later, a placeholder in the Inbox, never answered)
             if mt == GENERAL_CALENDAR:
                 return "[日程邀请]（详情请在飞书里查看）"  # LarkAgentX hands over nothing of these
-            return "" if mt in MEDIA_KINDS or mt == SYSTEM else "[不支持的消息：%s]" % name
+            return "" if mt in MEDIA_KINDS or mt in (SYSTEM, TEXT, POST) else "[不支持的消息：%s]" % name
         if mt == TEXT:
             return self._rich_text(data)
         if mt == POST:

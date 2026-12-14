@@ -24,6 +24,7 @@ SNAPSHOT_MAX_BYTES = 1024 * 1024
 _DAY = 24 * 3600
 RETAIN_PER_CHAT = 300
 SENDS_KEEP = 30 * _DAY  # a send journal entry is kept this long after its last change (sends_prune)
+ANSWER_KEEP = 7 * _DAY  # who answers an automatic reply's request (answer_take): kept this long
 GRACE_RECEIVED = _DAY
 ARCHIVE_STALE_DAYS = 7
 BATCH = 5000
@@ -38,6 +39,9 @@ _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS catchup_progress (chat_id TEXT PRIMARY KEY, before_at REAL, since REAL, rounds INTEGER)",
+    # the one answer an automatic reply's request may get (answer_take): who holds it
+    "CREATE TABLE IF NOT EXISTS auto_answers (chat_id TEXT NOT NULL, request_id TEXT NOT NULL, holder TEXT NOT NULL, "
+    "updated REAL NOT NULL, PRIMARY KEY (chat_id, request_id))",
     """CREATE TABLE IF NOT EXISTS chats (
         id TEXT PRIMARY KEY,
         kind TEXT NOT NULL DEFAULT 'group',
@@ -254,6 +258,12 @@ def _live_row(r: sqlite3.Row, m: Message) -> dict:
     # this reading's own: whether it @-mentions the user (the stored at_me keeps any reading's), whether it is of an
     # edit, and its text after the leading @s as the backend cut it
     d["live_at_me"] = bool(m.at_me)
+    # …and what this reading itself says (the stored row keeps an earlier reading's @ and words: an edit that took the
+    # @ away, or a body this reading could not decode, never has 自动代答 answer what it said before)
+    d["live_text"] = m.text or ""
+    d["live_media"] = bool(m.media)
+    d["live_blocked"] = bool(m.blocked)
+    d["live_unreadable"] = bool(getattr(m, "unreadable", False))
     if m.mention_ids:
         d["mention_ids"] = m.mention_ids
     d["edited"] = m.edited  # True, False, or None (the backend could not tell)
@@ -767,6 +777,13 @@ class Store:
         p = rows[0]["p"] if rows else None
         return None if p is None else int(p)
 
+    def newest_main_position(self, chat_id: str) -> Optional[int]:
+        """The position of the newest main-stream message stored of chat (a thread's reply, which may take the main
+        stream's newest position when it is stored, left out), None when none is."""
+        rows = self._all("SELECT MAX(position) AS p FROM messages WHERE chat_id = ? AND root_id = ''", (chat_id,))
+        p = rows[0]["p"] if rows else None
+        return None if p is None else int(p)
+
     def newest_position_before(self, chat_id: str, before: float) -> Optional[int]:
         """The highest position already stored before this instant, by local receipt time."""
         row = self._one("SELECT position FROM messages WHERE chat_id = ? AND received < ? "
@@ -1232,6 +1249,47 @@ class Store:
                 return r["name"]
         r = self._one("SELECT name FROM names WHERE user_id = ? ORDER BY chat_id = '' DESC, updated DESC LIMIT 1", (user_id,))
         return r["name"] if r else ""
+
+    # ---- the one answer of an automatic reply's request ----
+
+    def answer_take(self, chat_id: str, request_id: str, holder: str, over: Iterable[str] = (),
+                    now: Optional[float] = None) -> Optional[str]:
+        """The one answer an automatic reply's request (an @ of the user) may get, taken for holder: "draft" (a
+        confirmation card quotes it), "sent:<journal key>" (that card approved), "reply:<journal key>" (the run's own
+        reply). None when holder has it now (it had it, nobody had, or the one who had is in over); else who has it.
+        Kept ANSWER_KEEP after its last change."""
+        now = now or time.time()
+        over = tuple(over)
+
+        def run(db):
+            db.execute("DELETE FROM auto_answers WHERE updated < ?", (now - ANSWER_KEEP,))
+            r = db.execute("SELECT holder FROM auto_answers WHERE chat_id = ? AND request_id = ?",
+                           (chat_id, request_id)).fetchone()
+            if r is None:
+                db.execute("INSERT INTO auto_answers (chat_id, request_id, holder, updated) VALUES (?, ?, ?, ?)",
+                           (chat_id, request_id, holder, now))
+                return None
+            if r[0] == holder:
+                return None
+            if r[0] in over:
+                db.execute("UPDATE auto_answers SET holder = ?, updated = ? WHERE chat_id = ? AND request_id = ?",
+                           (holder, now, chat_id, request_id))
+                return None
+            return r[0]
+
+        return self._tx(run, count=False)
+
+    def answer_give(self, chat_id: str, request_id: str, holder: str, back: Optional[str] = None) -> None:
+        """holder's answer given up (it surely did not go out): to back, or to nobody (None)."""
+        def run(db):
+            if back is None:
+                db.execute("DELETE FROM auto_answers WHERE chat_id = ? AND request_id = ? AND holder = ?",
+                           (chat_id, request_id, holder))
+            else:
+                db.execute("UPDATE auto_answers SET holder = ?, updated = ? WHERE chat_id = ? AND request_id = ? "
+                           "AND holder = ?", (back, time.time(), chat_id, request_id, holder))
+
+        self._tx(run, count=False)
 
     # ---- the send journal ----
 
@@ -1742,13 +1800,13 @@ class Store:
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
-                          "owner_reactions", "owner_reads", "catchup_progress"):
+                          "owner_reactions", "owner_reads", "catchup_progress", "auto_answers"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
-                       "'account_name', 'catchup_owed')")
+                       "'account_name', 'catchup_owed', 'missed_ats')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))

@@ -283,6 +283,12 @@ class MappingTest(Base):
         self.assertEqual((share.type, share.text), ("SHARE_CHAT", "[群分享] 示例群"))
         broken = self.m(msg_type=24, content="[TODO消息解析失败: boom]", content_data=None)
         self.assertEqual((broken.type, broken.text), ("TODO", "[不支持的消息：TODO]"))
+        self.assertTrue(broken.unreadable, "not decoded: never answered by 自动代答")
+        self.assertFalse(post.unreadable)
+        for kind, name in ((4, "TEXT"), (2, "POST")):  # a text not decoded: empty (re-read later), never a placeholder
+            undecoded = self.m(msg_type=kind, content="[消息解析失败: boom]", content_data=None, at_me=True)
+            self.assertEqual((undecoded.type, undecoded.text, undecoded.unreadable, undecoded.at_me),
+                             (name, "", True, True))
         self.assertEqual(self.m(msg_type=15, content_data={"key": "file_v3_v", "name": "a.mp4", "size": 9}).type, "VIDEO")
         self.assertIsNone(self.m(msg_id=""))
 

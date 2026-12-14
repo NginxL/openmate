@@ -248,6 +248,81 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
         h.app.agent.on_message(row)  # the journal also recognizes a later echo after losing the cache
         self.assert_running(h, msg)
 
+    # ---- one answer to one @, whichever way it goes (astra r17 #2)
+
+    def answers(self, h, msg):
+        return [x for x in h.sent() if x["chat"] == TEAM and x["reply_to"] == msg.id]
+
+    def test_an_approved_draft_leaves_no_second_reply_to_the_same_at(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "reply_to": msg.id, "at": ["user_example_b"], "text": "包含甲。"}
+        h.c("actions.describe", name=CID + "_send", args=args)
+        h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)
+        for text in ("包含甲。", "另一种说法：包含甲。"):
+            with self.assertRaisesRegex(HubSideError, "起草的回复已经批准发出"):
+                h.tool("agent_reply", request=run["id"], text=text)
+        h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)  # the same approval again
+        self.assertEqual(len(self.answers(h, msg)), 1)
+
+    def test_a_draft_waiting_for_its_card_leaves_no_direct_reply(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        h.c("actions.describe", name=CID + "_send", args={"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"})
+        with self.assertRaisesRegex(HubSideError, "已经起草了回复"):
+            h.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        self.assertEqual(self.answers(h, msg), [])
+
+    def test_a_direct_reply_leaves_no_draft(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"}
+        h.tool("agent_reply", request=run["id"], text="发布窗口是周五。")
+        with self.assertRaisesRegex(HubSideError, "已经回复过了"):
+            h.c("actions.describe", name=CID + "_send", args=args)
+        with self.assertRaisesRegex(HubSideError, "已经回复过了"):
+            h.c("actions.do", name=CID + "_send", request_id="late-card", args=args)
+        with self.assertRaisesRegex(HubSideError, "只回复一次"):
+            h.tool("agent_reply", request=run["id"], text="再补一句。")
+        self.assertEqual(len(self.answers(h, msg)), 1)
+
+    def test_of_two_cards_for_one_at_only_the_first_approved_goes(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        first = {"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"}
+        second = {"chat": TEAM, "reply_to": msg.id, "text": "周五上线没问题。"}
+        h.c("actions.describe", name=CID + "_send", args=first)
+        h.c("actions.describe", name=CID + "_send", args=second)
+        h.c("actions.do", name=CID + "_send", request_id="card-1", args=first)
+        with self.assertRaisesRegex(HubSideError, "起草的回复已经批准发出"):
+            h.c("actions.do", name=CID + "_send", request_id="card-2", args=second)
+        self.assertEqual([x["text"] for x in self.answers(h, msg)], ["周五可以上线。"])
+
+    def test_a_card_whose_send_was_refused_may_be_approved_again_and_still_no_direct_reply(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"}
+        h.c("actions.describe", name=CID + "_send", args=args)
+        h.world.send_fail = "rejected"
+        with self.assertRaisesRegex(HubSideError, "没有发出"):
+            h.c("actions.do", name=CID + "_send", request_id="card-1", args=args)
+        with self.assertRaisesRegex(HubSideError, "已经起草了回复"):
+            h.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        h.c("actions.do", name=CID + "_send", request_id="card-1", args=args)
+        self.assertEqual(len(self.answers(h, msg)), 1)
+
+    def test_after_a_restart_an_approved_draft_still_leaves_no_direct_reply(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "reply_to": msg.id, "text": "周五可以上线。"}
+        h.c("actions.describe", name=CID + "_send", args=args)
+        h.c("actions.do", name=CID + "_send", request_id="card-1", args=args)
+        h2 = h.restart()
+        h2.wait_ok()
+        with self.assertRaisesRegex(HubSideError, "起草的回复已经批准发出"):
+            h2.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        self.assertEqual(len(self.answers(h2, msg)), 1)
+
     def test_agent_reply_echo_does_not_interrupt_auto(self):
         h = make(self)
         msg, run = self.auto(h)

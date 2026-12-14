@@ -160,20 +160,35 @@ def bot_asks(text: str) -> bool:
     return bool(_BOT_ASKS.search(_NOT_ASKING.sub(" ", text or "")))
 
 
-# what a person's @ has when it asks the user to confirm a conclusion (a scope, an acceptance, a schedule, a plan…):
-# both a word that asks to confirm or decide and a word for what is decided. Such a request is drafted for the user to
-# approve, however well its answer can be looked up; only a question of one fact is answered directly. The line it adds
-# (CONFIRM_HINT) is a hint only: the Agent still weighs the request by the prompt's rules.
-_CONFIRM_ASKS = re.compile(r"确认|拍板|定一下|定个|对齐|同意|是否|要不要|行不行|可以吗|OK\s*吗", re.I)
+# what a person's @ has when it asks the user to confirm a conclusion (a scope, an acceptance, a schedule, a plan…),
+# read without its links and code: a word that asks to confirm or decide with a word for what is decided, or a word
+# that asks for a decision on its own (要不要, 行不行…); and no mark of a question of fact (a state: 了没, 是否已经…; a
+# place, a link, an amount). Such a request is drafted for the user to approve, however well its answer can be looked
+# up; a question of one fact is answered directly. Its line (CONFIRM_HINT) is a hint only: the Agent still weighs the
+# request by the prompt's rules. An @ of someone else too is a weak sign only (CONFIRM_WEAK_HINT): it never says
+# "draft" by itself.
+_CONFIRM_ASKS = re.compile(r"确认|拍板|定一下|定个|对齐|同意|是否", re.I)
+_CONFIRM_ALONE = re.compile(r"拍板|定一下|定个|要不要|行不行|可以吗|OK\s*吗", re.I)
 _CONFIRM_ABOUT = re.compile(r"范围|验收|排期|方案|上线|优先级|工期|资源|人力|预算|口径|结论")
-CONFIRM_HINT = "- 这条看起来是请我确认结论（或同时 @ 了别人，各人要各自表态）：按请我确认的规则起草。"
+_ASKS_A_FACT = re.compile(r"了没|了吗|有没有|是否已|在哪|哪里|哪儿|是哪个|链接|地址|入口|多少|谁负责|是谁")
+CONFIRM_HINT = "- 这条看起来是请我确认结论：按请我确认的规则起草。"
+CONFIRM_WEAK_HINT = ("- 这条除了我还 @ 了别人：如果是要各人表态或确认结论，按请我确认的规则起草；"
+                     "只是问一个事实，照常直接回答。")
 
 
-def asks_to_confirm(text: str, at_others: bool = False) -> bool:
-    """Whether an @ reads as a request to confirm a conclusion (_CONFIRM_ASKS and _CONFIRM_ABOUT both), or @s someone
-    besides the user (each of them is to answer for themselves), read without its links and code."""
+def asks_to_confirm(text: str) -> bool:
+    """Whether an @ reads as a request to confirm a conclusion (the strong sign: CONFIRM_HINT)."""
     plain = _NOT_ASKING.sub(" ", text or "")
-    return bool(at_others or (_CONFIRM_ASKS.search(plain) and _CONFIRM_ABOUT.search(plain)))
+    if _ASKS_A_FACT.search(plain):
+        return False
+    return bool(_CONFIRM_ALONE.search(plain) or (_CONFIRM_ASKS.search(plain) and _CONFIRM_ABOUT.search(plain)))
+
+
+def confirm_hint(text: str, at_others: bool = False) -> str:
+    """The hint line for an automatic reply's request: the strong one, the weak one (others @-ed too) or none."""
+    if asks_to_confirm(text):
+        return CONFIRM_HINT
+    return CONFIRM_WEAK_HINT if at_others else ""
 
 
 _LEAD_SEPARATORS = ",，:：、;；!！~～"
@@ -1378,7 +1393,10 @@ class AgentRunner:
         """Someone @-mentioned the user in a group they marked for 自动代答: the Agent can answer as the user.
         Never a direct chat, @all alone, another AI's reply, or past the group's daily most. A bot's @ only when it
         asks something, and at most BOT_THREAD_MOST times a thread a day (_bot_unanswerable, _auto_start)."""
-        if not (self.enabled and self.auto) or not row.get("at_me"):
+        # what this delivery itself says (store._live_row), not what the store merged from an earlier reading: an
+        # edit that took the @ away, or emptied the words, is never answered for what a history read had stored
+        live = "live_at_me" in row
+        if not (self.enabled and self.auto) or not (row["live_at_me"] if live else row.get("at_me")):
             return
         chat_id = row["chat_id"]
         chat = self.store.get_chat(chat_id)
@@ -1387,12 +1405,14 @@ class AgentRunner:
         now = time.time()
         if row.get("at") and abs(now - row["at"]) > self.app.timing.agent_fresh:
             return
-        text = row.get("text") or ""
-        if row.get("blocked") or (not text.strip() and not row.get("media")):
-            # nothing this client can read (Feishu sent no body, or its policy keeps it): an answer would be to an empty
-            # question, guessed from the context. An @ with no other words still has its "@名字" and is answered
+        text = (row.get("live_text") if live else row.get("text")) or ""
+        blocked = row.get("live_blocked") if live else row.get("blocked")
+        media = row.get("live_media") if live else row.get("media")
+        if blocked or row.get("live_unreadable") or (not text.strip() and not media):
+            # nothing this client can read (Feishu sent no body, a body not decoded, or its policy keeps it): an answer
+            # would be to an empty question, guessed from the context. An @ with no other words still has its "@名字"
             log.info("自动代答: not answered (%s); left for the user",
-                     "the service's policy keeps its body" if row.get("blocked") else "its body could not be read")
+                     "the service's policy keeps its body" if blocked else "its body could not be read")
             return
         if self.is_agent_text(text) or self._other_ai(text):
             return
@@ -1532,8 +1552,14 @@ class AgentRunner:
                     log.info("自动代答: not answered (%s); left for the user", why)
                     return
                 view = getattr(self.app.platform, "mark_view", None)
-                # the question as asked: WeChat drops only the real @s (a typed "@x" is part of it)
-                asked = view(text) if view is not None else strip_leading_mentions(text)
+                # the question as asked: WeChat drops only the real @s (a typed "@x" is part of it); Feishu's reading
+                # cuts where its @ elements end ("@张三请确认…" keeps "请确认…"; cutting at spaces took it all)
+                cut = row.get("text_after_mentions")
+                if view is None and isinstance(cut, str):
+                    title = str(row.get("post_title") or "").strip()
+                    asked = "%s\n%s" % (title, cut) if title and not cut.lstrip().startswith(title) else cut
+                else:
+                    asked = view(text) if view is not None else strip_leading_mentions(text)
                 run = self._new_run(row, asked.strip(), now)
                 run["kind"] = "auto"
                 run["guest"] = self._guest(run)
@@ -3579,8 +3605,9 @@ class AgentRunner:
                 lines.append("- 对方要我确认、看一下、处理或跟进某件事时，不要只回「收到」「好的」「了解」「我看下」这类没内容的话。"
                              "只是要一个事实，能查清就直接回答查到的结果。要我确认的是结论，或需要我拍板，"
                              "或回复等于替我答应以后做事，就按上面的规则起草。查不清，也没有需要我决定的事，就不回复。")
-                if asks_to_confirm(run.get("request_text") or "", bool(run.get("at_others"))):
-                    lines.insert(1, CONFIRM_HINT)
+                hint = confirm_hint(run.get("request_text") or "", bool(run.get("at_others")))
+                if hint:
+                    lines.insert(1, hint)
             return _block("instructions", "自动代答说明", "\n".join(lines))
         render_cards = cards.enabled(self.app)
         engine = self._engine(run)
@@ -3631,8 +3658,10 @@ class AgentRunner:
             escalation = [
                 "- 问到以后的安排（上线节奏、哪天发、什么时候好），或回复要替我答应以后做什么（再同步、看到后回你、发完通知、有问题找我），"
                 "都需要我决定，先起草。",
+            ] + ([] if draft.get("asker_kind") == "bot" else [  # a bot's question keeps its own rules
                 "- 对方是请我确认、拍板或表态一个结论（范围、验收、排期、方案、优先级、要不要包含某项、同不同意）时，即使查到了依据也先起草："
                 "草稿里写上依据和你建议的结论，由我批准后发出。只问一个事实（地址、配置值、文档在哪、谁负责、现在什么状态）才直接回答。",
+            ]) + [
                 "- 需要我拍板、承诺、给个人意见，或查完仍然没有把握时，先在这一轮的话里用一两句写清谁问了什么、你查到了什么、为什么需要我决定。这段只给我看。",
                 '- 然后只调用一次 %s_send 起草回复：chat 填 "%s"，reply_to 填 "%s"，%stext 写成我本人会发的样子。'
                 '不要写「AI」或「代答」字样，也不要说「稍后回复」。' % (c, draft["chat_id"], draft["request_id"], at),
@@ -5004,6 +5033,11 @@ class AgentRunner:
                         ref = (done.get("result") or {}).get("message_ref") or "未知"
                         return "已回复到%s（消息 id=%s）%s" % (self.app.platform.name, ref, cur.get("image_note") or "")
                     raise RPCError("%s只回复一次，这条已经回复过了（或者结果还不确定），不要再发" % self.app.platform.name)
+                if cur.get("kind") == "auto":
+                    # an @ answered as the user gets one answer, whichever way it goes (auto_answer_card)
+                    held = self.store.answer_take(cur["chat_id"], cur["request_id"], "reply:" + key)
+                    if held is not None:
+                        raise RPCError(self._answered_words(held))
                 # only one answer @s its asker (a second would remind them again), kept with the run so a restart
                 # keeps it
                 asker = self._asker_at(cur) if self._at_turn(cur, key) else None
@@ -5014,6 +5048,7 @@ class AgentRunner:
                     self.store.run_put(cur)
                 except BaseException:
                     self._settle_reply(cur["id"], hold)  # written or not: its token tells
+                    self._answer_unsent(cur, key)
                     raise
         if reused is not None:
             return reused + (self._fallback_picture(cur, pic) if pic is not None else "")
@@ -5023,7 +5058,59 @@ class AgentRunner:
             # cut short by anything not handled on its way (each handled way gives the place back itself): the send
             # journal tells whether it went (a restart that cuts it off is settled the same way, at start)
             self._settle_reply(cur["id"], hold)
+            self._answer_unsent(cur, key)
             raise
+
+    # ---------------------------------------------------------------- one answer to an automatic reply's @
+
+    @staticmethod
+    def _answered_words(held: str) -> str:
+        if held == "draft":
+            return "这条 @ 已经起草了回复（在等我确认，或已经批准、被拒绝），不要再直接回复，也不要再起草"
+        if held.startswith("sent:"):
+            return "这条 @ 起草的回复已经批准发出（或者结果还不确定），不要再发"
+        return "这条 @ 已经回复过了（或者回复正在发出、结果还不确定），只回复一次，不要再发"
+
+    def _answer_unsent(self, run: dict, key: str) -> None:
+        """A reply of an automatic run cut short: its hold on the request's one answer given back when the send
+        journal says it surely did not go out (nothing there, or released)."""
+        if run.get("kind") != "auto":
+            return
+        try:
+            row = self.store.send_get(key)
+            if row is None or row["state"] not in ("done", "uncertain", "sending"):
+                self.store.answer_give(run["chat_id"], run["request_id"], "reply:" + key)
+        except Exception as e:  # noqa: BLE001 (kept: the request stays answered, never answered twice)
+            log.info("自动代答: the hold on an answer that did not go could not be given back (%s)", type(e).__name__)
+
+    def _draftable(self, chat_id: str, request_id: str) -> bool:
+        return bool(request_id) and any(self._can_have_draft(r) for r in self.store.runs_for_request(chat_id, request_id))
+
+    def auto_answer_card(self, chat_id: str, request_id: str) -> None:
+        """A confirmation card (an /agent tool's _send) quoting the request of an automatic reply that may draft: that
+        request's draft from now on, so its run never replies itself as well (the card pending, approved, refused, or
+        its send not known), and refused when the request was answered already (a reply of the run, or another of its
+        drafts approved). A manual send quoting another message is not touched."""
+        if not self._draftable(chat_id, request_id):
+            return
+        held = self.store.answer_take(chat_id, request_id, "draft")
+        if held is not None:
+            raise RPCError(self._answered_words(held) + "，这张确认卡片不再发")
+
+    def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> bool:
+        """An approved card about to send as the user (holder "sent:<its journal key>"): it takes the request's one
+        answer from the draft (or from nobody: a card from before this version); refused when a reply of the run or
+        another approved card has it. True when it took it (an automatic reply's request)."""
+        if not self._draftable(chat_id, request_id):
+            return False
+        held = self.store.answer_take(chat_id, request_id, holder, over=("draft",))
+        if held is not None:
+            raise RPCError(self._answered_words(held) + "，这次没有发出")
+        return True
+
+    def auto_answer_unsent(self, chat_id: str, request_id: str, holder: str) -> None:
+        """An approved card's send surely did not go out: the request goes back to being the draft's."""
+        self.store.answer_give(chat_id, request_id, holder, back="draft")
 
     def _reply_held(self, cur: dict, key: str, hold: str, text: str, image: str, quiet: bool, ats,
                     asker: Optional[tuple], pic: Optional[tuple], skipped: str) -> str:

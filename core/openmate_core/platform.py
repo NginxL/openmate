@@ -156,8 +156,9 @@ class Timing:
     catchup_max_chats: int = 100  # recent chats to enumerate per attempt; a retry can take the next batch
     catchup_messages: int = 30  # messages per history page
     catchup_pages: int = 5  # history pages per chat in one attempt
-    catchup_max_pages: int = 20  # history pages per chat across all attempts on one connection…
-    catchup_priority_pages: int = 60  # …a direct chat's and one the feed marks as @-ing the account; the rest is owed
+    # history pages per chat across all attempts on one connection, the rest owed (a direct chat, and one the feed
+    # says @s the account, read on as far as the connection's attempts go, the rest owed then)
+    catchup_max_pages: int = 20
     catchup_budget: int = 1500  # messages read per attempt at most (excluding the initial history allowance)
     catchup_margin: float = 600.0  # include activity this far before the last live receipt or catch-up
     catchup_retry_min: float = 30.0

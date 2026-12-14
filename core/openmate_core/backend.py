@@ -88,6 +88,9 @@ class Message:
     #: this reading says less than one before may have (a card read without its body, Feishu 2026-12-03): a text the
     #: store has already stays; a message new to the store is kept with this one. Not stored.
     keep_text: bool = False
+    #: this reading could not decode the message's body (the adapter got its content undecoded): 自动代答 never answers
+    #: it (a TEXT or POST reads as empty then, another kind as its placeholder). Not stored.
+    unreadable: bool = False
 
 
 @dataclass

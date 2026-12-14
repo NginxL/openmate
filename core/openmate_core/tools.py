@@ -803,6 +803,7 @@ def describe(app, params: dict) -> dict:
             summary += "\n——\n" + _image_line(pic)
         if app.agent is not None:
             app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=True)
+            app.agent.auto_answer_card(chat_id, reply_to)  # an automatic reply's draft: its run replies no more itself
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     if name == c + "_send_dm":
         _, _, visible, summary, _ = _dm_card(app, a)
@@ -853,9 +854,17 @@ def do(app, params: dict) -> dict:
         def send():
             as_asked()
             pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
+            taken = False
             if app.agent is not None:
                 app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=False)
-            mid = app.send_as_user(chat_id, text, reply_to or None, root, mentions=mentions or None, rich=rich)
+                # an automatic reply's request is answered once, whichever way (its run's reply, or one card)
+                taken = app.agent.auto_answer_send(chat_id, reply_to, "sent:" + key)
+            try:
+                mid = app.send_as_user(chat_id, text, reply_to or None, root, mentions=mentions or None, rich=rich)
+            except (SendRejected, RPCError):
+                if taken:  # surely not sent: the draft may be approved again
+                    app.agent.auto_answer_unsent(chat_id, reply_to, "sent:" + key)
+                raise
             # the picture where the text went: a new message of a topic group opened a topic, the picture goes in it
             new_topic = bool(pic is not None and mid and not reply_to and not root and _opens_topic(app, chat_id))
             where = (str(mid), str(mid)) if new_topic else (reply_to or "", root or "")

@@ -125,7 +125,6 @@ class BotAutoReplyTest(unittest.TestCase):
         for i in range(BOT_THREAD_MOST):
             r = running(h, msgs[-1])
             self.assertEqual(r["bot_thread"], mine.id)
-            h.tool("agent_reply", request=r["id"], text="停一下") if i == 0 else None
             approved = h.c("actions.do", name=h.cid + "_send", request_id="approved-draft-%d" % i,
                            args={"chat": TEAM, "reply_to": msgs[-1].id, "text": "测试环境。"})
             mid = approved["message_ref"]
