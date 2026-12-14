@@ -117,6 +117,7 @@ PRIVATE_PREVIEW = "（这个私聊设置为不交给收件箱 AI：内容不在�
 
 SENDER_KINDS = {"self": "本人", "other": "他人", "bot": "机器人"}  # sender_kinds: row["sender_kind"] (app.mark_senders)
 OWNER_REPLY_MOST = 1000  # the user's reply handed to the hub as evidence (owner_response), cut to this
+LAST_TEXT_MOST = 4000  # the newest message's full text handed to the hub for its watch rules (last_text), cut to this
 
 
 def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rules: str, can_reply: bool,
@@ -125,8 +126,13 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
                 reactions: Optional[Dict[str, str]] = None, evidence: bool = False,
                 reads: Optional[set] = None, mine_in_chat: Sequence[dict] = (),
                 wants: Optional[List[Tuple[str, str]]] = None, now: Optional[float] = None,
-                ripening: Optional[List[float]] = None) -> Optional[dict]:
+                ripening: Optional[List[float]] = None, last_text: bool = False) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
+
+    last_text (Platform.inbox_last_text; larkx #1774): a thing not answered yet whose newest message has words carries
+    them in full as last_text (at most LAST_TEXT_MOST), for the hub's watch rules: the preview is 200 characters. Only
+    the newest message's (the context has the others: matching them would match every later reply again), never a
+    private chat's (no words of it leave), never a placeholder for a body that could not be read.
 
     root: the rows are one topic's of a group (inbox_things): the thing is that topic's ("<chat>:<root>"), its context,
     done state and reply that topic's; lead: the topic's root message when it is the chat's own item's (an ordinary
@@ -205,6 +211,9 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         "at": rfc3339(latest.get("at") or 0),
         "last": latest["id"],
     }
+    if last_text and not hidden and done != "replied" and str(latest.get("text") or "").strip() \
+            and latest["text"] != UNREADABLE % platform:
+        thing["last_text"] = str(latest["text"])[:LAST_TEXT_MOST]
     if can_reply:
         thing["reply_to"] = reply_target(platform, chat, chat_id, topic=bool(root))
         thing["can_reply"] = True

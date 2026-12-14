@@ -3372,7 +3372,8 @@ class ConnectorApp:
                                            can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden,
                                            reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response,
                                            reads=reads.get(cid, set()) if read_reply else None, wants=wants,
-                                           now=now, ripening=ripening)
+                                           now=now, ripening=ripening,
+                                           last_text=self.platform.inbox_last_text)
                 entries[cid] = (chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items],
                                 tuple(wants), min(ripening, default=float("inf")))
                 wants.clear()

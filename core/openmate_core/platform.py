@@ -141,6 +141,10 @@ class Platform:
     #: under (style.resolve, scope style.read; "lark" for Feishu), and each reply's ledger row says a model wrote it
     #: and with which card. Empty: none, the prompts and the ledger rows as before (WeChat)
     tone_channel: str = ""
+    #: an Inbox thing not answered yet carries its newest message's full text (last_text, at most 4000 characters) for
+    #: the hub's watch rules, which otherwise match the title and the 200-character preview only (larkx #1774; a hub
+    #: that does not know the field ignores it). Never a private chat's. Feishu: yes. WeChat: no (as before)
+    inbox_last_text: bool = False
 
 
 @dataclass
