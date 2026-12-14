@@ -11,13 +11,17 @@ from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from harness import HubSideError, fast, openmate_feishu, wait_until
+from harness import HubSideError, fast, openmate_feishu, stamp, wait_until
 from openmate_core.agent import AgentRunner
 from openmate_core.app import ConnectorApp
 from openmate_core.hub import HubError
 from openmate_core.store import Store
 from test_agent import agent, ask, replies, run_of, running, started
 from test_agent_forward import FORWARDED, dispatched, follow_up, forwarded
+
+
+ABSENT = "网络中断，已核对 Persona，没找到这个请求开的会话。"
+UNSURE = "网络中断，还没法确认 Persona 有没有为这条请求开会话。"
 
 
 def timing(scale=1.0, **overrides):
@@ -27,6 +31,9 @@ def timing(scale=1.0, **overrides):
     # The same tests run against origin/main, whose Timing doesn't have these fields yet.
     available = {f.name for f in fields(fast())}
     return fast(**{k: v * scale for k, v in options.items() if k in available})
+
+
+UNIT_MOST = 12.0
 
 
 @functools.lru_cache(maxsize=None)
@@ -42,27 +49,30 @@ def unit() -> float:
     was once too little for test_clear_lookups_reopen_once_even_after_original_wait (a 0.38 s window). So
     StartNetworkTest's real-clock tests stretch every timing, and every bound they wait for, by this one factor: two at
     least, more where half a probe period would not cover the latest of a few waits measured here plus the step's few
-    milliseconds. Each timing's relation to the others stays as it is."""
+    milliseconds. Each timing's relation to the others stays as it is, and so does each bound a wait of theirs has
+    (StartNetworkTest's own helpers). At most UNIT_MOST: CI's macOS VMs needed 4.7 to 8.9 (2026-12-14), and a host
+    later than that fails these tests rather than keep them running for many minutes."""
     stop, late = threading.Event(), 0.0
     for _ in range(12):
         began = time.monotonic()
         stop.wait(0.035)
         late = max(late, time.monotonic() - began - 0.035)
-    factor = max(2.0, 2 * (late + 0.005) / 0.035)
+    factor = min(UNIT_MOST, max(2.0, 2 * (late + 0.005) / 0.035))
     if factor > 2:
-        print("test_agent_network: timed waits wake up to %.0f ms late here; StartNetworkTest's timings x%.1f"
-              % (late * 1000, factor), file=sys.stderr)
+        print("test_agent_network: timed waits wake up to %.0f ms late here; StartNetworkTest's timings x%.1f%s"
+              % (late * 1000, factor, " (at most)" if factor == UNIT_MOST else ""), file=sys.stderr)
     return factor
 
 
-def settle(h, msg, state):
+def settle(h, msg, state, timeout=2.5):
     def matches():
         run = run_of(h, msg)
         return run if run["state"] == state else None
     try:
-        run = wait_until(matches, timeout=2.5 * unit(), what=state)
+        run = wait_until(matches, timeout=timeout, what=state)
         if state == "failed" and run.get("error"):
-            wait_until(lambda: any(run["error"] in sent["text"] for sent in replies(h)), what="failure notice")
+            wait_until(lambda: any(run["error"] in sent["text"] for sent in replies(h)), timeout=2 * timeout,
+                       what="failure notice")
         return run
     except AssertionError as e:
         run = run_of(h, msg)
@@ -70,12 +80,12 @@ def settle(h, msg, state):
                              (state, run["state"], run.get("ours_seen"), run.get("error"))) from e
 
 
-def resolve(h, msg, sid="sess-1", text="对账后的回答"):
-    run = running(h, msg)
+def resolve(h, msg, sid="sess-1", text="对账后的回答", timeout=5.0):
+    run = running(h, msg, timeout=timeout)
     assert run["session_id"] == sid, run
     h.http.add(sid, "assistant", "text", text)
     h.http.end_turn(sid)
-    wait_until(lambda: any(x["text"].startswith(text) for x in replies(h)), what=text)
+    wait_until(lambda: any(x["text"].startswith(text) for x in replies(h)), timeout=timeout, what=text)
     return run
 
 
@@ -255,16 +265,37 @@ class RestartWriteTest(unittest.TestCase):
 
 
 class StartNetworkTest(unittest.TestCase):
+    # Its real-clock tests count in unit()s: the timings, and every bound a wait of theirs has.
     @staticmethod
     def timing(**overrides):
         return timing(unit(), **overrides)
+
+    @staticmethod
+    def wait_until(cond, timeout=5.0, what="condition"):
+        return wait_until(cond, timeout * unit(), what)
+
+    @staticmethod
+    def settle(h, msg, state):
+        return settle(h, msg, state, 2.5 * unit())
+
+    @staticmethod
+    def resolve(h, msg, sid="sess-1", text="对账后的回答"):
+        return resolve(h, msg, sid, text, 5 * unit())
+
+    @staticmethod
+    def running(h, msg):
+        return running(h, msg, timeout=5 * unit())
+
+    @staticmethod
+    def started(h, n=1):
+        return started(h, n, timeout=5 * unit())
 
     def test_in_doubt_adopts_reporter_and_delivers_answer(self):
         h = agent(self, timing=self.timing())
         h.http.list_sessions = False
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 这一单的状态")
-        run = resolve(h, msg)
+        run = self.resolve(h, msg)
         self.assertEqual(run["start_doubt"]["ref"], run["id"])
         self.assertEqual(len(h.http.starts()), 1)
         self.assertEqual(len(replies(h)), 1)
@@ -280,11 +311,11 @@ class StartNetworkTest(unittest.TestCase):
                 else:
                     h.http.start_doubts = [(code, True)]
                 msg = ask(h, "/agent 隐藏会话")
-                started(h)
-                wait_until(lambda: h.http.sessions, what="session created")
+                self.started(h)
+                self.wait_until(lambda: h.http.sessions, what="session created")
                 h.http.sessions["sess-1"]["hidden"] = True
                 h.http.probe_status = 200
-                resolve(h, msg)
+                self.resolve(h, msg)
                 self.assertEqual(len(h.http.starts()), 1)
                 self.assertTrue(list_lookups(h))
                 self.assertTrue(all("cursor" not in p["query"] for p in list_lookups(h)))
@@ -293,14 +324,14 @@ class StartNetworkTest(unittest.TestCase):
         h = agent(self, timing=self.timing(agent_hub_wait=0.38, agent_doubt_age=0.22))
         h.http.lost_starts = 1000
         msg = ask(h, "/agent 等回执")
-        first = started(h)
+        first = self.started(h)
         # Hide the first conversation from the hub permanently to exercise two negative snapshots after the POST deadline.
-        wait_until(lambda: h.http.sessions, what="hub received first start")
+        self.wait_until(lambda: h.http.sessions, what="hub received first start")
         with h.http.lock:
             h.http.sessions.clear()
-        wait_until(lambda: list_lookups(h), what="POST deadline led to lookup")
+        self.wait_until(lambda: list_lookups(h), what="POST deadline led to lookup")
         h.http.lost_starts = 0
-        run = resolve(h, msg, "sess-2")
+        run = self.resolve(h, msg, "sess-2")
         ops = {r["op"] for r in h.http.starts()}
         self.assertEqual(len(ops), 2)
         self.assertEqual(run["ref"], run["id"] + ".2")
@@ -311,11 +342,11 @@ class StartNetworkTest(unittest.TestCase):
         h = agent(self, timing=self.timing(agent_doubt_lookup=0.18))
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 会话晚一点登记")
-        post = started(h)
-        wait_until(lambda: h.http.session_pages, what="first snapshot built")
+        post = self.started(h)
+        self.wait_until(lambda: h.http.session_pages, what="first snapshot built")
         self.assertEqual(h.http.session_pages[0], [])
         h.http.add_conversation(post["body"])
-        resolve(h, msg)
+        self.resolve(h, msg)
         self.assertEqual(h.http.session_pages[1], ["sess-1"])
         self.assertEqual(len(h.http.starts()), 1)
 
@@ -324,7 +355,7 @@ class StartNetworkTest(unittest.TestCase):
         h.http.hide_first_item = True
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 会话已有，首条未到")
-        self.assertIn("还没法确认", settle(h, msg, "failed")["error"])
+        self.assertIn("还没法确认", self.settle(h, msg, "failed")["error"])
         self.assertGreaterEqual(len(list_lookups(h)), 2)
         self.assertEqual(len(h.http.starts()), 1)
 
@@ -333,7 +364,7 @@ class StartNetworkTest(unittest.TestCase):
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent bus 掉线")
-        self.assertIn("还没法确认", settle(h, msg, "failed")["error"])
+        self.assertIn("还没法确认", self.settle(h, msg, "failed")["error"])
         self.assertTrue(any(r["path"] == "/api/v1/health" for r in h.http.requests))
         self.assertTrue(any(r["path"] == "/api/v1/assistant" for r in h.http.requests))
         self.assertEqual(list_lookups(h), [])
@@ -343,7 +374,7 @@ class StartNetworkTest(unittest.TestCase):
         h = agent(self, timing=self.timing(agent_doubt_stable=3))
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent bus 刚通")
-        self.assertIn("还没法确认", settle(h, msg, "failed")["error"])
+        self.assertIn("还没法确认", self.settle(h, msg, "failed")["error"])
         self.assertGreaterEqual(len(list_lookups(h)), 2)
         self.assertEqual(len(h.http.starts()), 1)
 
@@ -353,7 +384,7 @@ class StartNetworkTest(unittest.TestCase):
         h.http.list_more = True
         h.http.add_conversation({"prompt": "无关的首条消息"})
         msg = ask(h, "/agent snapshot 装不下")
-        self.assertIn("还没法确认", settle(h, msg, "failed")["error"])
+        self.assertIn("还没法确认", self.settle(h, msg, "failed")["error"])
         self.assertTrue(all("cursor" not in p["query"] for p in list_lookups(h)))
         self.assertEqual(len(h.http.starts()), 1)
 
@@ -363,14 +394,14 @@ class StartNetworkTest(unittest.TestCase):
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 不认后面的引用")
-        first = started(h)
+        first = self.started(h)
         ref = run_of(h, msg)["id"]
         h.http.add_conversation(first["body"], "real")
         other = h.http.add_conversation({"prompt": "另一个请求"})
         h.http.add(other, "user", "tool_result", 'request 填 "%s"' % ref)
         h.http.add(other, "user", "text", 'request 填 "%s"' % ref)
         h.http.probe_status = 200
-        resolve(h, msg, "real")
+        self.resolve(h, msg, "real")
         self.assertEqual(h.http.session_pages[0], [other, "real"])
         self.assertTrue(any(r["path"].endswith("/%s/items" % other) for r in h.http.requests))
         self.assertEqual(len(h.http.starts()), 1)
@@ -383,26 +414,26 @@ class StartNetworkTest(unittest.TestCase):
         original = h.app.agent.build_prompt
         h.app.agent.build_prompt = lambda *args: original(*args) + "长" * 26000
         msg = ask(h, "/agent 读图与长文本")
-        run = resolve(h, msg)
-        self.assertTrue(started(h)["body"]["images"])
+        run = self.resolve(h, msg)
+        self.assertTrue(self.started(h)["body"]["images"])
         self.assertGreater(len(run["start_prompt"]), len(h.http.sessions["sess-1"]["items"][0]["text"]))
 
     def test_reopened_op_rejects_old_reply_and_stops_late_original(self):
         h = agent(self, timing=self.timing())
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 原请求后来才到")
-        original = started(h)
-        run = running(h, msg)
-        self.assertNotEqual(started(h, 2)["op"], original["op"])
-        self.assertIn('request 填 "%s.2"' % run["id"], started(h, 2)["body"]["prompt"])
+        original = self.started(h)
+        run = self.running(h, msg)
+        self.assertNotEqual(self.started(h, 2)["op"], original["op"])
+        self.assertIn('request 填 "%s.2"' % run["id"], self.started(h, 2)["body"]["prompt"])
         with self.assertRaisesRegex(HubSideError, "另一个会话"):
             h.tool("agent_reply", request=run["id"], text="旧回答")
         old = h.http.add_conversation(original["body"])
-        wait_until(lambda: h.http.sessions[old]["stopped"], what="late original stopped")
+        self.wait_until(lambda: h.http.sessions[old]["stopped"], what="late original stopped")
         h.tool("agent_reply", request=run["ref"], text="重开的回答")
         self.assertEqual(len(replies(h)), 1)
 
-    def run_second_doubt(self, *, last_lookup_delay=0.0, last_probe_delay=0.0, early_wake=0.0, cut="", lookup=1):
+    def run_second_doubt(self, *, last_lookup_delay=0.0, last_probe_delay=0.0, case="", lookup=1):
         app = ConnectorApp(openmate_feishu.platform(), timing=timing(
             agent_hub_wait=5, agent_hub_probe=1, agent_doubt_age=1, agent_doubt_stable=2, agent_doubt_lookup=lookup))
         temp = tempfile.TemporaryDirectory()
@@ -413,41 +444,114 @@ class StartNetworkTest(unittest.TestCase):
         elapsed = 0.0
         created = time.time()
         clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: created + elapsed)
-
         woke = []
+        early = case not in ("", "whole_probe_times_out", "whole_lookup_times_out")
 
         def advance(seconds):
             nonlocal elapsed
-            if start.call_count == 2 and elapsed + seconds == 7 and not woke:  # the second pass's deadline (2 + 5)
+            if early and start.call_count == 2 and elapsed + seconds == 7 and not woke:  # the second pass's deadline
                 woke.append(seconds)
-                seconds -= early_wake
+                seconds -= 0.001
             elapsed += seconds
             return False
 
-        # The second pass starts at t=2 and has enough clear probes by t=4. Delay its last lookup
-        # past one probe interval, or make its last healthy probe arrive >2 intervals after the previous one.
-        # Or wake its last wait early_wake short of its deadline, and let what then runs use all the time left, as a
-        # real request would: the probe times out (cut="probe"), or answers just in time and leaves the lookup none
-        # (cut="lookup"), or the lookup, due then too (lookup=0.9), gets an answer at the deadline: a first page that
-        # does not cover the window (cut="truncated").
+        def until(at):  # a request that ends then: it used its time, or the hub answered late
+            nonlocal elapsed
+            elapsed = at
+
+        def timeout_at(at):
+            until(at)
+            return HubError(0, "连不上 Persona hub（timeout）", "network", timed_out=True)
+
+        def second():
+            return start.call_count == 2
+
+        def last():  # the step after the last wait (woke 1 ms short of the deadline): less than a period left
+            return second() and bool(woke)
+
+        def row(sid, at):
+            return {"machine_id": "mac", "session_id": sid, "at": stamp(created + at)}
+
+        # The second pass starts at t=2 and has enough clear probes by t=4; its deadline is t=7. Delay its last lookup
+        # past one probe interval, or make its last healthy probe arrive >2 intervals after the previous one. Or make
+        # the hub do something else in the step at t=6 (a whole period left), or in one more step after the last wait
+        # (case: what the hub does then; lookup=0.9 makes a lookup due there too).
         def probe(timeout):
-            if start.call_count == 2 and timeout == 2:
+            if second() and timeout == 2:
                 advance(last_probe_delay)
-            if start.call_count == 2 and timeout < 0.01 and cut in ("probe", "lookup"):
-                advance(timeout)
-                if cut == "probe":
-                    raise HubError(0, "timed out")
+            if case == "whole_probe_times_out" and second() and timeout == 1:
+                raise timeout_at(7.0)
+            if not last():
+                return
+            if case == "probe_cut":
+                raise timeout_at(elapsed + timeout)
+            if case == "lookup_cut":
+                until(elapsed + timeout)  # answers just in time, and leaves the lookup none
+            if case == "early_fail_probe":
+                raise HubError(0, "连不上 Persona hub（ConnectionRefusedError）", "not_connected")
+            if case == "probe_503_at_deadline":
+                until(7.0)
+                raise HubError(503, "assistant bus is down", "assistant_offline")
+            if case == "connection_cut_at_deadline":
+                until(7.0)
+                raise HubError(0, "和 Persona hub 的连接中途断了（IncompleteRead）", "network")
+            if case == "probe_cut_after_pause":
+                raise timeout_at(9.5)
+            if case == "probe_times_out_early":  # it gave up with time still left: not the window's end
+                raise timeout_at(6.9995)
+
+        def reporters(timeout):
+            if case in ("known_candidate_unread", "pending_then_cut", "partial_at_deadline", "seq_stuck_at_deadline"):
+                # another request's session, there all along; and one new at the last step, read first
+                return ([row("new", elapsed)] if case == "pending_then_cut" and last() else []) + [row("old", 1)]
+            if not last():
+                return []
+            if case == "missing_id_at_deadline":
+                return [dict(row("x", elapsed), machine_id="")]
+            if case == "early_fail_lookup":
+                raise HubError(503, "assistant bus is down", "assistant_offline")
+            if case == "lookup_403_at_deadline":
+                until(7.0)
+                raise HubError(403, "forbidden", "forbidden")
+            if case == "new_candidate_unread":
+                until(7.0)
+                return [row("new", 7)]
+            if case == "new_candidate_read_times_out":
+                return [row("new", elapsed)]
+            if case == "lookup_cut_after_pause":
+                raise timeout_at(8.5)
+            if case == "lookup_times_out_early":
+                raise timeout_at(6.9995)
+            return []
 
         def candidates(timeout):
-            if start.call_count == 2 and timeout == 1:
+            if second() and timeout == 1:
                 advance(last_lookup_delay)
-            if start.call_count == 2 and timeout < 0.01 and cut == "truncated":
-                advance(timeout)
+            if case == "whole_lookup_times_out" and second() and timeout == 1:
+                raise timeout_at(7.0)
+            if last() and case == "early_fail_lookup":
+                raise timeout_at(7.0)
+            if last() and case == "list_malformed_at_deadline":
+                until(7.0)
+                raise HubError(0, "hub 的会话列表不是列表")
+            if last() and case == "truncated":
+                until(elapsed + timeout)
                 return {"sessions": [], "has_more": True}
             return {"sessions": []}
 
+        def items(mid, sid, **kw):
+            if sid == "old" and not last():
+                return {"items": [{"seq": 1, "role": "user", "kind": "text", "text": 'request 填 "another"'}]}
+            if sid == "old" and case == "partial_at_deadline":
+                return {"items": [], "partial": True}
+            if sid == "old" and case == "seq_stuck_at_deadline":  # no user text yet, and a next page that never moves on
+                return {"items": [{"seq": 0, "role": "assistant", "kind": "text", "text": "…"}], "more_after": True}
+            if sid == "new" and case == "pending_then_cut":
+                return {"items": [], "more_after": False}  # its first item is still on its way
+            raise timeout_at(7.0)
+
         app.hub = SimpleNamespace(health=Mock(), start_conversation=start, assistant_probe=probe,
-                                  reporters=Mock(return_value=[]), start_candidates=candidates)
+                                  reporters=reporters, start_candidates=candidates, items=items)
         runner = AgentRunner(app)
         run = dict(id="run", chat_id="chat", request_id="msg", thread_key="msg", kind="agent", state="starting",
                    created=created, start_machine="", start_prompt='request 填 "run"')
@@ -465,46 +569,62 @@ class StartNetworkTest(unittest.TestCase):
         self.assertEqual(start.call_args_list[1].args[0], 'request 填 "run.2"')
         self.assertEqual(run["start_doubt"]["reopens"], 1)
         self.assertEqual(run["start_doubt"]["op_sent_at"], created + 2)
+        self.assertEqual(bool(woke), early, "the last wait woke short of the deadline" if early else "it did not")
         return run["error"]
+
+    def assert_second_doubt(self, want, *cases):
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.run_second_doubt(case=case, lookup=0.9), want)
 
     def test_second_doubt_cannot_reopen(self):
         self.assertIn("没找到", self.run_second_doubt())
 
     def test_second_doubt_with_a_slow_last_lookup_is_uncertain(self):
-        self.assertEqual(self.run_second_doubt(last_lookup_delay=1.25),
-                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
+        self.assertEqual(self.run_second_doubt(last_lookup_delay=1.25), UNSURE)
 
     def test_second_doubt_with_a_late_probe_is_uncertain(self):
-        self.assertEqual(self.run_second_doubt(last_probe_delay=1.5),
-                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
+        self.assertEqual(self.run_second_doubt(last_probe_delay=1.5), UNSURE)
 
-    def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_probe(self):
-        self.assertIn("没找到", self.run_second_doubt(early_wake=0.001, cut="probe"))
+    def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_step(self):
+        # timed out as the deadline came, begun with less than a period left, within the limits a success keeps to;
+        # the session the last lookup could not read again is one whose first text was another request's
+        self.assert_second_doubt(ABSENT, "probe_cut", "lookup_cut", "known_candidate_unread")
 
-    def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_lookup(self):
-        self.assertIn("没找到", self.run_second_doubt(early_wake=0.001, cut="lookup"))
+    def test_second_doubt_is_uncertain_after_what_the_hub_said_at_the_deadline(self):
+        # before the deadline or as it came, whatever the time left: refusals, error statuses, a cut-off or malformed
+        # answer, a first page that does not cover the window, a first item on its way
+        self.assert_second_doubt(UNSURE, "early_fail_probe", "early_fail_lookup", "probe_503_at_deadline",
+                                 "lookup_403_at_deadline", "list_malformed_at_deadline", "connection_cut_at_deadline",
+                                 "truncated", "pending_then_cut", "missing_id_at_deadline", "partial_at_deadline",
+                                 "seq_stuck_at_deadline")
 
-    def test_second_doubt_with_a_truncated_view_at_the_deadline_is_uncertain(self):
-        self.assertEqual(self.run_second_doubt(early_wake=0.001, cut="truncated", lookup=0.9),
-                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
+    def test_second_doubt_is_uncertain_with_a_listed_session_nobody_read(self):
+        self.assert_second_doubt(UNSURE, "new_candidate_unread", "new_candidate_read_times_out")
+
+    def test_second_doubt_is_uncertain_when_the_last_step_had_time_or_took_too_long(self):
+        # a whole period and still timed out (slow); begun short of time, but timed out with time still left; or a
+        # probe more than two periods after the last good one, a lookup longer than a period
+        self.assert_second_doubt(UNSURE, "whole_probe_times_out", "whole_lookup_times_out", "probe_times_out_early",
+                                 "lookup_times_out_early", "probe_cut_after_pause", "lookup_cut_after_pause")
 
     def test_only_marked_start_401_is_retried(self):
         h = agent(self, timing=self.timing())
         h.http.start_auth = [True]
         msg = ask(h, "/agent hub 拒绝令牌")
-        run = running(h, msg)
+        run = self.running(h, msg)
         self.assertEqual(len(h.http.starts()), 2)
         self.assertEqual({p["op"] for p in h.http.starts()}, {run["start_op"]})
         h.http.start_auth = [False]
         msg2 = ask(h, "/agent 普通 401")
-        self.assertIn("令牌无效", settle(h, msg2, "failed")["error"])
+        self.assertIn("令牌无效", self.settle(h, msg2, "failed")["error"])
         self.assertEqual(len(h.http.starts()), 3)
 
     def test_same_op_survives_three_relay_eofs(self):
         h = agent(self, timing=self.timing())
         h.http.lost_starts = 3
         msg = ask(h, "/agent 回包丢三次")
-        run = resolve(h, msg)
+        run = self.resolve(h, msg)
         self.assertEqual(len(h.http.starts()), 4)
         self.assertEqual({p["op"] for p in h.http.starts()}, {run["start_op"]})
 
@@ -512,7 +632,7 @@ class StartNetworkTest(unittest.TestCase):
         h = agent(self, timing=self.timing(agent_hub_wait=0.28))
         h.http.start_pending = 1000
         msg = ask(h, "/agent 期限到还在 pending")
-        run = resolve(h, msg)
+        run = self.resolve(h, msg)
         self.assertTrue(list_lookups(h))
         self.assertEqual({p["op"] for p in h.http.starts()}, {run["start_op"]})
 
@@ -521,12 +641,12 @@ class StartNetworkTest(unittest.TestCase):
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", True)]
         msg = ask(h, "/agent 对账时重启")
-        first = wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(),
+        first = self.wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5,
                            what="persisted doubt")
         h2 = h.restart()
         h2.wait_ok()
         h.http.probe_status = 200
-        run = resolve(h2, msg)
+        run = self.resolve(h2, msg)
         self.assertGreaterEqual(first, run["start_doubt"]["first_sent"])
         self.assertEqual(len(h.http.starts()), 1)
 
@@ -537,9 +657,9 @@ class StartNetworkTest(unittest.TestCase):
                 h.http.probe_status = 503
                 h.http.start_doubts = [("assistant_in_doubt", opened)]
                 msg = ask(h, "/agent 隔夜恢复")
-                started(h)
+                self.started(h)
                 rid = run_of(h, msg)["id"]
-                wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
+                self.wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
                 h.app.store._tx(lambda db: db.execute("UPDATE runs SET created = ? WHERE id = ?",
                                                       (time.time() - 86400, rid)))
                 cur = run_of(h, msg)
@@ -549,9 +669,9 @@ class StartNetworkTest(unittest.TestCase):
                 h2.wait_ok()
                 h.http.probe_status = 200
                 if opened:
-                    self.assertEqual(resolve(h2, msg)["session_id"], "sess-1")
+                    self.assertEqual(self.resolve(h2, msg)["session_id"], "sess-1")
                 else:
-                    self.assertIn("没找到", settle(h2, msg, "failed")["error"])
+                    self.assertIn("没找到", self.settle(h2, msg, "failed")["error"])
                 self.assertEqual(len(h.http.starts()), 1)
 
     def test_stop_during_lookup_stops_late_session(self):
@@ -559,25 +679,25 @@ class StartNetworkTest(unittest.TestCase):
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 一会停掉")
-        first = started(h)
-        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
+        first = self.started(h)
+        self.wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
         ask(h, "/stop", root_id=msg.id, parent_id=msg.id, placement="thread")
-        settle(h, msg, "stopped")
+        self.settle(h, msg, "stopped")
         sid = h.http.add_conversation(first["body"])
         h.http.probe_status = 200
-        wait_until(lambda: h.http.sessions[sid]["stopped"], what="late original stopped")
+        self.wait_until(lambda: h.http.sessions[sid]["stopped"], what="late original stopped")
 
     def test_wiped_run_stops_late_session_without_chat_message(self):
         h = agent(self, timing=self.timing())
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent 换账号以后要停")
-        first = started(h)
-        wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
+        first = self.started(h)
+        self.wait_until(lambda: run_of(h, msg).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
         h.app.store.wipe_account_data()
         sid = h.http.add_conversation(first["body"])
         h.http.probe_status = 200
-        wait_until(lambda: h.http.sessions[sid]["stopped"], what="late original stopped")
+        self.wait_until(lambda: h.http.sessions[sid]["stopped"], what="late original stopped")
         self.assertFalse(replies(h))
 
     def test_quiet_guest_and_document_doubts_fail_silently(self):
@@ -606,17 +726,68 @@ class StartNetworkTest(unittest.TestCase):
         h.http.probe_status = 503
         h.http.start_doubts = [("assistant_in_doubt", True)]
         first = ask(h, "/agent 话题里的首条")
-        started(h)
-        wait_until(lambda: run_of(h, first).get("start_doubt", {}).get("at"), timeout=1.5 * unit(), what="doubt")
+        self.started(h)
+        self.wait_until(lambda: run_of(h, first).get("start_doubt", {}).get("at"), timeout=1.5, what="doubt")
         second = follow_up(h, first, "/agent 问助手 接着说")
         run_of(h, second)
         time.sleep(0.08 * unit())
         self.assertEqual(len(h.http.starts()), 1)
         h.http.probe_status = 200
-        run = running(h, second)
+        run = self.running(h, second)
         self.assertEqual(run["session_id"], "sess-1")
         self.assertEqual(len(h.http.starts()), 1)
         self.assertEqual(len(h.http.messages_to("mac-example", "sess-1")), 1)
+
+
+class TimedOutTest(unittest.TestCase):
+    """Only a request that got no answer in its time (or was not made: the reconciliation's own time gone) is timed_out.
+    The start reconciliation keeps a clear result through such a step at its deadline, and through nothing else."""
+
+    def test_only_no_answer_in_time_is_timed_out(self):
+        import http.server
+        import socket
+
+        from openmate_core.hub import HubAPI
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/slow"):
+                    time.sleep(1.0)
+                status, body = {"/busy": (503, b'{"code":"assistant_offline"}'), "/cut": (200, b'{"sessions":'),
+                                "/text": (200, b"not json"), "/api/v1/sessions": (200, b'{"sessions":{}}')}.get(
+                    self.path.split("?")[0], (200, b"{}"))
+                self.send_response(status)
+                self.send_header("Content-Length", "100" if self.path == "/cut" else str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        hub = HubAPI("http://127.0.0.1:%d" % srv.server_address[1], "t")
+
+        def error(call):
+            with self.assertRaises(HubError) as e:
+                call()
+            return e.exception
+
+        self.assertTrue(error(lambda: hub.request("GET", "/slow", timeout=0.2)).timed_out, "no answer in time")
+        self.assertTrue(error(lambda: AgentRunner._lookup_timeout(time.monotonic() - 0.001)).timed_out, "time gone")
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()  # nothing listens there
+        for what, call in (("an error status", lambda: hub.request("GET", "/busy", timeout=2)),
+                           ("a cut-off answer", lambda: hub.request("GET", "/cut", timeout=2)),
+                           ("an answer that is not JSON", lambda: hub.request("GET", "/text", timeout=2)),
+                           ("a list that is not a list", lambda: hub.start_candidates(2)),
+                           ("refused", lambda: HubAPI("http://127.0.0.1:%d" % port, "t").assistant_probe(2))):
+            with self.subTest(what):
+                self.assertFalse(error(call).timed_out)
 
 
 class SendNetworkTest(unittest.TestCase):

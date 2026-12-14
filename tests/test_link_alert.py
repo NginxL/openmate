@@ -213,9 +213,18 @@ class LinkAlertTest(unittest.TestCase):
     def test_only_the_time_down_counts(self):
         h = self.signed_in(timing=timing(link_alert_after=2.5, link_alert_stable=30.0))
         watch = h.app.link_watch
+
+        def looked():  # the watch has looked since the link's last change: all the time down so far is counted
+            with watch._mu:
+                return watch._last is not None and watch._last >= watch._edge
+
+        def counted():
+            with watch._mu:
+                return (watch._fault or {}).get("down", 0.0)
+
         # the sign-in's own moments not up may have begun the fault (link_alert_stable keeps it): counted from here on
-        wait_until(lambda: watch._last is not None and watch._last >= watch._edge, what="the sign-in's link looked at")
-        before = (watch._fault or {}).get("down", 0.0)
+        wait_until(looked, what="the sign-in's link looked at")
+        before = counted()
         changes = []  # (up, when): the link's changes as the app makes them
         saw = watch.saw
 
@@ -229,11 +238,13 @@ class LinkAlertTest(unittest.TestCase):
             note(h, "up")
             for _ in range(5):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
                 time.sleep(0.25)
+                n = len(changes)
                 with h.world.lock:  # down and up again in one go: its moment down is not this test's thread's pace
                     h.world.link_notes += [("down", "网络抖了一下"), ("up", "")]
-                wait_until(lambda: not h.world.link_notes, what="the blip")
+                wait_until(lambda: [up for up, _ in changes[n:]] == [False, True], what="the blip, as the app made it")
             time.sleep(0.25)
             wait_until(lambda: h.app.link == "up", what="up")
+        wait_until(looked, what="the last blip looked at")
         # A blip's moment down is the app's own time taking the link up again (its locks, its store), and so is the
         # sign-in's: a few ms here, on CI's 3-CPU macOS VMs much more (1.22 s in all once, 2026-12-14). So the time it
         # was not up is taken from the app's own changes, and link_alert_after is well above what those come to.
@@ -244,9 +255,8 @@ class LinkAlertTest(unittest.TestCase):
             elif up and went is not None:
                 not_up, went = not_up + at - went, None
         self.assertEqual(alerts(h), [], "down well under link_alert_after in all, up the rest of the time")
-        f = watch._fault
-        self.assertIsNotNone(f, "still the one fault")
-        self.assertLessEqual(f["down"] - before, not_up + 0.05, "only the time down counts, none of the 1.5 s up between")
+        self.assertIsNotNone(watch._fault, "still the one fault")
+        self.assertLessEqual(counted() - before, not_up + 0.05, "only the time down counts, none of the 1.5 s up between")
         note(h, "down", "这次真的断了")
         wait_until(lambda: alerts(h), timeout=8, what="the alert, once down long enough")
         self.assertGreaterEqual(watch._fault["down"], 2.5)
