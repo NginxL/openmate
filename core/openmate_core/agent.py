@@ -2856,32 +2856,38 @@ class AgentRunner:
         return min(10.0, left)
 
     def _find_start(self, run: dict, ref: str, deadline: float) -> tuple:
-        """Match only the first user text. An unreadable or incomplete view cannot establish absence."""
+        """Match only the first user text. An unreadable or incomplete view cannot establish absence. "cut short": the
+        view is incomplete only because requests failed once the deadline had come (nothing the hub said was missing)."""
         created = float(run["created"])
         cutoff = created - self.app.timing.agent_doubt_lookback
         candidates = {}  # key by machine and session, keep reporter candidates first
-        complete = True
+        complete = late = True  # late: all that is missing failed at the deadline
+
+        def failed() -> None:
+            nonlocal complete, late
+            complete, late = False, late and time.monotonic() >= deadline
+
         try:
             for row in self.hub.reporters(self._lookup_timeout(deadline)):
                 if hub_time(row.get("at")) >= created:
                     candidates[(row.get("machine_id"), row.get("session_id"))] = None
         except HubError:
-            complete = False
+            failed()
         try:
             doc = self.hub.start_candidates(self._lookup_timeout(deadline))
             rows = doc["sessions"]
             if doc.get("has_more") and (not rows or hub_time(rows[-1].get("updated_at")) >= cutoff):
-                complete = False  # the first page does not cover the time window
+                complete = late = False  # the first page does not cover the time window
             for row in rows:
                 if row.get("assistant") and hub_time(row.get("updated_at")) >= cutoff:
                     candidates[(row.get("machine_id"), row.get("session_id"))] = row
         except HubError:
-            complete = False
+            failed()
 
         pending = False
         for (mid, sid) in candidates:
             if not mid or not sid:
-                complete = False
+                complete = late = False
                 continue
             after = 0
             try:
@@ -2890,7 +2896,7 @@ class AgentRunner:
                                          lazy_images=True)
                     if (not isinstance(res, dict) or not isinstance(res.get("items"), list)
                             or res.get("partial") or res.get("fallback")):
-                        complete = False
+                        complete = late = False
                         break
                     page = res["items"]
                     first = next((it for it in page if it.get("role") == "user" and it.get("kind") == "text"), None)
@@ -2903,12 +2909,14 @@ class AgentRunner:
                         break
                     next_seq = max(int(it.get("seq") or 0) for it in page)
                     if next_seq <= after:
-                        complete = False
+                        complete = late = False
                         break
                     after = next_seq
             except HubError:
-                complete = False
-        return None, "incomplete" if not complete else "first item pending" if pending else "clear"
+                failed()
+        if not complete:
+            return None, "cut short" if late and not pending else "incomplete"
+        return None, "first item pending" if pending else "clear"
 
     def _reconcile_start(self, run: dict, epoch: Optional[int]) -> Optional[dict]:
         t = self.app.timing
@@ -2928,12 +2936,14 @@ class AgentRunner:
         absent = False
         quiet = run.get("kind") in QUIET_KINDS
         while not self._stop.is_set() and time.monotonic() < deadline:
+            began = time.monotonic()
             try:
                 self.hub.assistant_probe(self._lookup_timeout(deadline))
             except HubError as e:
                 log.info("/agent start reconciliation %s: probe HTTP %s", run["id"], e.status)
-                stable_since = previous_probe = first_clear = next_lookup = None
-                absent = False
+                if not (self._short_of_time(began, deadline) and time.monotonic() >= deadline):
+                    stable_since = previous_probe = first_clear = next_lookup = None
+                    absent = False
             else:
                 log.info("/agent start reconciliation %s: probe OK", run["id"])
                 now = time.monotonic()
@@ -2956,7 +2966,8 @@ class AgentRunner:
                             self._finish_start(run, fields, doubt["op_sent_at"])
                         return None
                     if outcome != "clear" or checked - now > t.agent_hub_probe:
-                        first_clear, absent = None, False
+                        if not (outcome == "cut short" and self._short_of_time(now, deadline)):
+                            first_clear, absent = None, False
                     else:
                         first_clear = now if first_clear is None else first_clear
                         absent = (time.time() - doubt["at"] >= t.agent_doubt_age
@@ -2988,6 +2999,15 @@ class AgentRunner:
             self._fail(run["id"], "网络中断，已核对 Persona，没找到这个请求开的会话。" if absent else
                        "网络中断，还没法确认 Persona 有没有为这条请求开会话。", silent=quiet)
         return None
+
+    def _short_of_time(self, began: float, deadline: float) -> bool:
+        """A probe or lookup begun with less than a probe period left. One that then fails only by running into the
+        deadline failed for want of time (each request gets what is left, _lookup_timeout), not for anything the hub
+        said, and leaves the clear result of the whole ones before it standing: a wait can wake just short of the
+        deadline, and such a step then follows the last whole one. One given a whole period that still ran out was
+        slow, one that failed before the deadline failed, and one the hub answered (a truncated page, a first item still
+        on its way) answered: each of those clears it, as before."""
+        return deadline - began < self.app.timing.agent_hub_probe
 
     def _reopen_start(self, run: dict, doubt: dict, epoch: Optional[int]) -> Optional[dict]:
         with self._lock("progress:" + run["id"]), self._lock(run["id"]), self.app.owned(epoch) as ok:
