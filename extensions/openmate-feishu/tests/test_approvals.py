@@ -11,6 +11,7 @@ from test_agenda import NOW, TZ, items, section
 from test_today import make
 
 from openmate_feishu.approvals import Approvals
+from openmate_feishu import larkcli
 from openmate_feishu.larkcli import LarkCLI
 from openmate_feishu.sync_worker import ACTIVE, IDLE
 
@@ -176,6 +177,62 @@ class ApprovalsTest(unittest.TestCase):
         ), patch.object(self.worker, "refresh_owner", side_effect=lambda: setattr(self.worker, "_identity_at", self.now)):
             self.worker._loop()
         self.assertEqual(offsets, [0, 900, 1200, 1500, 2400])
+
+    def clocked_loop(self, until, on_wait=None, sync=None):
+        """Run the worker's loop on the test's clock (the wake's clocks too): each wait moves them all on. on_wait(now)
+        may put the computer to sleep (the wall clock alone jumps). The rounds' times, from the loop's start."""
+        start = self.now
+        mono = [5000.0]
+        wake = larkcli.Wake(wall=lambda: self.now, mono=lambda: mono[0])
+        rounds = []
+
+        class Stop:
+            def is_set(stop):
+                return self.now >= start + until
+
+            def wait(stop, seconds):
+                self.now += seconds
+                mono[0] += seconds
+                if on_wait is not None:
+                    on_wait(self.now - start)
+
+        def asleep(seconds):
+            self.now += seconds
+
+        def round_():
+            rounds.append(self.now - start)
+            if sync is not None:
+                sync(rounds, asleep)
+
+        self.worker._identity_at = start
+        with patch.object(larkcli, "_WAKE", wake), patch.object(self.app, "closing", Stop()), \
+                patch.object(self.worker, "sync", side_effect=round_), \
+                patch.object(self.worker, "refresh_owner", side_effect=lambda: setattr(self.worker, "_identity_at", self.now)):
+            self.worker._loop()
+        return rounds
+
+    def test_a_round_waits_for_the_quiet_after_a_wake_and_goes_as_soon_as_it_is_over(self):
+        def lid(at):
+            if at == 60:  # the lid closed a minute in, for two hours: the loop's next look notices it
+                self.now += 7200
+
+        rounds = self.clocked_loop(7200 + 300, on_wait=lid)
+        woke = 60 + 7200
+        after = [r for r in rounds if r >= woke]
+        self.assertEqual(rounds[0], 0)
+        self.assertTrue(after, rounds)
+        self.assertGreaterEqual(after[0] - woke, larkcli.WAKE_QUIET, "no round within the quiet")
+        self.assertLessEqual(after[0] - woke, larkcli.WAKE_QUIET + 15, "the round as soon as the quiet is over")
+
+    def test_a_round_the_quiet_cut_short_goes_again_once_it_is_over(self):
+        def sync(rounds, asleep):
+            if len(rounds) == 1:
+                asleep(120)  # two minutes asleep during the first round: its lark-cli calls met the quiet
+                larkcli.look_awake()
+
+        rounds = self.clocked_loop(1200, sync=sync)
+        self.assertGreaterEqual(len(rounds), 2, rounds)
+        self.assertLessEqual(rounds[1], 120 + larkcli.WAKE_QUIET + 15, "again after the quiet, not an interval later")
 
     def test_account_switch_cannot_render_the_old_snapshot(self):
         self.worker.sync()

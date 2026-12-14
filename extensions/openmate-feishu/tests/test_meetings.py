@@ -355,6 +355,33 @@ class MeetingsTest(unittest.TestCase):
             "meeting synchronization paused (auth)", "meeting synchronization paused (timeout)",
             "meeting synchronization paused (auth)"])
 
+    def test_a_round_waits_for_the_quiet_after_a_wake_and_goes_as_soon_as_it_is_over(self):
+        from openmate_feishu import larkcli
+
+        start, mono, rounds = self.now, [5000.0], []
+        wake = larkcli.Wake(wall=lambda: self.now, mono=lambda: mono[0])
+
+        class Stop:
+            def is_set(stop):
+                return self.now >= start + 7200 + 300
+
+            def wait(stop, seconds):
+                self.now += seconds
+                mono[0] += seconds
+                if self.now - start == 60:  # the lid closed a minute in, for two hours
+                    self.now += 7200
+
+        with patch.object(larkcli, "_WAKE", wake), patch.object(self.app, "closing", Stop()), \
+                patch.object(self.service, "sync", side_effect=lambda: rounds.append(self.now - start)), \
+                patch.object(self.service, "check_identity"):
+            self.service._loop()
+        woke = 60 + 7200
+        after = [r for r in rounds if r >= woke]
+        self.assertEqual(rounds[0], 0)
+        self.assertTrue(after, rounds)
+        self.assertGreaterEqual(after[0] - woke, larkcli.WAKE_QUIET)
+        self.assertLessEqual(after[0] - woke, larkcli.WAKE_QUIET + 15)
+
     def test_failed_reads_stop_after_six_attempts(self):
         self.cli.errors["vc +detail"] = subprocess.TimeoutExpired("lark-cli", 25)
         for tries in range(1, 7):

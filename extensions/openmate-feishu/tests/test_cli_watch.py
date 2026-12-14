@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -205,6 +206,112 @@ class CliWatchTest(unittest.TestCase):
         self.clocks.awake(700)
         self.watch.saw(False, HINT)
         self.assertEqual(self.levels(), ["P0", "P2", "P0"])
+
+    def test_a_return_reported_while_the_alert_is_on_its_way_waits_for_its_answer(self):
+        asked, go = threading.Event(), threading.Event()
+        real = self.hub.request
+
+        def request(method, path, body=None, query=None, timeout=None):
+            if body["push_level"] == "P0":
+                asked.set()
+                go.wait(5)
+                self.hub.sent.append((method, path, body))
+                raise HubError(503, "offline", "manager_offline", retryable=True, delivered="none")
+            return real(method, path, body, query, timeout)
+
+        self.hub.request = request
+        self.watch.saw(False, HINT)
+        self.clocks.awake(700)
+        alert = threading.Thread(target=self.watch.saw, args=(False, HINT))
+        alert.start()
+        self.assertTrue(asked.wait(5))
+        back = threading.Thread(target=self.watch.saw, args=(True,))  # another reader: the sign-in is back
+        back.start()
+        back.join(0.5)  # (it waits for the alert's answer: nothing to see yet)
+        go.set()
+        alert.join(5)
+        back.join(5)
+        self.assertEqual(self.levels(), ["P0"], "the alert never reached the user: its return is not said either")
+
+    def test_three_readers_failing_within_seconds_spend_one_try(self):
+        self.hub.error = HubError(503, "offline", "manager_offline", retryable=True, delivered="none")
+        self.watch.saw(False, HINT)
+        self.clocks.awake(900)
+        for _ in range(3):  # mail, approvals and meetings, a second apart
+            self.watch.saw(False, HINT)
+            self.clocks.awake(1)
+        self.assertEqual(len(self.hub.sent), 1)
+        self.hub.error = None
+        self.clocks.awake(cli_watch.RETRY_FIRST)
+        self.watch.saw(False, HINT)
+        self.assertEqual(self.levels(), ["P0", "P0"], "the hub back: told")
+        self.assertEqual(self.hub.sent[1][2]["push_level"], "P0")
+        for _ in range(3):
+            self.clocks.awake(900)
+            self.watch.saw(False, HINT)
+        self.assertEqual(len(self.hub.sent), 2, "told once")
+
+    def test_a_return_the_hub_never_got_is_told_at_a_later_check(self):
+        self.watch.saw(False, HINT)
+        self.clocks.awake(700)
+        self.watch.saw(False, HINT)
+        self.hub.error = HubError(503, "offline", "manager_offline", retryable=True, delivered="none")
+        self.watch.saw(True)
+        self.hub.error = None
+        self.watch.saw(True)  # too soon after
+        self.assertEqual(self.levels(), ["P0", "P2"])
+        self.clocks.awake(cli_watch.RETRY_FIRST)
+        self.watch.saw(True)
+        self.watch.saw(True)
+        self.assertEqual(self.levels(), ["P0", "P2", "P2"], "tried again once, then over")
+
+    def test_a_return_that_cannot_be_written_down_is_not_said_yet(self):
+        self.watch.saw(False, HINT)
+        self.clocks.awake(700)
+        self.watch.saw(False, HINT)
+        real = self.store.meta_set
+
+        def broken(key, value):
+            raise sqlite3.OperationalError("database is locked")
+
+        self.store.meta_set = broken
+        try:
+            self.watch.saw(True)
+        finally:
+            self.store.meta_set = real
+        self.assertEqual(self.levels(), ["P0"], "not written down first: not asked")
+        self.watch.saw(True)
+        self.watch.saw(True)
+        self.assertEqual(self.levels(), ["P0", "P2"])
+
+    def test_a_return_asked_when_the_process_stopped_is_not_said_again(self):
+        self.watch.saw(False, HINT)
+        self.clocks.awake(700)
+        self.watch.saw(False, HINT)
+        doc = json.loads(self.store.meta_get(cli_watch.META))
+        doc["fault"]["back"] = "sending"  # its return asked of the hub, then the process stopped
+        self.store.meta_set(cli_watch.META, json.dumps(doc))
+        self.restart()
+        self.watch.saw(True)
+        self.assertEqual(self.levels(), ["P0"])
+
+    def test_an_alert_that_cannot_be_written_down_is_not_sent_yet(self):
+        self.watch.saw(False, HINT)
+        self.clocks.awake(700)
+        real = self.store.meta_set
+
+        def broken(key, value):
+            raise sqlite3.OperationalError("database is locked")
+
+        self.store.meta_set = broken
+        try:
+            self.watch.saw(False, HINT)
+        finally:
+            self.store.meta_set = real
+        self.assertEqual(self.hub.sent, [])
+        self.clocks.awake(60)
+        self.watch.saw(False, HINT)
+        self.assertEqual(self.levels(), ["P0"])
 
     def test_closing_tells_nothing(self):
         self.watch.saw(False, HINT)

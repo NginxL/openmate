@@ -53,14 +53,21 @@ class SyncWorker:
     def _loop(self):
         last = float("-inf")
         while not self.app.closing.is_set():
-            look_awake()
+            quiet = look_awake()
+            if quiet:  # just woke: no lark-cli yet (larkcli.Wake); the round due goes as soon as the quiet is over
+                self.app.closing.wait(min(quiet, 15))
+                continue
             now = self.clock()
             interval = ACTIVE if now - self.looked < IDLE else IDLE
             if self.enabled and now - last >= interval:
                 last = now
                 self.sync()
+                if look_awake():  # asleep during the round, which the quiet cut short: again once it is over
+                    last = float("-inf")
             elif self.enabled and now - self._identity_at >= IDLE:
                 self._background(self.refresh_owner, probe=True)
+                if look_awake():
+                    self._identity_at = float("-inf")
             self.app.closing.wait(15)
 
     def sync(self):

@@ -92,8 +92,9 @@ class Wake:
     On 2026-12-10 a lark-cli started right after a wake was killed by a timeout while the network was still coming
     back; 19 seconds later the profile's token refresh was refused (HTTP 400) and lark-cli cleared the user sign-in.
     So for WAKE_QUIET after a wake is noticed, no lark-cli process starts: call() answers "timeout" (refused: nothing
-    ran) and the callers try again on their next round. The sync loops look every 15 seconds (look()), so a wake is
-    noticed within about that long, and a call notices it itself too."""
+    ran), looking again once it has its slot, right before the process would start (a sleep while it waited for one).
+    The sync loops look every 15 seconds (look_awake), so a wake is noticed within about that long; they hold their
+    rounds while it is quiet and run them as soon as it is over (a round the quiet cut short too)."""
 
     def __init__(self, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic):
         self.wall, self.mono = wall, mono
@@ -101,8 +102,8 @@ class Wake:
         self.offset: Optional[float] = None
         self.quiet_until = float("-inf")
 
-    def look(self) -> bool:
-        """True while lark-cli should not start (within WAKE_QUIET of a noticed wake)."""
+    def look(self) -> float:
+        """The seconds lark-cli should not start for yet (within WAKE_QUIET of a noticed wake), 0.0 when it may."""
         with self.lock:
             mono = self.mono()
             offset = self.wall() - mono
@@ -111,15 +112,16 @@ class Wake:
                 log.info("this computer woke (about %ds asleep): no lark-cli for %ds", int(offset - self.offset),
                          int(WAKE_QUIET))
             self.offset = offset
-            return mono < self.quiet_until
+            return max(0.0, self.quiet_until - mono)
 
 
 _WAKE = Wake()
 
 
-def look_awake() -> None:
-    """A cheap look for a wake (no process): the sync loops call it on each of their turns."""
-    _WAKE.look()
+def look_awake() -> float:
+    """A cheap look for a wake (no process): the sync loops call it on each of their turns. The seconds of quiet left
+    (0.0: lark-cli may start)."""
+    return _WAKE.look()
 
 
 def _json_object(output):
@@ -263,6 +265,8 @@ class LarkCLI:
             remaining = deadline - time.monotonic()
             if not acquired or remaining <= 0:
                 raise CalendarError("lark-cli 等候执行超时了", "timeout", refused=True)
+            if _WAKE.look():  # asleep while it waited for its slot: still no process right after the wake
+                raise CalendarError("电脑刚唤醒，lark-cli 稍后再试", "timeout", refused=True)
             cmd = [b] + (["--profile", self.profile] if self.profile else []) + list(args)
             env = dict(os.environ)
             env["PATH"] = os.path.dirname(b) + os.pathsep + env.get("PATH", "")

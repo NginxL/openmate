@@ -128,6 +128,27 @@ class ExecutorTest(unittest.TestCase):
             cli.call(["auth", "status"])
             self.assertEqual(run.call_count, 2)
 
+    def test_a_sleep_while_waiting_for_a_slot_starts_no_process(self):
+        wall, mono = [1000.0], [50.0]
+        wake = larkcli.Wake(wall=lambda: wall[0], mono=lambda: mono[0])
+
+        class Slots:  # the two slots busy: this call waits for one, and the computer sleeps meanwhile
+            def acquire(self, timeout=None):
+                wall[0] += 3600
+                mono[0] += 1
+                return True
+
+            def release(self):
+                pass
+
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, '{"ok":true,"data":{"items":[]}}', ""))
+        cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=run)
+        with patch.object(larkcli, "_WAKE", wake), patch.object(larkcli, "_SLOTS", Slots()):
+            with self.assertRaises(larkcli.CalendarError) as error:
+                cli.call(["vc", "+search"])
+        self.assertEqual((error.exception.kind, error.exception.refused), ("timeout", True))
+        run.assert_not_called()
+
     def test_reply_permission_denial_is_a_definite_failure(self):
         run = Mock(return_value=rejected({"error": RESOURCE_DENIAL}, on_stderr=True))
         cli = larkcli.LarkCLI({"lark_cli": "/bin/sh"}, run=run)

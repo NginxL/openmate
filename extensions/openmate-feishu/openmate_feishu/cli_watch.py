@@ -15,9 +15,15 @@ missing, a timeout, a call that failed) says nothing about the sign-in and is no
 - A new fault is not told within COOLDOWN of the last notice of the kind: a sign-in that keeps coming and going is
   told once an hour at most.
 - Kept in the store's meta (META), so a restart neither starts the clock again nor tells it twice.
-- A send whose fate is not known is never sent again: the notice is written down as told before it is asked of the hub
-  (and not asked when that cannot be written). Only a send the hub certainly never got (HubError.unsent) is tried
-  again, at a later check, TRIES times at most; one the hub will not take (refused, muted) is final.
+- One finding at a time, its send included (saw holds a lock across it): a return reported by another reader while
+  the alert is on its way waits for the alert's answer, so the return is never said before (or instead of) an alert
+  that did not reach the user, and the hub, which replaces a notice of the same id, never shows the alert last.
+- A send whose fate is not known is never sent again: the notice is written down as being sent before it is asked of
+  the hub (and not asked when that cannot be written); a restart takes it as told. Only a send the hub certainly
+  never got (HubError.unsent) is tried again, no sooner than a wait that doubles each time (RETRY_FIRST, kept in the
+  meta: three readers failing within seconds spend one try, not three), TRIES times at most; one the hub will not
+  take (refused, muted) is final. The return is told the same way: written down first, tried again later when the
+  hub certainly did not get it.
 - Without the notify scope (the manifest does not ask for it, or the hub did not grant it) nothing is sent; the log
   says it once.
 """
@@ -41,10 +47,13 @@ DOWN_AFTER = 600.0  # awake seconds gone, over two checks at least, before the u
 MAX_STEP = 1800.0  # one step between two checks adds at most this much (two of the slowest check periods)
 COOLDOWN = 3600.0  # a new fault's notice waits this long after the last one
 NOTIFY_WAIT = 10.0
-TRIES = 3
+TRIES = 6  # sends the hub certainly never got, per fault…
+RETRY_FIRST = 120.0  # …each at least this long after the one before, twice as long each time…
+RETRY_MOST = 1800.0  # …up to this
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-# told: not yet; written down as told (asked of the hub, or about to be); will not be (refused, no permission, gave up)
-UNTOLD, TOLD, NOT_TOLD = 0, 1, 2
+# told: not yet; told (or may have been); will not be (refused, no permission); asked of the hub, its answer not in
+# yet (a restart takes it as told)
+UNTOLD, TOLD, NOT_TOLD, SENDING = 0, 1, 2, 3
 
 
 def _code(v: object) -> str:
@@ -60,9 +69,11 @@ class CliWatch:
     def __init__(self, app, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic):
         self.app = app
         self.wall, self.mono = wall, mono
-        self._mu = threading.Lock()
+        self._mu = threading.Lock()  # one finding at a time, its send included (saw)
         self._loaded = False
-        self._fault: Optional[dict] = None  # since (wall), down (awake seconds), looks, told, tries
+        # since (wall), down (awake seconds), looks, told, tries, retry_at (wall: the next try of an alert the hub never
+        # got), back ("sending": its return asked of the hub), back_retry (wall: the next try of the return)
+        self._fault: Optional[dict] = None
         self._last_alert: Optional[float] = None  # wall clock of the last P0 written down as told
         self._last: Optional[float] = None  # monotonic time of the last "gone" check (this run only)
         self._quiet_said = False  # "not told: no notify permission" said for this fault (this run only)
@@ -75,74 +86,88 @@ class CliWatch:
         closing = getattr(self.app, "closing", None)
         if closing is not None and closing.is_set():
             return
-        if available:
-            self._back()
-        else:
-            self._gone(hint)
+        with self._mu:  # (its sends too: a return never overtakes the alert it follows)
+            self._load()
+            if available:
+                self._back()
+            else:
+                self._gone(hint)
 
     def _gone(self, hint: str) -> None:
-        with self._mu:
-            self._load()
-            now = self.mono()
-            f = self._fault
-            if f is None:
-                f = self._fault = {"since": self.wall(), "down": 0.0, "looks": 0, "told": UNTOLD, "tries": 0}
-                self._quiet_said = False
-                log.warning("lark-cli's user sign-in is gone: mail, approvals, meetings and the calendar pause")
-            elif self._last is not None:
-                f["down"] += min(max(0.0, now - self._last), MAX_STEP)
-            self._last = now
-            f["looks"] += 1
-            due = (f["told"] == UNTOLD and f["looks"] >= 2 and f["down"] >= DOWN_AFTER and f["tries"] < TRIES
-                   and (self._last_alert is None or not 0 <= self.wall() - self._last_alert < COOLDOWN))
-            send, before = False, self._last_alert
-            if due:
-                if not self.can_notify():
-                    if not self._quiet_said:
-                        self._quiet_said = True
-                        log.warning("lark-cli's user sign-in gone for %d min: not told (no notify permission)",
-                                    int(f["down"] // 60))
-                else:
-                    f["told"], f["tries"] = TOLD, f["tries"] + 1
-                    self._last_alert = self.wall()
-                    send = True
-            if not self._save() and send:
-                # not written down: a restart would not know it was asked, so it is not asked (tried at a later check)
-                f["told"], f["tries"], self._last_alert = UNTOLD, f["tries"] - 1, before
-                send = False
-            since, minutes = f["since"], max(10, int(round(f["down"] / 60.0)))
-        if not send:
+        now, wall = self.mono(), self.wall()
+        f = self._fault
+        if f is None:
+            f = self._fault = {"since": wall, "down": 0.0, "looks": 0, "told": UNTOLD, "tries": 0}
+            self._quiet_said = False
+            log.warning("lark-cli's user sign-in is gone: mail, approvals, meetings and the calendar pause")
+        elif self._last is not None:
+            f["down"] += min(max(0.0, now - self._last), MAX_STEP)
+        self._last = now
+        f["looks"] += 1
+        f.pop("back", None)  # gone again before its return was told: the same fault goes on
+        f.pop("back_retry", None)
+        due = (f["told"] == UNTOLD and f["looks"] >= 2 and f["down"] >= DOWN_AFTER and f["tries"] < TRIES
+               and wall >= f.get("retry_at", 0.0)
+               and (self._last_alert is None or not 0 <= wall - self._last_alert < COOLDOWN))
+        if due and not self.can_notify():
+            if not self._quiet_said:
+                self._quiet_said = True
+                log.warning("lark-cli's user sign-in gone for %d min: not told (no notify permission)",
+                            int(f["down"] // 60))
+            due = False
+        if not due:
+            self._save()
             return
+        before = self._last_alert
+        f["told"], f["tries"], self._last_alert = SENDING, f["tries"] + 1, wall
+        if not self._save():
+            # not written down: a restart would not know it was asked, so it is not asked (tried at a later check)
+            f["told"], f["tries"], self._last_alert = UNTOLD, f["tries"] - 1, before
+            return
+        minutes = max(10, int(round(f["down"] / 60.0)))
         outcome = self._ask("飞书 lark-cli 的登录没了", (
             "从 %s 起，lark-cli 的用户登录不可用，已经约 %d 分钟：邮件、审批和任务、会议纪要、日程都停了。"
             "在这台电脑上运行 %s，按提示在飞书里确认；确认后十几分钟内会自动恢复。") % (
-            self._clock(since), minutes, hint or "lark-cli auth login"), "P0")
-        if outcome in ("failed", "declined"):
-            with self._mu:
-                if outcome == "failed":
-                    self._last_alert = before  # certainly not delivered: no cooldown from it
-                if self._fault is f:
-                    f["told"] = UNTOLD if outcome == "failed" else NOT_TOLD
-                self._save()
+            self._clock(f["since"]), minutes, hint or "lark-cli auth login"), "P0")
+        if outcome == "failed":  # certainly not delivered: no cooldown from it, tried again after a wait
+            f["told"], self._last_alert = UNTOLD, before
+            f["retry_at"] = wall + min(RETRY_FIRST * 2 ** (f["tries"] - 1), RETRY_MOST)
+        elif outcome == "declined":
+            f["told"] = NOT_TOLD
         else:
+            f["told"] = TOLD
             log.warning("lark-cli's user sign-in gone for %d min: the user was told (P0%s)", minutes,
                         {"held": ", held for the digest", "unknown": ", it may have reached them"}.get(outcome, ""))
+        self._save()
 
     def _back(self) -> None:
-        with self._mu:
-            self._load()
-            f = self._fault
-            if f is None:
-                return
+        f = self._fault
+        if f is None:
+            return
+        wall = self.wall()
+        minutes = max(1, int(round(f["down"] / 60.0)))
+        if f["told"] not in (TOLD, SENDING) or not self.can_notify():
             self._fault, self._last = None, None
+            self._save()  # (not written: a restart finds the fault and the next check ends it, untold)
+            log.info("lark-cli's user sign-in is back after about %d min gone", minutes)
+            return
+        if wall < f.get("back_retry", 0.0):
+            return  # its return did not reach the hub a moment ago: told at a later check
+        f["back"] = "sending"
+        if not self._save():
+            f.pop("back", None)  # not written down: not asked now (a restart would tell it again); a later check
+            return
+        outcome = self._ask("飞书 lark-cli 的登录恢复了", (
+            "lark-cli 的用户登录从 %s 起不可用约 %d 分钟，现在已经恢复；邮件、审批、会议会在下一轮同步时补上。") % (
+            self._clock(f["since"]), minutes), "P2")
+        if outcome == "failed":  # certainly not delivered: told at a later check
+            f.pop("back", None)
+            f["back_retry"] = wall + RETRY_FIRST
             self._save()
-            told = f["told"] == TOLD
-            since, minutes = f["since"], max(1, int(round(f["down"] / 60.0)))
-        log.info("lark-cli's user sign-in is back after about %d min gone", minutes)
-        if told and self.can_notify():
-            self._ask("飞书 lark-cli 的登录恢复了", (
-                "lark-cli 的用户登录从 %s 起不可用约 %d 分钟，现在已经恢复；邮件、审批、会议会在下一轮同步时补上。") % (
-                self._clock(since), minutes), "P2")
+            return
+        self._fault, self._last = None, None
+        self._save()  # (not written: the "sending" kept makes a restart take the return as told, never twice)
+        log.info("lark-cli's user sign-in is back after about %d min gone: the user was told (P2)", minutes)
 
     # ---------------------------------------------------------------- the hub
 
@@ -212,11 +237,18 @@ class CliWatch:
             self._last_alert = doc["last_alert"]
         f = doc.get("fault")
         if (isinstance(f, dict) and _number(f.get("since")) and _number(f.get("down"))
-                and f.get("told") in (UNTOLD, TOLD, NOT_TOLD)):
+                and f.get("told") in (UNTOLD, TOLD, NOT_TOLD, SENDING)):
+            if f.get("back") == "sending":
+                return  # its return was asked of the hub when this stopped: taken as told, the fault is over
             looks, tries = f.get("looks"), f.get("tries")
             self._fault = {"since": f["since"], "down": float(f["down"]),
                            "looks": looks if type(looks) is int and looks >= 0 else 1,
-                           "told": f["told"], "tries": tries if type(tries) is int and tries >= 0 else 0}
+                           # asked of the hub when this stopped, its answer never read: taken as told
+                           "told": TOLD if f["told"] == SENDING else f["told"],
+                           "tries": tries if type(tries) is int and tries >= 0 else 0}
+            for key in ("retry_at", "back_retry"):
+                if _number(f.get(key)):
+                    self._fault[key] = float(f[key])
 
     def _save(self) -> bool:
         store = getattr(self.app, "store", None)

@@ -147,17 +147,24 @@ class Meetings:
         last = float("-inf")
         identity_due = self.clock() + IDLE / 2
         while not stop.is_set():
-            look_awake()
+            quiet = look_awake()
+            if quiet:  # just woke: no lark-cli yet (larkcli.Wake); the round due goes as soon as the quiet is over
+                stop.wait(min(quiet, 15))
+                continue
             now = self.clock()
             interval = ACTIVE if now - self.looked < IDLE else IDLE
             try:
                 if self.enabled and now - last >= interval:
                     last = now
                     self.sync()
+                    if look_awake():  # asleep during the round, which the quiet cut short: again once it is over
+                        last = float("-inf")
                 elif self.enabled and now >= identity_due:
                     # Discoveries that find no work do one search. Probe for external login changes separately.
                     self.check_identity()
                     identity_due = now + IDENTITY_REFRESH
+                    if look_awake():
+                        identity_due = now
             except Exception:
                 if not stop.is_set():
                     log.exception("meeting synchronization failed")
