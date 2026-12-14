@@ -497,13 +497,18 @@ class StartNetworkTest(unittest.TestCase):
                 raise HubError(0, "和 Persona hub 的连接中途断了（IncompleteRead）", "network")
             if case == "probe_cut_after_pause":
                 raise timeout_at(9.5)
+            if case.startswith("probe_cut_at_"):  # the last good probe was at t=6: two periods, and just past them
+                raise timeout_at({"probe_cut_at_two_periods": 8.0, "probe_cut_at_just_past_two_periods": 8.001,
+                                  "probe_cut_at_two_and_a_half_periods": 8.5}[case])
             if case == "probe_times_out_early":  # it gave up with time still left: not the window's end
                 raise timeout_at(6.9995)
 
         def reporters(timeout):
-            if case in ("known_candidate_unread", "pending_then_cut", "partial_at_deadline", "seq_stuck_at_deadline"):
+            if case in ("known_candidate_unread", "pending_then_cut", "partial_at_deadline", "seq_stuck_at_deadline",
+                        "new_beside_known_read_times_out"):
                 # another request's session, there all along; and one new at the last step, read first
-                return ([row("new", elapsed)] if case == "pending_then_cut" and last() else []) + [row("old", 1)]
+                new = case in ("pending_then_cut", "new_beside_known_read_times_out") and last()
+                return ([row("new", elapsed)] if new else []) + [row("old", 1)]
             if not last():
                 return []
             if case == "missing_id_at_deadline":
@@ -589,7 +594,7 @@ class StartNetworkTest(unittest.TestCase):
     def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_step(self):
         # timed out as the deadline came, begun with less than a period left, within the limits a success keeps to;
         # the session the last lookup could not read again is one whose first text was another request's
-        self.assert_second_doubt(ABSENT, "probe_cut", "lookup_cut", "known_candidate_unread")
+        self.assert_second_doubt(ABSENT, "probe_cut", "lookup_cut", "known_candidate_unread", "probe_cut_at_two_periods")
 
     def test_second_doubt_is_uncertain_after_what_the_hub_said_at_the_deadline(self):
         # before the deadline or as it came, whatever the time left: refusals, error statuses, a cut-off or malformed
@@ -600,13 +605,16 @@ class StartNetworkTest(unittest.TestCase):
                                  "seq_stuck_at_deadline")
 
     def test_second_doubt_is_uncertain_with_a_listed_session_nobody_read(self):
-        self.assert_second_doubt(UNSURE, "new_candidate_unread", "new_candidate_read_times_out")
+        # one new to this pass: not to be taken for the old one it did check (another request's)
+        self.assert_second_doubt(UNSURE, "new_candidate_unread", "new_candidate_read_times_out",
+                                 "new_beside_known_read_times_out")
 
     def test_second_doubt_is_uncertain_when_the_last_step_had_time_or_took_too_long(self):
         # a whole period and still timed out (slow); begun short of time, but timed out with time still left; or a
         # probe more than two periods after the last good one, a lookup longer than a period
         self.assert_second_doubt(UNSURE, "whole_probe_times_out", "whole_lookup_times_out", "probe_times_out_early",
-                                 "lookup_times_out_early", "probe_cut_after_pause", "lookup_cut_after_pause")
+                                 "lookup_times_out_early", "probe_cut_at_just_past_two_periods",
+                                 "probe_cut_at_two_and_a_half_periods", "probe_cut_after_pause", "lookup_cut_after_pause")
 
     def test_only_marked_start_401_is_retried(self):
         h = agent(self, timing=self.timing())
