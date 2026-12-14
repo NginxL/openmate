@@ -527,6 +527,25 @@ class MacRenderTest(unittest.TestCase):
             self.skipTest("xcrun swiftc is unavailable")
         self.cache = root / "agent-cards"
         self.cache.mkdir(mode=0o700)
+        try:
+            cards._renderer(self.cache)
+        except cards.RenderError:
+            self.fail("the renderer does not compile here:\n" + self._compiler_words(cards, root))
+
+    @staticmethod
+    def _compiler_words(cards, root: Path) -> str:
+        """What the compiler says, built as _renderer builds it (its own run keeps none of it), and which one it is."""
+        source = root / "render.swift"
+        source.write_text(cards._SWIFT, encoding="utf-8")
+        env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(root)}
+        said = []
+        for argv in ([cards.XCRUN, "--no-cache", "swiftc", "--version"], ["/usr/bin/xcode-select", "-p"],
+                     [cards.XCRUN, "--no-cache", "--show-sdk-version"],
+                     [cards.XCRUN, "--no-cache", "swiftc", "-O", "-module-cache-path", str(root / "modules"),
+                      str(source), "-o", str(root / "render")]):
+            out = subprocess.run(argv, capture_output=True, text=True, cwd=root, env=env, timeout=120)
+            said.append("$ %s (exit %d)\n%s%s" % (" ".join(argv[1:4]), out.returncode, out.stdout, out.stderr))
+        return "\n".join(said)[-8000:]
 
     def test_renders_a_valid_png_at_three_times_the_card_width(self):
         from openmate_core import cards
