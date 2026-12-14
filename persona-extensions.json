@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.107",
+        "version": "0.11.108",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持 /agent。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -251,10 +251,10 @@
             "agent_models": {
               "type": "array",
               "title": "/agent 模型简称",
-              "description": "默认不填（关）。一行一条：简称=模型 id，后面可以再写思考强度，例如 opus=claude-opus-5-5 high。之后在 /agent 后面先写简称（“/agent opus 帮我看看”），这次请求新开的对话就用这个模型（和思考强度）处理，简称不会发给 Agent。简称只认字母、数字、- 和 _，不分大小写；接着已有对话的追问照旧用那个对话的模型。需要先打开“启用 /agent”。",
+              "description": "默认不填（关）。一行一条：简称=模型 id，后面可以再写思考强度，例如 opus=claude-opus-5-5 high。之后在 /agent 后面先写简称（“/agent opus 帮我看看”），这次请求新开的对话就用这个模型（和思考强度）处理，简称不会发给 Agent。简称只认字母、数字、- 和 _，不分大小写；接着已有对话的追问照旧用那个对话的模型。需要先打开“启用 /agent”。可选（都不写就和以前一样）：一行后面还可以写 fallback=备选1,备选2（这个简称启动不了时按顺序改用别的简称，或“按前缀交给不同的 Agent”里的前缀）、retries=次数（0 到 5，临时错误在同一个上重试）、backoff=下限-上限（重试间隔的秒数，逐次翻倍，默认 1-30）、cooldown=秒数（失败的那个多久内先跳过，默认 300）。改用备选成功后会在飞书里说一句。",
               "items": {
                 "type": "string",
-                "maxLength": 120
+                "maxLength": 300
               },
               "maxItems": 20,
               "default": []
@@ -396,13 +396,21 @@
             "agent_routes": {
               "type": "array",
               "title": "按前缀交给不同的 Agent",
-              "description": "默认不填（关）。一行一条：前缀 launcher=启动器 id machine=电脑 id（两项至少写一个），例如 /c launcher=xxx。以这个前缀开头的请求按 /agent 处理，但新开的对话用这里写的启动器、在这里写的电脑上跑，不按负载分配；同一话题里只接着同一个前缀开过的对话。前缀要以 / 开头，不能和“/agent 前缀”或已打开的 /cdx、/agy 前缀相同；群绑定了 Persona 会话时，路由前缀的请求也新开对话。写错的行会被忽略。需要先打开“启用 /agent”。",
+              "description": "默认不填（关）。一行一条：前缀 launcher=启动器 id machine=电脑 id（两项至少写一个），例如 /c launcher=xxx。以这个前缀开头的请求按 /agent 处理，但新开的对话用这里写的启动器、在这里写的电脑上跑，不按负载分配；同一话题里只接着同一个前缀开过的对话。前缀要以 / 开头，不能和“/agent 前缀”或已打开的 /cdx、/agy 前缀相同；群绑定了 Persona 会话时，路由前缀的请求也新开对话。写错的行会被忽略。需要先打开“启用 /agent”。可选（都不写就和以前一样），写在同一行后面：① 对话方式 conv=global（这个命令在所有会话、话题里共用一个 Persona 对话；注意：这会把不同会话里的内容放进同一个对话）、conv=chat（每个飞书会话一个对话，距上一条请求超过 ttl=小时数 后下一条新开，默认 72，重启后不丢）、conv=message（每条新开，即不写时的做法）；group=名字 让几个命令共用同一个对话；reset=标记（例如 reset=--new）之后在命令后面先写这个标记就新开对话。写了 conv= 的行可以不写启动器和电脑。飞书里回复发在哪不变。② 失败时重试和改用备选：fallback=备选1,备选2（别的前缀或“/agent 模型简称”里的简称，按顺序）、retries=次数（0 到 5）、backoff=下限-上限（秒，默认 1-30）、cooldown=秒数（默认 300）；改用备选成功后会在飞书里说一句。③ 接单文字 ack=一句话（单行、80 字内、不以 / 开头，要写在这一行的最后）：收到请求后先在请求下面发这句，发不出去也不影响交给助手。",
               "items": {
                 "type": "string",
-                "maxLength": 200
+                "maxLength": 400
               },
               "maxItems": 20,
               "default": []
+            },
+            "agent_routes_command": {
+              "type": "string",
+              "title": "路由列表命令",
+              "description": "默认不填（关，不占用任何命令）。填一个命令（例如 /rt）后，你自己单独发这条命令（后面不带别的字）时，直接在飞书里回一条当前的路由列表：/agent 前缀和别名、各前缀和模型简称用的启动器、模型和思考强度、重试次数和备选顺序；不调用模型、不开对话，也不写电脑和目录。要以 / 开头、不含空格，不能和停止命令、/agent 前缀及别名、已打开的 /cdx、/agy 前缀、路由前缀或模型简称相同。需要先打开“启用 /agent”。",
+              "default": "",
+              "pattern": "^(/\\S+)?$",
+              "maxLength": 32
             },
             "agent_reply_in_thread": {
               "type": "boolean",
@@ -750,9 +758,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.107/openmate-feishu-0.11.107.tar.gz",
-          "sha256": "581f68cdadff429fd3094552c962136ecf236331b8fdb18b14c0539f2f119f36",
-          "size": 540514
+          "url": "packages/openmate-feishu/0.11.108/openmate-feishu-0.11.108.tar.gz",
+          "sha256": "a2a9d4ab31539f72d880f5b9311fab819fe672ebe36905f08bc03e2cd4acb477",
+          "size": 554584
         }
       ]
     },
@@ -761,7 +769,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.102",
+        "version": "0.1.103",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1166,9 +1174,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.102/openmate-wechat-0.1.102.tar.gz",
-          "sha256": "7a1132bbff30a246b98834bb24c2d530117f158b80fc9b4d979bf63e81fb44ca",
-          "size": 416148
+          "url": "packages/openmate-wechat/0.1.103/openmate-wechat-0.1.103.tar.gz",
+          "sha256": "ae1f6637203cd4958395643e925f05c5d155da8ea7f4bf720157563d3cdb579c",
+          "size": 428325
         }
       ]
     }
