@@ -494,6 +494,31 @@ class MappingTest(Base):
         own_root = self.m(msg_id="90", position=-3, **dict(dm, root_id="90"))
         self.assertEqual(own_root.root_id, "", "a message is never its own topic's reply")
 
+    def test_the_topic_a_reply_goes_to_is_never_its_quote_s(self):
+        # larkx #1778: the Inbox reply and matefeishu_send(reply_to=…) send into the topic the stored message says it
+        # is in (root_id; tests/test_reply_root.py). A main-stream message that quotes an earlier one keeps no root
+        # from its quote, also once a topic was opened on it; a reply really inside a topic keeps that topic's root
+        from larkx._fake import text_data
+
+        t = text_data("x")
+        group = dict(chat_type=2, content_data=t)
+        # A quotes O (80) in the main stream; someone opened a topic on A since (its threadId is its own id)
+        a = self.m(msg_id="101", root_id="80", parent_id="80", anchor="101", scope="topic", **group)
+        self.assertEqual((a.root_id, a.thread_id, a.parent_id), ("", "", "80"))
+        # …and before anyone did (no threadId yet: the anchor falls back to the root; the marks tell)
+        early = self.m(msg_id="101", root_id="80", parent_id="80", anchor="80", scope="topic",
+                       _placement={"thread_type": 0, "thread_known": True, "plain_group": True}, **group)
+        self.assertEqual(early.root_id, "")
+        in_a = self.m(msg_id="120", root_id="101", parent_id="101", anchor="101", scope="topic", **group)
+        self.assertEqual((in_a.root_id, in_a.thread_id), ("101", "101"), "a reply in A's topic is A's")
+        dm = dict(chat_type=1, root_id="90", parent_id="90", anchor="", scope="chat", content_data=t)
+        self.assertEqual(self.m(msg_id="142", position=7, **dm).root_id, "", "a direct chat's quote (positive position)")
+        self.assertEqual(self.m(msg_id="140", position=-3, **dm).root_id, "90", "its old topic's reply (negative)")
+        self.assertEqual(self.m(msg_id="150", **group).root_id, "", "a plain message")
+        topic_group = self.m(msg_id="160", chat_id="502", root_id="60", parent_id="60", anchor="60", scope="topic", **group)
+        self.assertEqual(topic_group.root_id, "60", "a topic group's reply")
+        self.assertEqual(self.m(msg_id="170", root_id="0", parent_id="0", anchor="0", **group).root_id, "", 'a root of "0"')
+
     def test_where_a_message_shows(self):
         from larkx._fake import text_data
 
