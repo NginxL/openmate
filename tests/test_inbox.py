@@ -23,6 +23,80 @@ def things(h):
     return {t["thread"]: t for t in h.c("inbox.collect")["things"]}
 
 
+class UnreadableBodyTest(unittest.TestCase):
+    """An @ or a direct message whose body could not be read is a placeholder line, not nothing (views.unreadable)."""
+
+    NOW = 1_800_000_000.0
+    TEAM = {"id": "chat_example_team", "kind": "group", "name": "示例项目群"}
+    DM = {"id": "chat_example_dm_a", "kind": "dm", "name": "示例同事甲"}
+
+    def row(self, ago=700, **kw):
+        base = {"id": "msg_example_1", "chat_id": self.TEAM["id"], "position": 5, "type": "TEXT", "text": "",
+                "media": [], "mine": False, "at_me": True, "sender_id": "user_example_b", "sender_name": "示例同事乙",
+                "at": self.NOW - ago, "received": self.NOW - ago}
+        base.update(kw)
+        return base
+
+    def thing(self, chat, rows, ripening=None):
+        from openmate_core import views
+
+        return views.inbox_thing(chat, rows, platform="飞书", tz=dt.timezone(dt.timedelta(hours=8)), me="示例用户",
+                                 rules="", can_reply=True, now=self.NOW, ripening=ripening)
+
+    def test_an_at_with_no_readable_body_is_a_placeholder_after_ten_minutes(self):
+        from openmate_core import views
+
+        placeholder = "［这条消息的正文读不到，请在飞书里看］"
+        thing = self.thing(self.TEAM, [self.row()])
+        self.assertEqual((thing["kind"], thing["preview"], thing["last"]), ("mention", placeholder, "msg_example_1"))
+        self.assertIn("示例同事乙: " + placeholder, thing["context"])
+        ripening = []
+        self.assertIsNone(self.thing(self.TEAM, [self.row(ago=60)], ripening), "not within ten minutes")
+        self.assertEqual(ripening, [self.NOW - 60 + views.UNREADABLE_AFTER])
+        dm = self.thing(self.DM, [self.row(chat_id=self.DM["id"], at_me=False, type="POST")])
+        self.assertEqual((dm["kind"], dm["preview"]), ("dm", placeholder), "a direct message too")
+        for other in (self.row(at_me=False), self.row(mine=True), self.row(type="CARD"), self.row(type="SYSTEM")):
+            with self.subTest(row=other):
+                self.assertIsNone(self.thing(self.TEAM, [other]))
+        blocked = self.thing(self.TEAM, [self.row(text="[飞书的安全策略拦下了这条消息，内容看不到]", blocked=True)])
+        self.assertNotEqual(blocked["preview"], placeholder, "a blocked one says so itself")
+        read = self.thing(self.TEAM, [self.row(position=4, id="msg_example_0", text="@示例用户 前面那条能读到"),
+                                      self.row()])
+        self.assertEqual(read["preview"], placeholder, "the newest line, even after a readable one")
+        wechat = views.inbox_thing(self.TEAM, [self.row()], platform="微信", tz=dt.timezone.utc, me="示例用户", rules="",
+                                   can_reply=True, now=self.NOW)
+        self.assertEqual(wechat["preview"], "［这条消息的正文读不到，请在微信里看］", "the platform's own name")
+
+    def test_in_the_inbox_once_ten_minutes_old_and_never_in_the_archive(self):
+        h = Harness(self)
+        h.sign_in()
+        wait_until(lambda: len(things(h)) >= 4, what="the seeded chats")
+        h.world.add_chat(Chat("chat_example_quiet", "group", "示例安静群", members=3))
+        now = time.time()
+        late = Message("msg_example_blank_1", "chat_example_quiet", 1, sender_id="user_example_b",
+                       sender_name="示例同事乙", type="TEXT", text="", at=now - 900, at_me=True)
+        h.app.store.add_messages([late], from_history=True, now=now - 900)
+        soon = Message("msg_example_blank_2", "chat_example_dm_b", 99, sender_id="user_example_b",
+                       sender_name="示例同事乙", type="TEXT", text="", at=now - 599.6)
+        h.app.store.add_messages([soon], from_history=True, now=now - 599.6)
+        h.app.mark_changed("inbox")
+        quiet = things(h).get("chat_example_quiet")
+        self.assertIsNotNone(quiet, "a thread with only an unreadable @ is an item")
+        self.assertEqual(quiet["preview"], "［这条消息的正文读不到，请在飞书里看］")
+        wait_until(lambda: things(h)["chat_example_dm_b"]["last"] == soon.id, timeout=5,
+                   what="the direct message once ten minutes old, the cached Inbox drawn again then")
+        cursor, archived = "", []
+        for _ in range(20):
+            res = h.c("archive.changes", cursor=cursor, limit=100)
+            archived += [m for b in res["batches"] for m in b["messages"]]
+            cursor = res["next"]
+            if not res["more"]:
+                break
+        self.assertTrue(archived, "the seeded chats are archived")
+        self.assertFalse([m for m in archived if m["id"] in (late.id, soon.id) or "正文读不到" in m.get("text", "")],
+                         "the archive never takes the placeholder")
+
+
 class CollectTest(unittest.TestCase):
     def setUp(self):
         self.h = Harness(self, config={"triage_rules": "客户的消息都要我处理"})

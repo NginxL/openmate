@@ -3,6 +3,7 @@ models. Pure functions of rows; the app supplies the store and its settings."""
 
 from __future__ import annotations
 
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .textutil import display_text, local_stamp, one_line, rfc3339
@@ -21,6 +22,27 @@ def text_of(row: dict) -> str:
 
 def has_content(row: dict) -> bool:
     return bool((row.get("text") or "").strip() or row.get("media"))
+
+
+UNREADABLE = "［这条消息的正文读不到，请在%s里看］"  # (the platform's name)
+UNREADABLE_AFTER = 600.0  # …once this long after it came (the re-reads of an empty message had their turns)
+
+
+def unreadable(row: dict, dm: bool, now: float, ripening: Optional[List[float]] = None) -> bool:
+    """Someone else's @ of the user, or a direct message, that is a text or a rich text whose body could not be read
+    (the service sent none: 111 such rows on 2026-12-14), UNREADABLE_AFTER after it came: an Inbox thing shows it as a
+    placeholder line (UNREADABLE, naming the platform) instead of leaving the whole thing out, as it did for a thread
+    with nothing else in it. The archive never takes it (it reads the store's rows, not these). When it is not that
+    old yet, the time it will be goes into ripening (the Inbox's cache is kept only till then)."""
+    if (row.get("mine") or is_system(row) or has_content(row) or row.get("blocked")
+            or (row.get("type") or "").upper() not in ("TEXT", "POST") or not (dm or row.get("at_me"))):
+        return False
+    came = float(row.get("received") or row.get("at") or 0)
+    if now - came >= UNREADABLE_AFTER:
+        return True
+    if ripening is not None:
+        ripening.append(came + UNREADABLE_AFTER)
+    return False
 
 
 def sender_of(row: dict, me: str) -> str:
@@ -102,7 +124,8 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
                 triage: bool = False, private: bool = False,
                 reactions: Optional[Dict[str, str]] = None, evidence: bool = False,
                 reads: Optional[set] = None, mine_in_chat: Sequence[dict] = (),
-                wants: Optional[List[Tuple[str, str]]] = None) -> Optional[dict]:
+                wants: Optional[List[Tuple[str, str]]] = None, now: Optional[float] = None,
+                ripening: Optional[List[float]] = None) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
 
     root: the rows are one topic's of a group (inbox_things): the thing is that topic's ("<chat>:<root>"), its context,
@@ -121,12 +144,15 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     the user has read; mine_in_chat: the user's own rows of the whole chat (its other topics and main stream too). A
     direct chat's or an @'s thing whose newest line, someone else's, the user has read and then spoke after in the
     same chat elsewhere hands that as the user's reply (owner_response, no done: the hub decides); one not known read
-    yet goes into wants ((chat id, message id): the service is asked, Backend.my_reads)."""
-    msgs = [r for r in rows if not is_system(r) and has_content(r)]
-    if not msgs:
-        return None
+    yet goes into wants ((chat id, message id): the service is asked, Backend.my_reads). now, ripening: an @ or a
+    direct message whose body could not be read is a placeholder line once it is old enough (unreadable)."""
     chat_id = chat["id"]
     kind_dm = chat_kind(chat) == "dm"
+    now = time.time() if now is None else now
+    msgs = [r if has_content(r) else dict(r, text=UNREADABLE % platform) for r in rows
+            if not is_system(r) and (has_content(r) or unreadable(r, kind_dm, now, ripening))]
+    if not msgs:
+        return None
     run = unanswered_run(msgs)
     done = ""
     if run:

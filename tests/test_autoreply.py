@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from harness import ConnectorApp, FixtureBackend, FixtureWorld, Harness, openmate_feishu, wait_until
+from openmate_core import agent as agent_module
 from openmate_core.agent import BOT_QUOTA, AgentRunner
 from openmate_core.people import People
 from openmate_core.store import Store
@@ -172,12 +173,66 @@ class AutoReplyPresenceTest(unittest.TestCase):
                 prompt = self.agent._instructions(run)
                 if full:
                     self.assertIn(no_bare_ack, prompt)
-                    self.assertIn("能查清就直接回答查到的结果", prompt)
-                    self.assertIn("需要我拍板，或回复等于替我答应以后做事，就按上面的规则起草", prompt)
+                    self.assertIn("只是要一个事实，能查清就直接回答查到的结果", prompt)
+                    self.assertIn("要我确认的是结论，或需要我拍板，或回复等于替我答应以后做事，就按上面的规则起草", prompt)
                     self.assertIn("查不清，也没有需要我决定的事，就不回复", prompt)
                 else:
                     self.assertNotIn(no_bare_ack, prompt)
                     self.assertIn("只回一句「收到」", prompt)
+
+    def test_auto_prompt_drafts_confirmation_of_conclusions(self):
+        row = self.record("user_example_b", "@示例用户 接口文档更新了吗？", at_me=True)
+        run = self.agent._new_run(row, "接口文档更新了吗？", self.now)
+        run["kind"] = "auto"
+        for full in (True, False):
+            with self.subTest(full=full):
+                self.agent.auto_full = full
+                prompt = self.agent._instructions(run)
+                for part in ("对方是请我确认、拍板或表态一个结论（范围、验收、排期、方案、优先级、要不要包含某项、同不同意）时",
+                             "即使查到了依据也先起草", "草稿里写上依据和你建议的结论，由我批准后发出",
+                             "只问一个事实（地址、配置值、文档在哪、谁负责、现在什么状态）才直接回答"):
+                    (self.assertIn if full else self.assertNotIn)(part, prompt)
+                self.assertNotIn(agent_module.CONFIRM_HINT, prompt, "a question of one fact: no hint")
+
+    def test_confirmation_hint(self):
+        self.agent.auto_full = True
+        for text, at_others, hinted in (
+            ("想确认下这期验收要不要包含 X？", True, True),
+            ("想确认下这期验收要不要包含 X？", False, True),
+            ("X 的接口地址是哪个？", False, False),
+            ("X 的接口地址是哪个？", True, True),  # each one @-ed answers for themselves
+            ("帮忙确认下排期", False, True),
+            ("这个方案你同意吗？", False, True),
+            ("确认下这个命令能用吗：`make 上线`", False, False),  # read without its code
+            ("排期表在哪？", False, False),
+        ):
+            row = self.record("user_example_b", "@示例用户 " + text, at_me=True)
+            run = self.agent._new_run(row, text, self.now)
+            run.update(kind="auto", at_others=at_others)
+            with self.subTest(text=text, at_others=at_others):
+                lines = self.agent._instructions(run).splitlines()
+                self.assertEqual(agent_module.CONFIRM_HINT in lines, hinted)
+                if hinted:
+                    self.assertEqual(lines.index(agent_module.CONFIRM_HINT), 2, "right after what happened")
+        run.update(asker_kind="bot", at_others=True, request_text="请确认这期验收范围")
+        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(run), "not for a bot")
+        self.agent.auto_full = False
+        run.pop("asker_kind")
+        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(run), "not for a guest")
+
+    def test_a_run_knows_whether_others_were_at_too(self):
+        self.app._owner = "user_example_me"
+        self.agent.auto_full = True
+        both = self.record("user_example_b", "@示例用户 @示例同事甲 想确认下这期验收要不要包含 X？", at_me=True,
+                           mention_ids=["user_example_a", "user_example_me"])
+        self.agent._auto_start(both, both["text"], self.now)
+        alone = self.record("user_example_b", "@示例用户 X 的接口地址是哪个？", at_me=True,
+                            mention_ids=["user_example_me"])
+        self.agent._auto_start(alone, alone["text"], self.now)
+        runs = {r["request_id"]: r for r in self.store.runs_in_state(("starting",))}
+        self.assertEqual((runs[both["id"]]["at_others"], runs[alone["id"]]["at_others"]), (True, False))
+        self.assertIn(agent_module.CONFIRM_HINT, self.agent._instructions(runs[both["id"]]))
+        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(runs[alone["id"]]))
 
 
 class AutoReplyTest(unittest.TestCase):
@@ -231,6 +286,22 @@ class AutoReplyTest(unittest.TestCase):
         at_me(h, text="@示例用户 还有一个问题")  # past the daily most (1)
         time.sleep(0.5)
         self.assertEqual(len(h.http.starts()), 1)
+
+    def test_an_at_with_no_readable_body_or_a_blocked_one_is_left_to_me(self):
+        h = make(self)
+        h.app.store.autoreply_set(TEAM, True)
+        with self.assertLogs("openmate.agent", "INFO") as logs:
+            at_me(h, text="")
+            at_me(h, text="  \n")
+            h.world.push(TEAM, "user_example_b", "[飞书的安全策略拦下了这条消息，内容看不到]", at_me=True, blocked=True)
+            only_at = at_me(h, text="@示例用户")  # an @ with no other words is answered as before
+            run = running(h, only_at)
+        self.assertEqual(run["request_id"], only_at.id)
+        self.assertEqual(len(h.http.starts()), 1)
+        self.assertEqual(h.app.agent.auto_used(TEAM), 1, "the left ones take nothing of the quota")
+        said = [r.getMessage() for r in logs.records if "not answered" in r.getMessage()]
+        self.assertEqual(said, ["自动代答: not answered (its body could not be read); left for the user"] * 2 +
+                         ["自动代答: not answered (the service's policy keeps its body); left for the user"])
 
     def test_an_at_that_answers_an_ai_message_of_ours_is_left_to_me(self):
         # whoever answers our 自动代答 (a person, or a bot whose mark we cannot read): never answered again by itself

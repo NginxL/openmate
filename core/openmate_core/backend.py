@@ -112,6 +112,9 @@ class Chat:
     last_active_at: Optional[float] = None
     #: The recent-chat feed indicates a mention of the account.
     at_me: bool = False
+    #: the position of the chat's newest message, as the recent-chat feed says it (Backend.feed_positions); None when
+    #: it does not. The tail sweep reads a chat whose newest message the store does not have yet
+    last_position: Optional[int] = None
     #: whether the chat stays inside the account's organisation, as the service marks it: "internal", "external" (an
     #: external contact's chat, an external or cross-organisation group), "" when the record did not say
     reach: str = ""
@@ -399,7 +402,9 @@ class Backend(abc.ABC):
 
     def recent_chats_page(self, limit: int, cursor: Optional[str] = None) -> Optional[RecentChatsPage]:
         """A page of the recent chat feed, newest first, or None when unsupported. Adapters with non-chat cards
-        can provide their counts so callers can distinguish an empty feed page from one with only non-chat cards."""
+        can provide their counts so callers can distinguish an empty feed page from one with only non-chat cards.
+        A backend whose feed says each chat's newest position (Chat.last_position) sets feed_positions = True: the
+        core then sweeps the feed's top for messages the live link did not bring (Timing.tail_sweep)."""
         return None
 
     @abc.abstractmethod

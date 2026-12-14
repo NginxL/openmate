@@ -53,6 +53,7 @@ class _InboxCollection(NamedTuple):
     mutes: Dict[str, Tuple[str, float]]
     avatars: Dict[str, Tuple[str, float]]
     wants: Tuple[Tuple[str, str], ...] = ()  # (chat id, message id) to ask whether the user read it (inbox_read_reply)
+    ripe: float = float("inf")  # when an unreadable @ or direct message becomes a placeholder line (views.unreadable)
 
 
 @dataclass
@@ -86,6 +87,7 @@ class _CatchUp:
     retries: int = 0  # retries scheduled on this connection (catchup_retries bounds them)
     failures: int = 0  # of them, those after a round that failed or added nothing: they alone back off
     complete: bool = False
+    ats: List[dict] = field(default_factory=list)  # others' @s of the user this cycle read in (_missed_ats)
 
 
 @dataclass
@@ -121,6 +123,9 @@ EMPTY_PAGES = 6  # a re-read of the messages stored with no text: at most this m
 BLANK_MOST = 10  # at every catch-up and done round, this many messages of the last day still empty are read again
 OWED = "catchup_owed"  # meta: chats whose live messages the store did not take, read again as history (_owe)
 OWED_MOST = 500  # chats kept owed at most
+TAIL_SWEEP_CHATS = 5  # a tail sweep reads this many chats at most (Timing.tail_sweep)
+MISSED_AT = "missed_at_alert"  # meta: when the last notice of @s a catch-up brought too late was sent (_missed_ats)
+MISSED_AT_EVERY = 3600.0  # …at most one this often
 
 PROTOCOL = 1
 THREAD_MOST = 50
@@ -236,8 +241,9 @@ class ConnectorApp:
         # live messages the store could not take, which the service will not deliver again (Backend.live_redelivered
         # false): chat → [the earliest such position, its time, when the last of them came (wall clock), the position a
         # read back that ended short of it reached (0: none, the next read begins at the newest), the last change that
-        # made it owe more (_owed_n; in memory only)], of the account generation _owed_epoch; kept in the store's meta
-        # too (OWED). Read again as history (_settle_owed)
+        # made it owe more (_owed_n; in memory only), the time a read back stops at (0: none; a catch-up's gap, which
+        # never reads past the Inbox window or, in a chat new to the store, its cutoff)], of the account generation
+        # _owed_epoch; kept in the store's meta too (OWED). Read again as history (_settle_owed)
         self._owed: Dict[str, list] = {}
         # counts the changes that make a chat owe more (a failure, the store's merged in): a read back writes a chat off
         # only if none came after the snapshot it read from
@@ -250,6 +256,13 @@ class ConnectorApp:
         self._owed_due = False  # the catch-up thread reads them again next
         self._owed_timer: Optional[Timer] = None  # always the link's now (_gen): _next_link cancels the one before's
         self._owed_tries = 0  # reads again that failed in a row, on this link (_next_link starts it over)
+        # chats known to have messages in the store, of the account generation _stored_epoch: a live message in one
+        # that has none has the page before it read as history (_new_in_store)
+        self._stored_chats: set = set()
+        self._stored_epoch = -1
+        self._tail_seen: Dict[str, int] = {}  # chat → the newest position a tail sweep read for (_tail_sweep)
+        self._tail_epoch = -1
+        self._tail_running = False
         self._link_up = threading.Event()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
         self._done_ask = False  # ask the service about every chat that needs the user (after a catch-up)
@@ -877,12 +890,15 @@ class ConnectorApp:
         link itself (link_watch: a link that stays down is told), whether it is up or not."""
         t = self.timing
         next_check = time.monotonic() + t.done_check
+        next_tail = time.monotonic() + t.tail_sweep
         done_marks = getattr(self.backend, "done_marks", False)
+        tails = t.tail_sweep > 0 and getattr(self.backend, "feed_positions", False)  # (_tail_sweep)
         while not self.closing.is_set():
             # without done marks only the link's watch has a time of its own (none: a change of the link wakes it)
-            wait = max(0.0, next_check - time.monotonic()) if done_marks else None
-            look = self.link_watch.due()
-            self._done_wake.wait(look if wait is None else wait if look is None else min(wait, look))
+            waits = [w for w in (max(0.0, next_check - time.monotonic()) if done_marks else None,
+                                 max(0.0, next_tail - time.monotonic()) if tails else None,
+                                 self.link_watch.due()) if w is not None]
+            self._done_wake.wait(min(waits) if waits else None)
             self._done_wake.clear()
             if self.closing.is_set():
                 return
@@ -892,6 +908,10 @@ class ConnectorApp:
                 self.link_watch.rest()  # its next look after a check period, never at once again
                 if not self.closing.is_set():
                     log.exception("the live link's watch failed")
+            if tails and time.monotonic() >= next_tail:
+                next_tail = time.monotonic() + t.tail_sweep
+                if self.link == "up":
+                    self._tail_sweep_soon()  # beside the done round, never in its way
             if not done_marks:
                 continue
             with self.lock:
@@ -1300,7 +1320,10 @@ class ConnectorApp:
             now = time.time()
             sent = float(msg.at or 0)
             sent_at = min(now, sent) if sent > 0 else 0.0
+            new_chat = self._new_in_store(msg, epoch)
             self.ingest([msg], live=True, epoch=epoch, live_receipt=(gen, now, sent_at))
+            if new_chat:
+                self._read_page_before(msg, epoch)
         except Exception:
             if not self.closing.is_set():
                 log.exception("a live message could not be stored")
@@ -1320,28 +1343,73 @@ class ConnectorApp:
         if msg.position <= 0 or not msg.chat_id:
             log.warning("a live message not stored has no place in its chat's history: it cannot be read again")
             return
+        n = self._owe_at(msg.chat_id, int(msg.position), float(msg.at or 0.0), epoch)
+        if n is not None:
+            log.warning("a live message was not stored: its chat is read again as history from its place "
+                        "(%d chat(s) owed)", n)
+
+    def _owe_at(self, chat_id: str, pos: int, at: float, epoch: Optional[int], start: int = 0,
+                floor: float = 0.0) -> Optional[int]:
+        """The chat owes a read back to pos (its message at that time), from before start (0: from the newest), never
+        past floor (a time; 0: none): kept (in memory and the store's meta) and read soon. A chat owed already keeps
+        its earliest place and is read from the newest again. The chats owed now, None when not owed (another
+        account's by now)."""
         with self.lock:
             now_epoch, now_gen = self._account_epoch, self._gen
             if epoch is not None and epoch != now_epoch:
-                return  # another account's by now
+                return None  # another account's by now
             if self._owed_epoch != now_epoch:
                 self._owed, self._owed_epoch = {}, now_epoch
-            cur = self._owed.get(msg.chat_id)
+            cur = self._owed.get(chat_id)
             if cur is None:
-                cur = self._owed[msg.chat_id] = [int(msg.position), float(msg.at or 0.0), 0.0, 0, 0]
-            elif msg.position < cur[0]:  # each chat's earliest: what is read back to it covers the later ones too
-                cur[0], cur[1] = int(msg.position), float(msg.at or 0.0)
+                cur = self._owed[chat_id] = [int(pos), float(at), 0.0, int(start), 0, float(floor)]
+            else:
+                if pos < cur[0]:  # each chat's earliest: what is read back to it covers the later ones too
+                    cur[0], cur[1] = int(pos), float(at)
+                cur[3] = 0  # one newer than any read back so far: the next read back begins at the newest again
+                cur[5] = min(cur[5], float(floor)) if cur[5] and floor else 0.0  # a gap with no floor has none
             cur[2] = time.time()
-            cur[3] = 0  # one newer than any read back so far: the next read back begins at the newest again
             self._owed_n += 1
             cur[4] = self._owed_n  # a read back under way, from a snapshot before it, writes nothing off
             while len(self._owed) > OWED_MOST:  # the chat owed the longest goes first
                 self._owed.pop(min(self._owed, key=lambda c: self._owed[c][2]))
             n = len(self._owed)
-        log.warning("a live message was not stored: its chat is read again as history from its place (%d chat(s) owed)",
-                    n)
         self._owed_keep(now_epoch)
         self._owed_soon(now_gen, self.timing.catchup_retry_min)
+        return n
+
+    def _new_in_store(self, msg: Message, epoch: Optional[int]) -> bool:
+        """Whether a live message is the first the store has of its chat (and the chat has messages before it): a
+        chat joined after someone @-ed the user there, or whose first push came late (12-10: an @ read 13 hours on)."""
+        if (msg.position <= 1 or not msg.chat_id or self.store is None
+                or getattr(self.backend, "live_redelivered", False)):
+            return False
+        with self.lock:
+            if self._stored_epoch != self._account_epoch:
+                self._stored_chats, self._stored_epoch = set(), self._account_epoch
+            if msg.chat_id in self._stored_chats or (epoch is not None and epoch != self._account_epoch):
+                return False
+        try:
+            new = self.store.newest_position(msg.chat_id) is None
+        except Exception as e:  # the message itself is stored either way
+            log.info("whether a chat is new to the store could not be read (%s)", type(e).__name__)
+            return False
+        with self.lock:
+            if self._stored_epoch == self._account_epoch:
+                self._stored_chats.add(msg.chat_id)
+        return new
+
+    def _read_page_before(self, msg: Message, epoch: Optional[int]) -> None:
+        """The page before a chat's first live message, read soon as history (owed: _owe_at), so what was said there
+        before it (an @ of the user too) is in the Inbox, not only once a catch-up happens to read the chat."""
+        try:
+            n = self._owe_at(msg.chat_id, max(1, int(msg.position) - max(1, self.timing.catchup_messages)),
+                             float(msg.at or 0.0), epoch, start=int(msg.position))
+        except Exception as e:  # (the live message itself is stored: never owed or raised again for this)
+            log.info("the page before a chat's first live message could not be owed (%s)", type(e).__name__)
+            return
+        if n is not None:
+            log.info("a chat new to the store: the page before its first live message is read as history soon")
 
     def _owed_keep(self, epoch: int) -> None:
         """What is owed now, written to the store: only once what the store kept from before (a run before this one)
@@ -1353,7 +1421,7 @@ class ConnectorApp:
             with self.lock:
                 if epoch != self._account_epoch:
                     return
-                owed = {c: v[:4] for c, v in self._owed.items()}
+                owed = {c: v[:4] + ([v[5]] if v[5] else []) for c, v in self._owed.items()}
             try:
                 with self.owned(epoch) as ok:
                     if not ok:
@@ -1382,9 +1450,10 @@ class ConnectorApp:
             doc = json.loads(raw) if raw else {}
             if isinstance(doc, dict):
                 for c, v in doc.items():
-                    if (isinstance(v, list) and len(v) in (3, 4) and all(isinstance(x, (int, float)) for x in v)
+                    if (isinstance(v, list) and len(v) in (3, 4, 5) and all(isinstance(x, (int, float)) for x in v)
                             and int(v[0]) > 0):
-                        kept[str(c)] = [int(v[0]), float(v[1]), float(v[2]), int(v[3]) if len(v) == 4 else 0, 0]
+                        kept[str(c)] = [int(v[0]), float(v[1]), float(v[2]), int(v[3]) if len(v) >= 4 else 0, 0,
+                                        float(v[4]) if len(v) == 5 else 0.0]
         except Exception as e:
             log.info("the chats owed a read again could not be read from the store (%s)", type(e).__name__)
             return False
@@ -1403,6 +1472,7 @@ class ConnectorApp:
                         continue
                     if v[0] < cur[0]:
                         cur[0], cur[1] = v[0], v[1]
+                    cur[5] = min(cur[5], v[5]) if cur[5] and v[5] else 0.0
                     cur[2] = max(cur[2], v[2])
                     cur[3] = 0  # failed again in this run: read back from the newest
                     cur[4] = self._owed_n  # a read back from a snapshot before this merge writes nothing off
@@ -1462,12 +1532,12 @@ class ConnectorApp:
         t = self.timing
         failed = 0
         short = False  # a chat read back as far as one read goes, not to its place yet
-        for chat_id, (pos, _, _, start, mark) in owed.items():
+        for chat_id, (pos, _, _, start, mark, floor) in owed.items():
             with self.lock:
                 if gen != self._gen or epoch != self._account_epoch or self.link != "up" or self.closing.is_set():
                     return
             try:
-                got = self._read_owed(chat_id, pos, start, gen, epoch)
+                got = self._read_owed(chat_id, pos, start, gen, epoch, floor)
             except CredentialsExpired:
                 return
             except BackendError as e:
@@ -1509,22 +1579,27 @@ class ConnectorApp:
         elif failed and tries <= t.catchup_retries:
             self._owed_soon(gen, min(t.catchup_retry_min * 2 ** (tries - 1), t.catchup_retry_max))
 
-    def _read_owed(self, chat_id: str, pos: int, start: int, gen: int, epoch: int) -> Optional[Tuple[bool, int]]:
+    def _read_owed(self, chat_id: str, pos: int, start: int, gen: int, epoch: int,
+                   floor: float = 0.0) -> Optional[Tuple[bool, int]]:
         """Read back from before start (0: the newest) toward pos, catchup_max_pages pages at most: (True, _) once
-        pos was reached (or nothing is older), (False, the oldest position read) at the page limit, None when the
-        link or the account changed meanwhile."""
+        pos was reached (or nothing is older, or a page reached floor, a time: a catch-up's gap), (False, the oldest
+        position read) at the page limit, None when the link or the account changed meanwhile."""
         t = self.timing
         before: Optional[int] = start if start > 0 else None
         for _ in range(max(1, t.catchup_max_pages)):
             got = self.backend.history(chat_id, before, t.catchup_messages)
             if gen != self._gen or epoch != self._account_epoch:
                 return None
-            self.ingest(got, live=False, epoch=epoch, catchup=True)
+            # a catch-up's gap keeps nothing from before its floor (as the catch-up itself would not have)
+            self.ingest([m for m in got if not 0 < m.at < floor] if floor else got, live=False, epoch=epoch,
+                        catchup=True)
             if not got:
                 return True, 0
             oldest = min(m.position for m in got)
             if oldest <= pos:
                 return True, 0
+            if floor and any(0 < m.at < floor for m in got):
+                return True, 0  # a gap read back as far as its catch-up would have
             if before is not None and oldest >= before:
                 raise BackendError("历史消息的游标没有前进", "unreachable")
             before = oldest
@@ -1922,6 +1997,12 @@ class ConnectorApp:
                 log.exception("history catch-up failed")
         finally:
             retry_at = self._schedule_catch_up_retry(cycle, attempt) if cycle is not None and not expired else "none"
+            if cycle is not None and not expired and (cycle.complete or retry_at in ("none", "on reconnect")):
+                try:  # the cycle is over for now: its @s that came too late, told once
+                    self._missed_ats(cycle)
+                except Exception as e:
+                    if not self.closing.is_set():
+                        log.info("catch-up: the @s that came too late could not be weighed (%s)", type(e).__name__)
             log.info("catch-up: chats_read=%d messages_added=%d complete=%s next_retry=%s "
                      "pending=%d mode=%s reason=%s abandoned=%d debt=%d lookback=%s list_end=%s feed_pages=%s",
                      len(attempt.chats_read), attempt.messages_added, bool(cycle and cycle.complete), retry_at,
@@ -2062,7 +2143,10 @@ class ConnectorApp:
             attempt.budget -= len(got)
             attempt.chats_read.add(chat_id)
             keep = [m for m in got if m.at >= since] if known is None and not initial else got
-            attempt.messages_added += len(self.ingest(keep, live=False, epoch=cycle.epoch, catchup=True))
+            added = self.ingest(keep, live=False, epoch=cycle.epoch, catchup=True)
+            attempt.messages_added += len(added)
+            if not cycle.first:
+                cycle.ats.extend(r for r in added if r.get("at_me") and not r.get("mine"))
             if not got:
                 return not cycle.first or limit == want
             oldest = min(got, key=lambda m: m.position)
@@ -2081,8 +2165,9 @@ class ConnectorApp:
             if not cycle.first:
                 cycle.pending[chat_id] = before
                 cycle.pages[chat_id] = cycle.pages.get(chat_id, 0) + 1
-                if cycle.pages[chat_id] >= max(1, t.catchup_max_pages):
-                    log.info("catch-up: reached a chat's history depth limit (pages)")
+                cap = t.catchup_priority_pages if chat_id in cycle.priority else t.catchup_max_pages
+                if cycle.pages[chat_id] >= max(1, cap):
+                    self._owe_rest(chat_id, cycle, known, since, before, cap)
                     return True
             if limit < want:
                 attempt.reasons.add("budget")
@@ -2090,6 +2175,166 @@ class ConnectorApp:
         if not cycle.first:
             attempt.reasons.add("budget" if attempt.budget <= 0 else "cap")
         return cycle.first
+
+    def _owe_rest(self, chat_id: str, cycle: _CatchUp, known: Optional[int], since: float, before: int,
+                  cap: int) -> None:
+        """A chat read to its page cap on this connection (catchup_max_pages; a direct chat's or one the feed marks as
+        @-ing the account: catchup_priority_pages) without reaching what was stored before: the rest is owed
+        (_owe_at), read on as history soon from where this stopped, past a restart too, down to the stored position
+        or, in a chat new to the store, to this catch-up's cutoff, and never past the Inbox window. It used to be
+        taken as read through: on 12-11, five busy groups after a five-hour sleep, the rest never read."""
+        if getattr(self.backend, "live_redelivered", False):
+            log.info("catch-up: reached a chat's history depth limit (pages)")
+            return
+        floor = cycle.started - self.timing.inbox_window
+        pos = known if known is not None else 1
+        if known is None:
+            floor = max(floor, since)
+        n = self._owe_at(chat_id, max(1, pos), floor, cycle.epoch, start=before, floor=floor)
+        if n is None:
+            return
+        log.warning("catch-up: reached a chat's history depth limit (pages: %d): the rest is read on as history soon "
+                    "(%d chat(s) owed)", cap, n)
+
+    def _missed_ats(self, cycle: _CatchUp) -> None:
+        """Once a catch-up is over: the @s of the user it read in that 自动代答 will never answer (a catch-up's
+        messages are history), told in one notice (P1, MISSED_AT_EVERY at most, through the notice the link alerts
+        use): someone else's, a person's (as the store knows the sender), in a group the user has 自动代答 on, older
+        than agent_fresh (a fresh one's push may still come, and is answered then), with no word of the user's in that
+        group since. A lid closed for hours used to leave them to be found."""
+        ats, cycle.ats = cycle.ats, []
+        agent = self.agent
+        if not ats or cycle.first or agent is None or not (agent.enabled and agent.auto) or self.store is None:
+            return
+        now = time.time()
+        with self.owned(cycle.epoch) as ok:
+            if not ok:
+                return
+            auto = set(self.store.autoreply_chats())
+            rows = [r for r in ats if r.get("chat_id") in auto and not views.is_system(r)
+                    and now - float(r.get("at") or 0) > self.timing.agent_fresh]
+            kinds = self.store.people_kinds(list({str(r.get("sender_id") or "") for r in rows}))
+            missed = []
+            for r in rows:
+                if kinds.get(str(r.get("sender_id") or "")) != "user":
+                    continue
+                chat = self.store.get_chat(r["chat_id"])
+                if chat is None or views.chat_kind(chat) == "dm":
+                    continue
+                if self.store.recent_own_messages(r["chat_id"], float(r.get("at") or 0), now):
+                    continue  # the user spoke there since
+                missed.append(r)
+            try:
+                last = float(self.store.meta_get(MISSED_AT) or 0)
+            except ValueError:
+                last = 0.0
+        if not missed:
+            return
+        groups = len({r["chat_id"] for r in missed})
+        if 0 <= now - last < MISSED_AT_EVERY:
+            log.info("catch-up: %d @(s) in %d group(s) came too late for 自动代答; told within the hour already",
+                     len(missed), groups)
+            return
+        watch = getattr(self, "link_watch", None)
+        if watch is None or not watch.can_notify():
+            log.info("catch-up: %d @(s) in %d group(s) came too late for 自动代答 (no notify permission)",
+                     len(missed), groups)
+            return
+        with self.owned(cycle.epoch) as ok:
+            if not ok:
+                return
+            self.store.meta_set(MISSED_AT, repr(now))  # before it is asked: a restart meanwhile never sends it twice
+        name = self.platform.name
+        try:
+            self.hub.request("POST", "/api/v1/notify", {
+                "id": ("openmate-missed-at-" + self.cid)[:56],
+                "title": "%s：合盖或断线期间有 %d 条 @ 没有自动代答" % (name, len(missed)),
+                "body": ("合盖或断线期间，开了自动代答的 %d 个群里有 %d 条 @ 我的消息，连上后才补读进来，已经过了 %d 分钟，"
+                         "没有自动代答，你之后也没在这些群里说过话。可以在收件箱里看。") % (
+                    groups, len(missed), max(1, int(self.timing.agent_fresh // 60))),
+                "push_level": "P1"}, timeout=NOTIFY_WAIT)
+        except Exception as e:  # noqa: BLE001 (never sent twice: written down as sent already)
+            log.info("catch-up: the notice of @s that came too late was not sent (%s)", type(e).__name__)
+            return
+        log.info("catch-up: %d @(s) in %d group(s) came too late for 自动代答: the user was told", len(missed), groups)
+
+    # ------------------------------------------------------------------ the tail sweep
+
+    def _tail_sweep_soon(self) -> None:
+        with self.lock:
+            if self._tail_running or self.closing.is_set():
+                return
+            self._tail_running = True
+            gen = self._gen
+
+        def run():
+            try:
+                self._tail_sweep(gen)
+            except CredentialsExpired:
+                log.info("tail sweep: the sign-in is gone")
+            except BackendError as e:
+                log.info("tail sweep: could not read (%s)", e.kind)
+            except Exception as e:
+                if not self.closing.is_set():
+                    log.warning("tail sweep failed (%s)", type(e).__name__)
+            finally:
+                with self.lock:
+                    self._tail_running = False
+
+        threading.Thread(target=run, name="openmate-tail", daemon=True).start()
+
+    def _tail_sweep(self, gen: int) -> None:
+        """While the link is up, every Timing.tail_sweep (the done loop): the top of the recent-chat feed against the
+        store. A chat whose newest message the service places after the store's newest (a push that never came: most
+        top-level cards never come live, 2026-12-14) has its latest page read as history: in the Inbox within minutes,
+        nothing in it acted on (/agent and 自动代答 take what comes live). A position read for is not read for again;
+        TAIL_SWEEP_CHATS chats a sweep at most. Not while a catch-up runs (it reads them itself)."""
+        t = self.timing
+
+        def going(epoch: Optional[int] = None) -> bool:
+            with self.lock:
+                return (gen == self._gen and self.link == "up" and not self.closing.is_set()
+                        and not self._catchup_running and self.store is not None and self.backend is not None
+                        and (epoch is None or epoch == self._account_epoch))
+
+        if t.tail_sweep <= 0 or not going() or not getattr(self.backend, "feed_positions", False):
+            return
+        epoch = self.account_epoch()
+        page = self.backend.recent_chats_page(max(1, t.catchup_chats), None)
+        if page is None or not going(epoch):
+            return
+        with self.lock:
+            if self._tail_epoch != epoch:
+                self._tail_seen, self._tail_epoch = {}, epoch
+            seen = self._tail_seen
+        due = []
+        for chat in page.chats:
+            pos = chat.last_position
+            if type(pos) is not int or pos <= 0 or seen.get(chat.id, 0) >= pos:
+                continue
+            newest = self.store.newest_position(chat.id)
+            if newest is not None and newest >= pos:
+                seen[chat.id] = pos
+                continue
+            due.append((chat, pos))
+        read = added = 0
+        for chat, pos in due[:TAIL_SWEEP_CHATS]:
+            if not going(epoch):
+                return
+            with self.owned(epoch) as ok:
+                if not ok:
+                    return
+                if self.store.get_chat(chat.id) is None:
+                    self.store.upsert_chat(chat)
+            got = self.backend.history(chat.id, None, max(1, t.catchup_messages))
+            if not going(epoch):
+                return
+            seen[chat.id] = pos
+            read += 1
+            added += len(self.ingest(got, live=False, epoch=epoch, catchup=True))
+        if added:
+            log.info("tail sweep: %d message(s) the live link did not bring, from %d chat(s)", added, read)
+            self.mark_changed("inbox", "chats")
 
     # ------------------------------------------------------------------ storing messages
 
@@ -2684,7 +2929,7 @@ class ConnectorApp:
             cached = self._inbox_cache
             # Refresh decisions need the current check times, even when no chat or message changed. These small
             # batched reads also cover values changed without going through the Store's write methods.
-            if (cached is None or cached.key != key or cached.at > now or cached.oldest < since
+            if (cached is None or cached.key != key or cached.at > now or cached.oldest < since or now >= cached.ripe
                     or cached.mutes != self._inbox_mutes(store, cached.mutes)
                     or cached.avatars != self._inbox_avatars(store, cached.avatars)):
                 cached = self._collect_chat_inbox(store, key, now, since, settings)
@@ -2736,7 +2981,8 @@ class ConnectorApp:
             mute, _ = mutes.get(cid, ("", 0.0))
             chat_key = (scope, versions[cid], chat, topics, topics_from, mute, cid in triage, private)
             hit = self._inbox_chats.get(cid)
-            if hit is not None and hit[0] == chat_key:
+            # (its fourth: when an unreadable @ or direct message in it becomes a placeholder line: drawn again then)
+            if hit is not None and hit[0] == chat_key and (len(hit) < 4 or now < hit[3]):
                 entries[cid] = hit  # (its wants, the third: asked about again, at most once per read_retry)
             else:
                 missing[TOPIC_ROWS if topics else 60][cid] = chat_key
@@ -2754,13 +3000,15 @@ class ConnectorApp:
                 hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
                                             and (chat.get("peer_id") or store.dm_peer(cid)) in private)
                 topic_times: Dict[str, float] = {}
+                ripening: List[float] = []
                 items = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                            topic_times=topic_times, platform=platform, tz=tz, me=me, rules=rules,
                                            can_reply=can_reply, mute=mute, triage=sort_by_model, private=hidden,
                                            reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response,
-                                           reads=reads.get(cid, set()) if read_reply else None, wants=wants)
+                                           reads=reads.get(cid, set()) if read_reply else None, wants=wants,
+                                           now=now, ripening=ripening)
                 entries[cid] = (chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items],
-                                tuple(wants))
+                                tuple(wants), min(ripening, default=float("inf")))
                 wants.clear()
         self._inbox_chats = entries
 
@@ -2778,7 +3026,8 @@ class ConnectorApp:
             avatar = avatars.get(cid, ("", 0.0))[0]
             things.extend(dict(item, avatar=avatar) if avatar else item for item in items)
         wanted = tuple(w for cid in visible for w in (entries[cid][2] if len(entries[cid]) > 2 else ()))
-        return _InboxCollection(key, now, oldest, {"things": things}, mutes, avatars, wanted)
+        ripe = min((e[3] for e in entries.values() if len(e) > 3), default=float("inf"))
+        return _InboxCollection(key, now, oldest, {"things": things}, mutes, avatars, wanted, ripe)
 
     @staticmethod
     def _inbox_mutes(store: Store, groups: Iterable[str]) -> Dict[str, Tuple[str, float]]:

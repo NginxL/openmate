@@ -560,6 +560,72 @@ def thread_notice(payload: bytes) -> dict:
     return {"threadId": _id(n.threadId), "lastMessageId": _id(n.lastMessageId)}
 
 
+TALLY_EVERY = 3600.0  # an hourly tally (Tally) goes to the log this often
+TALLY_KINDS_MOST = 12  # …naming this many of its kinds at most, the most frequent first
+# the fields of a messages.PushMessagesRequest counted for the live link's tally (push_counts): only "messages" is read
+PUSH_FIELDS = ("messages", "channelInvisibleMessages", "feedCards", "feedCardsV2", "messagesAtMe", "threads", "notices",
+               "participatedMessageIds")
+
+
+class Tally:
+    """Counts by kind, said in one log line an hour (when something was counted): diagnostics without a line per event.
+    Kinds are fixed names and flag combinations, never ids or content."""
+
+    def __init__(self, what: str, clock: Callable[[], float] = time.monotonic, every: float = TALLY_EVERY):
+        self.what, self.clock, self.every = what, clock, every
+        self.lock = threading.Lock()
+        self.started: Optional[float] = None
+        self.counts: Dict[str, int] = {}
+
+    def add(self, kind: str, n: int = 1) -> None:
+        if n <= 0:
+            return
+        with self.lock:
+            if self.started is None:
+                self.started = self.clock()
+            self.counts[kind] = self.counts.get(kind, 0) + n
+        self.tick()
+
+    def tick(self) -> None:
+        """The tally in the log once its hour is over (the live link's deliveries look about every minute)."""
+        with self.lock:
+            if self.started is None or self.clock() - self.started < self.every:
+                return
+            counts, self.counts, self.started = self.counts, {}, None
+        if not counts:
+            return
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        shown = "; ".join("%s=%d" % kv for kv in ranked[:TALLY_KINDS_MOST])
+        more = len(ranked) - TALLY_KINDS_MOST
+        log.info("%s in the last hour: %s%s", self.what, shown, " (and %d more kinds)" % more if more > 0 else "")
+
+
+def push_counts(payload: bytes) -> Dict[str, int]:
+    """How many entries each field of a messages.PushMessagesRequest holds (PUSH_FIELDS; those with any): counts only."""
+    from larkx.proto import lark_all_pb2
+
+    req = lark_all_pb2.messages.PushMessagesRequest()
+    req.ParseFromString(payload)
+    out: Dict[str, int] = {}
+    for name in PUSH_FIELDS:
+        try:
+            n = len(getattr(req, name))
+        except (AttributeError, TypeError):  # an older LarkAgentX's classes may lack a field
+            continue
+        if n:
+            out[name] = n
+    return out
+
+
+def feed_card_count(payload: bytes) -> int:
+    """How many feed cards a feed.PushFeedCardsRequest names (the chats whose feed entry changed)."""
+    from larkx.proto import lark_all_pb2
+
+    req = lark_all_pb2.feed.PushFeedCardsRequest()
+    req.ParseFromString(payload)
+    return len(req.cards)
+
+
 def entity_edited(v: dict) -> Optional[bool]:
     """push_edited for an entity dict: True for an edit, False only when it says status NORMAL with no edit."""
     status = str(v.get("status") or "")
@@ -1246,6 +1312,7 @@ class LarkXBackend(Backend):
     rerender_types = RERENDER_TYPES
     rerender_empty = RERENDER_EMPTY
     done_marks = True  # a chat's 完成
+    feed_positions = True  # recent_chats_page says each chat's newest position (lastMessagePosition): the tail sweep
     reports_recalls = True
     has_avatars = True  # chat_info's Chat carries the chat's picture (avatar_address)
     has_mute = True  # chat_mute: the chat record's reminder switch (消息免打扰, mute_of)
@@ -1288,6 +1355,9 @@ class LarkXBackend(Backend):
         self._pushed: Dict[str, None] = {}  # ids of the messages pushes brought (PUSHED_KEEP, the newest last)
         self._fetches: List[float] = []  # when thread notices made a read (THREAD_FETCH_PER_MINUTE)
         self._cmds_noted: Set[int] = set()
+        # what the live link brought, by command and push field (counts only): whether the top-level cards that never
+        # come live (2026-12-14: 3% of them did) come on a field or a command not read here, or not at all
+        self._live_tally = Tally("live link frames")
         self._card_holes: Dict[str, dict] = {}  # message id → a card read with no words: its header and host (newest last)
         self._card_pushes: List[float] = []  # when pushed cards were asked for (CARD_PUSH_ASKS_PER_MINUTE)
         self._card_asked: Dict[str, float] = {}  # pushed card → when it was asked for (CARD_PUSH_AGAIN)
@@ -1714,6 +1784,8 @@ class LarkXBackend(Backend):
         except Exception:
             return
         sid, cmd = packet.get("sid"), packet.get("cmd")
+        tally = self._live_tally
+        tally.add("cmd%s" % cmd)
         if sid is not None:
             try:
                 await client.send_ack(ws, sid)
@@ -1750,6 +1822,11 @@ class LarkXBackend(Backend):
                 marks = pushed_threads(packet["payload"])
             except Exception as e:  # the messages are read all the same: where each shows is then not known
                 log.info("where pushed messages show could not be read (%s)", type(e).__name__)
+            try:
+                for name, n in push_counts(packet["payload"]).items():
+                    tally.add("push." + name, n)
+            except Exception:  # diagnostics only
+                tally.add("push.unreadable")
         try:
             pushed = d.decode_push_messages(raw)
         except Exception:
@@ -1770,6 +1847,8 @@ class LarkXBackend(Backend):
                 if hit is not None:
                     m["_placement"] = hit
                 inbox.put(m)
+            elif mid and mid not in recalled:
+                tally.add("push.no_sender")  # dropped: a message with no sender is never handed over
 
     def _deliver(self, inbox: "queue.Queue", client, me: Account, on_message, on_recalled) -> None:
         """Maps pushed messages and hands them to the core in order, off the connection's loop (the core may look
@@ -1800,6 +1879,8 @@ class LarkXBackend(Backend):
                      noted: Dict[str, float], what: Optional[list] = None) -> bool:
         """One turn of _deliver: the group list and the cards due, then one item handed over (its kind in what[0]).
         False when the connection ended (the None its end queues)."""
+        self._live_tally.tick()
+        _BLANK_TALLY.tick()
         try:
             self._refresh_groups(client, me)  # cheap unless due: due ones read in a thread of their own
         except Exception as e:  # the messages go on either way
@@ -2287,6 +2368,8 @@ class LarkXBackend(Backend):
         except Exception as e:
             log.info("a chat change could not be decoded (%s)", type(e).__name__)
             return
+        self._live_tally.add("chats.chats", len(d.get("chats") or {}))
+        self._live_tally.add("chats.invalid", len(d.get("inValidChatIds") or []))
         self._apply_chats(d.get("chats") or {}, [str(x) for x in d.get("inValidChatIds") or []], me)
 
     def _apply_chats(self, chats: dict, gone: List[str], me: Account) -> None:
@@ -2489,6 +2572,10 @@ class LarkXBackend(Backend):
 
     def _feed_cards(self, payload: bytes) -> None:
         """Feed cards that changed: the chats the user moved to 完成 go to the core (on_chats_done)."""
+        try:
+            self._live_tally.add("feed_cards.cards", feed_card_count(payload))
+        except Exception:  # diagnostics only
+            self._live_tally.add("feed_cards.unreadable")
         try:
             done = pushed_done(payload)
         except Exception as e:
@@ -3725,7 +3812,9 @@ class LarkXBackend(Backend):
                 priority = (card.get("feedCardField") or {}).get("priorityInfo") or {}
                 marks = priority.get("priorityMsgType2SinglePriorityMsg") or {}
                 at_me = cid in mentioned or any(k in marks for k in FEED_UNREAD_AT)
-                out.append(dataclasses.replace(chat, last_active_at=at if at > 0 else None, at_me=at_me))
+                last = _int((info or {}).get("lastMessagePosition"))  # (a chat read on its own here says none)
+                out.append(dataclasses.replace(chat, last_active_at=at if at > 0 else None, at_me=at_me,
+                                               last_position=last if last > 0 else None))
             now = time.monotonic()
             with self._lock:
                 if self._still(me) and not getattr(_READS_ONLY, "on", False):
@@ -5120,6 +5209,7 @@ def share_calendar_text(data: dict) -> str:
 
 
 _SHAPES_SEEN: Set[str] = set()
+_BLANK_TALLY = Tally("messages read as nothing (entity flags)")
 
 
 def shape_of(value, depth: int = 0) -> str:
@@ -5443,6 +5533,10 @@ def entity_flags(entity: dict) -> dict:
         "state": {k: v for k, v in sorted(state.items()) if v not in (None, False, 0, "")},
         "displayMode": entity.get("displayMode"),
         "references": len(entity.get("references") or []),
+        # whether this account may see it, its state, an AI's message, a greyed content (2026-12-14: which of these
+        # tells a body the service leaves out, dlpReviewState PASS and characterLength > 0 notwithstanding)
+        "isVisible": entity.get("isVisible"), "isVisibleV2": entity.get("isVisibleV2"), "status": entity.get("status"),
+        "aiInfo": entity.get("aiInfo") is not None, "setContentGray": entity.get("setContentGray"),  # (set: {} too)
     }
 
 
@@ -5459,13 +5553,13 @@ def rich_shape(rich: dict) -> str:
 
 
 def note_flags(name: str, flags: dict) -> None:
-    """A message read as nothing: its entity's flags in the log (values: flags and sizes, no content), once each."""
-    line = json.dumps(flags, sort_keys=True, default=str)
-    key = name + "flags" + line
-    if key in _SHAPES_SEEN or len(_SHAPES_SEEN) > 200:
-        return
-    _SHAPES_SEEN.add(key)
-    log.info("a %s message read as nothing; its entity: %s", name, line[:800])
+    """A message read as nothing: its entity's flags (flags and sizes, no content) counted by combination, the sizes as
+    "0" or ">0", and said once an hour (_BLANK_TALLY). It was a line for each, again at each re-read and restart."""
+    kept = dict(flags)
+    for k in ("content", "characterLength", "hangPoints", "references"):
+        if type(kept.get(k)) is int and kept[k] > 0:
+            kept[k] = ">0"
+    _BLANK_TALLY.add(name + " " + json.dumps(kept, sort_keys=True, default=str, separators=(",", ":"))[:600])
 
 
 def note_shape(name: str, data: dict, extra: str = "") -> None:

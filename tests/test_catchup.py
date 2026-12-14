@@ -460,7 +460,8 @@ class CatchUpTest(unittest.TestCase):
         away(h, flood)
 
     def test_paging_that_makes_progress_goes_on_after_the_shortest_wait(self):
-        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=4))
+        # (the team group has an @ of the user: a chat the catch-up reads first, with its own page cap)
+        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=4, catchup_priority_pages=4))
         h.sign_in()
         chat = "chat_example_team"
         delays = []
@@ -470,7 +471,10 @@ class CatchUpTest(unittest.TestCase):
                 delays.append(h.app._catchup_timer.delay)
                 h.app._catchup_timer.fire(h)
         self.assertEqual(delays, [h.app.timing.catchup_retry_min] * 3, "each round stopped at the page cap with more read")
-        self.assertEqual(len(reads_of(h, chat)), 4)
+        reads = reads_of(h, chat)
+        self.assertGreater(len(reads), 4, "the catch-up's four, then the rest owed")
+        self.assertIsNotNone(reads[4][1], "read on from where the catch-up stopped, not from the newest")
+        self.assertLess(reads[4][1], reads[3][1])
         self.assertTrue(any("reason=cap" in line and "(in 30s)" in line for line in logs.output))
 
     def test_a_failed_round_backs_off_by_the_failures_alone(self):
@@ -877,6 +881,8 @@ class CatchUpTest(unittest.TestCase):
             world.add_chat(Chat(chat, "group", chat))
             for _ in range(40):
                 world.make(chat, "user_example_a", "old", ago=86400)
+            # known to the store already (a live message in a chat new to it has the page before it read)
+            h.app.store.add_messages([world.history[chat][-1]], from_history=True)
             world.push(chat, "user_example_a", "live", ago=3600 - i)
         world.push("group-79", "user_example_a", "last live message before the outage")
         missed = []
@@ -948,7 +954,7 @@ class CatchUpTest(unittest.TestCase):
         self.assertIsNone(h.app._catchup_timer)
 
     def test_history_depth_cap_spans_attempts(self):
-        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=2))
+        h = Harness(self, timing=fast(catchup_pages=1, catchup_max_pages=2, catchup_priority_pages=2))
         h.sign_in()
         chat = "chat_example_team"
 
@@ -960,9 +966,12 @@ class CatchUpTest(unittest.TestCase):
         with patch("openmate_core.app.Timer", RetryTimer), self.assertLogs("openmate", "INFO") as logs:
             away(h, flood)
             h.app._catchup_timer.fire(h)
-        self.assertEqual(len(reads_of(h, chat)), 2)
-        self.assertIsNone(h.app._catchup_timer)
-        self.assertTrue(any("history depth limit" in line for line in logs.output))
+        reads = reads_of(h, chat)
+        self.assertIsNone(h.app._catchup_timer, "the catch-up is done with it after two pages")
+        self.assertTrue(any("history depth limit (pages: 2): the rest is read on as history soon" in line
+                            for line in logs.output))
+        self.assertEqual(reads[2], (chat, reads[1][1] - 30, 30), "the rest, read on from where the catch-up stopped")
+        self.assertIn(chat, json.loads(h.app.store.meta_get("catchup_owed") or "{}"), "owed till it is read through")
 
     def test_history_stops_when_a_page_reaches_the_three_day_window(self):
         h = Harness(self, world=FixtureWorld(seed=False), timing=fast(catchup_messages=2))
@@ -1464,6 +1473,198 @@ class OwedTest(unittest.TestCase):
             caught_up(h)
         self.assertIn(old.id, stored(h, self.CHAT), "the older one read again")
         self.assertEqual(h.app.store.meta_get("catchup_owed"), "")
+
+
+TEAM = "chat_example_team"
+NOTIFY_SCOPES = ["agents.control", "agents.read", "assistant.ask", "kb.read", "notify"]
+
+
+class DeepGapTest(unittest.TestCase):
+    """A chat read to its page cap on one connection: a direct chat (or one @-ing the user) is read further; the rest
+    of any other is owed, read on soon from where the catch-up stopped (12-11: five busy groups' rest never read)."""
+
+    def test_a_gap_of_700_a_direct_chat_is_read_through_and_a_group_owes_the_rest(self):
+        h = Harness(self, timing=fast(catchup_pages=30, catchup_budget=5000, catchup_retry_min=0.1))
+        h.sign_in()
+        dm, group = "chat_example_dm_a", "chat_example_chatter"
+        missed = {dm: [], group: []}
+
+        def flood():
+            for chat in (dm, group):
+                for i in range(700):
+                    missed[chat].append(h.world.make(chat, "user_example_a", "断线时的第 %d 条" % i))
+
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, flood)
+            wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", timeout=10, what="nothing owed any more")
+        capped = [line for line in logs.output if "history depth limit (pages" in line]
+        self.assertEqual(len(capped), 1, "the group only: the direct chat is read through")
+        self.assertIn("(pages: 20): the rest is read on as history soon (1 chat(s) owed)", capped[0])
+        self.assertTrue(capped[0].startswith("WARNING"))
+        for chat in (dm, group):
+            ids = set(stored(h, chat))
+            self.assertEqual([m.id for m in missed[chat] if m.id not in ids], [], chat)
+        self.assertEqual(h.http.starts(), [], "history: nothing acted on")
+
+    def test_a_busy_chat_new_to_the_store_is_owed_down_to_its_cutoff_only(self):
+        h = Harness(self, timing=fast(catchup_pages=30, catchup_budget=5000, catchup_retry_min=0.1))
+        h.sign_in()
+        caught_up(h)
+        chat = "chat_example_busy_new"
+        made = {"old": [], "new": []}
+
+        def opened():
+            h.world.add_chat(Chat(chat, "group", "示例新开的大群", members=200))
+            made["old"] += [h.world.make(chat, "user_example_a", "很早以前", ago=6 * 3600) for _ in range(3)]
+            made["new"] += [h.world.make(chat, "user_example_a", "断线时的第 %d 条" % i) for i in range(700)]
+
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, opened)
+            wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", timeout=10, what="nothing owed any more")
+        self.assertTrue(any("history depth limit (pages: 20)" in line for line in logs.output))
+        ids = set(stored(h, chat))
+        self.assertEqual([m.id for m in made["new"] if m.id not in ids], [], "every message since the cutoff")
+        self.assertEqual([m.id for m in made["old"] if m.id in ids], [], "none before it, as the catch-up keeps none")
+
+
+class NewChatTest(unittest.TestCase):
+    def test_a_chat_new_to_the_store_has_the_page_before_its_first_live_message_read(self):
+        h = Harness(self, config={"agent": True}, timing=fast(catchup_retry_min=0.1))
+        h.sign_in()
+        caught_up(h)
+        chat = h.world.add_chat(Chat("chat_example_joined", "group", "示例刚进的群", members=4))
+        h.app.store.autoreply_set(chat.id, True)
+        before = h.world.make(chat.id, "user_example_b", "@示例用户 你进群前我就 @ 了你", at_me=True)
+        h.world.push(chat.id, "user_example_c", "欢迎新同学")
+        wait_until(lambda: h.app.store.message(chat.id, before.id) is not None, timeout=5, what="the @ before it")
+        self.assertTrue(h.app.store.message(chat.id, before.id)["from_history"])
+        self.assertEqual(h.app.store.runs_for_request(chat.id, before.id), [], "history: never answered")
+        wait_until(lambda: h.app.store.meta_get("catchup_owed") == "", what="nothing owed any more")
+        h.world.history_calls.clear()
+        h.world.push(chat.id, "user_example_c", "第二条")
+        h.world.push("chat_example_chatter", "user_example_c", "一个早有消息的群")
+        wait_until(lambda: len(stored(h, chat.id)) == 3, what="the second")
+        caught_up(h)
+        self.assertEqual(h.world.history_calls, [], "a chat the store has: nothing read")
+
+
+class TailSweepTest(unittest.TestCase):
+    """While the link is up, the feed's top against the store: what no push brought (most top-level cards) is read as
+    history within a sweep."""
+
+    def test_a_card_no_push_brought_is_read_as_history_within_a_sweep(self):
+        h = Harness(self, config={"agent": True}, timing=fast(tail_sweep=0.2))
+        h.sign_in()
+        caught_up(h)
+        h.app.store.autoreply_set(TEAM, True)
+        card = h.world.make(TEAM, "bot_example_notice", "@示例用户 今天的构建卡片", at_me=True, type="CARD")
+        with self.assertLogs("openmate", "INFO") as logs:
+            wait_until(lambda: h.app.store.message(TEAM, card.id) is not None, timeout=5, what="the sweep")
+        self.assertTrue(h.app.store.message(TEAM, card.id)["from_history"])
+        self.assertEqual(h.app.store.runs_for_request(TEAM, card.id), [], "history: nothing acted on")
+        self.assertEqual(h.http.starts(), [])
+        self.assertTrue(any("tail sweep: 1 message(s) the live link did not bring, from 1 chat(s)" in line
+                            for line in logs.output))
+
+    def test_a_position_read_for_is_not_read_for_again(self):
+        h = Harness(self, timing=fast(tail_sweep=0.1))
+        h.sign_in()
+        caught_up(h)
+        reads = []
+        real = h.app.backend.history
+
+        def history(chat_id, before, limit):
+            reads.append(chat_id)
+            return [] if chat_id == TEAM else real(chat_id, before, limit)  # the service gives nothing back
+
+        with patch.object(h.app.backend, "history", side_effect=history):
+            h.world.make(TEAM, "user_example_b", "@示例用户 读不回来的那条", at_me=True)
+            wait_until(lambda: TEAM in reads, timeout=5, what="the first sweep's read")
+            n = len(h.world.recent_page_calls)
+            wait_until(lambda: len(h.world.recent_page_calls) >= n + 3, timeout=5, what="three sweeps more")
+        self.assertEqual(reads.count(TEAM), 1, "the same position is not read for again")
+        self.assertEqual(reads, [TEAM], "chats whose newest the store has are not read at all")
+
+    def test_no_sweep_while_the_link_is_down_or_a_catch_up_runs(self):
+        h = Harness(self)  # (tail_sweep 300: only the sweeps called here)
+        h.sign_in()
+        caught_up(h)
+        card = h.world.make(TEAM, "bot_example_notice", "@示例用户 卡片", at_me=True, type="CARD")
+        n = len(h.world.recent_page_calls)
+        with h.app.lock:
+            h.app._catchup_running = True
+        try:
+            h.app._tail_sweep(h.app._gen)
+        finally:
+            with h.app.lock:
+                h.app._catchup_running = False
+        self.assertEqual(len(h.world.recent_page_calls), n, "not while a catch-up runs")
+        down(h)
+        h.app._tail_sweep(h.app._gen)
+        self.assertEqual(len(h.world.recent_page_calls), n, "not while the link is down")
+        self.assertIsNone(h.app.store.message(TEAM, card.id))
+        h.world.listen_error = None
+        h.wait_ok()
+        caught_up(h)
+        h.app._tail_sweep(h.app._gen)
+        self.assertEqual(len(h.world.recent_page_calls), n + 2, "the catch-up's page, then the sweep's")
+
+
+class MissedAtTest(unittest.TestCase):
+    """@s a catch-up read in too late for 自动代答: told once (P1), an hour apart at most."""
+
+    def setUp(self):
+        self.h = h = Harness(self, config={"agent": True}, scopes=NOTIFY_SCOPES)
+        h.sign_in()
+        caught_up(h)
+        h.app.store.autoreply_set(TEAM, True)
+        h.app.store.set_people_kinds({"user_example_b": "user", "user_example_c": "user", "bot_example_notice": "bot"})
+
+    def notices(self):
+        with self.h.http.lock:
+            return [r["body"] for r in self.h.http.requests
+                    if r["path"] == "/api/v1/notify" and str(r["body"].get("id", "")).startswith("openmate-missed-at-")]
+
+    def test_ats_brought_too_late_are_told_once(self):
+        h = self.h
+
+        def asleep():
+            h.world.make(TEAM, "user_example_b", "@示例用户 第一个问题", at_me=True, ago=1500)
+            h.world.make(TEAM, "bot_example_notice", "@示例用户 构建卡片", at_me=True, ago=1400)  # a bot's
+            h.world.make(TEAM, "user_example_b", "@示例用户 第二个问题", at_me=True, ago=1300)
+            h.world.make("chat_example_chatter", "user_example_c", "@示例用户 没开代答的群", at_me=True, ago=1200)
+            h.world.make(TEAM, "user_example_c", "@示例用户 刚刚的", at_me=True, ago=60)  # fresh: its push may come
+
+        away(h, asleep)
+        notices = self.notices()
+        self.assertEqual(len(notices), 1, notices)
+        self.assertEqual(notices[0]["push_level"], "P1")
+        self.assertIn("有 2 条 @ 没有自动代答", notices[0]["title"])
+        self.assertIn("开了自动代答的 1 个群里有 2 条", notices[0]["body"])
+        away(h, lambda: h.world.make(TEAM, "user_example_b", "@示例用户 又一个", at_me=True, ago=1300))
+        self.assertEqual(len(self.notices()), 1, "an hour apart at most")
+
+    def test_an_at_the_user_spoke_after_is_not_counted(self):
+        h = self.h
+
+        def asleep():
+            h.world.make(TEAM, "user_example_b", "@示例用户 这个问题", at_me=True, ago=1500)
+            h.world.make(TEAM, "me", "我来看", ago=1000)
+
+        away(h, asleep)
+        self.assertEqual(self.notices(), [])
+
+    def test_without_the_notify_scope_nothing_is_sent(self):
+        h = Harness(self, config={"agent": True})
+        h.sign_in()
+        caught_up(h)
+        h.app.store.autoreply_set(TEAM, True)
+        h.app.store.set_people_kinds({"user_example_b": "user"})
+        with self.assertLogs("openmate", "INFO") as logs:
+            away(h, lambda: h.world.make(TEAM, "user_example_b", "@示例用户 问题", at_me=True, ago=1500))
+        with h.http.lock:
+            self.assertFalse([r for r in h.http.requests if r["path"] == "/api/v1/notify"])
+        self.assertTrue(any("came too late for 自动代答 (no notify permission)" in line for line in logs.output))
 
 
 if __name__ == "__main__":

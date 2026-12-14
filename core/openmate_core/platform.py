@@ -156,7 +156,8 @@ class Timing:
     catchup_max_chats: int = 100  # recent chats to enumerate per attempt; a retry can take the next batch
     catchup_messages: int = 30  # messages per history page
     catchup_pages: int = 5  # history pages per chat in one attempt
-    catchup_max_pages: int = 20  # history pages per chat across all attempts on one connection
+    catchup_max_pages: int = 20  # history pages per chat across all attempts on one connection…
+    catchup_priority_pages: int = 60  # …a direct chat's and one the feed marks as @-ing the account; the rest is owed
     catchup_budget: int = 1500  # messages read per attempt at most (excluding the initial history allowance)
     catchup_margin: float = 600.0  # include activity this far before the last live receipt or catch-up
     catchup_retry_min: float = 30.0
@@ -164,6 +165,9 @@ class Timing:
     catchup_retries: int = 5  # per connection, after the first catch-up attempt
     catchup_debt_rounds: int = 3  # later catch-up rounds that may try a deferred chat
     done_check: float = 300.0  # the chats that need the user are checked this often for the service's done mark
+    # the feed's top checked this often for messages the live link did not bring (0: never), where the backend's feed
+    # says each chat's newest position (Backend.feed_positions: Feishu; WeChat's live link is redelivered instead)
+    tail_sweep: float = 300.0
     link_alert_after: float = 600.0  # the live link not up this long (awake time) is told (linkwatch.py)…
     link_alert_stable: float = 120.0  # …and back once it stayed up this long without a break…
     link_alert_check: float = 30.0  # …looked at this often while it is not

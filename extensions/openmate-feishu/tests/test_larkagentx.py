@@ -73,6 +73,21 @@ def tearDownModule():
 from larkx_fixtures import ME, CREDS, frame_msg, wait_until  # noqa: E402
 
 
+def blank_tally(test):
+    """The hourly tally of messages read as nothing, on a clock the test moves (hour_over: the hour ends, it is said)."""
+    now = [1000.0]
+    tally = larkagentx.Tally("messages read as nothing (entity flags)", clock=lambda: now[0])
+
+    def hour_over():
+        now[0] += larkagentx.TALLY_EVERY
+        tally.tick()
+    tally.hour_over = hour_over
+    patcher = patch.object(larkagentx, "_BLANK_TALLY", tally)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return tally
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         S.reset()
@@ -1715,10 +1730,12 @@ class ReadTest(Base):
             "1": {"id": "651", "type": 4, "urlPreviewHangPointMap": {"h1": {"url": url, "previewId": "p1"}}},
             "2": {"id": "652", "type": 4, "isEncrypted": True, "content": b""}}}
         larkagentx._SHAPES_SEEN.clear()
+        tally = blank_tally(self)
         with self.assertLogs("openmate.larkx", level="INFO") as logs:
             msgs = self.b.history("650", None, 10)
+            tally.hour_over()
         self.assertEqual([m.text for m in msgs], [url, ""])
-        self.assertTrue(any('"isEncrypted": true' in line for line in logs.output), logs.output)
+        self.assertTrue(any('"isEncrypted":true' in line for line in logs.output), logs.output)
         self.assertFalse(any(url in line for line in logs.output), "no content in the log")
 
     def test_a_text_held_by_feishus_data_loss_policy(self):
@@ -1728,12 +1745,38 @@ class ReadTest(Base):
             "1": {"id": "661", "type": 4, "contentState": {"dlpReviewState": 3}, "characterLength": 40},
             "2": {"id": "662", "type": 4, "contentState": {"dlpReviewState": "IN_PROGRESS"}, "characterLength": 12}}}
         larkagentx._SHAPES_SEEN.clear()
+        tally = blank_tally(self)
         with self.assertLogs("openmate.larkx", level="INFO") as logs:
             msgs = self.b.history("660", None, 10)
+            tally.hour_over()
         self.assertEqual(msgs[0].text, larkagentx.DLP_BLOCKED_TEXT, "blocked: said so, never worked around")
         self.assertEqual(msgs[1].text, "", "under review: left empty (never archived), read again by the core")
         self.assertEqual([m.blocked for m in msgs], [True, False], "the mark, not the text, keeps it from the archive")
-        self.assertTrue(any('"dlpReviewState": 3' in line for line in logs.output), logs.output)
+        self.assertTrue(any('"dlpReviewState":3' in line for line in logs.output), logs.output)
+
+    def test_messages_read_as_nothing_are_one_line_an_hour(self):
+        S.history["665"] = {i: frame_msg("66%d" % (5 + i), "665", i, {}) for i in range(1, 5)}
+        S.chats["665"] = {"id": "665", "type": 2, "name": "示例群", "lastMessagePosition": 4}
+        S.api_answers["messages.PullMessagesByPositionsRequest"] = {"messages": {
+            str(i): {"id": "66%d" % (5 + i), "type": 4, "characterLength": 10 * i, "content": b"",
+                     "contentState": {"dlpReviewState": 2}, "isVisible": True, "status": "NORMAL"}
+            for i in range(1, 4)} | {"4": {"id": "669", "type": 4, "isVisibleV2": False, "setContentGray": True,
+                                          "aiInfo": {"model": "x"}}}}
+        tally = blank_tally(self)
+        with self.assertLogs("openmate.larkx", level="INFO") as logs:
+            self.b.history("665", None, 10)
+            quiet = list(logs.output)
+            tally.hour_over()
+        self.assertFalse(any("entity flags" in line for line in quiet), "nothing until the hour is over")
+        lines = [line for line in logs.output if "messages read as nothing (entity flags) in the last hour" in line]
+        self.assertEqual(len(lines), 1, logs.output)
+        self.assertIn('"characterLength":">0"', lines[0])
+        self.assertIn('"isVisible":true', lines[0])
+        self.assertIn('"status":"NORMAL"}=3', lines[0], "the three alike are one kind, counted")
+        self.assertIn('"isVisibleV2":false', lines[0])
+        self.assertIn('"setContentGray":true', lines[0])
+        self.assertIn('"aiInfo":true', lines[0])
+        self.assertNotIn("model", lines[0], "whether it has aiInfo, never what it says")
 
     def test_a_held_text_is_not_shown_through_its_preview(self):
         url = "https://example.com/held"
@@ -3214,6 +3257,40 @@ class ListenTest(Base):
         self.assertEqual([m.id for m in self.got], ["204"])
         self.assertTrue(any("a pushed message 203 in ? says it was recalled (status DELETED)" in line
                             for line in logs.output))
+        self.assertEqual(self.error, [])
+
+    def test_the_live_link_frames_are_counted_once_an_hour(self):
+        from larkx._fake import frame, text_data
+
+        for name, fake in (("push_counts", lambda p: json.loads(p.decode("utf-8"))),
+                           ("feed_card_count", lambda p: len(json.loads(p.decode("utf-8")))),
+                           ("pushed_threads", lambda p: {}), ("pushed_done", lambda p: {})):
+            patcher = patch.object(larkagentx, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        now = [100.0]
+        self.b._live_tally = larkagentx.Tally("live link frames", clock=lambda: now[0])
+        with self.assertLogs("openmate.larkx", "INFO") as logs:
+            t = self.start()
+            S.frames.put(frame(messages=[frame_msg("301", "500", 30, text_data("一")),
+                                         frame_msg("302", "500", 31, text_data("没有发送者"), sender="")],
+                               payload=json.dumps({"messages": 2, "feedCards": 1}).encode("utf-8")))
+            S.frames.put(frame(sid="s6", cmd=larkagentx.PUSH_FEED_CARDS_CMD, payload=b'{"500": 1, "501": 2}'))
+            S.frames.put(frame(sid="s7", cmd=4242))  # a command not read here: counted all the same
+            S.frames.put(frame(messages=[frame_msg("303", "500", 32, text_data("二"))], payload=b"not json"))
+            wait_until(lambda: len(self.got) == 2, what="the messages")
+            quiet = list(logs.output)
+            now[0] += larkagentx.TALLY_EVERY
+            self.b._live_tally.tick()
+            self.stop.set()
+            t.join(5)
+        self.assertFalse(any("live link frames" in line for line in quiet), "nothing until the hour is over")
+        lines = [line for line in logs.output if "live link frames in the last hour" in line]
+        self.assertEqual(len(lines), 1, logs.output)
+        for part in ("cmd6=2", "cmd%d=1" % larkagentx.PUSH_FEED_CARDS_CMD, "cmd4242=1", "push.messages=2",
+                     "push.feedCards=1", "push.no_sender=1", "push.unreadable=1", "feed_cards.cards=2"):
+            self.assertIn(part, lines[0])
+        self.assertNotIn("没有发送者", lines[0])
         self.assertEqual(self.error, [])
 
     def test_chats_moved_to_done_reach_the_core(self):

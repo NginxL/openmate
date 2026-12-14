@@ -158,6 +158,21 @@ frame = P.Frame(payload=packet.SerializePartialToString())
 inbox = queue.Queue()
 asyncio.run(b._frame(None, None, frame.SerializePartialToString(), inbox))
 out["recall_push"] = [list(inbox.get_nowait()["recalled"]), inbox.get_nowait()["msg_id"], inbox.empty()]
+from google.protobuf import json_format as _jf
+counted = LA.messages.PushMessagesRequest()
+counted.messages["301"].id = "301"
+counted.messages["302"].id = "302"
+counted.channelInvisibleMessages.add()
+cards = LA.feed.PushFeedCardsRequest()
+cards.cards.add()
+cards.cards.add()
+seen = LA.entities.Message(isVisible=True, isVisibleV2=False, setContentGray=True)
+seen.status = 1
+seen.aiInfo.SetInParent()
+flags = larkagentx.entity_flags(_jf.MessageToDict(seen))
+out["live_counts"] = [larkagentx.push_counts(counted.SerializeToString()),
+                      larkagentx.feed_card_count(cards.SerializeToString()),
+                      {k: flags[k] for k in ("isVisible", "isVisibleV2", "status", "aiInfo", "setContentGray")}]
 pkt = b.lx.builders.build_send_message_packet("也发到群里", "900", "rid", root_id="80", thread_chat=False)
 pkt = larkagentx.also_to_chat(pkt, "81", "sync")
 lr = LA.messages.PutMessageRequest(); lr.ParseFromString(pkt.payload)
@@ -621,6 +636,10 @@ class RealLarkAgentXTest(unittest.TestCase):
             ["93", dict(none, thread_type=0, thread_known=False, status=2, chat_id="900"), ""]],
             "where pushed messages show, read from a real push; an unset thread kind is told from a quote's 0; edits")
         self.assertEqual(out["recall_push"], [["900", "201"], "202", True])
+        self.assertEqual(out["live_counts"], [
+            {"messages": 2, "channelInvisibleMessages": 1}, 2,
+            {"isVisible": True, "isVisibleV2": False, "status": "NORMAL", "aiInfo": True, "setContentGray": True}],
+            "the live link's counts and the empty messages' flags, read from LarkAgentX's own classes")
         self.assertEqual(out["code_cut"], ["/stop\nSELECT 1\n\na = 1\nb = 2", "@我 /stop"],
                          "an @自己 request keeps code blocks (no bare /stop then); the message's text as before")
         self.assertEqual(out["code_first"], "    def a():\n        pass", "a code block first keeps its indents")

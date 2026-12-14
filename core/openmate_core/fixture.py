@@ -230,6 +230,7 @@ class FixtureWorld:
 
 class FixtureBackend(Backend):
     done_marks = True
+    feed_positions = True  # recent_chats_page says each chat's newest position (the tail sweep)
 
     def __init__(self, world: Optional[FixtureWorld] = None):
         self.world = world or FixtureWorld()
@@ -358,7 +359,8 @@ class FixtureBackend(Backend):
             for chat in chats[start:start + limit]:
                 messages = w.history.get(chat.id) or []
                 rows.append(replace(chat, last_active_at=(messages[-1].at if messages else 0) if w.recent_times else None,
-                                    at_me=any(m.at_me and not m.mine for m in messages)))
+                                    at_me=any(m.at_me and not m.mine for m in messages),
+                                    last_position=messages[-1].position if messages else None))
             next_cursor = str(start + limit) if len(chats) > start + limit else None
             return RecentChatsPage(rows, next_cursor, {"chat": len(rows)} if rows else {})
 

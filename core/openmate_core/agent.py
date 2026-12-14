@@ -160,6 +160,22 @@ def bot_asks(text: str) -> bool:
     return bool(_BOT_ASKS.search(_NOT_ASKING.sub(" ", text or "")))
 
 
+# what a person's @ has when it asks the user to confirm a conclusion (a scope, an acceptance, a schedule, a plan…):
+# both a word that asks to confirm or decide and a word for what is decided. Such a request is drafted for the user to
+# approve, however well its answer can be looked up; only a question of one fact is answered directly. The line it adds
+# (CONFIRM_HINT) is a hint only: the Agent still weighs the request by the prompt's rules.
+_CONFIRM_ASKS = re.compile(r"确认|拍板|定一下|定个|对齐|同意|是否|要不要|行不行|可以吗|OK\s*吗", re.I)
+_CONFIRM_ABOUT = re.compile(r"范围|验收|排期|方案|上线|优先级|工期|资源|人力|预算|口径|结论")
+CONFIRM_HINT = "- 这条看起来是请我确认结论（或同时 @ 了别人，各人要各自表态）：按请我确认的规则起草。"
+
+
+def asks_to_confirm(text: str, at_others: bool = False) -> bool:
+    """Whether an @ reads as a request to confirm a conclusion (_CONFIRM_ASKS and _CONFIRM_ABOUT both), or @s someone
+    besides the user (each of them is to answer for themselves), read without its links and code."""
+    plain = _NOT_ASKING.sub(" ", text or "")
+    return bool(at_others or (_CONFIRM_ASKS.search(plain) and _CONFIRM_ABOUT.search(plain)))
+
+
 _LEAD_SEPARATORS = ",，:：、;；!！~～"
 _NAME_JOINERS = "-‐'’._·・"  # between letters they join one name ("Anne-Marie", "O'Neil")
 
@@ -1372,6 +1388,12 @@ class AgentRunner:
         if row.get("at") and abs(now - row["at"]) > self.app.timing.agent_fresh:
             return
         text = row.get("text") or ""
+        if row.get("blocked") or (not text.strip() and not row.get("media")):
+            # nothing this client can read (Feishu sent no body, or its policy keeps it): an answer would be to an empty
+            # question, guessed from the context. An @ with no other words still has its "@名字" and is answered
+            log.info("自动代答: not answered (%s); left for the user",
+                     "the service's policy keeps its body" if row.get("blocked") else "its body could not be read")
+            return
         if self.is_agent_text(text) or self._other_ai(text):
             return
         # a person's answer to ours is the user's (known as a person here, or once the service says so in _auto_start);
@@ -1518,6 +1540,9 @@ class AgentRunner:
                 run["asker"] = row.get("sender_name") or ""
                 run["asker_id"] = sender  # a person, as the service said just now: the one the answer @s (_asker_at)
                 run["asker_at"] = at_name
+                me = getattr(self.app, "_owner", "") or ""
+                # someone besides the user (and the asker) @-ed too: a hint to draft (asks_to_confirm, _instructions)
+                run["at_others"] = any(m and m not in (me, sender) for m in row.get("mention_ids") or ())
                 if bot:
                     run["asker_kind"] = "bot"  # its prompt says so, and how to answer nothing (_instructions)
                     run["bot_thread"] = bot_key
@@ -3552,8 +3577,10 @@ class AgentRunner:
             ]
             if not guest and not bot:
                 lines.append("- 对方要我确认、看一下、处理或跟进某件事时，不要只回「收到」「好的」「了解」「我看下」这类没内容的话。"
-                             "能查清就直接回答查到的结果。需要我拍板，或回复等于替我答应以后做事，就按上面的规则起草。"
-                             "查不清，也没有需要我决定的事，就不回复。")
+                             "只是要一个事实，能查清就直接回答查到的结果。要我确认的是结论，或需要我拍板，"
+                             "或回复等于替我答应以后做事，就按上面的规则起草。查不清，也没有需要我决定的事，就不回复。")
+                if asks_to_confirm(run.get("request_text") or "", bool(run.get("at_others"))):
+                    lines.insert(1, CONFIRM_HINT)
             return _block("instructions", "自动代答说明", "\n".join(lines))
         render_cards = cards.enabled(self.app)
         engine = self._engine(run)
@@ -3604,6 +3631,8 @@ class AgentRunner:
             escalation = [
                 "- 问到以后的安排（上线节奏、哪天发、什么时候好），或回复要替我答应以后做什么（再同步、看到后回你、发完通知、有问题找我），"
                 "都需要我决定，先起草。",
+                "- 对方是请我确认、拍板或表态一个结论（范围、验收、排期、方案、优先级、要不要包含某项、同不同意）时，即使查到了依据也先起草："
+                "草稿里写上依据和你建议的结论，由我批准后发出。只问一个事实（地址、配置值、文档在哪、谁负责、现在什么状态）才直接回答。",
                 "- 需要我拍板、承诺、给个人意见，或查完仍然没有把握时，先在这一轮的话里用一两句写清谁问了什么、你查到了什么、为什么需要我决定。这段只给我看。",
                 '- 然后只调用一次 %s_send 起草回复：chat 填 "%s"，reply_to 填 "%s"，%stext 写成我本人会发的样子。'
                 '不要写「AI」或「代答」字样，也不要说「稍后回复」。' % (c, draft["chat_id"], draft["request_id"], at),
