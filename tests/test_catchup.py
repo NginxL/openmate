@@ -1583,6 +1583,56 @@ class DefaultGapTest(unittest.TestCase):
         away(h, lambda: None)
         wait_until(lambda: all(h.app.store.message(dm, m.id) for m in made), timeout=20, what="all of it")
 
+    def cut_after_its_first_round(self, h):
+        """901 to read in a direct chat; its first round reads 150 and puts its next off (a minute)."""
+        dm = "chat_example_dm_a"
+        made, while_down = self.flood(h, dm, 901)
+        away(h, while_down)
+        self.assertIsNotNone(h.app._catchup_timer)
+        self.assertEqual(sum(1 for m in made if h.app.store.message(dm, m.id)), 150)
+        return dm, made
+
+    def test_a_restart_after_the_first_round_reads_it_all_with_or_without_feed_times(self):
+        # astra r17 #3: a restart (not a drop) after the first round, its next due: with the feed's times, and without
+        for times in (True, False):
+            with self.subTest(times=times):
+                h = Harness(self, timing=fast(catchup_retry_min=60.0))
+                h.sign_in()
+                dm, made = self.cut_after_its_first_round(h)
+                with h.world.lock:
+                    h.world.recent_times = times
+                h2 = h.restart(timing=fast(catchup_retry_min=0.05))
+                h2.wait_ok()
+                wait_until(lambda: all(h2.app.store.message(dm, m.id) for m in made), timeout=20, what="all 901")
+
+    def test_a_drop_with_the_owed_cap_full_keeps_the_chat_as_a_debt_and_reads_it_all_later(self):
+        # astra r17 #4: 500 lost live messages owed already, a drop after the first round, no feed times: the rest
+        # cannot be owed (the cap), so it is a debt, and once the others are read it is read through
+        from openmate_core import app as app_module
+
+        h = Harness(self, timing=fast(catchup_retry_min=60.0))
+        h.sign_in()
+        caught_up(h)
+        now = time.time()
+        full = {"chat_example_lost_%03d" % i: [100 + i, now - 60, now - 1000 + i, 0] for i in range(app_module.OWED_MOST)}
+        h.app.store.meta_set("catchup_owed", json.dumps(full))
+        h.app._owed, h.app._owed_synced = {}, -1
+        with patch.object(h.app, "_settle_owed"):  # (the 500 stay owed meanwhile)
+            dm, made = self.cut_after_its_first_round(h)
+            with h.world.lock:
+                h.world.recent_times = False
+            h.app.timing.catchup_retry_min = 0.05
+            away(h, lambda: None)
+            wait_until(lambda: not h.app._catchup_timer, timeout=20, what="this connection's rounds over")
+            self.assertIn(dm, debt(h), "kept as a debt, its rest could not be owed")
+        for _ in range(40):  # the 500 read (gone: nothing to read), a round at a time
+            h.app._settle_owed()
+            if not h.app._owed:
+                break
+        self.assertEqual(h.app._owed, {})
+        away(h, lambda: None)  # the debt read again; its rest owed now
+        wait_until(lambda: all(h.app.store.message(dm, m.id) for m in made), timeout=20, what="all 901")
+
     def test_a_gap_not_written_down_as_owed_is_not_taken_as_read(self):
         # astra #4: the rest of a busy group could not be written down (the store locked a moment): the catch-up keeps
         # it as a debt, so a restart right after still reads it

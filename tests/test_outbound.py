@@ -89,6 +89,34 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual(len(self.answers()), 1)
 
 
+class GuestAutoAnswerTest(unittest.TestCase):
+    def test_a_guests_at_answered_by_an_outbound_send_gets_no_direct_reply(self):
+        from test_agent import running
+
+        h = signed(self, config={"agent": True, "auto_reply_full": False})
+        h.app.store.autoreply_set(TEAM, True)
+        msg = h.world.push(TEAM, "user_example_b", "@示例用户 能承诺周五上线吗？", at_me=True)
+        run = running(h, msg)
+        self.assertTrue(run.get("guest"))
+        self.assertEqual(send(h, target=TEAM_OC, reply_to=msg.id, text="周五没问题。")["outcome"], "sent")
+        with self.assertRaisesRegex(HubSideError, "已经批准发出"):
+            h.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        self.assertEqual(len([x for x in h.sent() if x["chat"] == TEAM and "周五" in x["text"]]), 1)
+
+    def test_an_outbound_send_that_surely_failed_leaves_the_at_as_it_was(self):
+        from test_agent import running
+
+        h = signed(self, config={"agent": True})
+        h.app.store.autoreply_set(TEAM, True)
+        msg = h.world.push(TEAM, "user_example_b", "@示例用户 能承诺周五上线吗？", at_me=True)
+        run = running(h, msg)
+        h.world.send_fail = "rejected"
+        self.assertEqual(send(h, target=TEAM_OC, reply_to=msg.id, text="周五没问题。")["outcome"], "refused")
+        self.assertIsNone(h.app.store.answer_holder(TEAM, msg.id), "nobody held it before: nobody holds it now")
+        h.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        self.assertEqual(len([x for x in h.sent() if x["chat"] == TEAM and "周五" in x["text"]]), 1)
+
+
 class PrepareTest(unittest.TestCase):
     def setUp(self):
         self.h = signed(self)

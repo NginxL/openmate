@@ -350,6 +350,38 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
         self.assertIn("周会改到四点。", h.sent()[-1]["text"])
         self.assertEqual(len(self.to_the_at(h, msg)), 1)
 
+    def test_another_conversations_card_at_the_asker_is_not_held_up(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "at": ["user_example_b"], "text": "周会改到四点。"}  # (no reply_to: not an answer to it)
+        h.c("actions.describe", name=CID + "_send", args=args, conversation_id="conversation_example_mine")
+        h.c("actions.do", name=CID + "_send", request_id="mine", args=args, conversation_id="conversation_example_mine")
+        self.assertIn("周会改到四点。", h.sent()[-1]["text"])
+        self.assertIsNone(h.app.store.answer_holder(TEAM, msg.id), "the @ still the run's to answer")
+
+    def test_without_the_conversation_an_at_written_with_spaces_is_still_the_askers(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        args = {"chat": TEAM, "at": [" user_example_b "], "text": "包含甲。"}
+        with self.assertRaisesRegex(HubSideError, "reply_to 要填原来那条请求的 id"):
+            h.c("actions.do", name=CID + "_send", request_id="spaced", args=args)
+        h.tool("agent_reply", request=run["id"], text="包含甲。")
+        self.assertEqual(len(self.to_the_at(h, msg)), 1)
+
+    def test_a_card_of_one_run_quoting_another_runs_request_is_refused(self):
+        h = make(self)
+        msg, run = self.auto(h)
+        other = h.world.push(TEAM, "user_example_b", "@示例用户 另一个问题：周六能加班吗？", at_me=True)
+        second = running(h, other)
+        self.assertNotEqual(second["session_id"], run["session_id"])
+        args = {"chat": TEAM, "reply_to": other.id, "at": ["user_example_b"], "text": "周五可以上线。"}
+        for step in ("actions.describe", "actions.do"):
+            with self.assertRaisesRegex(HubSideError, "reply_to 要填原来那条请求的 id（%s）" % msg.id):
+                h.c(step, name=CID + "_send", request_id="misbound", args=args, conversation_id=run["session_id"])
+        h.tool("agent_reply", request=run["id"], text="周五可以上线。")
+        h.tool("agent_reply", request=second["id"], text="周六不加班。")
+        self.assertEqual(len([x for x in h.sent() if x["reply_to"] in (msg.id, other.id)]), 2, "one each")
+
     def test_a_card_approved_after_its_run_was_pruned_still_finds_the_at_answered(self):
         h = make(self)
         msg, run = self.auto(h)

@@ -535,6 +535,16 @@ def _check_text(text: str) -> str:
     return text
 
 
+def at_ids(raw) -> List[str]:
+    """The ids an "at" names, as the send reads them (_mentions: a string is one, each id without its spaces); what is
+    not an id is left out here (the send refuses it)."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    return [str(v or "").strip() for v in raw if isinstance(v, (str, int)) and str(v or "").strip()]
+
+
 def _mentions(app, a: dict, chat_id: str) -> List[tuple]:
     """The send's at: [(user id, name)], each person once, named as the store or the service knows them (RPCError when
     one is not a user id, is not known, or there are too many, or this platform cannot @)."""
@@ -803,7 +813,7 @@ def describe(app, params: dict) -> dict:
             summary += "\n——\n" + _image_line(pic)
         if app.agent is not None:
             # an automatic reply's draft quotes its request (auto_card_check), and its run replies no more itself
-            app.agent.auto_card_check(chat_id, reply_to, _conversation(params), a.get("at") or ())
+            app.agent.auto_card_check(chat_id, reply_to, _conversation(params), at_ids(a.get("at")))
             app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=True)
             app.agent.auto_answer_card(chat_id, reply_to)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
@@ -861,17 +871,17 @@ def do(app, params: dict) -> dict:
         def send():
             as_asked()
             pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
-            taken = False
+            taken, before = False, None
             if app.agent is not None:
-                app.agent.auto_card_check(chat_id, reply_to, _conversation(params), a.get("at") or ())
+                app.agent.auto_card_check(chat_id, reply_to, _conversation(params), at_ids(a.get("at")))
                 app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=False)
                 # an automatic reply's request is answered once, whichever way (its run's reply, or one card)
-                taken = app.agent.auto_answer_send(chat_id, reply_to, "sent:" + key)
+                taken, before = app.agent.auto_answer_send(chat_id, reply_to, "sent:" + key)
             try:
                 mid = app.send_as_user(chat_id, text, reply_to or None, root, mentions=mentions or None, rich=rich)
             except (SendRejected, RPCError):
-                if taken:  # surely not sent: the draft may be approved again
-                    app.agent.auto_answer_unsent(chat_id, reply_to, "sent:" + key)
+                if taken:  # surely not sent: back as it was (the draft may be approved again)
+                    app.agent.auto_answer_unsent(chat_id, reply_to, "sent:" + key, before)
                 raise
             # the picture where the text went: a new message of a topic group opened a topic, the picture goes in it
             new_topic = bool(pic is not None and mid and not reply_to and not root and _opens_topic(app, chat_id))

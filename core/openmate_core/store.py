@@ -470,6 +470,21 @@ class Store:
         return {r["chat_id"]: (r["before_at"], r["since"], r["rounds"]) for r in self._all(
             "SELECT chat_id, before_at, since, rounds FROM catchup_progress WHERE before_at IS NOT NULL OR rounds IS NOT NULL")}
 
+    def keep_debt(self, chat_id: str, before_at: Optional[float], since: float) -> None:
+        """A chat a catch-up read part way and could not owe its rest: a debt from these bounds (an older one's kept,
+        the earlier of each), read again by the next catch-up from the newest."""
+        def run(db):
+            r = db.execute("SELECT before_at, since, rounds FROM catchup_progress WHERE chat_id = ?", (chat_id,)).fetchone()
+            if r is not None and r[2] is not None:
+                b = before_at if r[0] is None else (r[0] if before_at is None else min(r[0], before_at))
+                db.execute("UPDATE catchup_progress SET before_at = ?, since = ? WHERE chat_id = ?",
+                           (b, min(r[1] if r[1] is not None else since, since), chat_id))
+            else:
+                db.execute("INSERT OR REPLACE INTO catchup_progress (chat_id, before_at, since, rounds) VALUES (?, ?, ?, 0)",
+                           (chat_id, before_at, since))
+
+        self._tx(run, count=False)
+
     def mark_catchup_chat(self, chat_id: str) -> None:
         self._tx(lambda db: db.execute("INSERT OR REPLACE INTO catchup_progress (chat_id) VALUES (?)",
                                        (chat_id,)), count=False)
@@ -1258,6 +1273,13 @@ class Store:
         confirmation card quotes it), "sent:<journal key>" (that card approved), "reply:<journal key>" (the run's own
         reply). None when holder has it now (it had it, nobody had, or the one who had is in over); else who has it.
         Kept ANSWER_KEEP after its last change."""
+        ok, before = self.answer_claim(chat_id, request_id, holder, over, now)
+        return None if ok else before
+
+    def answer_claim(self, chat_id: str, request_id: str, holder: str, over: Iterable[str] = (),
+                     now: Optional[float] = None) -> Tuple[bool, Optional[str]]:
+        """answer_take, saying who held it before: (taken, the holder before: None when nobody did), so a send that
+        surely did not go out gives it back to just that (answer_give)."""
         now = now or time.time()
         over = tuple(over)
 
@@ -1268,14 +1290,14 @@ class Store:
             if r is None:
                 db.execute("INSERT INTO auto_answers (chat_id, request_id, holder, updated) VALUES (?, ?, ?, ?)",
                            (chat_id, request_id, holder, now))
-                return None
+                return True, None
             if r[0] == holder:
-                return None
+                return True, holder
             if r[0] in over:
                 db.execute("UPDATE auto_answers SET holder = ?, updated = ? WHERE chat_id = ? AND request_id = ?",
                            (holder, now, chat_id, request_id))
-                return None
-            return r[0]
+                return True, r[0]
+            return False, r[0]
 
         return self._tx(run, count=False)
 
@@ -1811,7 +1833,7 @@ class Store:
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
-                       "'account_name', 'catchup_owed', 'missed_ats')")
+                       "'account_name', 'catchup_owed', 'missed_ats', 'catchup_unfinished')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))

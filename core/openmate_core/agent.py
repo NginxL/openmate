@@ -5083,29 +5083,33 @@ class AgentRunner:
         except Exception as e:  # noqa: BLE001 (kept: the request stays answered, never answered twice)
             log.info("自动代答: the hold on an answer that did not go could not be given back (%s)", type(e).__name__)
 
-    def _draftable(self, chat_id: str, request_id: str) -> bool:
-        """An automatic reply's request (one that may draft), as a card or a send meets it: one whose answer is held
-        already (auto_answers: kept even after its run is pruned), else one with such a run."""
+    def _draftable(self, chat_id: str, request_id: str, drafts: bool = True) -> bool:
+        """An automatic reply's request, as a card or a send meets it: one whose answer is held already
+        (auto_answers: kept even after its run is pruned), else one with a run that may draft (drafts), or with any
+        automatic run (a send: a guest's answer is one too)."""
         if not request_id:
             return False
         if self.store.answer_holder(chat_id, request_id) is not None:
             return True
-        return any(self._can_have_draft(r) for r in self.store.runs_for_request(chat_id, request_id))
+        return any(self._can_have_draft(r) if drafts else r.get("kind") == "auto"
+                   for r in self.store.runs_for_request(chat_id, request_id))
 
     def auto_card_check(self, chat_id: str, reply_to: str, conversation: str, at_ids: Sequence[str]) -> None:
         """A confirmation card (_send) an automatic reply drafts must quote that reply's request: one that quotes
         nothing, or another message, is refused, saying which to quote, so the run's own answer and the card's never
         both go out (a card bound to the request is one answer with the run's: auto_answer_card). Whose card it is:
-        the run whose conversation asks for it (the hub's call context, conversation_id: the run's session), else one
-        under way in that chat whose asker the card @s. Any other send (the user's own conversation, another @, a
-        direct chat) is not touched."""
-        at = {str(x) for x in at_ids or ()}
+        the run whose conversation asks for it (the hub's call context, conversation_id: Persona puts an owner
+        conversation's session there, and gives it back with the approval), and only that one, whatever else is under
+        way; only when the hub does not say, one under way in that chat whose asker the card @s (the @s as the send
+        reads them: tools.at_ids, each without the case). Any other send (another conversation, another @, a direct
+        chat) is not touched."""
+        at = {str(x).casefold() for x in at_ids or ()}
         mine = set()
         for r in self.store.runs_in_state(ACTIVE + ("done",)):
             if r["chat_id"] != chat_id or not self._can_have_draft(r):
                 continue
-            if (conversation and r.get("session_id") == conversation) or (
-                    r["state"] in ACTIVE and r.get("asker_id") and r["asker_id"] in at):
+            if r.get("session_id") == conversation if conversation else (
+                    r["state"] in ACTIVE and str(r.get("asker_id") or "").casefold() in at):
                 mine.add(r["request_id"])
         if mine and reply_to not in mine:
             raise RPCError("这是自动代答起草的回复：reply_to 要填原来那条请求的 id（%s），不能省略，也不能填别的消息"
@@ -5122,21 +5126,23 @@ class AgentRunner:
         if held is not None:
             raise RPCError(self._answered_words(held) + "，这张确认卡片不再发")
 
-    def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> bool:
+    def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> Tuple[bool, Optional[str]]:
         """A send about to answer an automatic reply's request as the user (an approved card, "sent:<its journal
-        key>"; Persona's outbound send quoting it, "sent:outbound:<key>"): it takes the request's one answer from the
-        draft (or from nobody: a card from before this version); refused when a reply of the run or another approved
-        send has it, whether or not the run is still kept. True when it took it."""
-        if not self._draftable(chat_id, request_id):
-            return False
-        held = self.store.answer_take(chat_id, request_id, holder, over=("draft",))
-        if held is not None:
-            raise RPCError(self._answered_words(held) + "，这次没有发出")
-        return True
+        key>"; Persona's outbound send quoting it, "sent:outbound:<key>"), a guest's request too: it takes the
+        request's one answer from the draft or from nobody; refused when a reply of the run or another approved send
+        has it, whether or not the run is still kept. (whether it took it, who held it before: what a send that surely
+        did not go out gives it back to, auto_answer_unsent)."""
+        if not self._draftable(chat_id, request_id, drafts=False):
+            return False, None
+        ok, before = self.store.answer_claim(chat_id, request_id, holder, over=("draft",))
+        if not ok:
+            raise RPCError(self._answered_words(before or "") + "，这次没有发出")
+        return True, before
 
-    def auto_answer_unsent(self, chat_id: str, request_id: str, holder: str) -> None:
-        """An approved card's send surely did not go out: the request goes back to being the draft's."""
-        self.store.answer_give(chat_id, request_id, holder, back="draft")
+    def auto_answer_unsent(self, chat_id: str, request_id: str, holder: str, before: Optional[str]) -> None:
+        """A send that took the request's one answer surely did not go out: back to whoever held it before (a draft,
+        or nobody: the run may still answer itself)."""
+        self.store.answer_give(chat_id, request_id, holder, back=before)
 
     def _reply_held(self, cur: dict, key: str, hold: str, text: str, image: str, quiet: bool, ats,
                     asker: Optional[tuple], pic: Optional[tuple], skipped: str) -> str:

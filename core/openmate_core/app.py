@@ -133,6 +133,7 @@ TAIL_SWEEP_CHATS = 5  # a tail sweep reads this many chats at most (Timing.tail_
 TAIL_SWEEP_PAGES = 3  # …each back to what the store had, this many pages at most
 TAIL_SWEEP_WAIT = 300.0  # a chat a sweep could not read waits this long before the next try (doubling, an hour at most)
 MISSED = "missed_ats"  # meta: @s a catch-up read in that 自动代答 never saw, waiting to be told (_missed_flush)
+UNFINISHED = "catchup_unfinished"  # meta: the chats a catch-up not over read part way, bounds and cursor (_keep_unfinished)
 MISSED_AT_EVERY = 3600.0  # one notice of them an hour at most
 MISSED_MOST = 200  # kept at most
 MISSED_TRIES = 3  # a notice the hub did not deliver is tried this many times, then let go
@@ -2007,6 +2008,8 @@ class ConnectorApp:
                 old = self._catchup_work
                 if old is not None and not old.complete and not old.first and old.epoch == self._account_epoch:
                     self._owe_unfinished(old)  # a new list now: what the one before read part way, owed from there
+                elif old is None:
+                    self._owe_unfinished_kept()  # the first since a start: what the run before read part way
                 cycle = self._new_catch_up(gen, link)
             self._check_catch_up_link(cycle)
             self._catchup_work = cycle
@@ -2103,8 +2106,15 @@ class ConnectorApp:
                 log.exception("history catch-up failed")
         finally:
             retry_at = self._schedule_catch_up_retry(cycle, attempt) if cycle is not None and not expired else "none"
-            if cycle is not None and not expired and not cycle.complete and not cycle.first and retry_at == "on reconnect":
-                self._owe_unfinished(cycle)
+            if cycle is not None and not expired and not cycle.first:
+                if cycle.complete:
+                    self._keep_unfinished(cycle, clear=True)
+                elif retry_at == "on reconnect":
+                    self._owe_unfinished(cycle)
+                elif not cycle.owed_out:
+                    # its next round put off (or none on this link): what it read part way written down first, so a
+                    # restart meanwhile owes it too
+                    self._keep_unfinished(cycle)
             if cycle is not None and not expired and cycle.complete:
                 self._missed_flush()  # read through: the @s it read in that 自动代答 never saw, told (a round cut short
                 # keeps them for the one that reads through)
@@ -2288,17 +2298,82 @@ class ConnectorApp:
     def _owe_unfinished(self, cycle: _CatchUp) -> None:
         """A catch-up the link's drop ended before it read through: each chat it read part way (a cursor) is owed the
         rest from there (_owe_rest), so the next connection's catch-up, which starts a new list (its feed may say no
-        times: one page a chat then), never takes such a chat as read with its gap still behind. Once a cycle."""
+        times: one page a chat then), never takes such a chat as read with its gap still behind; one whose rest cannot
+        be written down as owed (the cap, the store) is kept as a debt from its bounds. Once a cycle."""
         if cycle.owed_out:
             return
         cycle.owed_out = True
         for chat_id, cursor in list(cycle.pending.items()):
             bounds = cycle.bounds.get(chat_id)
             if cursor is not None and bounds is not None:
-                try:
-                    self._owe_rest(chat_id, cycle, bounds[0], bounds[1], cursor, "the connection dropped")
-                except Exception as e:  # noqa: BLE001 (the next catch-up reads it from the newest as before)
-                    log.info("catch-up: a chat read part way could not be owed its rest (%s)", type(e).__name__)
+                self._owe_or_keep(chat_id, cycle.epoch, cycle.started, bounds[0], bounds[1], cursor,
+                                  cycle.checkpoints.get(chat_id, cycle.before), "the connection dropped")
+        self._keep_unfinished(cycle, clear=True)
+
+    def _owe_or_keep(self, chat_id: str, epoch: int, started: float, known: Optional[int], since: float, cursor: int,
+                     before_at: Optional[float], why: str) -> None:
+        try:
+            if self._owe_gap(chat_id, epoch, started, known, since, cursor, why):
+                return
+        except Exception as e:  # noqa: BLE001
+            log.info("catch-up: a chat read part way could not be owed its rest (%s)", type(e).__name__)
+        try:
+            with self.owned(epoch) as ok:
+                if ok:
+                    self.store.keep_debt(chat_id, before_at, since)  # read again from the newest by the next one
+                    log.warning("catch-up: a chat read part way is kept as a debt (its rest could not be owed)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("catch-up: a chat read part way could not be kept as a debt either (%s)", type(e).__name__)
+
+    def _keep_unfinished(self, cycle: _CatchUp, clear: bool = False) -> None:
+        """What a catch-up not over yet read part way, written down (UNFINISHED: each chat's stored position, cutoff,
+        cursor and outage boundary) before its next round is put off, so a restart meanwhile still owes their rest
+        (_owe_unfinished_kept); cleared once it read through or owed them (clear)."""
+        chats = {}
+        if not clear:
+            for chat_id, cursor in cycle.pending.items():
+                bounds = cycle.bounds.get(chat_id)
+                if cursor is not None and bounds is not None:
+                    before_at = cycle.checkpoints.get(chat_id, cycle.before)
+                    chats[chat_id] = [-1 if bounds[0] is None else int(bounds[0]), float(bounds[1]), int(cursor),
+                                      -1.0 if before_at is None else float(before_at)]
+        try:
+            with self.owned(cycle.epoch) as ok:
+                if not ok:
+                    return
+                if chats:
+                    self.store.meta_set(UNFINISHED, json.dumps({"v": 1, "account": self._owner, "started": cycle.started,
+                                                                "chats": chats}, separators=(",", ":")))
+                elif self.store.meta_get(UNFINISHED):
+                    self.store.meta_delete(UNFINISHED)
+        except Exception as e:  # noqa: BLE001 (kept in memory: the next list in this run owes them as ever)
+            log.info("catch-up: what it read part way could not be written down (%s)", type(e).__name__)
+
+    def _owe_unfinished_kept(self) -> None:
+        """At the first catch-up since a start: the chats the run before read part way (UNFINISHED), owed their rest
+        (or kept as debts), and the record cleared."""
+        try:
+            epoch = self.account_epoch()
+            with self.owned(epoch) as ok:
+                if not ok:
+                    return
+                raw = self.store.meta_get(UNFINISHED)
+            doc = json.loads(raw) if raw else {}
+            if not isinstance(doc, dict) or doc.get("v") != 1 or doc.get("account") != self._owner:
+                doc = {}
+            started = doc.get("started")
+            for chat_id, v in (doc.get("chats") or {}).items():
+                if (type(started) in (int, float) and isinstance(v, list) and len(v) == 4
+                        and all(type(x) in (int, float) for x in v) and int(v[2]) > 0):
+                    self._owe_or_keep(str(chat_id), epoch, float(started), None if v[0] < 0 else int(v[0]),
+                                      float(v[1]), int(v[2]), None if v[3] < 0 else float(v[3]),
+                                      "a restart before it read through")
+            if raw:
+                with self.owned(epoch) as ok:
+                    if ok:
+                        self.store.meta_delete(UNFINISHED)
+        except Exception as e:  # noqa: BLE001 (the boundary kept for the catch-up reads them from the newest)
+            log.info("catch-up: what the run before read part way could not be owed (%s)", type(e).__name__)
 
     def _owe_rest(self, chat_id: str, cycle: _CatchUp, known: Optional[int], since: float, before: int,
                   why: str) -> bool:
@@ -2308,14 +2383,19 @@ class ConnectorApp:
         past the Inbox window. It used to be taken as read through (12-11: five busy groups after a five-hour sleep),
         or kept as a debt read from the newest again, never getting deeper. True once the rest is written down as owed
         (only then is the chat taken as read)."""
+        return self._owe_gap(chat_id, cycle.epoch, cycle.started, known, since, before, why)
+
+    def _owe_gap(self, chat_id: str, epoch: int, started: float, known: Optional[int], since: float, before: int,
+                 why: str) -> bool:
+        """_owe_rest from its parts (the catch-up's account generation and start, the chat's bounds and cursor)."""
         if getattr(self.backend, "live_redelivered", False):
             log.info("catch-up: reached a chat's history depth limit (%s)", why)
             return True
-        floor = cycle.started - self.timing.inbox_window
+        floor = started - self.timing.inbox_window
         pos = known if known is not None else 1
         if known is None:
             floor = max(floor, since)
-        n, kept = self._owe_at(chat_id, max(1, pos), floor, cycle.epoch, start=before, floor=floor, kind=OWED_GAP)
+        n, kept = self._owe_at(chat_id, max(1, pos), floor, epoch, start=before, floor=floor, kind=OWED_GAP)
         if n is None:
             return False
         if not kept:

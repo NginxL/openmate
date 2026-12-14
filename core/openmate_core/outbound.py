@@ -250,14 +250,15 @@ class Outbound:
                 app.agent.check_auto_draft(chat_id, place["reply_to"], epoch, lookup=False)
             answers = place.get("answers") or ""
             # quoting an automatic reply's request: one answer to that @, whichever way it goes (agent.auto_answer_send)
-            taken = bool(app.agent is not None and answers and app.agent.auto_answer_send(chat_id, answers, "sent:" + key))
+            taken, before = (app.agent.auto_answer_send(chat_id, answers, "sent:" + key)
+                             if app.agent is not None and answers else (False, None))
             try:
                 mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
                                        mentions=spans or None, rich=False, account=account,
                                        in_thread=place["in_thread"])
             except (SendRejected, RPCError):
-                if taken:  # surely not sent: back to the draft (or to nobody) it was
-                    app.agent.auto_answer_unsent(chat_id, answers, "sent:" + key)
+                if taken:  # surely not sent: back to just what it was (a draft, or nobody)
+                    app.agent.auto_answer_unsent(chat_id, answers, "sent:" + key, before)
                 raise
         except (SendRejected, RPCError) as e:
             app.store.send_release(key)  # surely not sent: the same request may try again
