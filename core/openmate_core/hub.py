@@ -83,7 +83,7 @@ def _date_wait(v, now: Optional[float] = None) -> float:
 class HubError(Exception):
     def __init__(self, status: int, message: str, code: str = "", retryable: Optional[bool] = None,
                  delivered: str = "", token_refused: bool = False, reason: str = "",
-                 data: Optional[dict] = None, retry_after: float = 0.0):
+                 data: Optional[dict] = None, retry_after: float = 0.0, timed_out: bool = False):
         super().__init__(message)
         self.data = data if isinstance(data, dict) else {}  # the answer's own fields (machine_name, launcher, model …)
         self.retry_after = retry_after  # the answer's Retry-After in seconds, 0 when it gave none
@@ -94,6 +94,9 @@ class HubError(Exception):
         self.delivered = delivered
         self.token_refused = token_refused
         self.reason = reason
+        # no answer in the time it was given (the client's timeout, or the caller's own time gone before it asked):
+        # nothing the hub said, unlike a refusal, a cut-off answer, an error status or an answer that does not parse
+        self.timed_out = timed_out
 
     @property
     def unreachable(self) -> bool:
@@ -195,7 +198,8 @@ class HubAPI:
         except (urllib.error.URLError, OSError) as e:
             cause = getattr(e, "reason", e) if isinstance(e, urllib.error.URLError) else e
             refused = isinstance(cause, (ConnectionRefusedError, socket.gaierror))  # not connected: nothing was sent
-            raise HubError(0, "连不上 Persona hub（%s）" % type(cause).__name__, NOT_CONNECTED if refused else NETWORK)
+            raise HubError(0, "连不上 Persona hub（%s）" % type(cause).__name__, NOT_CONNECTED if refused else NETWORK,
+                           timed_out=isinstance(cause, (socket.timeout, TimeoutError)))
         if not raw:
             return {}
         try:

@@ -40,8 +40,8 @@ def ask(h, text, chat="chat_example_team", **kw):
     return h.world.push(chat, "me", text, **kw)
 
 
-def started(h, n=1):
-    wait_until(lambda: len(h.http.starts()) >= n, what="%d conversation(s)" % n)
+def started(h, n=1, timeout=5.0):
+    wait_until(lambda: len(h.http.starts()) >= n, timeout=timeout, what="%d conversation(s)" % n)
     return h.http.starts()[n - 1]
 
 
@@ -50,8 +50,9 @@ def run_of(h, msg):
                       what="the run")
 
 
-def running(h, msg):
-    return wait_until(lambda: (lambda r: r if r and r["state"] == "running" else None)(run_of(h, msg)), what="running")
+def running(h, msg, timeout=5.0):
+    return wait_until(lambda: (lambda r: r if r and r["state"] == "running" else None)(run_of(h, msg)), timeout=timeout,
+                      what="running")
 
 
 def wait_for_recall():

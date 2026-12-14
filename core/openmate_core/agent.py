@@ -2852,27 +2852,28 @@ class AgentRunner:
     def _lookup_timeout(deadline: float) -> float:
         left = deadline - time.monotonic()
         if left <= 0:
-            raise HubError(0, "核对已到期")
+            raise HubError(0, "核对已到期", timed_out=True)
         return min(10.0, left)
 
-    def _find_start(self, run: dict, ref: str, deadline: float) -> tuple:
+    def _find_start(self, run: dict, ref: str, deadline: float, rejected: Optional[set] = None) -> tuple:
         """Match only the first user text. An unreadable or incomplete view cannot establish absence. "cut short": the
-        view is incomplete only because requests failed once the deadline had come (nothing the hub said was missing)."""
+        view is incomplete only because requests timed out as the deadline came, and no session it lists is unchecked
+        but those in rejected (read before: another request's first text), which this adds to."""
         created = float(run["created"])
         cutoff = created - self.app.timing.agent_doubt_lookback
         candidates = {}  # key by machine and session, keep reporter candidates first
-        complete = late = True  # late: all that is missing failed at the deadline
+        complete = late = True  # late: all that is missing timed out at the deadline (nothing the hub said)
 
-        def failed() -> None:
+        def failed(e: HubError) -> None:
             nonlocal complete, late
-            complete, late = False, late and time.monotonic() >= deadline
+            complete, late = False, late and e.timed_out and time.monotonic() >= deadline
 
         try:
             for row in self.hub.reporters(self._lookup_timeout(deadline)):
                 if hub_time(row.get("at")) >= created:
                     candidates[(row.get("machine_id"), row.get("session_id"))] = None
-        except HubError:
-            failed()
+        except HubError as e:
+            failed(e)
         try:
             doc = self.hub.start_candidates(self._lookup_timeout(deadline))
             rows = doc["sessions"]
@@ -2881,8 +2882,8 @@ class AgentRunner:
             for row in rows:
                 if row.get("assistant") and hub_time(row.get("updated_at")) >= cutoff:
                     candidates[(row.get("machine_id"), row.get("session_id"))] = row
-        except HubError:
-            failed()
+        except HubError as e:
+            failed(e)
 
         pending = False
         for (mid, sid) in candidates:
@@ -2903,6 +2904,8 @@ class AgentRunner:
                     if first is not None:
                         if _has_ref(first, ref):
                             return candidates[(mid, sid)] or {"machine_id": mid, "session_id": sid}, "found"
+                        if rejected is not None:
+                            rejected.add((mid, sid))  # another request's first text: it stays so
                         break
                     if not page or not res.get("more_after"):
                         pending = True
@@ -2912,8 +2915,10 @@ class AgentRunner:
                         complete = late = False
                         break
                     after = next_seq
-            except HubError:
-                failed()
+            except HubError as e:
+                failed(e)
+                if rejected is None or (mid, sid) not in rejected:
+                    late = False  # a session the hub lists that nobody has read: missing, whatever the time
         if not complete:
             return None, "cut short" if late and not pending else "incomplete"
         return None, "first item pending" if pending else "clear"
@@ -2934,14 +2939,17 @@ class AgentRunner:
         deadline = time.monotonic() + (left if left > 0 else t.agent_hub_wait)
         stable_since = previous_probe = first_clear = next_lookup = None
         absent = False
+        rejected: set = set()  # sessions whose first text was read: another request's
         quiet = run.get("kind") in QUIET_KINDS
         while not self._stop.is_set() and time.monotonic() < deadline:
             began = time.monotonic()
             try:
                 self.hub.assistant_probe(self._lookup_timeout(deadline))
             except HubError as e:
+                failed_at = time.monotonic()
                 log.info("/agent start reconciliation %s: probe HTTP %s", run["id"], e.status)
-                if not (self._short_of_time(began, deadline) and time.monotonic() >= deadline):
+                if not (e.timed_out and self._short_of_time(began, deadline) and failed_at >= deadline
+                        and previous_probe is not None and failed_at - previous_probe <= 2 * t.agent_hub_probe):
                     stable_since = previous_probe = first_clear = next_lookup = None
                     absent = False
             else:
@@ -2951,7 +2959,7 @@ class AgentRunner:
                     stable_since, first_clear, absent = now, None, False
                 previous_probe = now
                 if next_lookup is None or now >= next_lookup:
-                    found, outcome = self._find_start(run, ref, deadline)
+                    found, outcome = self._find_start(run, ref, deadline, rejected)
                     checked = time.monotonic()
                     next_lookup = checked + t.agent_doubt_lookup
                     log.info("/agent start reconciliation %s: lookup %s", run["id"], outcome)
@@ -2966,7 +2974,8 @@ class AgentRunner:
                             self._finish_start(run, fields, doubt["op_sent_at"])
                         return None
                     if outcome != "clear" or checked - now > t.agent_hub_probe:
-                        if not (outcome == "cut short" and self._short_of_time(now, deadline)):
+                        if not (outcome == "cut short" and self._short_of_time(now, deadline)
+                                and checked - now <= t.agent_hub_probe):
                             first_clear, absent = None, False
                     else:
                         first_clear = now if first_clear is None else first_clear
@@ -3001,12 +3010,14 @@ class AgentRunner:
         return None
 
     def _short_of_time(self, began: float, deadline: float) -> bool:
-        """A probe or lookup begun with less than a probe period left. One that then fails only by running into the
-        deadline failed for want of time (each request gets what is left, _lookup_timeout), not for anything the hub
-        said, and leaves the clear result of the whole ones before it standing: a wait can wake just short of the
-        deadline, and such a step then follows the last whole one. One given a whole period that still ran out was
-        slow, one that failed before the deadline failed, and one the hub answered (a truncated page, a first item still
-        on its way) answered: each of those clears it, as before."""
+        """A probe or lookup begun with less than a probe period left. A wait can wake just short of the deadline, and
+        such a step then follows the last whole one: one that fails only by timing out as the deadline comes (each
+        request gets what is left, _lookup_timeout) failed for want of time, not for anything the hub said, and leaves
+        the clear result of the whole ones before it standing, if it kept to the limits a success keeps to (a probe
+        within two periods of the last good one, a lookup within one period). Everything else clears it, as before: one
+        given a whole period that still timed out (slow), one that failed before the deadline, one that took longer
+        than those limits, any answer of the hub's (an error status, a refusal, a cut-off or malformed answer, a
+        truncated page, a first item on its way) and any session it lists that nobody has read (_find_start)."""
         return deadline - began < self.app.timing.agent_hub_probe
 
     def _reopen_start(self, run: dict, doubt: dict, epoch: Optional[int]) -> Optional[dict]:
