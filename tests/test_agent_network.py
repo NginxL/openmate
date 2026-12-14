@@ -370,9 +370,9 @@ class StartNetworkTest(unittest.TestCase):
         h.tool("agent_reply", request=run["ref"], text="重开的回答")
         self.assertEqual(len(replies(h)), 1)
 
-    def run_second_doubt(self, *, last_lookup_delay=0.0, last_probe_delay=0.0):
+    def run_second_doubt(self, *, last_lookup_delay=0.0, last_probe_delay=0.0, early_wake=0.0, cut="", lookup=1):
         app = ConnectorApp(openmate_feishu.platform(), timing=timing(
-            agent_hub_wait=5, agent_hub_probe=1, agent_doubt_age=1, agent_doubt_stable=2, agent_doubt_lookup=1))
+            agent_hub_wait=5, agent_hub_probe=1, agent_doubt_age=1, agent_doubt_stable=2, agent_doubt_lookup=lookup))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         app.store = Store(os.path.join(temp.name, "openmate.db"))
@@ -382,20 +382,36 @@ class StartNetworkTest(unittest.TestCase):
         created = time.time()
         clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: created + elapsed)
 
+        woke = []
+
         def advance(seconds):
             nonlocal elapsed
+            if start.call_count == 2 and elapsed + seconds == 7 and not woke:  # the second pass's deadline (2 + 5)
+                woke.append(seconds)
+                seconds -= early_wake
             elapsed += seconds
             return False
 
         # The second pass starts at t=2 and has enough clear probes by t=4. Delay its last lookup
         # past one probe interval, or make its last healthy probe arrive >2 intervals after the previous one.
+        # Or wake its last wait early_wake short of its deadline, and let what then runs use all the time left, as a
+        # real request would: the probe times out (cut="probe"), or answers just in time and leaves the lookup none
+        # (cut="lookup"), or the lookup, due then too (lookup=0.9), gets an answer at the deadline: a first page that
+        # does not cover the window (cut="truncated").
         def probe(timeout):
             if start.call_count == 2 and timeout == 2:
                 advance(last_probe_delay)
+            if start.call_count == 2 and timeout < 0.01 and cut in ("probe", "lookup"):
+                advance(timeout)
+                if cut == "probe":
+                    raise HubError(0, "timed out")
 
         def candidates(timeout):
             if start.call_count == 2 and timeout == 1:
                 advance(last_lookup_delay)
+            if start.call_count == 2 and timeout < 0.01 and cut == "truncated":
+                advance(timeout)
+                return {"sessions": [], "has_more": True}
             return {"sessions": []}
 
         app.hub = SimpleNamespace(health=Mock(), start_conversation=start, assistant_probe=probe,
@@ -428,6 +444,16 @@ class StartNetworkTest(unittest.TestCase):
 
     def test_second_doubt_with_a_late_probe_is_uncertain(self):
         self.assertEqual(self.run_second_doubt(last_probe_delay=1.5),
+                         "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
+
+    def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_probe(self):
+        self.assertIn("没找到", self.run_second_doubt(early_wake=0.001, cut="probe"))
+
+    def test_second_doubt_keeps_its_clear_result_when_the_window_cuts_the_last_lookup(self):
+        self.assertIn("没找到", self.run_second_doubt(early_wake=0.001, cut="lookup"))
+
+    def test_second_doubt_with_a_truncated_view_at_the_deadline_is_uncertain(self):
+        self.assertEqual(self.run_second_doubt(early_wake=0.001, cut="truncated", lookup=0.9),
                          "网络中断，还没法确认 Persona 有没有为这条请求开会话。")
 
     def test_only_marked_start_401_is_retried(self):
