@@ -281,7 +281,8 @@ func styled(_ words: String, font: NSFont, ink: NSColor) -> NSAttributedString {
 func paddedBlock(horizontal: CGFloat, vertical: CGFloat, after: CGFloat) -> NSTextBlock {
     let table = NSTextTable()
     table.numberOfColumns = 1
-    table.layoutAlgorithm = .fixed
+    // not .fixed: the macOS 27 SDK's new name, which Xcode 26 (SDK 26) cannot compile; SDK 27 still takes this one
+    table.layoutAlgorithm = .fixedLayoutAlgorithm
     table.setValue(100, type: .percentageValueType, for: .width)
     let cell = NSTextTableBlock(table: table, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
     for edge: NSRectEdge in [.minX, .maxX] {
