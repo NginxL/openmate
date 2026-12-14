@@ -1835,6 +1835,7 @@ class Store:
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
                        "'account_name', 'catchup_owed', 'missed_ats', 'catchup_unfinished')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
+            db.execute("DELETE FROM meta WHERE key GLOB 'agent_conv:*'")  # its routes' shared conversations (agent.py)
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))
             return runs

@@ -245,6 +245,10 @@ class FakeHubHTTP:
         self.full: Dict[str, str] = {}  # item id → full text
         self.stop_status: Dict[str, int] = {}  # session id → HTTP status for …/stop
         self.start_fail: Optional[int] = None
+        # (status, body[, headers]) the next conversation starts answer with, in order, whatever their operation (no
+        # receipt is kept for them); then as below
+        self.start_script: List[tuple] = []
+        self.start_by_launcher: Dict[str, tuple] = {}  # launcher → (status, body) every start with it answers
         self.launcher_fallbacks: Dict[str, tuple] = {}  # requested launcher → (actual launcher, agent, model, effort)
         self.offline = 0  # the next this many requests (any route) get the manager's 503 manager_offline
         self.lost_starts = 0  # the next this many conversation starts open a conversation, but the answer is lost (502)
@@ -445,6 +449,11 @@ class FakeHubHTTP:
             if method == "POST" and p == "/api/v1/assistant/conversations":
                 if self.start_auth:
                     return 401, {"error": "令牌无效"}, {"X-Persona-Auth-Refused": "token"} if self.start_auth.pop(0) else {}
+                if self.start_script:
+                    return self.start_script.pop(0)
+                by_launcher = self.start_by_launcher.get((body or {}).get("launcher") or "")
+                if by_launcher:
+                    return by_launcher
                 if op and op in self.ops:  # a start asked again: its receipt, never a second conversation
                     rec = self.ops[op]
                     if rec["body"] != body:

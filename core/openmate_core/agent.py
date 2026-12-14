@@ -51,7 +51,7 @@ import uuid
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from . import cards, images, modelimages, placement, tone, views
+from . import cards, images, modelimages, placement, routing, tone, views
 from .backend import BackendError
 from .hub import HubError, hub_time, session_busy
 from .store import SENDS_KEEP
@@ -302,7 +302,9 @@ _MODEL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,119}")
 def parse_models(v) -> Dict[str, dict]:
     """agent_models: each line "<alias>=<model id> [effort] [launcher=<id>]" as {alias (lowercased): {"alias",
     "model", "effort", "launcher"}}. A line that is not usable (no "=", an alias of other characters, no model, a word
-    it does not know, an alias listed before) is left out, with a warning."""
+    it does not know, an alias listed before) is left out, with a warning. A line may also say how its start is
+    retried and what it falls back to (fallback=, retries=, backoff=, cooldown=: routing.py), kept as "policy"; a
+    line without them has none, and starts as it always did."""
     out: Dict[str, dict] = {}
     for line in (v if isinstance(v, (list, tuple)) else []):
         text = str(line or "").strip()
@@ -319,10 +321,13 @@ def parse_models(v) -> Dict[str, dict]:
                 spec["model"] = w
             elif is_kv and key == "launcher" and value and not spec["launcher"]:
                 spec["launcher"] = value
+            elif is_kv and key in routing.POLICY_KEYS and routing.take_option(spec, key, value):
+                pass
             elif i > 0 and not is_kv and not spec["effort"] and re.fullmatch(r"[A-Za-z]{1,16}", w):
                 spec["effort"] = w.lower()
             else:
                 ok = False
+        routing.finish_policy(spec)
         if ok and spec["model"]:
             out[alias.lower()] = spec
         else:
@@ -416,10 +421,15 @@ def _ids(v) -> frozenset:
 def parse_routes(v, main_prefix: str = DEFAULT_PREFIX) -> List[dict]:
     """agent_routes: each line "<prefix> launcher=<id> machine=<id>" (at least one of the two) as
     {"prefix", "launcher", "machine"}, the longest prefix first. A line that is not usable (no "/", a stop word, the
-    main prefix, one already listed, nothing to route to, a word it does not know) is left out, with a warning."""
+    main prefix, one already listed, nothing to route to, a word it does not know) is left out, with a warning.
+    A line may also say which conversation its requests go on in (conv=, group=, ttl=, reset=), what is said once one
+    is taken (ack=) and how its start is retried and what it falls back to (fallback=, retries=, backoff=, cooldown=):
+    routing.py. With conv= it needs neither a launcher nor a computer. A line without any of them is as it always
+    was, with no key more."""
     out: List[dict] = []
     for line in (v if isinstance(v, (list, tuple)) else []):
-        words = str(line or "").split()
+        text, ack = routing.split_ack(str(line or ""))
+        words = text.split()
         if not words:
             continue
         prefix, rest = words[0], words[1:]
@@ -430,9 +440,16 @@ def parse_routes(v, main_prefix: str = DEFAULT_PREFIX) -> List[dict]:
             key, eq, value = w.partition("=")
             if eq and key in ("launcher", "machine") and value:
                 route[key] = value
-            else:
+            elif not (eq and routing.take_option(route, key, value)):
                 ok = False
-        if ok and (route["launcher"] or route["machine"]):
+        if ack is not None:
+            ok = ok and routing.usable_ack(ack)
+            route["ack"] = ack
+        conv = route.get("conv")  # not there: not said; "": each request its own conversation, said so
+        if ("ttl" in route and conv != "chat") or (("group" in route or "reset" in route) and not conv):
+            ok = False
+        routing.finish_policy(route)
+        if ok and (route["launcher"] or route["machine"] or conv is not None):
             out.append(route)
         else:
             log.warning("agent_routes: a line is not usable and is left out: %r", str(line)[:80])
@@ -506,6 +523,18 @@ def _span(seconds: float) -> str:
 # fallback, no notice comes of it later); sent: recorded; may have gone: recorded as one, so the one reply stays taken.
 
 _NO_HOLD = object()
+CONV_META = "agent_conv:"  # the store's record of a route's shared conversation (conv=): CONV_META + its key
+
+
+class _NoGuard:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_GUARD = _NoGuard()
 
 
 def _norm_words(words: str) -> str:
@@ -737,6 +766,28 @@ class AgentRunner:
         self.engines["agent"]["aliases"] = list(self.aliases)
         # agent_models (empty by default): "/agent <alias> …" starts its conversation on that model (model_alias)
         self.models = parse_models(declared("agent_models"))
+        # a fallback names another route (its prefix) or a model alias: one that names nothing is left out
+        named = {r["prefix"].lower() for r in self.routes} | set(self.models)
+        for spec in self.routes + list(self.models.values()):
+            policy = spec.get("policy")
+            own = str(spec.get("prefix") or spec.get("alias") or "").lower()
+            if policy:
+                known = [n for n in policy["fallback"] if n.lower() in named and n.lower() != own]
+                if len(known) != len(policy["fallback"]):
+                    log.warning("a fallback of %s names no route or model alias and is left out", own)
+                policy["fallback"] = known
+        # agent_routes_command (empty by default: no command): the user's own line that is just this command is
+        # answered with the list of routes (_routes_list); never a stop word, a prefix, an alias, a route or a model alias
+        command = str(declared("agent_routes_command") or "").strip()
+        reserved = taken | {a.lower() for a in self.aliases} | named
+        if command and (not _usable_prefix(command) or command.lower() in reserved):
+            log.warning("agent_routes_command is not usable (it starts with /, has no spaces, and is no other command): off")
+            command = ""
+        self.routes_command = command
+        self._cooling: Dict[tuple, float] = {}  # a start candidate that failed → until when it is passed over
+        self._conv_locks: Dict[str, threading.Lock] = {}  # one start at a time per shared conversation (conv_key)
+        # a start the hub refused with a code is said with the code and what to do (routing.refusal_words): Feishu
+        self.refusal_codes = bool(getattr(app.platform, "agent_refusal_codes", False))
         self._mu = threading.Lock()
         self._starting_now: set = set()  # runs a start loop is working on here: one loop per run (_start)
         self._bound_starting: set = set()  # one submit worker per bound Persona session
@@ -1095,6 +1146,12 @@ class AgentRunner:
         body = (view(text) if view is not None else strip_leading_mentions(text)).strip()
         if body.lower() not in STOP_WORDS:
             self._take_auto_answer(row, epoch)
+        if (self.enabled and self.routes_command and body.lower() == self.routes_command.lower()
+                and not row.get("blocked") and row.get("edited") is not True):
+            # the list of routes (agent_routes_command): only this command alone, only the user's own line
+            if not self._echo(text) and not self._own_echo(row):
+                self._take_routes_list(row, epoch)
+            return
         engine, req, stop, route = self._request(row, body) if self.enabled else ("agent", None, False, None)
         alternate = engine != "agent"
         binding = self._binding(row["chat_id"]) if self.enabled and not alternate else None
@@ -1242,6 +1299,11 @@ class AgentRunner:
                     "agent:%s:%s" % (row["chat_id"], row["id"])):
                 return
             alias = None
+            reset = False
+            if route is not None and route.get("reset") and route.get("conv"):
+                again = match_prefix(req, route["reset"])  # "/work --new …": a new conversation from here on
+                if again is not None:
+                    reset, req = True, again
             if engine == "agent" and binding is None:  # (a bound session keeps its own model)
                 alias, req = model_alias(req, self.models)
             run = self._new_run(row, req, now)
@@ -1257,6 +1319,17 @@ class AgentRunner:
                 run["route"] = route["prefix"]
                 run["route_launcher"] = route["launcher"]
                 run["start_machine"] = route["machine"] or self.machine
+                if route.get("conv"):  # the conversation its requests share (_conv_previous), not one per thread
+                    name = route.get("group") or route["prefix"].lower()
+                    run["conv_key"] = "g:" + name if route["conv"] == "global" else "c:%s:%s" % (name, row["chat_id"])
+                    run["conv_ttl"] = float(route.get("ttl") or routing.TTL_HOURS) * 3600 if route["conv"] == "chat" else 0.0
+                    if reset:
+                        run["conv_reset"] = True
+                if route.get("ack"):
+                    run["route_ack"] = route["ack"]
+            failover = self._failover(route, alias) if engine == "agent" and binding is None else None
+            if failover is not None:  # how its start is retried and what it falls back to (_start_go)
+                run["fo"] = failover
             if asker is not None:
                 run["asker"] = asker  # a trusted sender's request: not the user's own (_instructions)
             run["placement"] = row.get("placement") or ""  # where it was asked: the replies go back there (_where)
@@ -1703,6 +1776,8 @@ class AgentRunner:
         engine = self._engine(run)
         if engine != "agent" and self.app.platform.name != "飞书":
             return None
+        if run.get("conv_key"):
+            return self._conv_previous(run)
         # a route's or a trusted sender's request is never bound (_claim): nor does it go on with the session the chat
         # is bound to now, through a run of that session from before the binding (its queue and hourly cap)
         binding = self._binding(run["chat_id"]) if run.get("route") or run.get("asker") else None
@@ -1862,6 +1937,7 @@ class AgentRunner:
                 self._ack_request(run, epoch)
         elif (not self._guest(run) or self._guest_supported()) and (run.get("kind") != "auto" or self.app.platform.ack_auto):
             self._ack_request(run, epoch)  # never "处理中" for what cannot start
+        self._route_ack(run, epoch)
         try:
             self._start(run, row, epoch)
         except Exception:
@@ -1939,6 +2015,10 @@ class AgentRunner:
         waited = not alternate and self._wait_handed(run)  # a follow-up before it being handed on first
         if waited and self._state(run["id"]) != "starting":
             return  # stopped (or wiped) while it waited
+        with self._conv_guard(run):
+            self._start_placed(run, row, epoch, alternate, waited)
+
+    def _start_placed(self, run: dict, row: dict, epoch: Optional[int], alternate: bool, waited: bool) -> None:
         # one with an operation, or one whose conversation was deleted (_restart_gone): a new conversation
         prev = None if run.get("start_op") or run.get("gone_restart") else self._previous(run)
         if prev is None and run.get("waiting_start"):
@@ -2403,6 +2483,7 @@ class AgentRunner:
             # where a new conversation starts, chosen before its first message: on another computer it is told what
             # it cannot do there (_instructions); kept with the run at once (another request of its thread follows
             # it) and with the operation (_start_op), so every try asks the same
+            run = self._fo_pick(run, epoch)  # (a candidate that failed lately is passed over: routing.py)
             if "start_machine" in run:
                 placed = str(run.get("start_machine") or "")
             else:
@@ -2444,6 +2525,10 @@ class AgentRunner:
                 r["id"] for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"])
                 if r["id"] != run["id"] and r["state"] == "running" and r.get("session_id") == prev.get("session_id")
                 and not self._is_bound(r)]
+            if run.get("conv_key"):  # a shared conversation: those waiting on it in any chat
+                waiting += [r["id"] for r in self.store.runs_in_state(["running"])
+                            if r["id"] != run["id"] and r.get("conv_key") == run["conv_key"]
+                            and r.get("session_id") == prev.get("session_id")]
             if not all([self._supersede(w, run["id"], epoch) for w in dict.fromkeys(waiting)]):
                 return  # another account's sign-in took the store: prev may be that account's, never gone on in
         elif not sending:
@@ -2459,6 +2544,9 @@ class AgentRunner:
             deadline = min(deadline, run["created"] + t.agent_fresh)
         refused = ""
         last_error = None
+        tries = 0  # retries made on this candidate (a run with a retry and fallback policy: run["fo"])
+        # an earlier try of this operation may have run (one before a restart too): no answer then proves it did not
+        doubtful = bool((run.get("start_doubt") or {}).get("op_sent_at"))
         while not self._stop.is_set() and self._may_submit(run, epoch):
             attempt = 0.0
             if time.time() < deadline and self._hub_up(run["id"], deadline) and time.time() < deadline:
@@ -2511,6 +2599,7 @@ class AgentRunner:
                         images=images, timeout=min(timeout, max(0.01, deadline - time.time())),
                         model=run.get("start_model", ""), effort=run.get("start_effort", ""))
                     if self._accept_launcher(run, sess):
+                        self._fo_started(run)  # (it fell back: said now, before the conversation's own words)
                         self._finish_start(run, self._start_fields(run, sess, guest), run["start_doubt"]["op_sent_at"])
                     return
                 except HubError as e:
@@ -2533,13 +2622,38 @@ class AgentRunner:
                     if sending or e.delivered == "none" or ((e.unsent or e.token_refused) and
                                                             run["start_doubt"]["op_sent_at"] == attempt):
                         self._clear_submit(run, sending)
-                    if not (e.transient or e.token_refused or e.code == "pending"):
-                        if op and run["start_doubt"]["op_sent_at"] and (
+                    named = None if sending else self._refusal(e)  # a start refusal the protocol names: nothing ran
+                    fo = run.get("fo") if op and not e.unreachable and e.code != "pending" else None
+                    if fo and not routing.may_have_run(e):
+                        # a retry and fallback policy (routing.py): a failure that may pass is tried again on the same
+                        # candidate, under the same operation; one that says nothing ran goes to the next candidate
+                        ran_nothing = routing.nothing_ran(e) or bool(named)
+                        clean = ran_nothing and not doubtful
+                        doubtful = doubtful or not ran_nothing
+                        if routing.temporary(e) and tries < fo["retries"]:
+                            tries += 1
+                            wait = routing.backoff_wait(fo, tries, e.retry_after)
+                            log.info("/agent %s: try %d on the same candidate in %.1fs", run["id"], tries + 1, wait)
+                            self._stop.wait(min(wait, max(0.0, deadline - time.time())))
+                            continue
+                        if clean:
+                            self._clear_submit(run, sending)
+                            nxt = self._fo_switch(run, epoch)
+                            if nxt is not None:
+                                self._start_go(nxt, row, None, epoch)
+                                return
+                            if routing.temporary(e):  # tried as often as asked, and no candidate is left
+                                self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart") else
+                                           named or "没能启动 Agent：%s。已经按设置重试过，请稍后重新发送。"
+                                           % _hub_words(e))
+                                return
+                    if named or not (e.transient or e.token_refused or e.code == "pending"):
+                        if not named and op and run["start_doubt"]["op_sent_at"] and (
                                 e.status >= 500 or run["start_doubt"]["op_sent_at"] < attempt):
                             break
                         self._clear_submit(run, sending)
                         self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart")
-                                   else "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
+                                   else named or "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
                         return
                     self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
                     continue
@@ -2551,7 +2665,8 @@ class AgentRunner:
                 self._watch_send(run, fields, pending["at"], "resume without receipt")
             elif last_error is not None:
                 self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart")
-                           else "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
+                           else (not sending and self._refusal(last_error))
+                           or "没能启动 Agent：%s。等了 %s 还是不行，请稍后重新发送。"
                            % (_hub_words(last_error), _span(t.agent_hub_wait)))
             elif reopened:
                 self._fail(run["id"], "已核对 Persona，没找到这个请求开的会话，已过重新启动的时间。")
@@ -2661,6 +2776,8 @@ class AgentRunner:
                     cur["state"] = "running"
             if cur is None or not self.store.run_put(cur):
                 stopped = True  # another account's sign-in wiped it
+            elif cur.get("conv_key") and cur.get("session_id"):
+                self._conv_keep(cur)  # (a stopped one too: its conversation is the one the next request goes on in)
         if stopped:
             if self._is_bound(run):
                 return  # a stopped binding never stops its shared Persona session
@@ -3086,8 +3203,13 @@ class AgentRunner:
                 cur["start_launcher"] = str(run.get("alias_launcher") or cur.get("alias_launcher")
                                             or run.get("route_launcher") or cur.get("route_launcher") or spec["launcher"])
                 cur["start_purpose"] = spec["purpose"]
+                cand = self._fo_cand(cur)
                 if cur.get("exec"):
                     cur["start_model"], cur["start_effort"] = spec["model"], spec["effort"]
+                elif cand is not None and (cur.get("fo") or {}).get("i"):  # a fallback: its launcher and model
+                    cur["start_launcher"] = str(cand["launcher"] or spec["launcher"])
+                    if cand["model"]:
+                        cur["start_model"], cur["start_effort"] = cand["model"], cand["effort"]
                 elif cur.get("alias_model"):  # agent_models: the model (and effort) its alias names
                     cur["start_model"], cur["start_effort"] = cur["alias_model"], cur.get("alias_effort") or ""
                 if run.get("kind") in QUIET_KINDS:
@@ -3112,6 +3234,270 @@ class AgentRunner:
                 cur["start_op"] = str(uuid.uuid4())
                 self.store.run_put(cur)
                 return cur, cur["start_op"]
+
+    # ---------------------------------------------------------------- retrying and falling back (routing.py)
+
+    def _failover(self, route: Optional[dict], alias: Optional[dict]) -> Optional[dict]:
+        """The retry and fallback policy a new request starts under, kept with its run ("fo"): the alias's when it has
+        one, else the route's; None when neither asks for any (the start is as it always was). cands: where it may
+        start, the request's own first, then the line's fallbacks in order (another route: its launcher and computer;
+        a model alias: its model, on the request's computer); i: the one it is on."""
+        spec = alias if alias is not None and alias.get("policy") else route
+        policy = (spec or {}).get("policy")
+        if not policy:
+            return None
+        here = (route["machine"] or self.machine) if route is not None else None  # None: placed as usual (_place)
+
+        def of_route(r: dict) -> dict:
+            return {"name": r["prefix"], "launcher": r["launcher"] or self.launcher, "machine": r["machine"] or self.machine,
+                    "model": "", "effort": ""}
+
+        def of_alias(a: dict) -> dict:
+            return {"name": a["alias"], "launcher": a["launcher"] or (route or {}).get("launcher") or self.launcher,
+                    "machine": here, "model": a["model"], "effort": a["effort"]}
+
+        cands = [of_alias(alias) if alias is not None else of_route(route)]
+        for name in policy["fallback"]:
+            r = next((x for x in self.routes if x["prefix"].lower() == name.lower()), None)
+            a = self.models.get(name.lower())
+            c = of_route(r) if r is not None else of_alias(a) if a is not None else None
+            if c is not None and all(self._cand_key(c) != self._cand_key(x) for x in cands):
+                cands.append(c)
+        if len(cands) == 1 and not policy["retries"]:
+            return None
+        return {"cands": cands, "i": 0, "retries": policy["retries"], "backoff": list(policy["backoff"]),
+                "cooldown": policy["cooldown"]}
+
+    @staticmethod
+    def _cand_key(c: dict) -> tuple:
+        return (c["launcher"], c["machine"] or "", c["model"])
+
+    @staticmethod
+    def _fo_cand(run: dict) -> Optional[dict]:
+        fo = run.get("fo")
+        return fo["cands"][fo["i"]] if fo else None
+
+    def _cooling_now(self, c: dict) -> bool:
+        with self._mu:
+            return self._cooling.get(self._cand_key(c), 0.0) > time.time()
+
+    def _fo_pick(self, run: dict, epoch: Optional[int]) -> dict:
+        """Before a new conversation's first try: the candidate it starts on. The request's own, unless it failed
+        lately (passed over while it cools, when another one has not) or the thread's earlier request ended up on
+        another one (the thread stays with the one that worked)."""
+        fo = run.get("fo")
+        if not fo or fo["i"] or run.get("start_op"):
+            return run
+        cands = fo["cands"]
+        first = 0
+        try:
+            for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"]):  # the newest first
+                used = r.get("fo_used")
+                if (r["id"] != run["id"] and used and r.get("state") != "failed"
+                        and (r.get("route") or "") == (run.get("route") or "")):
+                    first = next((i for i, c in enumerate(cands) if list(self._cand_key(c)) == list(used)), 0)
+                    break
+        except Exception:
+            log.exception("/agent: the thread's earlier candidate could not be read")
+        order = [first] + [i for i in range(len(cands)) if i != first]
+        chosen = next((i for i in order if not self._cooling_now(cands[i])), first)
+        if chosen == 0:
+            return run
+        return self._fo_apply(run, chosen, epoch) or run
+
+    def _fo_apply(self, run: dict, index: int, epoch: Optional[int], op: Optional[str] = None) -> Optional[dict]:
+        """The run set to start on candidate `index`: what its start kept for the candidate before (the operation,
+        the request built for that computer, the launcher and model) dropped, so the next try places it and builds
+        it anew. op: only while its operation is still this one. None when the run is no longer starting here."""
+        with self._lock(run["id"]), self.app.owned(epoch) as ok:
+            cur = self.store.run_get(run["id"]) if ok else None
+            if cur is None or cur.get("state") != "starting" or not cur.get("fo"):
+                return None
+            if op is not None and cur.get("start_op") != op:
+                return None
+            cur["fo"] = dict(cur["fo"], i=index)
+            for k in ("start_op", "start_prompt", "start_remote", "start_launcher", "start_model", "start_effort",
+                      "start_purpose", "start_doubt"):
+                cur.pop(k, None)
+            machine = cur["fo"]["cands"][index]["machine"]
+            if machine is None:
+                cur.pop("start_machine", None)
+            else:
+                cur["start_machine"] = machine
+            if not self.store.run_put(cur):
+                return None
+        return cur
+
+    def _fo_switch(self, run: dict, epoch: Optional[int]) -> Optional[dict]:
+        """After the candidate the run is on surely did not start: it cools (in memory), and the run goes to the next
+        one that is not cooling. None when there is none (or the run is no longer starting here)."""
+        fo = run["fo"]
+        with self._mu:
+            self._cooling[self._cand_key(fo["cands"][fo["i"]])] = time.time() + float(fo.get("cooldown") or 0)
+        nxt = next((i for i in range(fo["i"] + 1, len(fo["cands"])) if not self._cooling_now(fo["cands"][i])), None)
+        if nxt is None:
+            return None
+        cur = self._fo_apply(run, nxt, epoch, op=run.get("start_op"))
+        if cur is not None:
+            log.info("/agent %s: its candidate could not start; falling back to candidate %d of %d",
+                     run["id"], nxt + 1, len(fo["cands"]))
+        return cur
+
+    def _fo_started(self, run: dict) -> None:
+        """A start that went through on a candidate: kept with the run (its thread's next new conversation starts
+        there). On a fallback the chat is told once, right away, before anything the conversation itself says."""
+        fo = run.get("fo")
+        if not fo:
+            return
+        cand = fo["cands"][fo["i"]]
+        try:
+            with self._lock(run["id"]):
+                cur = self.store.run_get(run["id"])
+                if cur is None:
+                    return
+                cur["fo_used"] = list(self._cand_key(cand))
+                self.store.run_put(cur)
+                if not fo["i"] or not self.store.seen_add("fo-note:%s" % run["id"]):
+                    return
+                first = fo["cands"][0]
+                was = routing.label(first["launcher"], first["model"], first["effort"], first["name"])
+                now = routing.label(cand["launcher"], cand["model"], cand["effort"], cand["name"])
+                if was == now:  # (the same launcher on another computer): by their own names
+                    was, now = first["name"] or was, cand["name"] or now
+                self._post_once(cur, "agent:%s:fallback" % run["id"],
+                                "主路由「%s」当前不可用，已自动降级到「%s」（如需中止请回复 /stop）" % (was, now),
+                                model_effort=("", ""), **self._where(cur))
+        except Exception:
+            log.exception("/agent: the fallback could not be told")
+
+    def _refusal(self, e: Optional[HubError]) -> Optional[str]:
+        """The words for a conversation start the hub refused with a code the protocol names (Feishu); else None."""
+        return routing.refusal_words(e) if self.refusal_codes and e is not None else None
+
+    # ---------------------------------------------------------------- a route's shared conversation (conv=)
+
+    def _conv_guard(self, run: dict):
+        """One start at a time per shared conversation: two first requests never open two conversations for it."""
+        key = run.get("conv_key")
+        if not key:
+            return _NO_GUARD
+        with self._mu:
+            lock = self._conv_locks.setdefault(key, threading.Lock())
+        return lock
+
+    def _conv_previous(self, run: dict) -> Optional[dict]:
+        """The run a request of a route with conv= goes on after: the last one that reached the conversation its
+        command (or group) keeps, everywhere (conv=global) or in this chat (conv=chat, until ttl after its last
+        request). The record is in the store, so a restart keeps it, and outlives the run itself (a stand-in for a
+        run pruned since). None: a new conversation (no record yet, expired, or the request asked for one)."""
+        if run.get("conv_reset"):
+            return None
+        try:
+            kept = json.loads(self.store.meta_get(CONV_META + run["conv_key"]) or "null")
+        except ValueError:
+            kept = None
+        if not isinstance(kept, dict) or not kept.get("session_id"):
+            return None
+        ttl = float(run.get("conv_ttl") or 0)
+        if ttl and time.time() - float(kept.get("at") or 0) > ttl:
+            log.info("/agent %s: its chat's conversation was last asked longer ago than its ttl: a new one", run["id"])
+            return None
+        r = self.store.run_get(str(kept.get("run") or ""))
+        if r is not None and r["id"] != run["id"] and r.get("session_id") == kept["session_id"] and r["state"] != "failed":
+            return r
+        return {"id": str(kept.get("run") or ""), "chat_id": str(kept.get("chat_id") or run["chat_id"]),
+                "request_id": str(kept.get("request_id") or ""), "root_id": "",
+                "thread_key": str(kept.get("thread_key") or ""), "machine_id": str(kept.get("machine_id") or ""),
+                "session_id": kept["session_id"], "remote": str(kept.get("remote") or ""), "state": "done",
+                "created": float(kept.get("at") or 0), "replies": 1, "conv_key": run["conv_key"]}
+
+    def _conv_keep(self, cur: dict) -> None:
+        """The conversation a route's request reached, kept as the one its command's next request goes on in."""
+        try:
+            self.store.meta_set(CONV_META + cur["conv_key"], json.dumps({
+                "run": cur["id"], "chat_id": cur["chat_id"], "thread_key": cur["thread_key"],
+                "request_id": cur["request_id"],
+                "machine_id": cur.get("machine_id") or "", "session_id": cur["session_id"],
+                "remote": cur.get("remote") or "", "at": time.time()}))
+        except Exception:
+            log.exception("/agent: a route's conversation could not be kept")
+
+    def _route_ack(self, run: dict, epoch: Optional[int]) -> None:
+        """A route's acknowledgement (ack=), said once under the request before it is handed over. Never in the way:
+        one that cannot be sent is only logged."""
+        words = run.get("route_ack")
+        if not words:
+            return
+        try:
+            with self.app.owned(epoch) as ok:
+                if not ok or not self.store.seen_add("route-ack:%s" % run["id"]):
+                    return
+            if self._state(run["id"]) != "starting":
+                return
+            self._post_once(run, "agent:%s:route-ack" % run["id"], words, model_effort=("", ""), **self._where(run))
+        except Exception:
+            log.exception("/agent: a route's acknowledgement could not be sent")
+
+    # ---------------------------------------------------------------- the list of routes (agent_routes_command)
+
+    def _take_routes_list(self, row: dict, epoch: Optional[int]) -> None:
+        with self.app.owned(epoch) as ok:
+            taken = ok and self.store.seen_add("routes:%s:%s" % (row["chat_id"], row["id"]))
+        if taken:
+            threading.Thread(target=self._routes_reply, args=(row, epoch), name="openmate-agent-routes", daemon=True).start()
+
+    def routes_list(self) -> str:
+        """The routes as the chat may read them: prefixes, aliases, each route's and model alias's 「启动器 · 模型
+        （思考强度）」, retries and fallbacks. No computer, directory or id: only names, each through plain_name."""
+        def policy_words(spec: dict) -> str:
+            policy = spec.get("policy") or {}
+            out = ""
+            if policy.get("retries"):
+                out += "；重试 %d 次" % policy["retries"]
+            if policy.get("fallback"):
+                out += "；备选：" + " → ".join(policy["fallback"])  # (prefixes and aliases: the user's own words)
+            return out
+
+        main = self.engines["agent"]
+        aliases = "（别名：%s）" % "、".join(main.get("aliases") or ()) if main.get("aliases") else ""
+        lines = ["当前路由", "%s%s：%s" % (self.prefix, aliases, routing.label(self.launcher, "", "", "默认启动器"))]
+        for name, spec in self.engines.items():
+            if name != "agent":
+                lines.append("%s：%s" % (spec["prefix"], routing.label(spec["launcher"], spec["model"], spec["effort"])))
+        for r in sorted(self.routes, key=lambda r: r["prefix"].lower()):
+            conv = "；对话：" + routing.CONV_WORDS[r["conv"]] if "conv" in r else ""
+            lines.append("%s：%s%s%s" % (r["prefix"], routing.label(r["launcher"] or self.launcher, "", "", "默认启动器"),
+                                        conv, policy_words(r)))
+        if self.models:
+            lines.append("模型简称（写在 %s 后面）" % self.prefix)
+            for a in self.models.values():
+                lines.append("%s：%s%s" % (a["alias"], routing.label(a["launcher"] or self.launcher, a["model"], a["effort"]),
+                                          policy_words(a)))
+        return "\n".join(lines)
+
+    def _routes_reply(self, row: dict, epoch: Optional[int]) -> None:
+        """The list said in the chat, where a /stop's notice would go: no model is asked, no conversation started."""
+        try:
+            body = self.with_suffix(self.routes_list(), None, ("", ""))
+            where = _where(row["id"], row.get("root_id") or "", row.get("placement") or "", "", in_thread=self.in_thread)
+
+            def go() -> dict:
+                if not self.app.owns(epoch) or not self._remember_post(body):
+                    raise RPCError("换了%s账号，这条不再以你的身份发出" % self.app.platform.name)
+                mid = self.app.send_as_user(row["chat_id"], body, where["reply_to"] or None, where["root"] or None,
+                                            to_chat=where["to_chat"])
+                chat = self.store.get_chat(row["chat_id"])
+                self.app.record_sent(row["chat_id"], body, str(mid or ""), reply_to=where["reply_to"], root=where["root"],
+                                     setting="agent",
+                                     summary="/agent 路由列表以你的身份回复到" + views.where(self.app.platform.name, chat, row["chat_id"]))
+                return {"text": "已回复", "message_ref": mid}
+
+            self.app.send_once("agent-routes:%s:%s" % (row["chat_id"], row["id"]), "agent", go)
+        except RPCError as e:
+            log.warning("the list of routes was not sent: %s", e.code or "error")
+        except Exception:
+            if not self.app.closing.is_set():
+                log.exception("the list of routes failed")
 
     def _keep_remote(self, run_id: str, remote: str) -> None:
         if not remote:
@@ -3139,6 +3525,7 @@ class AgentRunner:
         in a conversation stopped since it was last asked (the hub drops its task notices until it is asked again: a
         result would never come back)."""
         return (self.forward and run.get("kind") not in QUIET_KINDS and not run.get("start_op") and not run.get("asker")
+                and not run.get("conv_key")  # (a shared conversation's tasks are not one thread's)
                 and not run.get("start_prompt") and bool(prev.get("session_id"))
                 and not ASK_ASSISTANT.search(run.get("request_text") or "") and not self._stopped_since_asked(prev))
 

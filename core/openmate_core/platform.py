@@ -145,6 +145,10 @@ class Platform:
     #: the hub's watch rules, which otherwise match the title and the 200-character preview only (larkx #1774; a hub
     #: that does not know the field ignores it). Never a private chat's. Feishu: yes. WeChat: no (as before)
     inbox_last_text: bool = False
+    #: a conversation start the hub refused with a code the protocol names (409 no_machine, machine_pending,
+    #: launcher_missing …; 503 terminal_not_ready) is said in the chat with the code, the reason and what to do, in
+    #: this program's own words (routing.refusal_words). Feishu: yes. WeChat: no (the hub's words, as before)
+    agent_refusal_codes: bool = False
 
 
 @dataclass
