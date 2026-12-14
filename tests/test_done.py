@@ -136,6 +136,14 @@ class ServiceDoneTest(unittest.TestCase):
     def rounds_after(self, h, n, what):
         wait_until(lambda: h.app.done_rounds > n, what=what)
 
+    @staticmethod
+    def away(h):
+        """The link down, and kept down until hold_up is cleared. Down only for the reconnect's backoff (50 ms here)
+        it was once missed by a look every 10 ms that slept 40 ms (CI's macOS VMs), and the test timed out."""
+        h.world.hold_up = True
+        h.world.drop()
+        wait_until(lambda: not h.world.connected, what="the link is down")
+
     def test_a_done_mark_heard_live(self):
         h = self.ready()
         self.assertIn("示例同事甲", self.needs(self.page(h)))
@@ -154,10 +162,10 @@ class ServiceDoneTest(unittest.TestCase):
 
     def test_a_done_mark_made_while_away_is_found_after_the_catch_up(self):
         h = self.ready()
-        h.world.drop()
-        wait_until(lambda: not h.world.connected, what="the link is down")
+        self.away(h)
         h.world.mark_done("chat_example_dm_a", push=False)
         asks = len(h.world.done_asks)
+        h.world.hold_up = False
         wait_until(lambda: len(h.world.done_asks) > asks, what="asked after the catch-up")
         self.assertIn("chat_example_dm_a", h.world.done_asks[-1])
         wait_until(lambda: "示例同事甲" not in self.needs(self.page(h)), what="found 完成: 处理完")
@@ -353,9 +361,9 @@ class ServiceDoneTest(unittest.TestCase):
     def test_a_reaction_made_while_away_is_found_after_the_catch_up(self):
         h = self.ready()
         v = self.version_of(h, "chat_example_team")
-        h.world.drop()
-        wait_until(lambda: not h.world.connected, what="the link is down")
+        self.away(h)
         h.world.react_as_me(v, push=False)
+        h.world.hold_up = False
         wait_until(lambda: "示例项目群" not in self.needs(self.page(h)), what="found after the catch-up")
 
     def test_asking_fails_quietly(self):

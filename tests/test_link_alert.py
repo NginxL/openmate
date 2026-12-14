@@ -211,24 +211,45 @@ class LinkAlertTest(unittest.TestCase):
         self.assertEqual([a["title"] for a in alerts(h2)], ["飞书连不上了", "飞书已恢复连接"])
 
     def test_only_the_time_down_counts(self):
-        h = self.signed_in(timing=timing(link_alert_after=1.2, link_alert_stable=30.0))
-        note(h, "down", "网络抖了一下")
-        wait_until(lambda: h.app.link_watch._fault, what="the fault, seen by a look")
-        note(h, "up")
-        for _ in range(5):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
+        h = self.signed_in(timing=timing(link_alert_after=2.5, link_alert_stable=30.0))
+        watch = h.app.link_watch
+        # the sign-in's own moments not up may have begun the fault (link_alert_stable keeps it): counted from here on
+        wait_until(lambda: watch._last is not None and watch._last >= watch._edge, what="the sign-in's link looked at")
+        before = (watch._fault or {}).get("down", 0.0)
+        changes = []  # (up, when): the link's changes as the app makes them
+        saw = watch.saw
+
+        def seen(state):
+            changes.append((state == "up", time.monotonic()))
+            saw(state)
+
+        with patch.object(watch, "saw", side_effect=seen):
+            note(h, "down", "网络抖了一下")
+            wait_until(lambda: h.app.link_watch._fault, what="the fault, seen by a look")
+            note(h, "up")
+            for _ in range(5):  # down a moment, up a while: one fault (never up for link_alert_stable), mostly up
+                time.sleep(0.25)
+                with h.world.lock:  # down and up again in one go: its moment down is not this test's thread's pace
+                    h.world.link_notes += [("down", "网络抖了一下"), ("up", "")]
+                wait_until(lambda: not h.world.link_notes, what="the blip")
             time.sleep(0.25)
-            with h.world.lock:  # down and up again in one go: its moment down is not this test's thread's pace
-                h.world.link_notes += [("down", "网络抖了一下"), ("up", "")]
-            wait_until(lambda: not h.world.link_notes, what="the blip")
-        time.sleep(0.25)
-        wait_until(lambda: h.app.link == "up", what="up")
+            wait_until(lambda: h.app.link == "up", what="up")
+        # A blip's moment down is the app's own time taking the link up again (its locks, its store), and so is the
+        # sign-in's: a few ms here, on CI's 3-CPU macOS VMs much more (1.22 s in all once, 2026-12-14). So the time it
+        # was not up is taken from the app's own changes, and link_alert_after is well above what those come to.
+        not_up, went = 0.0, None
+        for up, at in changes:
+            if not up and went is None:
+                went = at
+            elif up and went is not None:
+                not_up, went = not_up + at - went, None
         self.assertEqual(alerts(h), [], "down well under link_alert_after in all, up the rest of the time")
-        f = h.app.link_watch._fault
+        f = watch._fault
         self.assertIsNotNone(f, "still the one fault")
-        self.assertLess(f["down"], 1.0)
+        self.assertLessEqual(f["down"] - before, not_up + 0.05, "only the time down counts, none of the 1.5 s up between")
         note(h, "down", "这次真的断了")
-        wait_until(lambda: alerts(h), what="the alert, once down long enough")
-        self.assertGreaterEqual(h.app.link_watch._fault["down"], 1.2)
+        wait_until(lambda: alerts(h), timeout=8, what="the alert, once down long enough")
+        self.assertGreaterEqual(watch._fault["down"], 2.5)
 
     def test_a_blip_between_two_looks_starts_the_time_up_over(self):
         h = self.signed_in(timing=timing(link_alert_stable=0.6))
