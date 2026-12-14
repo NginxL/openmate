@@ -214,9 +214,9 @@ class LinkAlertTest(unittest.TestCase):
         h = self.signed_in(timing=timing(link_alert_after=2.5, link_alert_stable=30.0))
         watch = h.app.link_watch
 
-        def looked():  # the watch has looked since the link's last change: all the time down so far is counted
+        def looked():  # up, and looked at since its last change: all the time down so far is counted
             with watch._mu:
-                return watch._last is not None and watch._last >= watch._edge
+                return watch._up_now is True and watch._last is not None and watch._last >= watch._edge
 
         def counted():
             with watch._mu:
@@ -228,9 +228,10 @@ class LinkAlertTest(unittest.TestCase):
         changes = []  # (up, when): the link's changes as the app makes them
         saw = watch.saw
 
-        def seen(state):
-            changes.append((state == "up", time.monotonic()))
+        def seen(state):  # told once the watch has taken the change in
+            at = time.monotonic()
             saw(state)
+            changes.append((state == "up", at))
 
         with patch.object(watch, "saw", side_effect=seen):
             note(h, "down", "网络抖了一下")
