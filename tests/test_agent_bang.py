@@ -333,26 +333,30 @@ class RichAndCardTest(unittest.TestCase):
     """Only the start of what the user wrote there: a rich text's title is not its start, a rich text without one
     reads with its code blocks in place, and a card's, a file's or a quote block's words are no 「！」 of the user's."""
 
-    def test_a_title_is_not_where_the_mark_is_read(self):
+    def test_a_title_s_prefixes_as_before_and_no_mark(self):
         h = engines(self, agent_routes=["/c launcher=L1 machine=mac-example"], agent_prefix_aliases=["!go"])
         cases = (("/cdx 检查", "cdx", None), ("/agy 检查", "agy", None), ("/c 检查", "agent", "/c"),
-                 ("!go 检查", "agent", None), ("/agent 检查", "agent", None), ("！检查", "agent", None))
-        for body, engine, route in cases:
+                 ("!go 检查", "agent", None), ("/agent 检查", "agent", None))
+        for body, engine, route in cases:  # after a title "！提醒": the body's prefix, as on main
             run = running(h, ask(h, "！提醒\n" + body, type="POST", title="！提醒"))
             self.assertEqual((run["engine"], run.get("route"), run["request_text"]), (engine, route, "检查"), body)
-        ask(h, "！提醒\n今晚十点发版", type="POST", title="！提醒")  # nothing asked after the title
+        # a 「！」 in a rich text with a title is never one: in the title or after it (round 4)
+        ask(h, "！提醒\n！检查", type="POST", title="！提醒")
+        ask(h, "周报\n！帮我润色", type="POST", title="周报")
+        ask(h, "！提醒\n今晚十点发版", type="POST", title="！提醒")
         ask(h, "！提醒", type="POST", title="！提醒")
         time.sleep(0.4)
         self.assertEqual(len(requests(h)), len(cases))
-        # @自己 there too, as Feishu's backend reads one: with a title, text_after_mentions is the title and the body
-        # uncut, the body's @ in it (LarkXBackend._message: cut=not title)
-        for chat, body, engine, req in ((DM_A, "@示例用户 /agent 看下", "agent", "看下"),
-                                        (DM_B, "@示例用户 /cdx 看下", "cdx", "看下"),
-                                        (CHATTER, "/agent 看下 @示例用户", "agent", "看下 @示例用户")):
+        # @自己 there, as Feishu's backend reads it (with a title text_after_mentions is the title and the body uncut,
+        # the body's @ in it): as on main, the whole of it when no prefix starts the body; the prefix's request when one
+        # does
+        for chat, body, req in ((DM_A, "@示例用户 /agent 看下", "！提醒\n@示例用户 /agent 看下"),
+                                (DM_B, "@示例用户 /cdx 看下", "！提醒\n@示例用户 /cdx 看下"),
+                                (CHATTER, "/agent 看下 @示例用户", "看下 @示例用户")):
             text = "！提醒\n" + body
             run = running(h, ask(h, text, type="POST", title="！提醒", at_me=True, edited=False, text_after_mentions=text,
                                  chat=chat))
-            self.assertEqual((run["engine"], run["request_text"]), (engine, req), body)
+            self.assertEqual((run["engine"], run["request_text"]), ("agent", req), body)
 
     def test_a_rich_text_without_a_title_reads_as_it_shows(self):
         h = agent(self)
@@ -366,13 +370,11 @@ class RichAndCardTest(unittest.TestCase):
         self.assertEqual(requests(h, DM_B), [])
 
     def test_a_code_block_first_holds_no_command(self):
-        # its first words in a code block (starts_code): an example of a command, whichever it shows; the text leaves
-        # the code out
+        # its first words in a code block (starts_code): no 「！」 there; the prefixes are read in the text, which leaves
+        # the code out (as on main)
         h = engines(self)
         for code in ("!ls -la", "/cdx 检查", "/agent 检查", "！看下", "/stop"):
             ask(h, "这是一个例子", type="POST", text_after_mentions=code + "\n这是一个例子", starts_code=True)
-        ask(h, "周报\n这是一个例子", type="POST", title="周报", text_after_mentions="周报\n/cdx 检查\n这是一个例子",
-            starts_code=True)
         time.sleep(0.4)
         self.assertEqual((requests(h), h.http.starts()), ([], []))
         kept = ask(h, "！检查", type="POST", text_after_mentions="！检查\n/cdx 检查")  # code after the line: its own
@@ -391,6 +393,138 @@ class RichAndCardTest(unittest.TestCase):
                 self.assertEqual(running(h, ask(h, "！看下", type="POST"))["request_text"], "看下", "the user's own POST")
 
 
+class CarefulMarkTest(unittest.TestCase):
+    """「！」 is read only in a plain text (TEXT), or in a rich text without a title whose first words are the user's
+    own typing (round 4); never in one with a title, one that starts with a typed @, a quote block or a code block, a
+    card or a file."""
+
+    def test_where_a_mark_is_read(self):
+        h = agent(self)
+        taken = (dict(text="！看下"),  # a plain text
+                 dict(text="！看下", type="POST", text_after_mentions="！看下"),  # a rich text, its first words
+                 dict(text="@同事 ！看下", type="POST", text_after_mentions="！看下"),  # after a real @ of someone
+                 dict(text="@示例用户 ！看下", at_me=True, edited=False, text_after_mentions="！看下"),  # a real @ of me
+                 dict(text="@示例用户 ！看下", type="POST", at_me=True, edited=False, text_after_mentions="！看下"))
+        for n, kw in enumerate(taken):
+            m = ask(h, chat=(TEAM, DM_A, DM_B, CHATTER, TEAM)[n], **kw)
+            self.assertEqual(running(h, m)["request_text"], "看下", kw)
+        before = len(h.http.starts())
+        for kw in (dict(text="周报\n！看下", type="POST", title="周报"),  # a title
+                   dict(text="！看下", type="POST", title="！看下"),
+                   dict(text="@旧称 ！看下", type="POST", text_after_mentions="@旧称 ！看下"),  # a typed @ first
+                   dict(text="@旧称 ！看下", text_after_mentions="@旧称 ！看下"),  # (a TEXT the backend cut)
+                   dict(text="@旧称 ！看下"),  # (a TEXT not cut: an @ first, real or typed, not known)
+                   dict(text="！看下", type="POST", starts_quoted=True),  # a quote block first
+                   dict(text="看下", type="POST", text_after_mentions="！看下\n看下", starts_code=True),  # code first
+                   dict(text="！看下", type="CARD"), dict(text="！看下", type="FILE")):
+            ask(h, **kw)
+        time.sleep(0.4)
+        self.assertEqual(len(h.http.starts()), before)
+
+    def test_wechat_a_typed_at_first_takes_no_mark(self):
+        h = wechat(self)
+        ask(h, "@旧称 ！看下")  # no real @ there (mark_view keeps a typed "@x")
+        time.sleep(0.4)
+        self.assertEqual(h.http.starts(), [])
+        self.assertEqual(running(h, ask(h, "！看下"))["request_text"], "看下")
+
+
+class MarkAfterPrefixesTest(unittest.TestCase):
+    def test_an_alias_set_comes_before_a_mark_stop(self):
+        h = agent(self, agent_prefix_aliases=["!停"])  # "!停" an alias: a request of its own, as on main
+        first = ask(h, "！跑一个长任务")
+        run = running(h, first)
+        ask(h, "!停", **in_thread("飞书", first))
+        time.sleep(0.5)
+        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped")
+
+    def test_a_stop_after_someone_else_s_name_with_a_space(self):
+        # a real @ of someone else ("@Jane Doe", not the user): /stop after it reads as main read it (no stop)
+        h = agent(self)
+        first = ask(h, "！跑一个长任务")
+        run = running(h, first)
+        ask(h, "@Jane Doe /stop", type="POST", text_after_mentions="/stop", **in_thread("飞书", first))
+        time.sleep(0.5)
+        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped")
+
+
+class AsOnMainTest(unittest.TestCase):
+    """The prefixes and /stop read as 4e837ec read them, line by line (astra's four tables, round 3): a 「！」 reads its
+    own careful way and changes none of them. Each line as Feishu's backend reads it: a rich text's text leaves its
+    code blocks out (a quote block's words in), text_after_mentions has them in place (with a title: the title and the
+    body uncut; without one: cut after the real @ elements)."""
+
+    def running_one(self, h):
+        first = ask(h, "/agent 跑一个长任务", chat=CHATTER)
+        return first, running(h, first)
+
+    def in_its_thread(self, first):
+        return dict(root_id=first.id, thread_id=first.id, parent_id=first.id, placement="thread", chat=CHATTER)
+
+    def lists(self, h):
+        return [s for s in h.sent() if "当前路由" in s["text"]]
+
+    def test_a_title_then_a_typed_at_then_code_or_a_quote(self):
+        h = engines(self, agent_routes=["/c launcher=L1 machine=mac-example"], agent_routes_command="/rt")
+        for block, quote in (("/agent 检查", True), ("/cdx 检查", False), ("/c 检查", False), ("/rt", True)):
+            ask(h, "周报\n@types/node" + ("\n" + block if quote else ""), type="POST", title="周报",
+                text_after_mentions="周报\n@types/node\n" + block)
+        time.sleep(0.4)
+        self.assertEqual((requests(h), h.http.starts(), self.lists(h)), ([], [], []), "no request, no list")
+        first, run = self.running_one(h)
+        ask(h, "周报\n@types/node", type="POST", title="周报", text_after_mentions="周报\n@types/node\n/stop",
+            **self.in_its_thread(first))
+        time.sleep(0.5)
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running", "a code block's /stop: no stop")
+
+    def test_a_stop_word_in_a_code_block_stops_nothing(self):
+        h = agent(self)
+        first, run = self.running_one(h)
+        ask(h, "！", type="POST", text_after_mentions="！\nstop", **self.in_its_thread(first))
+        time.sleep(0.5)
+        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped")
+        for said, shown in (("/agent", "/agent\n/stop"), ("！", "！\n停")):  # in the channel, a request from before
+            c = channel(self)
+            root = c.world.push(SOLO, "user_example_a", "这周的事")
+            old = c.app.agent._new_run({"chat_id": SOLO, "id": root.id}, "以前的请求", time.time())
+            old["state"] = "running"
+            c.app.store.run_put(old)
+            say(c, said, type="POST", text_after_mentions=shown, root_id=root.id, parent_id=root.id, placement="thread")
+            time.sleep(0.5)
+            self.assertEqual(c.app.store.run_get(old["id"])["state"], "running", said)
+            self.assertNotIn("/stop", [r["message"].get("text") for r in c.hub.received], said)
+
+    def test_a_title_that_is_an_at_word(self):
+        h = agent(self)
+        for n, (title, body, kw) in enumerate((("@types/node", "/agent 查订单", {}), ("@全员", "/agent 查订单", {}),
+                                               ("@全员", "@示例用户 /agent 查订单", dict(at_me=True, edited=False)),
+                                               ("@甲 @乙", "/agent 查订单", {}), ("@甲 周报", "/agent 查订单", {}))):
+            text = title + "\n" + body
+            m = ask(h, text, type="POST", title=title, text_after_mentions=text, chat=(TEAM, DM_A, DM_B, TEAM, DM_A)[n],
+                    **kw)
+            self.assertEqual(running(h, m)["request_text"], "查订单", title)
+        first, run = self.running_one(h)
+        ask(h, "@全员\n/stop", type="POST", title="@全员", text_after_mentions="@全员\n/stop", **self.in_its_thread(first))
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="stopped")
+
+    def test_a_typed_at_first_in_a_rich_text_without_a_title(self):
+        h = engines(self, agent_routes=["/c launcher=L1 machine=mac-example"], agent_routes_command="/rt")
+        for n, (text, shown, engine, route, req) in enumerate((
+                ("@同事 /agent 查订单", "/agent 查订单", "agent", None, "查订单"),  # a real @ of someone
+                ("@同事 @旧称 /agent 查订单", "@旧称 /agent 查订单", "agent", None, "查订单"),  # then a typed one
+                ("@旧称 /agent 查订单", "@旧称 /agent 查订单", "agent", None, "查订单"),  # a typed one only
+                ("@同事 @旧称 /c 查", "@旧称 /c 查", "agent", "/c", "查"),
+                ("@同事 @旧称 /cdx 查", "@旧称 /cdx 查", "cdx", None, "查"))):
+            m = ask(h, text, type="POST", text_after_mentions=shown, chat=(TEAM, DM_A, DM_B, TEAM, DM_A)[n])
+            run = running(h, m)
+            self.assertEqual((run["engine"], run.get("route"), run["request_text"]), (engine, route, req), text)
+        ask(h, "@同事 @旧称 /rt", type="POST", text_after_mentions="@旧称 /rt")
+        wait_until(lambda: self.lists(h), what="the routes list")
+        first, run = self.running_one(h)
+        ask(h, "@同事 @旧称 /stop", type="POST", text_after_mentions="@旧称 /stop", **self.in_its_thread(first))
+        wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="stopped")
+
+
 class StopSourceTest(unittest.TestCase):
     """A stop is read where a request is (AgentRunner.lead): never in a card, a quote block, a title or a code block
     a line starts with; a rich text's after its title, and after a real @ of the user where the backend cut it."""
@@ -401,20 +535,25 @@ class StopSourceTest(unittest.TestCase):
         run = running(h, first)
         where = in_thread("飞书", first)
         for text, kw in (("！停", dict(type="CARD")), ("！停", dict(type="POST", starts_quoted=True)),
-                         ("！停", dict(type="POST", title="！停")),
-                         ("！停", dict(type="POST", text_after_mentions="x = 1\n！停", starts_code=True))):
+                         ("！停", dict(type="POST", title="！停")), ("周报\n！停", dict(type="POST", title="周报")),
+                         ("！停", dict(type="POST", text_after_mentions="x = 1\n！停", starts_code=True)),
+                         ("@旧称 ！停", dict(type="POST", text_after_mentions="@旧称 ！停")),  # a typed @ first
+                         ("！停", dict(type="POST", text_after_mentions="！停\nx = 1")),  # a code block after it
+                         ("！", dict(type="POST", text_after_mentions="！\nstop")),  # its stop word in a code block
+                         ("！", dict(type="POST", text_after_mentions="！\n/stop"))):
             ask(h, text, **dict(kw, **where))
         time.sleep(0.5)
-        self.assertEqual((h.app.store.run_get(run["id"])["state"], len(requests(h))), ("running", 1), "no stop")
-        for text, kw in (("周报\n！停", dict(type="POST", title="周报")),
+        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped", "no stop")
+        stops = []
+        for text, kw in (("！停", dict(type="POST")), ("！停", dict(type="POST", text_after_mentions="！停")),
                          ("@Jane Doe ！停", dict(type="POST", text_after_mentions="！停", at_me=True, edited=False)),
                          ("@示例用户！停", dict(type="POST", text_after_mentions="！停", at_me=True, edited=False))):
             first = ask(h, "！再跑一个")
             run = running(h, first)
-            ask(h, text, **dict(kw, **in_thread("飞书", first)))
+            stops.append(ask(h, text, **dict(kw, **in_thread("飞书", first))).id)
             wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="stopped: %r" % text)
         time.sleep(0.3)
-        self.assertEqual(len(requests(h)), 4, "no stop made a request of its own")
+        self.assertEqual([r for r in requests(h) if r["request_id"] in stops], [], "no stop made a request of its own")
 
 
 class HeldBackTest(unittest.TestCase):
@@ -445,6 +584,15 @@ class HeldBackTest(unittest.TestCase):
         self.ingest(h, 2, dict(text="！转述一下", type="POST"), dict(text="", type="POST", unreadable=True))
         time.sleep(0.4)
         self.assertEqual((requests(h), h.http.starts()), ([], []))
+
+    def test_no_routes_list_and_no_channel_command_in_a_reading_not_decoded(self):
+        h = agent(self, agent_routes_command="/rt")
+        self.ingest(h, 4, dict(text="/rt"), dict(text="", unreadable=True))
+        time.sleep(0.4)
+        self.assertEqual([s for s in h.sent() if "当前路由" in s["text"]], [])
+        c = channel(self)
+        self.ingest(c, 5, dict(text="/agent 帮我查"), dict(text="", unreadable=True), chat=SOLO)
+        self.assertEqual(received(c)["message"]["text"], "/agent 帮我查", "as kept: no prefix read off")
 
     def test_the_channel_takes_no_command_in_one_held_back(self):
         h = channel(self)
@@ -524,9 +672,12 @@ class FeishuOnlyTest(unittest.TestCase):
         self.assertEqual(running(h, m)["session_id"], SID)
         self.assertEqual(h.http.starts(), [])
 
-    def test_a_rich_text_s_title_then_the_mark(self):
+    def test_a_rich_text_with_a_title_takes_no_mark(self):
         h = agent(self)
-        m = ask(h, "周报\n！帮我润色", type="POST", title="周报")
+        ask(h, "周报\n！帮我润色", type="POST", title="周报")  # round 4: never a 「！」 in a rich text with a title
+        time.sleep(0.4)
+        self.assertEqual(h.http.starts(), [])
+        m = ask(h, "周报\n/agent 帮我润色", type="POST", title="周报")  # its prefix after the title, as always
         self.assertEqual(running(h, m)["request_text"], "帮我润色")
 
 

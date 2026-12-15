@@ -47,7 +47,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from . import images, views
-from .agent import STOP_WORDS, _where, is_stop
+from .agent import STOP_WORDS, _where, match_bang
 from .backend import BackendError
 from .hub import HubError
 from .textutil import rfc3339
@@ -435,12 +435,18 @@ class ChannelBridge:
         said = (row.get("text") or "").strip()  # as the user said it (an @ in it is theirs to keep)
         if agent._other_ai(said) or self._ours(chat, row):
             return True  # an AI's line, or what this program sent there itself (a tool's, an inbox reply): not theirs
-        # the prefix, one of its aliases or a 「！」, and a stop, read where /agent reads them (agent.lead: after the @s
-        # it starts with, "@x /agent …"; a rich text's after its title, its code blocks kept; none in a card, a file,
-        # a quote block or a code block it starts with, nor in one held back): its words as said otherwise
-        lead = agent.lead(row, body or "")
-        found = agent.trigger(lead[0], preserve_indent=lead[1]) if lead is not None else None
-        req = found[1] if found is not None else None
+        # a line held back by the service, or a live reading that could not be decoded: its words as kept, no prefix
+        # read off, never a stop
+        readable = not (row.get("blocked") or row.get("live_unreadable"))
+        bang_stop = False
+        req = agent.trigger_body(said, allow_bang=False) if readable else None  # the prefix or one of its aliases
+        if req is None and readable:
+            req = agent.trigger_body(body or "", allow_bang=False)  # after the @s it starts with: "@x /agent …"
+        if req is None and readable:
+            bang = agent.bang_words(row, body or "")  # a 「！」, read the careful way /agent reads one
+            if bang is not None:
+                req = match_bang(bang[0], preserve_indent=bang[1])
+                bang_stop = agent.bang_stop(row, bang)
         text = said if req is None else req
         unsupported = ""
         if (row.get("type") or "TEXT").upper() not in TEXT_TYPES:
@@ -448,8 +454,8 @@ class ChannelBridge:
             # words standing for it ("[图片]") are not the user's
             text, unsupported = "", "%s（这个渠道还转交不了，请在 App 里发）" % _KIND_WORDS.get(
                 (row.get("type") or "").upper(), "附件")
-        # a stop: /stop (also after the prefix: "/agent /stop"), or its 「！」 spelling ("！停", "!stop": is_stop)
-        if lead is not None and (is_stop(lead[0]) or (req is not None and req.strip().lower() in STOP_WORDS)):
+        # a stop: /stop (also after the prefix: "/agent /stop"), or its 「！」 spelling ("！停", "!stop": bang_stop)
+        if (readable and text.lower() in STOP_WORDS) or bang_stop:
             if self._stops_old(chat, row, epoch):
                 return True
             text = "/stop"
