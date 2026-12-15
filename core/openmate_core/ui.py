@@ -972,7 +972,7 @@ class ChatsPage(Page):
             items.append(row(views.chat_name(app.store.get_chat(chat_id), chat_id), binding["title"], "查看状态",
                              "binding:group:" + chat_id))
         return {"title": "会话绑定", "items": items,
-                "footer": "你的 /agent 和 @自己 会转到选定的会话。群里的新消息会随请求转交，回复以你的身份发回群里。"
+                "footer": "你的「！」请求和 @自己 会转到选定的会话。群里的新消息会随请求转交，回复以你的身份发回群里。"
                           "/stop 停止跟进这条请求。"}
 
     def _candidates(self) -> list:
@@ -1068,7 +1068,7 @@ class ChatsPage(Page):
         most = getattr(agent, "auto_most", 20)
         enabled = bool(getattr(agent, "enabled", False) and getattr(agent, "auto", False))
         if not enabled:
-            return "自动代答没有生效：要先在 设置 › 连接器 里打开 /agent 和“自动代答”。"
+            return "自动代答没有生效：要先在 设置 › 连接器 里打开“启用「！」请求”和“自动代答”。"
         if getattr(self.app.platform, "auto_reply_bots", False):
             return ("开着的群里有人或机器人 @ 你，AI 直接以你的身份回复，不用你确认；每个群每天最多 %d 次。机器人只在它向你提问、"
                     "要你确认或补充信息时才代答（只汇报进度、结果的不回），同一话题每天最多 %d 次。私聊和 @所有人 不代答。"

@@ -573,7 +573,7 @@ class ConnectorApp:
             self.hub.request("POST", "/api/v1/notify", {
                 "id": ("openmate-start-" + self.cid)[:56], "title": "%s扩展还没启动完" % name,
                 "body": ("%s扩展启动时要先整理上次停下时没发完的回复，已经约 %d 秒没有整理完（扩展的本地数据出错了）。"
-                         "整理完之前收不到新消息，/agent 和自动代答也不工作；扩展会一直重试。") % (name, max(1, int(waited))),
+                         "整理完之前收不到新消息，「！」请求和自动代答也不工作；扩展会一直重试。") % (name, max(1, int(waited))),
                 "push_level": "P1"}, timeout=NOTIFY_WAIT)
         except Exception as e:  # noqa: BLE001 (the start goes on waiting either way)
             log.info("the start's alert was not sent (%s)", type(e).__name__)

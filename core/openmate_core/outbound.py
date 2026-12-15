@@ -27,8 +27,8 @@ the sender picker asks with no text at all).
   known to be a group), and is refused otherwise rather than posted as a stray message. A plain quote always goes as
   a new message in the chat, and the option says so: the hub hands no other connector's reply_to to this one (it
   drops it when this one is chosen), so the option tells what really happens.
-- A text OpenMate itself would take as the user's command (/agent …, /stop) is refused: sent as the user, its echo
-  would read as their own line.
+- A text OpenMate itself would take as the user's command (/agent …, 「！…」, /stop) is refused: sent as the user,
+  its echo would read as their own line.
 - Mentions are real @s: {ref, name} each, ref this platform's user id (it must be a member of the chat by that id) or
   another's (an open-platform "ou_…": found by that exact name, only in a complete member list, and only when exactly
   one member has it). Each goes where the text writes "@name" as an @ (not in an e-mail address, code or a link).
@@ -49,7 +49,7 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
-from .agent import STOP_WORDS, match_prefix
+from .agent import BANGS, STOP_WORDS, match_prefix
 from .backend import BackendError, SendRejected
 from .textutil import strip_leading_mentions
 from .wire import RPCError
@@ -448,7 +448,7 @@ class Outbound:
             if body.lower() in STOP_WORDS or (trigger(body) if trigger is not None else match_prefix(
                     body, getattr(agent, "prefix", "") or "/agent")) is not None:
                 raise Refused("这条消息以 OpenMate 的命令开头（%s），以你的身份发出会被当成你自己下的命令，没有这样发"
-                              % body.split()[0][:20])
+                              % (body[0] if body[0] in BANGS else body.split()[0][:20]))
         return text
 
     def _placed(self, text: str, mentions: List[Tuple[str, str]]) -> List[Tuple[str, str, int]]:

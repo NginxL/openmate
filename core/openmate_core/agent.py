@@ -1,5 +1,6 @@
-"""/agent: the user's own chat message that starts with the prefix becomes a request an Agent handles through the
-hub, and the answer goes back into the chat as the user, ending with the AI-reply suffix.
+"""/agent: the user's own chat message that starts with one 「！」 or "!" (match_bang; what the user is shown) or with the
+prefix (/agent by default, still taken as before) becomes a request an Agent handles through the hub, and the answer
+goes back into the chat as the user, ending with the AI-reply suffix.
 
 A request is taken once, only from a live message of the user's own (not a system line, not from history, at most
 `agent_fresh` old, not one of the Agent's own replies). The Agent gets the context the extension can gather (the
@@ -67,7 +68,11 @@ CHECK = "请先在 Persona 里看看有没有新开的会话；没有的话再�
 
 log = logging.getLogger("openmate.agent")
 
-DEFAULT_PREFIX = "/agent"
+DEFAULT_PREFIX = "/agent"  # still a request (the compatible spelling), as before; what the chat is shown is BANG
+# a message of the user's own that starts with one 「！」 or "!" (full or half width) is a request too, as /agent is
+# (match_bang): no "/" a group's bots would take for their own command. BANG is the trigger the user is shown
+BANGS = "！!"
+BANG = "！"
 ENGINE_DEFAULTS = {
     "cdx": ("codex", "gpt-6.2-sol", "ultra", 6, 30, 2),
     "agy": ("agy", "gemini-4-neon-xhigh", "xhigh", 5, 20, 1),
@@ -466,6 +471,30 @@ def match_prefix(body: str, prefix: str) -> Optional[str]:
     if rest[0] in " \t\r\n:：":
         return rest.lstrip(" \t\r\n:：").strip()
     return None
+
+
+def match_bang(body: str, preserve_indent: bool = False) -> Optional[str]:
+    """The request after the 「！」 or "!" body starts with (BANGS), or None. Whatever agent_prefix and its aliases are,
+    on every platform (the user, 2026-12-15: a group's bot took "/agent …" for its own command and answered it in the
+    group). One mark, then the request, with or without a space ("！看下", "! 看下"); never two marks or more ("！！",
+    "!!!紧急"), nor a mark with nothing after it but spaces and more marks. preserve_indent: as after_prefix (an @自己
+    cut, its code blocks kept): only the spaces after the mark on its line and the one line break after them go."""
+    body = (body or "").lstrip()
+    if body[:1] == "" or body[0] not in BANGS or body[1:2] in tuple(BANGS):
+        return None
+    rest = body[1:]
+    if preserve_indent:
+        i = 0
+        while i < len(rest) and rest[i] not in "\r\n" and rest[i].isspace():
+            i += 1
+        rest = rest[i:]
+        rest = rest[2:] if rest.startswith("\r\n") else rest[1:] if rest[:1] in ("\r", "\n") else rest
+        rest = rest.rstrip()
+    else:
+        rest = rest.strip()
+    if not "".join(rest.split()).strip(BANGS):
+        return None  # "！", "! !": nothing asked
+    return rest
 
 
 def after_prefix(words: str, prefix: str) -> Optional[str]:
@@ -904,7 +933,7 @@ class AgentRunner:
             if not self.enabled:
                 continue  # off here (the connector, or a member hub): nothing said in the user's name
             self._post_once(run, "agent-restart:" + run["id"],
-                            "扩展重启了，没法确认这个 /agent 请求有没有开始处理。" + CHECK,
+                            "扩展重启了，没法确认这个请求有没有开始处理。" + CHECK,
                             **(self._where(run) if run.get("placement") else {"reply_to": run["request_id"]}))
 
     def _resume_how(self, run: dict) -> str:
@@ -1220,6 +1249,10 @@ class AgentRunner:
                     if again is not None:
                         req = again
                         break
+                else:
+                    again = match_bang(cut, preserve_indent=True) if engine == "agent" and route is None else None
+                    if again is not None:  # "@自己 ！…"
+                        req = again
         else:
             if not mine_at:
                 return "agent", None, False, None
@@ -1241,7 +1274,8 @@ class AgentRunner:
 
     def _prefixed(self, words: str, *, preserve_indent: bool = False) -> Tuple[str, Optional[str], Optional[dict]]:
         """(engine, the request after its prefix, the route): agent_routes' prefixes first (the longest first; a
-        route's request is /agent's, with its own launcher and computer), then the engines'; ("agent", None, None)
+        route's request is /agent's, with its own launcher and computer), then the engines', then a leading 「！」
+        (match_bang: /agent's, after every prefix set, so an alias "!x" keeps its own words); ("agent", None, None)
         when words start with none of them as a word."""
         match = after_prefix if preserve_indent else match_prefix
         for route in self.routes:  # first: "/agent:ci" is that route's, not /agent's "ci" (a colon ends a prefix)
@@ -1253,15 +1287,19 @@ class AgentRunner:
                 req = match(words, prefix)
                 if req is not None:
                     return engine, req, None
+        req = match_bang(words, preserve_indent)
+        if req is not None:
+            return "agent", req, None
         return "agent", None, None
 
     def trigger_body(self, text: str) -> Optional[str]:
-        """What follows /agent's prefix or one of its aliases at the start of text (match_prefix), or None."""
+        """What follows /agent's prefix, one of its aliases (match_prefix) or a leading 「！」 (match_bang) at the start
+        of text, or None."""
         for prefix in [self.prefix] + list(self.aliases):
             req = match_prefix(text, prefix)
             if req is not None:
                 return req
-        return None
+        return match_bang(text)
 
     def _trusted(self, row: dict) -> bool:
         return bool(row.get("sender_id") and row["sender_id"] in self.trusted_senders
@@ -1815,7 +1853,7 @@ class AgentRunner:
         sent = mid if isinstance(mid, str) and mid else ""  # a service without reactions sent a message (WeChat)
         if sent:
             self.app.record_sent(run["chat_id"], self.ack, sent, reply_to=run["request_id"], setting="agent",
-                                 summary="/agent 接单提示")
+                                 summary="「！」请求的接单提示")
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is not None:
@@ -1995,7 +2033,7 @@ class AgentRunner:
             self._start_bound(run, row, epoch)
             return
         if not self.hub.available:
-            self._fail(run["id"], "没能处理 /agent：扩展拿不到 Persona hub 的地址或令牌")
+            self._fail(run["id"], "没能处理这个请求：扩展拿不到 Persona hub 的地址或令牌")
             return
         if run.get("send_pending"):
             pending = run["send_pending"]
@@ -2152,7 +2190,7 @@ class AgentRunner:
         except Exception:
             if not self._stop.is_set():
                 log.exception("bound /agent start failed")
-                self._fail(run["id"], "没能转交 /agent：扩展内部错误。")
+                self._fail(run["id"], "没能转交这个请求：扩展内部错误。")
         finally:
             with self._mu:
                 self._bound_starting.discard(target)
@@ -2673,7 +2711,7 @@ class AgentRunner:
             elif reopened:
                 self._fail(run["id"], "已核对 Persona，没找到这个请求开的会话，已过重新启动的时间。")
             else:
-                self._fail(run["id"], "这台电脑和 Persona 之间的网络断了，等了 %s 还没恢复，这个 /agent 请求没有开始处理。"
+                self._fail(run["id"], "这台电脑和 Persona 之间的网络断了，等了 %s 还没恢复，这个请求没有开始处理。"
                            "网络恢复后请重新发送。" % _span(t.agent_hub_wait))
             return
         if not self._stop.is_set() and op and self._start_uncertain(run):
@@ -3499,8 +3537,8 @@ class AgentRunner:
             return out
 
         main = self.engines["agent"]
-        aliases = "（别名：%s）" % "、".join(main.get("aliases") or ()) if main.get("aliases") else ""
-        lines = ["当前路由", "%s%s：%s" % (self.prefix, aliases, routing.label(self.launcher, "", "", "默认启动器"))]
+        also = "（也认 %s）" % "、".join([self.prefix] + list(main.get("aliases") or ()))  # 「！」 is the one shown
+        lines = ["当前路由", "%s%s：%s" % (BANG, also, routing.label(self.launcher, "", "", "默认启动器"))]
         for name, spec in self.engines.items():
             if name != "agent":
                 lines.append("%s：%s" % (spec["prefix"], routing.label(spec["launcher"], spec["model"], spec["effort"])))
@@ -3509,7 +3547,7 @@ class AgentRunner:
             lines.append("%s：%s%s%s" % (r["prefix"], routing.label(r["launcher"] or self.launcher, "", "", "默认启动器"),
                                         conv, policy_words(r)))
         if self.models:
-            lines.append("模型简称（写在 %s 后面）" % self.prefix)
+            lines.append("模型简称（写在 %s 后面）" % BANG)
             for a in self.models.values():
                 lines.append("%s：%s%s" % (a["alias"], routing.label(a["launcher"] or self.launcher, a["model"], a["effort"]),
                                           policy_words(a)))
@@ -3529,7 +3567,7 @@ class AgentRunner:
                 chat = self.store.get_chat(row["chat_id"])
                 self.app.record_sent(row["chat_id"], body, str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                                      setting="agent",
-                                     summary="/agent 路由列表以你的身份回复到" + views.where(self.app.platform.name, chat, row["chat_id"]))
+                                     summary="「！」请求的路由列表以你的身份回复到" + views.where(self.app.platform.name, chat, row["chat_id"]))
                 return {"text": "已回复", "message_ref": mid}
 
             self.app.send_once("agent-routes:%s:%s" % (row["chat_id"], row["id"]), "agent", go)
@@ -5257,7 +5295,7 @@ class AgentRunner:
             self.app.record_sent(run["chat_id"], body, str(mid or ""), reply_to=reply_to, root=root,
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
                                  setting="agent",
-                                 summary="/agent 以你的身份回复到" + views.where(self.app.platform.name, chat, run["chat_id"]),
+                                 summary="「！」请求以你的身份回复到" + views.where(self.app.platform.name, chat, run["chat_id"]),
                                  **(self._authorship(run) if model else {}))
             return {"text": "已回复", "message_ref": mid, "run": run["id"]}
 
@@ -5746,7 +5784,7 @@ class AgentRunner:
             self.app.record_sent(run["chat_id"], "[图片] %s" % name, str(mid or ""),
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
                                  setting="agent",
-                                 summary="/agent 以你的身份发了一张图片到" + views.where(self.app.platform.name, chat,
+                                 summary="「！」请求以你的身份发了一张图片到" + views.where(self.app.platform.name, chat,
                                                                                 run["chat_id"]),
                                  **self._authorship(run))  # the reply's picture: the model's, as its words
             return {"text": "已发出", "message_ref": mid}
@@ -5825,7 +5863,7 @@ class AgentRunner:
             self._reject_recalled(cur["chat_id"], cur["request_id"])
             body = self.with_suffix(PROGRESS_MARK + "\n" + text.strip(), cur)
             pid = str(cur.get("progress_id") or "")
-            if pid and self._edit(cur, pid, body, "/agent 更新了进度消息"):
+            if pid and self._edit(cur, pid, body, "「！」请求更新了进度消息"):
                 self._keep_progress(cur["id"], pid, text)
                 return "已更新进度（原地编辑了消息 id=%s）" % pid
             key = "agent:%s:progress:%s" % (cur["id"], hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:32])
@@ -5848,7 +5886,7 @@ class AgentRunner:
             if cur is None or not cur.get("progress_id") or cur.get("progress_closed"):
                 return
             body = self.with_suffix(PROGRESS_DONE_MARK + "\n" + (cur.get("progress_text") or ""), cur)
-            if self._edit(cur, cur["progress_id"], body, "/agent 把进度消息标成已完成"):
+            if self._edit(cur, cur["progress_id"], body, "「！」请求把进度消息标成已完成"):
                 with self._lock(cur["id"]):
                     cur = self.store.run_get(cur["id"])
                     if cur is not None:  # gone: wiped by another account's sign-in meanwhile

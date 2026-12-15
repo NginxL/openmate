@@ -245,7 +245,8 @@ def _status(app, a: dict) -> str:
     if app.store is not None:
         lines.append("本地记录：%d 个会话，%d 条消息" % (len(app.store.chats_recent(100000)), app.store.message_count()))
     if app.agent is not None:
-        lines.append("/agent：" + ("已开启（前缀 %s）" % app.agent.prefix if app.agent.enabled else "没有开启"))
+        also = "、".join([app.agent.prefix] + list(getattr(app.agent, "aliases", None) or ()))
+        lines.append("「！」请求：" + ("已开启（以 ！ 或 ! 开头，也认 %s）" % also if app.agent.enabled else "没有开启"))
     return "\n".join(lines)
 
 
