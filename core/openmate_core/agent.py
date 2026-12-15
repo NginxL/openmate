@@ -1247,11 +1247,11 @@ class AgentRunner:
         view = getattr(self.app.platform, "mark_view", None)
         # WeChat: right after the real @s (a typed "@x" before /agent is text); elsewhere after any leading @s
         body = (view(text) if view is not None else strip_leading_mentions(text)).strip()
-        if not is_stop(body):
+        bang = self.bang_words(row, body)
+        if not (body.lower() in STOP_WORDS or (bang is not None and self.bang_stop(row, bang))):
             self._take_auto_answer(row, epoch)
-        lead = self.lead(row, body) if self.enabled and self.routes_command else None
-        command = lead is not None and lead[0].strip().lower() == self.routes_command.lower()
-        if command and row.get("edited") is not True:
+        if (self.enabled and self.routes_command and body.lower() == self.routes_command.lower()
+                and not row.get("blocked") and not row.get("live_unreadable") and row.get("edited") is not True):
             # the list of routes (agent_routes_command): only this command alone, only the user's own line (never a
             # tool's send of it read back, a plain text's too: own_send; nor one after a restart: the send journal)
             if not self._echo(text) and not self._own_echo(row, all_sends=True) and not self._sent_here(row):
@@ -1294,42 +1294,36 @@ class AgentRunner:
             return
         self._claim(row, req, now, epoch, engine, route, binding=binding if use_binding else None)
 
-    def lead(self, row: dict, body: str) -> Optional[Tuple[str, bool]]:
-        """Where a command, a stop or a 「！」 of the user's is read in their own line row: (the words its start shows,
-        whether they keep their code's indents), or None when nothing in it is read as one (the user, 2026-12-15: when
-        in doubt, nothing is taken). Requests, stops, the routes list and the channel all read it here.
-        - None: held back by the service (blocked: a reading of it again is no command), a live reading that could not
-          be decoded (live_unreadable: an earlier reading's words say nothing of where its words start), not what the
-          user typed there (not a TEXT or a POST: a card, a file, a forwarded record), one that starts with a quote
-          block or a code block (starts_quoted, starts_code: what was quoted, a command's example), or a rich text
-          whose title line is not found.
-        - A rich text with a title: the words after the title line (the title is never its start), past their leading
-          @s, with their code blocks (text_after_mentions, else the text).
-        - One without a title: as it shows (text_after_mentions: its code blocks in place, its leading @ elements cut).
-        - Else body: the text past its leading @s, as always."""
-        if row.get("blocked") or row.get("live_unreadable") or not self._own_words(row) or row.get("starts_code"):
-            return None
-        title = str(row.get("post_title") or "").strip()
-        shown = row.get("text_after_mentions")
-        if title:
-            for words in ([shown] if isinstance(shown, str) else []) + [row.get("text") or ""]:
-                first, _, rest = strip_leading_mentions(words).lstrip().partition("\n")
-                if first.strip() in (title, strip_leading_mentions(title).strip()) and rest.strip():
-                    return strip_leading_mentions(rest), words is shown
-            return None
-        if (row.get("type") or "").upper() == "POST" and isinstance(shown, str):
-            return shown, True
-        return body, False
-
     def _request(self, row: dict, body: str) -> Tuple[str, Optional[str], bool, Optional[dict]]:
         """Interpret the owner's line with the usual /agent and real self-mention rules: (engine, request or None,
-        a stop, the agent_routes entry whose prefix it was or None). A stop, the prefixes (the routes', the engines',
-        /agent's and its aliases) and a 「！」 are all read at the same start of it (lead)."""
-        lead = self.lead(row, body)
-        words, keep = lead if lead is not None else ("", False)
-        if lead is not None and is_stop(words):
+        a stop, the agent_routes entry whose prefix it was or None). The prefixes and /stop read as they always did
+        (4e837ec); a line held back by the service, or a live reading that could not be decoded, is no command and no
+        stop at all; a 「！」 (a request or "！停") only where bang_words reads one, after every prefix set."""
+        if row.get("blocked") or row.get("live_unreadable"):
+            return "agent", None, False, None  # (its words, read again now or kept from before, are none to act on)
+        if body.lower() in STOP_WORDS:
             return "agent", None, True, None
-        engine, req, route = self._prefixed(words, preserve_indent=keep) if lead is not None else ("agent", None, None)
+        text = row.get("text") or ""
+        engine, req, route = self._prefixed(body, allow_bang=False)
+        title = str(row.get("post_title") or "").strip()
+        if req is None and title and not row.get("blocked"):
+            # a rich text's title line first: the request is the prefix at the start of what shows after it (its code
+            # blocks too, which the text leaves out: the backend's reading with them, text_after_mentions; the text
+            # when that reading has no words after the title)
+            shown = row.get("text_after_mentions")
+            for words in ([shown] if isinstance(shown, str) else []) + [text]:
+                first, _, rest = strip_leading_mentions(words).lstrip().partition("\n")
+                if first.strip() in (title, strip_leading_mentions(title).strip()) and rest.strip():
+                    engine, req, route = self._prefixed(rest.lstrip(), allow_bang=False)
+                    break
+        marked = False
+        bang = self.bang_words(row, body) if req is None else None
+        if bang is not None:
+            if self.bang_stop(row, bang):  # "！停": a stop (once no prefix set starts the line: an alias "!停" is one)
+                return "agent", None, True, None
+            again = match_bang(bang[0], preserve_indent=bang[1])
+            if again is not None:  # "！…": /agent's (its words as bang_words read them, their code blocks kept)
+                engine, req, route, marked = "agent", again, None, True
         # @自己: this live reading @-mentions the user (not a mark an earlier reading left in the store), is surely not
         # an edit (edited or not known: never a request) and was not held back. Its request is the message after its
         # leading @s, cut where the service's @ elements end when the backend read them ("@Jane Doe …", an @ right
@@ -1338,17 +1332,13 @@ class AgentRunner:
         mine_at = bool(self.self_mention and row.get("live_at_me") and not row.get("blocked"))
         cut = row.get("text_after_mentions") if mine_at and row.get("edited") is False else None
         if req is not None:
-            if cut is not None and not keep:  # a TEXT's "@自己 /agent …": its words as the cut reads them (its code)
+            if cut is not None and not marked:  # "@自己 /agent …": its words as the cut reads them (with its code blocks)
                 spec = self.engines[engine]
                 for prefix in [route["prefix"]] if route else [spec["prefix"]] + list(spec.get("aliases") or ()):
                     again = after_prefix(cut, prefix)
                     if again is not None:
                         req = again
                         break
-                else:
-                    again = match_bang(cut, preserve_indent=True) if engine == "agent" and route is None else None
-                    if again is not None:  # "@自己 ！…"
-                        req = again
         else:
             if not mine_at:
                 return "agent", None, False, None
@@ -1356,28 +1346,49 @@ class AgentRunner:
                 log.info("@自己 not taken: the message %s (edited=%s)", "is an edit" if row.get("edited") else
                          "may be an edit (the push does not say)", row.get("edited"))
                 return "agent", None, False, None
-            if lead is None:
-                # @自己 on a line of the user's that starts with what they quoted or with code: all of it is the
-                # request, nothing in it read as a command. Anything else lead reads nothing in (a reading not decoded,
-                # a card or a file, a title line not found): none
-                typed = (row.get("type") or "TEXT").upper() in ("TEXT", "POST")
-                if not typed or row.get("live_unreadable") or not (row.get("starts_quoted") or row.get("starts_code")):
-                    return "agent", None, False, None
-                req = cut if cut is not None else body
-            elif keep:  # a rich text: its start was read above, from the reading the cut is
-                req = cut if cut is not None else words
-            else:
-                words = cut if cut is not None else body
-                if is_stop(words):
-                    return "agent", None, True, None
-                engine, prefixed, route = self._prefixed(words, preserve_indent=cut is not None)
-                req = prefixed if prefixed is not None else words
+            words = cut if cut is not None else body
+            if words.strip().lower() in STOP_WORDS:
+                return "agent", None, True, None
+            engine, prefixed, route = self._prefixed(words, preserve_indent=cut is not None, allow_bang=False)
+            req = prefixed if prefixed is not None else words
         if engine != "agent":
             if row.get("edited") is True:
                 return engine, None, False, None  # still an engine command, so it cannot fall through to the channel
             if row.get("blocked"):
                 return "agent", None, False, None
         return engine, req, False, route
+
+    def bang_words(self, row: dict, body: str) -> Optional[Tuple[str, bool]]:
+        """Where a 「！」 of the user's (a request, or "！停") is read in their own line row, the careful way: (its
+        words, whether they are the backend's reading with code blocks, text_after_mentions), or None when no 「！」
+        there is theirs. Only a plain text (TEXT), or a rich text (POST) without a title whose first words are the
+        user's own typing: never a card, a file or a forwarded record, a rich text with a title, one that starts with
+        a quote block or a code block (starts_quoted, starts_code), nor one held back or not decoded. The words are
+        after the real @s only (text_after_mentions; WeChat: mark_view; else the text as it is), so one that starts
+        with a typed "@x", or with an @ the backend did not say is real, never starts with the mark."""
+        if row.get("blocked") or row.get("live_unreadable"):
+            return None
+        kind = (row.get("type") or "TEXT").upper()
+        if kind not in ("TEXT", "POST") or row.get("starts_quoted") or row.get("starts_code"):
+            return None
+        if kind == "POST" and str(row.get("post_title") or "").strip():
+            return None
+        shown = row.get("text_after_mentions")
+        if isinstance(shown, str):
+            return shown, True
+        if getattr(self.app.platform, "mark_view", None) is not None:
+            return body, False  # WeChat: after the real @s (a typed "@x" stays)
+        return row.get("text") or "", False
+
+    @staticmethod
+    def bang_stop(row: dict, words: Tuple[str, bool]) -> bool:
+        """Whether the 「！」 bang_words read is a stop ("！停", "!stop", "！/stop": is_stop), and nothing else is in
+        the line: never with a code block (a code block's words are never a stop: "！" then a block "stop" is not one),
+        so where the words come with code blocks, the text, which leaves them out, ends with the very same words."""
+        said, with_code = words
+        if _after_mark(said) is None or not is_stop(said):
+            return False
+        return not with_code or (row.get("text") or "").strip().endswith(said.strip())
 
     def _prefixed(self, words: str, *, preserve_indent: bool = False,
                   allow_bang: bool = True) -> Tuple[str, Optional[str], Optional[dict]]:
@@ -1400,24 +1411,15 @@ class AgentRunner:
             return "agent", req, None
         return "agent", None, None
 
-    @staticmethod
-    def _own_words(row: dict) -> bool:
-        """Whether row's words are what the user typed there: a TEXT or a POST (never what a card, a file or a
-        forwarded chat record shows: a Feishu card's title, WeChat's "[聊天记录] …"), not starting with a quote block
-        (Feishu: starts_quoted, what the sender quoted there)."""
-        return (row.get("type") or "TEXT").upper() in ("TEXT", "POST") and not row.get("starts_quoted")
-
-    def trigger(self, text: str, allow_bang: bool = True,
-                preserve_indent: bool = False) -> Optional[Tuple[str, str]]:
+    def trigger(self, text: str, allow_bang: bool = True) -> Optional[Tuple[str, str]]:
         """(the trigger text starts with: /agent's prefix or one of its aliases as set, or the mark; the request after
         it) or None. The prefix and its aliases first (match_prefix: an alias "!go" keeps its own words), then a
-        leading 「！」 (match_bang), only with allow_bang. preserve_indent: as after_prefix (code blocks kept)."""
-        match = after_prefix if preserve_indent else match_prefix
+        leading 「！」 (match_bang), only with allow_bang."""
         for prefix in [self.prefix] + list(self.aliases):
-            req = match(text, prefix)
+            req = match_prefix(text, prefix)
             if req is not None:
                 return prefix, req
-        req = match_bang(text, preserve_indent) if allow_bang else None
+        req = match_bang(text) if allow_bang else None
         return (text.lstrip()[0], req) if req is not None else None
 
     def trigger_body(self, text: str, allow_bang: bool = True) -> Optional[str]:
@@ -1435,7 +1437,7 @@ class AgentRunner:
         instructions. Never a 「！」 (only the user's own: the user, 2026-12-15; what these settings allowed before it
         came stays all they allow), an engine's (/cdx, /agy) nor the chat's bound Persona session. Not one (no prefix,
         a mark, an engine's, an AI-marked line, held back, old, /agent off): False, and it goes on as before."""
-        if not self.enabled or not self._trusted(row) or row.get("blocked"):
+        if not self.enabled or not self._trusted(row) or row.get("blocked") or row.get("live_unreadable"):
             return False
         text = row.get("text") or ""
         at = row.get("at") or 0
