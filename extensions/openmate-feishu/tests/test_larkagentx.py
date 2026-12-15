@@ -291,7 +291,34 @@ class MappingTest(Base):
         titled = dict(rich(["q", "p"]), title="周报")
         self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=titled).starts_quoted, "past its title")
         self.assertFalse(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["p", "q"]), title="周报")).starts_quoted)
+        untitled = self.m(msg_type=2, from_id=ME, content_data=dict(rich(["q", "p"]), title=""))
+        self.assertEqual((untitled.type, untitled.starts_quoted), ("POST", True), "a rich text without a title")
         self.assertFalse(larkagentx.rich_starts_quoted({}, None), "nothing to read")
+
+    def test_a_code_block_first_is_an_example(self):
+        """A rich text whose first words (past its @s; a POST's past its title) are a code block: starts_code, and the
+        core reads no command there ("/cdx 检查" in it is an example)."""
+        from unittest import mock
+
+        from larkx._fake import at
+
+        def rich(order, lead=()):
+            dic = {"c": {"tag": 31, "property": "/cdx 检查".encode("utf-8")},
+                   "p": {"tag": 3, "childIds": ["t"]}, "t": {"tag": 1, "property": "这是一个例子".encode("utf-8")}}
+            dic.update(lead)
+            return {"richText": {"elementIds": order, "elements": {"dictionary": dic}}}
+
+        # (the code block's own property: the stand-in has no lark_all_pb2, so its words are the property's bytes)
+        with mock.patch.object(larkagentx, "code_block_words", lambda tag, prop: prop.decode("utf-8")):
+            first = self.m(msg_type=2, from_id=ME, content_data=dict(rich(["c", "p"]), title=""))
+            self.assertEqual((first.starts_code, first.starts_quoted), (True, False))
+            self.assertTrue(first.text_after_mentions.startswith("/cdx 检查"), first.text_after_mentions)
+            self.assertFalse(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["p", "c"]), title="")).starts_code)
+            mention = {"p0": {"tag": 3, "childIds": ["a"]}, "a": {"tag": 5, "property": at(ME, "@我")}}
+            self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["p0", "c", "p"], mention),
+                                                                            title="")).starts_code, "past its @s")
+            self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["c", "p"]), title="周报")).starts_code,
+                            "past its title")
 
     def test_post_card_system_and_others(self):
         from larkx._fake import text_data

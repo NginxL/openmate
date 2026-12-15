@@ -2727,12 +2727,13 @@ class LarkXBackend(Backend):
         mentions |= set(marks.get("at_users") or ())  # the entity's own list (a card's, a history read's)
         # where the leading @ elements end (TEXT, and a POST without a title): the core cuts there, not at spaces
         cut = None
-        starts_quoted = False
+        lead = ""
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""
             body = rich_after_mentions(data.get("richText") or {}, self.lx.P, cut=not title)
-            # its first words (a POST's after its title) in a quote block: what was quoted, never a 「！」 of the sender's
-            starts_quoted = rich_starts_quoted(data.get("richText") or {}, self.lx.P)
+            # its first words (a POST's after its title) in a quote block or a code block: what was quoted, a command's
+            # example, never a command of the sender's
+            lead = rich_lead(data.get("richText") or {}, self.lx.P)
             if title:  # a title first: nothing is cut, the title's words stay as typed
                 cut = (title + "\n" + (body or "")).strip()
             else:
@@ -2794,7 +2795,8 @@ class LarkXBackend(Backend):
             text=text, at=_seconds(d.get("create_time")),
             root_id=root if in_thread else "", thread_id=thread_id, parent_id=parent, at_me=at_me, at_all=at_all,
             media=media, placement=placement, same_as=same_as, markdown=markdown, title=title,
-            text_after_mentions=cut, starts_quoted=starts_quoted, mention_ids=sorted(mentions - {"all"}),
+            text_after_mentions=cut, starts_quoted=lead == "quote", starts_code=lead == "code",
+            mention_ids=sorted(mentions - {"all"}),
             edited=marks["edited"] if "edited" in marks else None,  # None: not known
             # not decoded, or a card without its body (what it shows is an earlier reading's): never answered by 自动代答
             unreadable=data is None or (mt == CARD and not has_body))
@@ -5370,15 +5372,20 @@ def rich_pieces(rich: dict, P) -> List[Tuple[str, str]]:
     return [(kind, words) for kind, words, _ in _rich_walk(rich, P)]
 
 
-def rich_starts_quoted(rich: dict, P) -> bool:
-    """Whether a rich text's first words (past the @ elements, line breaks and blank runs it starts with) are in a
-    quote block (QUOTE_TAG: that element or one it holds): what the sender quoted there, never a 「！」 request of their
-    own (the core reads none there: Message.starts_quoted)."""
+def rich_lead(rich: dict, P) -> str:
+    """What a rich text's first words are (past the @ elements, line breaks and blank runs it starts with): "quote"
+    in a quote block (QUOTE_TAG: that element or one it holds: what the sender quoted there), "code" a code block (a
+    command's example), "" words of the sender's. The core reads no command, stop or 「！」 in the first two
+    (Message.starts_quoted, starts_code)."""
     for kind, words, quoted in _rich_walk(rich, P):
         if kind in ("at", "break") or (kind == "text" and not words.strip()):
             continue
-        return quoted
-    return False
+        return "quote" if quoted else "code" if kind == "code" else ""
+    return ""
+
+
+def rich_starts_quoted(rich: dict, P) -> bool:
+    return rich_lead(rich, P) == "quote"
 
 
 def _rich_walk(rich: dict, P) -> List[Tuple[str, str, bool]]:

@@ -21,7 +21,7 @@ from test_agent import agent, ask, running, started
 from test_agent_bindings import MID, SID, bind
 from test_agent_engines import engines
 from test_channel import SOLO, channel, received, say
-from test_outbound import TEAM_OC, prepare, signed
+from test_outbound import DM_A_OC, TEAM_OC, prepare, send, signed
 from test_wechat_platform import openmate_wechat, wechat
 
 TEAM, CHATTER = "chat_example_team", "chat_example_chatter"
@@ -49,6 +49,12 @@ TRIGGERS = (
     ("！😂 看下", "😂 看下"),
     ("！：看下", "看下"),  # a full-width colon goes, as after /agent
     ("！ ：看下", "看下"),
+    ("！：::f();", "::f();"),  # that one colon only
+    ("！？看下", "？看下"),  # a full-width "？" is punctuation that is not ASCII: words after it ask (agreed, round 2)
+    # emoji by fixed blocks, the same on every Python: one 3.9 does not know (U+1FAE0), one no Python has yet
+    ("！\U0001fae0看下", "\U0001fae0看下"),
+    ("！\U0001faff 看下", "\U0001faff 看下"),
+    ("！1\ufe0f\u20e3 号会议室改到几点", "1\ufe0f\u20e3 号会议室改到几点"),  # a keycap is an emoji, words after it ask
 )
 # what is never a request (the user's own)
 NOT_TRIGGERS = (
@@ -61,7 +67,13 @@ NOT_TRIGGERS = (
     "!= 和 !== 有什么区别", "![图](https://example.com/a.png) 这张图", "!?", "!? 看下", "!:看下", "！:看下", "!(看下)",
     "!.看下", "!,看下", "!;看下", "!'看下'", '!"看下"', "!<看下>", "!{看下}", "!|看下", "!\\看下", "!/看下", "!~看下",
     "!^看下", "!&看下", "!*看下", "!+1 同意", "!-看下", "!_看下", "!$看下", "!%看下", "！[捂脸]看下", "！[捂脸]",
-    "！❗重要", "!‼注意", "！﹗看下", "! \u200b", "!\u200b看下",
+    "！❗重要", "!‼注意", "! \u200b", "!\u200b看下",
+    # another exclamation mark right after the mark, each of the six look-alikes: emphasis (agreed, round 2)
+    "！❗看下", "！‼看下", "！⁉看下", "！﹗看下", "！︕看下", "！❕看下",
+    # blanks that read as letters or are not seen (Hangul fillers, the braille blank), on every Python
+    "！\u3164", "！\u3164看下", "！\u115f看下", "！\u1160看下", "！\uffa0看下", "！\u2800看下",
+    # a keycap alone, a newer emoji alone (on every Python)
+    "！1\ufe0f\u20e3", "！#\ufe0f\u20e3", "！\U0001fae0", "！\U0001faff",
     # no letter, digit or character of a script in the words, [表情] placeholders left out
     "！？", "！。。。", "！…", "！～", "！：", "！😂", "！😂😂", "！😂[捂脸]", "！《[捂脸]》", "！@", "！#", "！“”",
 )
@@ -98,6 +110,7 @@ class MatchBangTest(unittest.TestCase):
         self.assertIsNone(match_bang("！\n    ::f();", preserve_indent=True), "a symbol first asks nothing, code or not")
         self.assertEqual(match_bang("！：\n    print(1)", preserve_indent=True), "    print(1)", "one colon goes")
         self.assertEqual(match_bang("！ ： 看下", preserve_indent=True), "看下")
+        self.assertEqual(match_bang("！：::f();", preserve_indent=True), "::f();", "one colon, the code's stay")
 
     def test_a_stop_in_its_mark_spelling(self):
         for text in STOPS + ("/stop", "/停止", "/停", "/STOP"):
@@ -331,10 +344,15 @@ class RichAndCardTest(unittest.TestCase):
         ask(h, "！提醒", type="POST", title="！提醒")
         time.sleep(0.4)
         self.assertEqual(len(requests(h)), len(cases))
-        # @自己 there too: its cut starts with the title, and the request read after it stays
-        at_me = ask(h, "！提醒\n@示例用户 /agent 看下", type="POST", title="！提醒", at_me=True, edited=False,
-                    text_after_mentions="！提醒\n/agent 看下", chat=DM_A)
-        self.assertEqual(running(h, at_me)["request_text"], "看下")
+        # @自己 there too, as Feishu's backend reads one: with a title, text_after_mentions is the title and the body
+        # uncut, the body's @ in it (LarkXBackend._message: cut=not title)
+        for chat, body, engine, req in ((DM_A, "@示例用户 /agent 看下", "agent", "看下"),
+                                        (DM_B, "@示例用户 /cdx 看下", "cdx", "看下"),
+                                        (CHATTER, "/agent 看下 @示例用户", "agent", "看下 @示例用户")):
+            text = "！提醒\n" + body
+            run = running(h, ask(h, text, type="POST", title="！提醒", at_me=True, edited=False, text_after_mentions=text,
+                                 chat=chat))
+            self.assertEqual((run["engine"], run["request_text"]), (engine, req), body)
 
     def test_a_rich_text_without_a_title_reads_as_it_shows(self):
         h = agent(self)
@@ -343,9 +361,22 @@ class RichAndCardTest(unittest.TestCase):
         self.assertEqual(running(h, alone)["request_text"], "    print(1)\n    g()", "「！」, then only code")
         kept = ask(h, "！检查代码", type="POST", text_after_mentions="！检查代码\n    def f():\n        pass", chat=DM_A)
         self.assertEqual(running(h, kept)["request_text"], "检查代码\n    def f():\n        pass", "its code kept")
-        ask(h, "！提醒", type="POST", text_after_mentions="x = 1\n！提醒", chat=DM_B)  # a code block first
+        ask(h, "！提醒", type="POST", text_after_mentions="x = 1\n！提醒", starts_code=True, chat=DM_B)  # code first
         time.sleep(0.4)
         self.assertEqual(requests(h, DM_B), [])
+
+    def test_a_code_block_first_holds_no_command(self):
+        # its first words in a code block (starts_code): an example of a command, whichever it shows; the text leaves
+        # the code out
+        h = engines(self)
+        for code in ("!ls -la", "/cdx 检查", "/agent 检查", "！看下", "/stop"):
+            ask(h, "这是一个例子", type="POST", text_after_mentions=code + "\n这是一个例子", starts_code=True)
+        ask(h, "周报\n这是一个例子", type="POST", title="周报", text_after_mentions="周报\n/cdx 检查\n这是一个例子",
+            starts_code=True)
+        time.sleep(0.4)
+        self.assertEqual((requests(h), h.http.starts()), ([], []))
+        kept = ask(h, "！检查", type="POST", text_after_mentions="！检查\n/cdx 检查")  # code after the line: its own
+        self.assertEqual(running(h, kept)["request_text"], "检查\n/cdx 检查")
 
     def test_cards_files_and_quote_blocks_are_no_mark_of_the_user_s(self):
         for name, make in PLATFORMS:
@@ -358,6 +389,105 @@ class RichAndCardTest(unittest.TestCase):
                 time.sleep(0.4)
                 self.assertEqual((requests(h), h.http.starts()), ([], []))
                 self.assertEqual(running(h, ask(h, "！看下", type="POST"))["request_text"], "看下", "the user's own POST")
+
+
+class StopSourceTest(unittest.TestCase):
+    """A stop is read where a request is (AgentRunner.lead): never in a card, a quote block, a title or a code block
+    a line starts with; a rich text's after its title, and after a real @ of the user where the backend cut it."""
+
+    def test_where_a_stop_is_read(self):
+        h = agent(self)
+        first = ask(h, "！跑一个长任务")
+        run = running(h, first)
+        where = in_thread("飞书", first)
+        for text, kw in (("！停", dict(type="CARD")), ("！停", dict(type="POST", starts_quoted=True)),
+                         ("！停", dict(type="POST", title="！停")),
+                         ("！停", dict(type="POST", text_after_mentions="x = 1\n！停", starts_code=True))):
+            ask(h, text, **dict(kw, **where))
+        time.sleep(0.5)
+        self.assertEqual((h.app.store.run_get(run["id"])["state"], len(requests(h))), ("running", 1), "no stop")
+        for text, kw in (("周报\n！停", dict(type="POST", title="周报")),
+                         ("@Jane Doe ！停", dict(type="POST", text_after_mentions="！停", at_me=True, edited=False)),
+                         ("@示例用户！停", dict(type="POST", text_after_mentions="！停", at_me=True, edited=False))):
+            first = ask(h, "！再跑一个")
+            run = running(h, first)
+            ask(h, text, **dict(kw, **in_thread("飞书", first)))
+            wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="stopped: %r" % text)
+        time.sleep(0.3)
+        self.assertEqual(len(requests(h)), 4, "no stop made a request of its own")
+
+
+class HeldBackTest(unittest.TestCase):
+    """A line the service held back (blocked), or a live reading that could not be decoded, is read as no command and
+    no stop, whatever an earlier or a later reading of it says: by /agent, by the stop, by the channel."""
+
+    def ingest(self, h, n, first, then, chat=TEAM):
+        from openmate_core.backend import Message
+
+        kw = dict(id="m-held-%d" % n, chat_id=chat, position=9100 + n, sender_id=h.world.me.id, mine=True,
+                  at=time.time())
+        h.app.ingest([Message(**dict(kw, **first))], live=False)  # a catch-up first
+        h.app.ingest([Message(**dict(kw, **then))], live=True)  # then its first live reading
+
+    def test_no_stop_in_a_line_held_back(self):
+        h = agent(self)
+        first = ask(h, "！跑一个长任务")
+        run = running(h, first)
+        self.ingest(h, 1, dict(text="[消息被拦截]", blocked=True),
+                    dict(text="！停", type="POST", text_after_mentions="！停", root_id=first.id, thread_id=first.id,
+                         parent_id=first.id, placement="thread"))
+        time.sleep(0.5)
+        self.assertEqual((h.app.store.run_get(run["id"])["state"], len(requests(h))), ("running", 1))
+
+    def test_nothing_in_a_reading_not_decoded(self):
+        h = agent(self)
+        # an earlier reading kept its words; the live one could not decode it: where its words start is not known
+        self.ingest(h, 2, dict(text="！转述一下", type="POST"), dict(text="", type="POST", unreadable=True))
+        time.sleep(0.4)
+        self.assertEqual((requests(h), h.http.starts()), ([], []))
+
+    def test_the_channel_takes_no_command_in_one_held_back(self):
+        h = channel(self)
+        self.ingest(h, 3, dict(text="[消息被拦截]", blocked=True),
+                    dict(text="！停", type="POST", text_after_mentions="！停"), chat=SOLO)
+        self.assertEqual(received(h)["message"]["text"], "[消息被拦截]", "as kept, never a stop")
+
+
+class RestartEchoTest(unittest.TestCase):
+    """A send of ours read back after a restart (what the agent kept in memory of it is gone): its id is in the send
+    journal, so it is no request, no stop and no routes list; the user's own same words after it are theirs."""
+
+    def test_a_send_s_first_echo_after_a_restart_asks_nothing(self):
+        h = agent(self, agent_routes_command="/rt")
+        held = []
+
+        def hold(chat, sender, text, **kw):  # the pushes come only after the restart
+            m = h.world.make(chat, sender, text, **kw)
+            held.append(m)
+            return m
+
+        h.world.push = hold
+        try:
+            h.c("actions.do", name=CID + "_send", args={"chat": TEAM, "text": "！今晚要改时间"}, request_id="r-send")
+            h.c("actions.do", name=CID + "_send_dm", args={"user": "user_example_b", "text": "！周五评审"},
+                request_id="r-dm")
+            h.c("inbox.reply", thread=DM_A, text="！回复通知")
+            h.c("actions.do", name=CID + "_send", args={"chat": TEAM, "text": "/rt"}, request_id="r-rt")
+        finally:
+            del h.world.push
+        self.assertEqual([m.chat_id for m in held], [TEAM, DM_B, DM_A, TEAM])
+        h2 = h.restart()
+        h2.wait_ok()
+        for m in held:
+            h2.world.listener(m)
+        for m in held:
+            wait_until(lambda: h2.app.store.message(m.chat_id, m.id), what="the echo kept")
+        time.sleep(0.4)
+        self.assertEqual((h2.http.starts(), [s for s in h2.sent() if "当前路由" in s["text"]]), ([], []))
+        for chat in (TEAM, DM_B, DM_A):
+            self.assertEqual(requests(h2, chat), [], chat)
+        mine = ask(h2, "！今晚要改时间")  # the user's own, its id its own
+        self.assertEqual(running(h2, mine)["request_text"], "今晚要改时间")
 
 
 class FeishuOnlyTest(unittest.TestCase):
@@ -420,7 +550,22 @@ class ElsewhereTest(unittest.TestCase):
                 self.assertEqual(received(h, 3)["message"], {"id": alias.id, "text": "五"})
                 stop = say(h, "！停")
                 self.assertEqual(received(h, 4)["message"], {"id": stop.id, "text": "/stop"}, "a stop, as /stop")
+                slash = say(h, "！/stop")
+                self.assertEqual(received(h, 5)["message"], {"id": slash.id, "text": "/stop"})
                 self.assertEqual(h.http.starts(), [])
+
+    def test_the_channel_reads_a_line_where_agent_does(self):
+        h = channel(self)
+        say(h, "！转述一下", type="POST", starts_quoted=True)
+        self.assertEqual(received(h)["message"]["text"], "！转述一下", "what was quoted: as said")
+        say(h, "！提醒\n正文", type="POST", title="！提醒")
+        self.assertEqual(received(h, 2)["message"]["text"], "！提醒\n正文", "a title: as said")
+        say(h, "！检查代码", type="POST", text_after_mentions="！检查代码\n    x = 1")
+        self.assertEqual(received(h, 3)["message"]["text"], "检查代码\n    x = 1", "its code kept")
+        say(h, "！", type="POST", text_after_mentions="！\n    x = 1")
+        self.assertEqual(received(h, 4)["message"]["text"], "    x = 1")
+        say(h, "！停", type="CARD")
+        self.assertNotEqual(received(h, 5)["message"].get("text"), "/stop", "a card's words are no stop")
 
 
 class OutboundTest(unittest.TestCase):
@@ -464,6 +609,14 @@ class OutboundTest(unittest.TestCase):
         h = agent(self)
         h.app.agent.enabled = False  # a member hub: this one's /agent is off, the center's reads the same chat
         self.assertIn("命令开头", self.refused(h, "！今晚要改时间") or "")
+
+    def test_prepare_and_send_with_agent_off(self):
+        # through the protocol: the chat each passes on decides it (the channel's: refused; another: it goes)
+        h = signed(self, config={"agent": False, "channel_chat": TEAM})
+        self.assertTrue(prepare(h, target=TEAM_OC, text="！今晚要改时间")["options"][0].get("disabled"))
+        self.assertFalse(prepare(h, target=DM_A_OC, text="！今晚要改时间")["options"][0].get("disabled"))
+        self.assertEqual(send(h, target=TEAM_OC, text="！今晚要改时间", request_key="to-channel")["outcome"], "refused")
+        self.assertEqual(send(h, target=DM_A_OC, text="！今晚要改时间", request_key="to-dm")["outcome"], "sent")
 
     def test_the_option_as_the_hub_sees_it(self):
         for on, disabled in ((True, True), (False, False)):
