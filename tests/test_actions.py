@@ -27,20 +27,20 @@ LARKCLI_1_0_100_DRIVE_SEARCH = {
         "page_token": "",
         "results": [
             {"entity_type": "WIKI",
-             "result_meta": {"create_time": 1765794139, "create_time_iso": "2026-12-15T18:22:19+08:00", "doc_types": "DOCX",
+             "result_meta": {"create_time": 1797330139, "create_time_iso": "2026-12-15T18:22:19+08:00", "doc_types": "DOCX",
                              "edit_user_id": "ou_example_editor", "edit_user_name": "示例同事乙", "icon_info": "",
-                             "last_open_time": 1765798939, "last_open_time_iso": "2026-12-15T19:42:19+08:00",
+                             "last_open_time": 1797334939, "last_open_time_iso": "2026-12-15T19:42:19+08:00",
                              "owner_id": "ou_example_owner", "owner_name": "示例同事甲", "token": "ExampleWiki001",
-                             "update_time": 1765798939, "update_time_iso": "2026-12-15T19:42:19+08:00",
+                             "update_time": 1797334939, "update_time_iso": "2026-12-15T19:42:19+08:00",
                              "url": "https://example.feishu.cn/wiki/ExampleWiki001"},
              "summary_highlighted": "",
              "title_highlighted": "<h>示例网关文档整理</h>"},
             {"entity_type": "DOC",
-             "result_meta": {"create_time": 1765707739, "create_time_iso": "2026-12-14T18:22:19+08:00", "doc_types": "DOCX",
+             "result_meta": {"create_time": 1797243739, "create_time_iso": "2026-12-14T18:22:19+08:00", "doc_types": "DOCX",
                              "edit_user_id": "ou_example_owner", "edit_user_name": "示例同事甲", "icon_info": "",
-                             "last_open_time": 1765707739, "last_open_time_iso": "2026-12-14T18:22:19+08:00",
+                             "last_open_time": 1797243739, "last_open_time_iso": "2026-12-14T18:22:19+08:00",
                              "owner_id": "ou_example_owner", "owner_name": "示例同事甲", "token": "ExampleDoc003",
-                             "update_time": 1765707739, "update_time_iso": "2026-12-14T18:22:19+08:00",
+                             "update_time": 1797243739, "update_time_iso": "2026-12-14T18:22:19+08:00",
                              "url": "https://example.feishu.cn/docx/ExampleDoc003"},
              "summary_highlighted": "各<h>网关</h>的接入说明和\n限流规则",
              "title_highlighted": "<h>网关</h>接入手册"},
@@ -157,6 +157,18 @@ class ReadToolsTest(unittest.TestCase):
         self.assertEqual(second, "网关接入手册 https://example.feishu.cn/docx/ExampleDoc003\n  各网关的接入说明和 限流规则")
         self.assertNotIn("<h>", text)
 
+    def test_docs_tool_limit_one(self):
+        asked = []
+
+        def cli(params):
+            asked.append(params)
+            return {"integration": "lark-cli", "result": {"data": LARKCLI_1_0_100_DRIVE_SEARCH["data"]}}
+
+        self.h.hub.cli = cli
+        text = self.h.tool("docs", query="网关", limit=1)
+        self.assertEqual(asked[-1]["limit"], 1)
+        self.assertEqual(text, "搜到 1 篇文档：\n- 示例网关文档整理 https://example.feishu.cn/wiki/ExampleWiki001")
+
 
 class DocsInTest(unittest.TestCase):
     """_docs_in: the documents in lark-cli's search answer, for matefeishu_docs and the agent's linked documents."""
@@ -189,6 +201,47 @@ class DocsInTest(unittest.TestCase):
         self.assertEqual(_docs_in({"results": [untitled]}), [], "no title, no document")
         self.assertEqual(_docs_in({"results": [{"title_highlighted": "无链接", "result_meta": {"token": "x"}}]}), [])
         self.assertEqual(_docs_in({"results": [{"title_highlighted": "坏的", "result_meta": "not an object"}]}), [])
+
+    def test_a_whole_object_comes_before_a_stitched_one(self):
+        # a name outside, a whole document (link, title, summary) in result_meta: the whole one, as before 0.11.111
+        mixed = {"name": "外层名称", "result_meta": {"title": "内层标题", "url": "https://example.feishu.cn/docx/ExampleDoc009",
+                                                     "summary": "内层摘要"}}
+        self.assertEqual(_docs_in({"results": [mixed]}), [
+            {"title": "内层标题", "url": "https://example.feishu.cn/docx/ExampleDoc009", "summary": "内层摘要"}])
+        # a stitched result and a whole object elsewhere with the same link: the whole one, in the stitched one's place
+        stitched = {"title_highlighted": "<h>拼</h>出来的", "summary_highlighted": "",
+                    "result_meta": {"url": "https://example.feishu.cn/docx/ExampleDoc010"}}
+        other = {"title": "另一篇", "url": "https://example.feishu.cn/docx/ExampleDoc011"}
+        whole = {"title": "完整的", "url": "https://example.feishu.cn/docx/ExampleDoc010", "summary": "完整摘要"}
+        expected = [{"title": "完整的", "url": "https://example.feishu.cn/docx/ExampleDoc010", "summary": "完整摘要"},
+                    {"title": "另一篇", "url": "https://example.feishu.cn/docx/ExampleDoc011", "summary": ""}]
+        self.assertEqual(_docs_in({"results": [stitched, other], "items": [whole]}), expected)
+        self.assertEqual(_docs_in({"items": [whole, other], "results": [stitched]}), expected, "a whole one stays")
+
+    def test_one_document_per_link(self):
+        a = "https://example.feishu.cn/docx/ExampleDoc012"
+        b = "https://example.feishu.cn/wiki/ExampleWiki013"
+        data = {"results": [
+            {"title": "甲", "url": a, "summary": "第一次"},
+            {"title": "甲又一次", "url": a, "summary": "第二次"},
+            {"title_highlighted": "乙", "summary_highlighted": "第一次", "result_meta": {"url": b}},
+            {"title_highlighted": "乙又一次", "summary_highlighted": "第二次", "result_meta": {"url": b}}]}
+        self.assertEqual(_docs_in(data), [{"title": "甲", "url": a, "summary": "第一次"},
+                                          {"title": "乙", "url": b, "summary": "第一次"}])
+        twice = {"data": {"results": LARKCLI_1_0_100_DRIVE_SEARCH["data"]["results"] * 2}}
+        self.assertEqual(_docs_in(twice), _docs_in(LARKCLI_1_0_100_DRIVE_SEARCH))
+
+    def test_at_most_50_documents(self):
+        def result(i):
+            return {"entity_type": "DOC", "title_highlighted": "<h>文档</h>%d" % i, "summary_highlighted": "",
+                    "result_meta": {"token": "ExampleDoc%03d" % i, "url": "https://example.feishu.cn/docx/ExampleDoc%03d" % i}}
+
+        docs = _docs_in({"has_more": True, "results": [result(i) for i in range(60)]})
+        self.assertEqual(len(docs), 50)
+        self.assertEqual([d["title"] for d in docs], ["文档%d" % i for i in range(50)])
+        flat = _docs_in({"items": [{"title": "文档%d" % i, "url": "https://example.feishu.cn/docx/Flat%03d" % i}
+                                   for i in range(60)]})
+        self.assertEqual(len(flat), 50)
 
 
 class ActionTest(unittest.TestCase):

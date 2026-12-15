@@ -478,9 +478,11 @@ def _docs_in(data: Any) -> List[dict]:
     """Pick documents out of lark-cli's search answer, whatever its exact shape: objects with a link and a title.
     lark-cli 1.0.100's drive +search splits each result in two: the title (title_highlighted, with <h>…</h> marks) and
     the summary on the result itself, the link one level down in its result_meta. A result with a title and no link of
-    its own takes the link from its result_meta."""
+    its own takes the link from its result_meta; an object with both a link and a title of its own still comes first:
+    it takes the place of a result stitched together that way for the same link."""
     out: List[dict] = []
-    seen = set()
+    at: Dict[str, int] = {}  # link → its document's place in out
+    stitched = set()  # links whose document took them from a result_meta
 
     def text(v: Any) -> str:
         if isinstance(v, str):
@@ -496,12 +498,20 @@ def _docs_in(data: Any) -> List[dict]:
         if isinstance(v, dict):
             url = link(v)
             title = text(v.get("title") or v.get("name") or v.get("title_highlighted") or v.get("doc_title") or "")
-            if title and not url and isinstance(v.get("result_meta"), dict):
+            borrowed = bool(title and not url and isinstance(v.get("result_meta"), dict))
+            if borrowed:
                 url = link(v["result_meta"])
-            if url and title and url not in seen:
-                seen.add(url)
+            if url and title and (url not in at or (url in stitched and not borrowed)):
                 summary = text(v.get("summary") or v.get("summary_highlighted") or v.get("preview") or v.get("description") or "")
-                out.append({"title": title, "url": url, "summary": summary})
+                doc = {"title": title, "url": url, "summary": summary}
+                if url in at:  # a whole one for a stitched one
+                    out[at[url]] = doc
+                    stitched.discard(url)
+                else:
+                    at[url] = len(out)
+                    out.append(doc)
+                    if borrowed:
+                        stitched.add(url)
             for x in v.values():
                 walk(x, depth + 1)
         elif isinstance(v, list):
