@@ -271,6 +271,8 @@ def _live_row(r: sqlite3.Row, m: Message) -> dict:
         d["text_after_mentions"] = m.text_after_mentions
     if m.title:
         d["post_title"] = m.title
+    if getattr(m, "starts_quoted", False):
+        d["starts_quoted"] = True
     return d
 
 

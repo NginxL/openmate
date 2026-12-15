@@ -47,7 +47,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from . import images, views
-from .agent import STOP_WORDS, _where
+from .agent import STOP_WORDS, _where, is_stop
 from .backend import BackendError
 from .hub import HubError
 from .textutil import rfc3339
@@ -445,7 +445,8 @@ class ChannelBridge:
             # words standing for it ("[图片]") are not the user's
             text, unsupported = "", "%s（这个渠道还转交不了，请在 App 里发）" % _KIND_WORDS.get(
                 (row.get("type") or "").upper(), "附件")
-        if text.lower() in STOP_WORDS:
+        # a stop: /stop (also after the prefix: "/agent /stop"), or its 「！」 spelling ("！停", "!stop": is_stop)
+        if text.lower() in STOP_WORDS or is_stop(said) or is_stop(body or ""):
             if self._stops_old(chat, row, epoch):
                 return True
             text = "/stop"

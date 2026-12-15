@@ -435,6 +435,9 @@ class SentRecordTest(unittest.TestCase):
         h.http.add(self.sid, "assistant", "text", "最终答案")
         h.http.end_turn(self.sid)
         wait_until(lambda: replies(h), what="the fallback")
+        # each record goes to the hub on a thread of its own (record_sent): the fallback's first, then the stop's, so
+        # the two come in the order they were sent
+        self.records(1)
         stop = ask(h, "/stop", root_id=self.m.id)
         wait_until(lambda: len(replies(h)) == 2, what="the stop answer")
         recs = self.records(2)
