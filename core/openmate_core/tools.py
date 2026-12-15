@@ -478,8 +478,9 @@ def _docs_in(data: Any) -> List[dict]:
     """Pick documents out of lark-cli's search answer, whatever its exact shape: objects with a link and a title.
     lark-cli 1.0.100's drive +search splits each result in two: the title (title_highlighted, with <h>…</h> marks) and
     the summary on the result itself, the link one level down in its result_meta. A result with a title and no link of
-    its own takes the link from its result_meta; an object with both a link and a title of its own still comes first:
-    it takes the place of a result stitched together that way for the same link."""
+    its own takes the link from its result_meta, unless that has a title of its own (then it is a document itself); an
+    object with both a link and a title of its own still comes first: it takes the place of a result stitched together
+    that way for the same link."""
     out: List[dict] = []
     at: Dict[str, int] = {}  # link → its document's place in out
     stitched = set()  # links whose document took them from a result_meta
@@ -492,15 +493,19 @@ def _docs_in(data: Any) -> List[dict]:
     def link(v: dict) -> str:
         return text(v.get("url") or v.get("link") or v.get("doc_url") or v.get("obj_url") or "")
 
+    def title_of(v: dict) -> str:
+        return text(v.get("title") or v.get("name") or v.get("title_highlighted") or v.get("doc_title") or "")
+
     def walk(v: Any, depth: int) -> None:
         if depth > 8 or len(out) >= 50:
             return
         if isinstance(v, dict):
             url = link(v)
-            title = text(v.get("title") or v.get("name") or v.get("title_highlighted") or v.get("doc_title") or "")
-            borrowed = bool(title and not url and isinstance(v.get("result_meta"), dict))
+            title = title_of(v)
+            meta = v.get("result_meta")
+            borrowed = bool(title and not url and isinstance(meta, dict) and not title_of(meta))
             if borrowed:
-                url = link(v["result_meta"])
+                url = link(meta)
             if url and title and (url not in at or (url in stitched and not borrowed)):
                 summary = text(v.get("summary") or v.get("summary_highlighted") or v.get("preview") or v.get("description") or "")
                 doc = {"title": title, "url": url, "summary": summary}

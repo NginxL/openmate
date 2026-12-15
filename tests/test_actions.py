@@ -208,6 +208,16 @@ class DocsInTest(unittest.TestCase):
                                                      "summary": "内层摘要"}}
         self.assertEqual(_docs_in({"results": [mixed]}), [
             {"title": "内层标题", "url": "https://example.feishu.cn/docx/ExampleDoc009", "summary": "内层摘要"}])
+        # the same as the 50th: still the whole one (a stitched one there would fill the last place before the walk
+        # got into its result_meta)
+        many = [{"title": "文档%d" % i, "url": "https://example.feishu.cn/docx/Many%03d" % i} for i in range(49)]
+        docs = _docs_in({"results": many + [mixed]})
+        self.assertEqual(len(docs), 50)
+        self.assertEqual(docs[49], {"title": "内层标题", "url": "https://example.feishu.cn/docx/ExampleDoc009", "summary": "内层摘要"})
+        # a document beside it, before its result_meta, still comes first, as before 0.11.111
+        sibling = {"title": "兄弟", "url": "https://example.feishu.cn/docx/ExampleDoc014"}
+        beside = {"name": "外层名称", "a": sibling, "result_meta": mixed["result_meta"]}
+        self.assertEqual([d["title"] for d in _docs_in({"results": [beside]})], ["兄弟", "内层标题"])
         # a stitched result and a whole object elsewhere with the same link: the whole one, in the stitched one's place
         stitched = {"title_highlighted": "<h>拼</h>出来的", "summary_highlighted": "",
                     "result_meta": {"url": "https://example.feishu.cn/docx/ExampleDoc010"}}
