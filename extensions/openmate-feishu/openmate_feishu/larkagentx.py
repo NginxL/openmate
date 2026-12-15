@@ -2727,13 +2727,14 @@ class LarkXBackend(Backend):
         mentions |= set(marks.get("at_users") or ())  # the entity's own list (a card's, a history read's)
         # where the leading @ elements end (TEXT, and a POST without a title): the core cuts there, not at spaces
         cut = None
-        lead = ""
+        lead, has_code = "", False
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""
             body = rich_after_mentions(data.get("richText") or {}, self.lx.P, cut=not title)
             # its first words (a POST's after its title) in a quote block or a code block: what was quoted, a command's
             # example, never a command of the sender's
             lead = rich_lead(data.get("richText") or {}, self.lx.P)
+            has_code = rich_has_code(data.get("richText") or {})  # an empty one too: "！停" with it is no stop
             if title:  # a title first: nothing is cut, the title's words stay as typed
                 cut = (title + "\n" + (body or "")).strip()
             else:
@@ -2795,7 +2796,7 @@ class LarkXBackend(Backend):
             text=text, at=_seconds(d.get("create_time")),
             root_id=root if in_thread else "", thread_id=thread_id, parent_id=parent, at_me=at_me, at_all=at_all,
             media=media, placement=placement, same_as=same_as, markdown=markdown, title=title,
-            text_after_mentions=cut, starts_quoted=lead == "quote", starts_code=lead == "code",
+            text_after_mentions=cut, starts_quoted=lead == "quote", starts_code=lead == "code", has_code=has_code,
             mention_ids=sorted(mentions - {"all"}),
             edited=marks["edited"] if "edited" in marks else None,  # None: not known
             # not decoded, or a card without its body (what it shows is an earlier reading's): never answered by 自动代答
@@ -5382,6 +5383,22 @@ def rich_lead(rich: dict, P) -> str:
             continue
         return "quote" if quoted else "code" if kind == "code" else ""
     return ""
+
+
+def rich_has_code(rich: dict) -> bool:
+    """Whether a rich text holds a code block element anywhere (CODE_BLOCK_TAGS), whatever it holds: an empty one, or
+    one of spaces, reads as no words, and is still there."""
+    try:
+        dictionary = (rich.get("elements") or {}).get("dictionary") or {}
+    except AttributeError:
+        return False
+    for el in dictionary.values() if isinstance(dictionary, dict) else ():
+        try:
+            if isinstance(el, dict) and int(el.get("tag", -1)) in CODE_BLOCK_TAGS:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def rich_starts_quoted(rich: dict, P) -> bool:

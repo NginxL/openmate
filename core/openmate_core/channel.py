@@ -47,7 +47,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from . import images, views
-from .agent import STOP_WORDS, _where, match_bang
+from .agent import STOP_WORDS, _where
 from .backend import BackendError
 from .hub import HubError
 from .textutil import rfc3339
@@ -433,8 +433,10 @@ class ChannelBridge:
         app, agent = self.app, self.app.agent
         store = app.store
         said = (row.get("text") or "").strip()  # as the user said it (an @ in it is theirs to keep)
-        if agent._other_ai(said) or self._ours(chat, row):
-            return True  # an AI's line, or what this program sent there itself (a tool's, an inbox reply): not theirs
+        if agent._other_ai(said) or self._ours(chat, row) or agent._sent_here(row):
+            # an AI's line, or what this program sent there itself (a tool's, an inbox reply; one sent before a restart
+            # made this the channel's chat, known by its id in the send journal): not theirs
+            return True
         # a line held back by the service, or a live reading that could not be decoded: its words as kept, no prefix
         # read off, never a stop
         readable = not (row.get("blocked") or row.get("live_unreadable"))
@@ -445,8 +447,8 @@ class ChannelBridge:
         if req is None and readable:
             bang = agent.bang_words(row, body or "")  # a 「！」, read the careful way /agent reads one
             if bang is not None:
-                req = match_bang(bang[0], preserve_indent=bang[1])
                 bang_stop = agent.bang_stop(row, bang)
+                req = None if bang_stop else agent.bang_request(bang)  # (never a stop word handed on as one)
         text = said if req is None else req
         unsupported = ""
         if (row.get("type") or "TEXT").upper() not in TEXT_TYPES:

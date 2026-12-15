@@ -448,6 +448,106 @@ class MarkAfterPrefixesTest(unittest.TestCase):
         self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped")
 
 
+class RoundFiveTest(unittest.TestCase):
+    """astra's four tables of round 4, line by line."""
+
+    def taken(self, h, m):
+        return h.app.store.seen_has("agent:%s:%s" % (m.chat_id, m.id))
+
+    def test_an_alias_after_a_real_at_of_myself(self):
+        # table 1: aliases "!停" and "!go"; each @ a real one of the user's, cut where the backend cut it. As on main:
+        # the alias's request, read in the cut, before any 「！」
+        h = agent(self, agent_prefix_aliases=["!停", "!go"])
+        for text, kw in (("@示例用户!停", {}), ("@示例用户!停", dict(type="POST")), ("@Jane Doe !停", {}),
+                         ("@示例用户 !停", {})):
+            first = ask(h, "/agent 跑一个长任务")
+            run = running(h, first)
+            m = ask(h, text, at_me=True, edited=False, text_after_mentions="!停", **dict(kw, **in_thread("飞书", first)))
+            wait_until(lambda: self.taken(h, m), what="taken: %r" % text)
+            time.sleep(0.3)
+            self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped", text)
+        go = ask(h, "@示例用户!go 查单", at_me=True, edited=False, text_after_mentions="!go 查单", chat=DM_A)
+        self.assertEqual(running(h, go)["request_text"], "查单")
+
+    def test_an_empty_code_block_and_a_stop(self):
+        # table 4: "！停" with a code block of spaces or a line break: its words read "！停", the block is there
+        h = agent(self)
+        for code in (" ", "\n"):
+            first = ask(h, "/agent 跑一个长任务")
+            run = running(h, first)
+            ask(h, "！停", type="POST", text_after_mentions="！停", has_code=True, **in_thread("飞书", first))
+            time.sleep(0.4)
+            self.assertEqual(h.app.store.run_get(run["id"])["state"], "running", repr(code))
+        c = channel(self)
+        old = self.old_request(c)
+        say(c, "！停", type="POST", text_after_mentions="！停", has_code=True, **old[1])
+        time.sleep(0.5)
+        self.assertEqual(c.app.store.run_get(old[0]["id"])["state"], "running")
+        self.assertNotIn("/stop", [r["message"].get("text") for r in c.hub.received])
+
+    def old_request(self, c):
+        """A request asked in a thread of the channel's chat before it was one (test_channel's way): (run, where)."""
+        root = c.world.push(SOLO, "user_example_a", "这周的事")
+        old = c.app.agent._new_run({"chat_id": SOLO, "id": root.id}, "以前的请求", time.time())
+        old["state"] = "running"
+        c.app.store.run_put(old)
+        return old, dict(root_id=root.id, parent_id=root.id, placement="thread")
+
+    def test_a_stop_word_after_a_full_width_colon(self):
+        # table 2: "！：" then a code block "/stop" or "/停", and a plain "！：/stop": no stop, and no "/stop" handed on
+        for name, platform in (("飞书", None), ("微信", openmate_wechat.platform())):
+            for text, kw in (("！：", dict(type="POST", text_after_mentions="！：\n/stop")),
+                             ("！：", dict(type="POST", text_after_mentions="！：\n/停")), ("！：/stop", {})):
+                if name == "微信" and kw:
+                    continue  # (no rich text on WeChat)
+                with self.subTest(platform=name, text=text, kw=kw):
+                    c = channel(self, platform=platform)
+                    old, where = self.old_request(c)
+                    say(c, text, **dict(kw, **where))
+                    time.sleep(0.5)
+                    self.assertEqual(c.app.store.run_get(old["id"])["state"], "running")
+                    self.assertNotIn("/stop", [r["message"].get("text") for r in c.hub.received])
+                    self.assertNotIn("/停", [r["message"].get("text") for r in c.hub.received])
+        h = agent(self)  # in a chat of its own too: no stop, and no request "/stop"
+        first = ask(h, "/agent 跑一个长任务")
+        run = running(h, first)
+        ask(h, "！：/stop", **in_thread("飞书", first))
+        time.sleep(0.5)
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
+        self.assertEqual([r for r in requests(h) if r["request_text"].strip() == "/stop"], [])
+
+    def test_sends_of_ours_when_a_restart_makes_their_chat_the_channel_s(self):
+        # table 3: sent as the user before a restart that made their chat the channel's (no channel record of them):
+        # by their ids in the send journal they are ours, never a line of the user's, a request or a stop
+        h = agent(self)
+        first = ask(h, "/agent 跑一个长任务")
+        run = running(h, first)
+        held = []
+
+        def hold(chat, sender, text, **kw):
+            m = h.world.make(chat, sender, text, **kw)
+            held.append(m)
+            return m
+
+        h.world.push = hold
+        try:
+            h.c("actions.do", name=CID + "_send", args={"chat": TEAM, "text": "！周会改时间"}, request_id="r-plain")
+            h.c("actions.do", name=CID + "_send", args={"chat": TEAM, "text": "！停", "reply_to": first.id},
+                request_id="r-stop")
+        finally:
+            del h.world.push
+        h2 = h.restart(config=dict(h.config, channel_chat=TEAM))
+        h2.wait_ok()
+        self.assertEqual(h2.app.channel.chat(), TEAM)
+        for m in held:
+            h2.world.listener(m)
+        for m in held:
+            wait_until(lambda: h2.app.store.message(TEAM, m.id), what="the echo kept")
+        time.sleep(0.5)
+        self.assertEqual(h2.app.store.run_get(run["id"])["state"], "running")
+        self.assertEqual(h2.hub.received, [])
+
+
 class AsOnMainTest(unittest.TestCase):
     """The prefixes and /stop read as 4e837ec read them, line by line (astra's four tables, round 3): a 「！」 reads its
     own careful way and changes none of them. Each line as Feishu's backend reads it: a rich text's text leaves its
@@ -482,8 +582,9 @@ class AsOnMainTest(unittest.TestCase):
         first, run = self.running_one(h)
         ask(h, "！", type="POST", text_after_mentions="！\nstop", **self.in_its_thread(first))
         time.sleep(0.5)
-        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped")
-        for said, shown in (("/agent", "/agent\n/stop"), ("！", "！\n停")):  # in the channel, a request from before
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
+        self.assertEqual([r["request_id"] for r in requests(h, CHATTER)], [first.id], "and no request: as on main")
+        for said, shown, handed in (("/agent", "/agent\n/stop", []), ("！", "！\n停", ["！"])):  # the channel
             c = channel(self)
             root = c.world.push(SOLO, "user_example_a", "这周的事")
             old = c.app.agent._new_run({"chat_id": SOLO, "id": root.id}, "以前的请求", time.time())
@@ -492,7 +593,7 @@ class AsOnMainTest(unittest.TestCase):
             say(c, said, type="POST", text_after_mentions=shown, root_id=root.id, parent_id=root.id, placement="thread")
             time.sleep(0.5)
             self.assertEqual(c.app.store.run_get(old["id"])["state"], "running", said)
-            self.assertNotIn("/stop", [r["message"].get("text") for r in c.hub.received], said)
+            self.assertEqual([r["message"].get("text") for r in c.hub.received], handed, "as on main: %r" % said)
 
     def test_a_title_that_is_an_at_word(self):
         h = agent(self)
@@ -531,19 +632,19 @@ class StopSourceTest(unittest.TestCase):
 
     def test_where_a_stop_is_read(self):
         h = agent(self)
-        first = ask(h, "！跑一个长任务")
-        run = running(h, first)
-        where = in_thread("飞书", first)
         for text, kw in (("！停", dict(type="CARD")), ("！停", dict(type="POST", starts_quoted=True)),
                          ("！停", dict(type="POST", title="！停")), ("周报\n！停", dict(type="POST", title="周报")),
                          ("！停", dict(type="POST", text_after_mentions="x = 1\n！停", starts_code=True)),
                          ("@旧称 ！停", dict(type="POST", text_after_mentions="@旧称 ！停")),  # a typed @ first
                          ("！停", dict(type="POST", text_after_mentions="！停\nx = 1")),  # a code block after it
                          ("！", dict(type="POST", text_after_mentions="！\nstop")),  # its stop word in a code block
-                         ("！", dict(type="POST", text_after_mentions="！\n/stop"))):
-            ask(h, text, **dict(kw, **where))
-        time.sleep(0.5)
-        self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped", "no stop")
+                         ("！", dict(type="POST", text_after_mentions="！\n/stop")),
+                         ("！停", dict(type="POST", text_after_mentions="！停", has_code=True))):  # an empty code block
+            first = ask(h, "！跑一个长任务")
+            run = running(h, first)
+            ask(h, text, **dict(kw, **in_thread("飞书", first)))
+            time.sleep(0.4)
+            self.assertNotEqual(h.app.store.run_get(run["id"])["state"], "stopped", "no stop: %r %r" % (text, kw))
         stops = []
         for text, kw in (("！停", dict(type="POST")), ("！停", dict(type="POST", text_after_mentions="！停")),
                          ("@Jane Doe ！停", dict(type="POST", text_after_mentions="！停", at_me=True, edited=False)),
