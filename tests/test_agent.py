@@ -305,6 +305,33 @@ class ConversationTest(unittest.TestCase):
         self.assertTrue(prompt.endswith("\n总结一下 https://example.feishu.cn/docx/ExampleDoc001 然后回复"))
         self.assertEqual(h.hub.calls[-1][1]["kind"], "docs")
 
+    def test_linked_document_found_in_lark_cli_1_0_100_results(self):
+        # lark-cli 1.0.100's drive +search (the keys of a real answer, example values): the title outside, the link in
+        # result_meta; the agent searches the link's token and keeps the result whose link holds it
+        h = agent(self)
+        asked = []
+
+        def cli(params):
+            asked.append(params)
+            return {"integration": "lark-cli", "result": {"data": {"has_more": False, "page_token": "", "total": 2, "results": [
+                {"entity_type": "DOC", "title_highlighted": "别的文档", "summary_highlighted": "",
+                 "result_meta": {"token": "ExampleDoc003", "doc_types": "DOCX", "owner_name": "示例同事甲",
+                                 "url": "https://example.feishu.cn/docx/ExampleDoc003"}},
+                {"entity_type": "WIKI", "title_highlighted": "<h>示例网关文档整理</h>",
+                 "summary_highlighted": "各<h>网关</h>的接入说明",
+                 "result_meta": {"token": "ExampleWiki001", "doc_types": "DOCX", "owner_name": "示例同事甲",
+                                 "update_time_iso": "2026-12-15T19:42:19+08:00",
+                                 "url": "https://example.feishu.cn/wiki/ExampleWiki001"}}]}}}
+
+        h.hub.cli = cli
+        ask(h, "/agent 总结一下 https://example.feishu.cn/wiki/ExampleWiki001")
+        prompt = started(h)["body"]["prompt"]
+        self.assertEqual(asked[-1]["query"], "ExampleWiki001")
+        self.assertIn('kind="doc" title="示例网关文档整理" url="https://example.feishu.cn/wiki/ExampleWiki001"', prompt)
+        self.assertIn("标题：示例网关文档整理\n各网关的接入说明", prompt)
+        self.assertNotIn("lark-cli 没有搜到这篇文档", prompt)
+        self.assertNotIn("别的文档", prompt)
+
     def test_context_is_capped(self):
         h = agent(self)
         for i in range(45):

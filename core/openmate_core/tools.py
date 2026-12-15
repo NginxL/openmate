@@ -475,7 +475,10 @@ def cli_search_docs(app, query: str, limit: int) -> List[dict]:
 
 
 def _docs_in(data: Any) -> List[dict]:
-    """Pick documents out of lark-cli's search answer, whatever its exact shape: objects with a link and a title."""
+    """Pick documents out of lark-cli's search answer, whatever its exact shape: objects with a link and a title.
+    lark-cli 1.0.100's drive +search splits each result in two: the title (title_highlighted, with <h>…</h> marks) and
+    the summary on the result itself, the link one level down in its result_meta. A result with a title and no link of
+    its own takes the link from its result_meta."""
     out: List[dict] = []
     seen = set()
 
@@ -484,12 +487,17 @@ def _docs_in(data: Any) -> List[dict]:
             return re.sub(r"</?[a-zA-Z][^>]*>", "", v).strip()
         return ""
 
+    def link(v: dict) -> str:
+        return text(v.get("url") or v.get("link") or v.get("doc_url") or v.get("obj_url") or "")
+
     def walk(v: Any, depth: int) -> None:
         if depth > 8 or len(out) >= 50:
             return
         if isinstance(v, dict):
-            url = text(v.get("url") or v.get("link") or v.get("doc_url") or v.get("obj_url") or "")
+            url = link(v)
             title = text(v.get("title") or v.get("name") or v.get("title_highlighted") or v.get("doc_title") or "")
+            if title and not url and isinstance(v.get("result_meta"), dict):
+                url = link(v["result_meta"])
             if url and title and url not in seen:
                 seen.add(url)
                 summary = text(v.get("summary") or v.get("summary_highlighted") or v.get("preview") or v.get("description") or "")

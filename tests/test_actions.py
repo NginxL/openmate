@@ -13,6 +13,43 @@ import unittest
 
 from harness import CID, ROOT, Harness, HubSideError, wait_until
 from openmate_core.backend import Chat
+from openmate_core.tools import _docs_in
+
+# lark-cli 1.0.100 `drive +search --as user --format json`: the keys and nesting of a real answer (2026-12-16), every
+# value replaced by an example. Each result keeps its title (with <h>…</h> highlight marks) and summary on the outside
+# and its link one level down in result_meta; no object has a link and a title side by side. The hub hands an
+# extension only the "data" part (persona server/internal/modules/lark/larkcli/runner.go rawSearch → unwrapData).
+LARKCLI_1_0_100_DRIVE_SEARCH = {
+    "ok": True,
+    "identity": "user",
+    "data": {
+        "has_more": False,
+        "page_token": "",
+        "results": [
+            {"entity_type": "WIKI",
+             "result_meta": {"create_time": 1765794139, "create_time_iso": "2026-12-15T18:22:19+08:00", "doc_types": "DOCX",
+                             "edit_user_id": "ou_example_editor", "edit_user_name": "示例同事乙", "icon_info": "",
+                             "last_open_time": 1765798939, "last_open_time_iso": "2026-12-15T19:42:19+08:00",
+                             "owner_id": "ou_example_owner", "owner_name": "示例同事甲", "token": "ExampleWiki001",
+                             "update_time": 1765798939, "update_time_iso": "2026-12-15T19:42:19+08:00",
+                             "url": "https://example.feishu.cn/wiki/ExampleWiki001"},
+             "summary_highlighted": "",
+             "title_highlighted": "<h>示例网关文档整理</h>"},
+            {"entity_type": "DOC",
+             "result_meta": {"create_time": 1765707739, "create_time_iso": "2026-12-14T18:22:19+08:00", "doc_types": "DOCX",
+                             "edit_user_id": "ou_example_owner", "edit_user_name": "示例同事甲", "icon_info": "",
+                             "last_open_time": 1765707739, "last_open_time_iso": "2026-12-14T18:22:19+08:00",
+                             "owner_id": "ou_example_owner", "owner_name": "示例同事甲", "token": "ExampleDoc003",
+                             "update_time": 1765707739, "update_time_iso": "2026-12-14T18:22:19+08:00",
+                             "url": "https://example.feishu.cn/docx/ExampleDoc003"},
+             "summary_highlighted": "各<h>网关</h>的接入说明和\n限流规则",
+             "title_highlighted": "<h>网关</h>接入手册"},
+        ],
+        "total": 2,
+    },
+    "meta": {"count": 2},
+    "_notice": {"update": {"command": "lark-cli update", "current": "1.0.100", "latest": "1.0.100", "message": ""}},
+}
 
 
 class ToolListTest(unittest.TestCase):
@@ -108,6 +145,50 @@ class ReadToolsTest(unittest.TestCase):
         self.assertEqual(asked[-1], {"operation": "search", "kind": "docs", "query": "评审", "limit": 5})
         self.assertIn("评审材料 https://example.feishu.cn/docx/ExampleDoc001", text)
         self.assertIn("周五评审", text)
+
+    def test_docs_tool_reads_lark_cli_1_0_100_results(self):
+        # what the hub answers: lark-cli's "data", the title outside, the link in result_meta
+        self.h.hub.cli = lambda params: {"integration": "lark-cli", "result": {"data": LARKCLI_1_0_100_DRIVE_SEARCH["data"]}}
+        text = self.h.tool("docs", query="示例网关文档整理", limit=3)
+        self.assertNotIn("没有搜到", text)
+        self.assertIn("搜到 2 篇文档", text)
+        first, second = text.split("\n- ")[1:]
+        self.assertEqual(first, "示例网关文档整理 https://example.feishu.cn/wiki/ExampleWiki001")
+        self.assertEqual(second, "网关接入手册 https://example.feishu.cn/docx/ExampleDoc003\n  各网关的接入说明和 限流规则")
+        self.assertNotIn("<h>", text)
+
+
+class DocsInTest(unittest.TestCase):
+    """_docs_in: the documents in lark-cli's search answer, for matefeishu_docs and the agent's linked documents."""
+
+    def test_lark_cli_1_0_100_title_outside_link_in_result_meta(self):
+        for data in (LARKCLI_1_0_100_DRIVE_SEARCH, LARKCLI_1_0_100_DRIVE_SEARCH["data"]):  # whole answer or its data
+            self.assertEqual(_docs_in(data), [
+                {"title": "示例网关文档整理", "url": "https://example.feishu.cn/wiki/ExampleWiki001", "summary": ""},
+                {"title": "网关接入手册", "url": "https://example.feishu.cn/docx/ExampleDoc003",
+                 "summary": "各网关的接入说明和\n限流规则"}])
+
+    def test_the_shapes_read_before_still_read(self):
+        data = {"data": {"items": [
+            {"title": "<em>评审</em>材料", "url": "https://example.feishu.cn/docx/ExampleDoc001", "summary": "周五评审"},
+            {"name": "周报", "link": "https://example.feishu.cn/docx/ExampleDoc002", "preview": "本周进展"},
+            {"title_highlighted": "<h>纪要</h>", "doc_url": "https://example.feishu.cn/docx/ExampleDoc004",
+             "summary_highlighted": "<h>会议</h>纪要"},
+            {"doc_title": "方案", "obj_url": "https://example.feishu.cn/docx/ExampleDoc005", "description": "设计"}]}}
+        self.assertEqual(_docs_in(data), [
+            {"title": "评审材料", "url": "https://example.feishu.cn/docx/ExampleDoc001", "summary": "周五评审"},
+            {"title": "周报", "url": "https://example.feishu.cn/docx/ExampleDoc002", "summary": "本周进展"},
+            {"title": "纪要", "url": "https://example.feishu.cn/docx/ExampleDoc004", "summary": "会议纪要"},
+            {"title": "方案", "url": "https://example.feishu.cn/docx/ExampleDoc005", "summary": "设计"}])
+
+    def test_result_meta_only_fills_a_missing_link(self):
+        own = {"title": "自带链接", "url": "https://example.feishu.cn/docx/ExampleDoc006",
+               "result_meta": {"url": "https://example.feishu.cn/docx/ExampleDoc007"}}
+        self.assertEqual([d["url"] for d in _docs_in([own])], ["https://example.feishu.cn/docx/ExampleDoc006"])
+        untitled = {"title_highlighted": "", "result_meta": {"url": "https://example.feishu.cn/docx/ExampleDoc008"}}
+        self.assertEqual(_docs_in({"results": [untitled]}), [], "no title, no document")
+        self.assertEqual(_docs_in({"results": [{"title_highlighted": "无链接", "result_meta": {"token": "x"}}]}), [])
+        self.assertEqual(_docs_in({"results": [{"title_highlighted": "坏的", "result_meta": "not an object"}]}), [])
 
 
 class ActionTest(unittest.TestCase):
