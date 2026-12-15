@@ -1363,11 +1363,10 @@ class AgentRunner:
         words, whether they are the backend's reading with code blocks, text_after_mentions), or None when no 「！」
         there is theirs. Only a plain text (TEXT), or a rich text (POST) without a title whose first words are the
         user's own typing: never a card, a file or a forwarded record, a rich text with a title, one that starts with
-        a quote block or a code block (starts_quoted, starts_code), nor one held back or not decoded. The words are
+        a quote block or a code block (starts_quoted, starts_code). (A line held back or not decoded is read for no
+        command at all: _request and the channel leave it before they get here.) The words are
         after the real @s only (text_after_mentions; WeChat: mark_view; else the text as it is), so one that starts
         with a typed "@x", or with an @ the backend did not say is real, never starts with the mark."""
-        if row.get("blocked") or row.get("live_unreadable"):
-            return None
         kind = (row.get("type") or "TEXT").upper()
         if kind not in ("TEXT", "POST") or row.get("starts_quoted") or row.get("starts_code"):
             return None
