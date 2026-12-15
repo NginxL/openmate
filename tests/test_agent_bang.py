@@ -39,6 +39,16 @@ TRIGGERS = (
     ("！看下！", "看下！"),  # a mark later on is the request's own
     ("！help", "help"),
     ("！3 点的会改到几点", "3 点的会改到几点"),  # a digit first
+    ("！@张三 帮我回他", "@张三 帮我回他"),  # an @ or a # first
+    ("！#123 看下", "#123 看下"),
+    # punctuation, a bracket, a quote or an emoji that is not ASCII first, with words in it
+    ("！《周报》总结一下", "《周报》总结一下"),
+    ("！“报告”在哪", "“报告”在哪"),
+    ("！「重要」先看这个", "「重要」先看这个"),
+    ("！（补充）看下", "（补充）看下"),
+    ("！😂 看下", "😂 看下"),
+    ("！：看下", "看下"),  # a full-width colon goes, as after /agent
+    ("！ ：看下", "看下"),
 )
 # what is never a request (the user's own)
 NOT_TRIGGERS = (
@@ -46,10 +56,14 @@ NOT_TRIGGERS = (
     "! !", "! ! !", "！ ！", "！ ！看下", "！ \n ",  # nothing but marks after the mark
     "看下！", "看下 ! 这个", "a!b",  # not at the start
     "¡看下", "﹗看下", "︕看下", "❗看下", "‼看下", "ǃ看下",  # look-alikes are not the mark
-    # the words after the mark ask nothing: punctuation, a symbol, an emoji, a [表情] placeholder or an invisible
+    # ASCII punctuation or a symbol first (other than "@" and "#"), another exclamation mark first, or an invisible
     # character first
-    "！？", "!?", "！。。。", "！…", "！～", "！：看下", "！😂", "！[捂脸]", "！[捂脸][捂脸]", "! \u200b", "!\u200b看下",
-    "!= 和 !== 有什么区别", "![图](https://example.com/a.png) 这张图",
+    "!= 和 !== 有什么区别", "![图](https://example.com/a.png) 这张图", "!?", "!? 看下", "!:看下", "！:看下", "!(看下)",
+    "!.看下", "!,看下", "!;看下", "!'看下'", '!"看下"', "!<看下>", "!{看下}", "!|看下", "!\\看下", "!/看下", "!~看下",
+    "!^看下", "!&看下", "!*看下", "!+1 同意", "!-看下", "!_看下", "!$看下", "!%看下", "！[捂脸]看下", "！[捂脸]",
+    "！❗重要", "!‼注意", "！﹗看下", "! \u200b", "!\u200b看下",
+    # no letter, digit or character of a script in the words, [表情] placeholders left out
+    "！？", "！。。。", "！…", "！～", "！：", "！😂", "！😂😂", "！😂[捂脸]", "！《[捂脸]》", "！@", "！#", "！“”",
 )
 # a stop, as /stop is: the stop words after one mark, with their "/" or without
 STOPS = ("！停", "!stop", "！STOP", "!停止", "！ 停", "！/stop", "!/停")
@@ -82,6 +96,8 @@ class MatchBangTest(unittest.TestCase):
         self.assertIsNone(match_bang("！\n  ", preserve_indent=True))
         self.assertIsNone(match_bang("！！\n  x", preserve_indent=True))
         self.assertIsNone(match_bang("！\n    ::f();", preserve_indent=True), "a symbol first asks nothing, code or not")
+        self.assertEqual(match_bang("！：\n    print(1)", preserve_indent=True), "    print(1)", "one colon goes")
+        self.assertEqual(match_bang("！ ： 看下", preserve_indent=True), "看下")
 
     def test_a_stop_in_its_mark_spelling(self):
         for text in STOPS + ("/stop", "/停止", "/停", "/STOP"):
@@ -423,12 +439,14 @@ class OutboundTest(unittest.TestCase):
 
     def test_a_mark_that_asks_is_refused_while_agent_is_on(self):
         h = agent(self, agent_prefix_aliases=["!go"])
-        for text in ("！帮我发", "!帮我发", "@张三 ！帮我发", "！停", "！/stop", "!go 帮我发"):
+        for text in ("！帮我发", "!帮我发", "@张三 ！帮我发", "！停", "！/stop", "!go 帮我发", "！@张三 帮我回他",
+                     "！#123 看下", "！《周报》总结一下", "！：看下", "！😂 看下"):
             self.assertIn("命令开头", self.refused(h, text) or "", text)
         self.assertIn("开头（！）", self.refused(h, "！帮我发"))
         self.assertIn("开头（!）", self.refused(h, "!帮我发"))
         self.assertIn("开头（!go）", self.refused(h, "!go 帮我发"), "the alias, read before the mark")
-        for text in ("!!! 重要", "收到！", "！", "！？", "!= 和 !== 有什么区别", "![图](https://example.com/a.png)", "！[捂脸]"):
+        for text in ("!!! 重要", "收到！", "！", "！？", "!= 和 !== 有什么区别", "![图](https://example.com/a.png)", "！[捂脸]",
+                     "!:看下", "！😂", "！ ！看下", "！@"):
             self.assertIsNone(self.refused(h, text), text)
         self.assertIsNone(wechat(self).app.outbound)
 

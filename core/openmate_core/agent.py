@@ -482,14 +482,26 @@ def _after_mark(body: str) -> Optional[str]:
     return body[1:]
 
 
+_STICKER = re.compile(r"\[[^\[\]\s]{1,8}\]")  # a [表情] placeholder ("[捂脸]", WeChat's and Feishu's)
+# right after the mark, another exclamation mark of any form is emphasis, as "！！" is ("！ ！看下", "！❗重要")
+_MARKS = BANGS + "﹗︕❗❕‼⁉"
+
+
 def _asks(rest: str) -> bool:
-    """Words after the mark that ask something: past their spaces, they start with a letter, a digit or a character of
-    a script (Unicode L or N: "看下", "help", "3 点"). Never punctuation, a symbol, an emoji or an invisible character
-    first ("！？", "!?", "！。。。", "!= …", "![图](…)", "! ! !", "!" then a zero-width space). A [表情] placeholder
-    starts with "[", so "！[捂脸]" is none either, and words that do start so have a letter, digit or character outside
-    any placeholder."""
+    """Words after the mark that ask something. Past their spaces, the first character: a letter or a digit (Unicode L
+    or N: "看下", "help", "3 点"), an "@" or a "#" ("！@张三 帮我回他", "！#123 看下"), or punctuation, a bracket, a
+    quote or an emoji that is not ASCII ("！《周报》总结一下", "！：看下", "！😂 看下"); never other ASCII punctuation
+    or symbols ("!=", "![图](…)", "!?", "! !", "!:"), another exclamation mark ("！ ！看下") or an invisible character.
+    And the words, their [表情] placeholders left out, have a letter, a digit or a character of a script: "！？",
+    "！。。。", "！😂", "！[捂脸]", "！@" ask nothing."""
     s = (rest or "").lstrip()
-    return bool(s) and unicodedata.category(s[0])[:1] in ("L", "N")
+    if not s:
+        return False
+    c, kind = s[0], unicodedata.category(s[0])[:1]
+    if not (kind in ("L", "N") or c in "@#"):
+        if c in _MARKS or ord(c) < 128 or kind not in ("P", "S"):
+            return False
+    return any(unicodedata.category(x)[:1] in ("L", "N") for x in _STICKER.sub("", s))
 
 
 def is_stop(body: str) -> bool:
@@ -510,9 +522,10 @@ def match_bang(body: str, preserve_indent: bool = False) -> Optional[str]:
     """The request after the 「！」 or "!" body starts with (BANGS), or None. Whatever agent_prefix and its aliases are,
     on every platform (the user, 2026-12-15: a group's bot took "/agent …" for its own command and answered it in the
     group). One mark, then the request, with or without a space ("！看下", "! 看下"); never two marks or more ("！！",
-    "!!!紧急"), nor a mark whose words do not ask anything (_asks: "！？", "!= …", "![图](…)", "！[捂脸]").
-    preserve_indent: as after_prefix (an @自己 cut, a rich text's code blocks kept): only the spaces after the mark on
-    its line and the one line break after them go."""
+    "!!!紧急"), nor a mark whose words do not ask anything (_asks: "！？", "!= …", "![图](…)", "！[捂脸]"). A
+    full-width colon right after it goes, as one after /agent does ("！：看下" asks "看下"; an ASCII ":" there asks
+    nothing). preserve_indent: as after_prefix (an @自己 cut, a rich text's code blocks kept): only the spaces after the
+    mark on its line, one "：" and the spaces after it, and the one line break after them go."""
     rest = _after_mark(body)
     if rest is None or not _asks(rest):
         return None
@@ -520,10 +533,15 @@ def match_bang(body: str, preserve_indent: bool = False) -> Optional[str]:
         i = 0
         while i < len(rest) and rest[i] not in "\r\n" and rest[i].isspace():
             i += 1
+        if rest[i:i + 1] == "：":  # one separator, as after_prefix's
+            i += 1
+            while i < len(rest) and rest[i] not in "\r\n" and rest[i].isspace():
+                i += 1
         rest = rest[i:]
         rest = rest[2:] if rest.startswith("\r\n") else rest[1:] if rest[:1] in ("\r", "\n") else rest
         return rest.rstrip()
-    return rest.strip()
+    rest = rest.strip()
+    return rest.lstrip(" \t\r\n:：").strip() if rest[:1] == "：" else rest  # as match_prefix after /agent
 
 
 def after_prefix(words: str, prefix: str) -> Optional[str]:
