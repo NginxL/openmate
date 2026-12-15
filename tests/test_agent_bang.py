@@ -469,6 +469,32 @@ class RoundFiveTest(unittest.TestCase):
         go = ask(h, "@示例用户!go 查单", at_me=True, edited=False, text_after_mentions="!go 查单", chat=DM_A)
         self.assertEqual(running(h, go)["request_text"], "查单")
 
+    def test_an_alias_after_a_real_at_of_myself_in_the_channel(self):
+        # the same five lines in the channel's chat (round 5's review): as on main, the line as said, never a 「！」 read
+        # over the alias; with a request from before running, without one, and with a /cdx one running there
+        rows = (("@示例用户!停", "!停", {}, ["@示例用户!停"]), ("@示例用户!停", "!停", dict(type="POST"), ["@示例用户!停"]),
+                ("@Jane Doe !停", "!停", {}, ["@Jane Doe !停"]), ("@示例用户 !停", "!停", {}, []),
+                ("@示例用户!go 查单", "!go 查单", {}, ["@示例用户!go 查单"]))
+        for text, cut, kw, handed in rows:
+            with self.subTest(text=text, kw=kw):
+                c = channel(self, agent_prefix_aliases=["!停", "!go"])
+                old, where = self.old_request(c)
+                say(c, text, at_me=True, edited=False, text_after_mentions=cut, **dict(kw, **where))
+                time.sleep(0.5)
+                self.assertEqual(c.app.store.run_get(old["id"])["state"], "running")
+                self.assertEqual([r["message"].get("text") for r in c.hub.received], handed)
+                c2 = channel(self, agent_prefix_aliases=["!停", "!go"])  # no request from before: no /stop either
+                say(c2, text, at_me=True, edited=False, text_after_mentions=cut, **kw)
+                time.sleep(0.4)
+                self.assertNotIn("/stop", [r["message"].get("text") for r in c2.hub.received])
+        c = channel(self, agent_prefix_aliases=["!停", "!go"], agent_cdx=True)  # a /cdx request running there
+        first = say(c, "/cdx 查订单")
+        run = running(c, first)
+        say(c, "@示例用户!停", at_me=True, edited=False, text_after_mentions="!停", root_id=first.id,
+            thread_id=first.id, parent_id=first.id, placement="thread")
+        time.sleep(0.5)
+        self.assertEqual(c.app.store.run_get(run["id"])["state"], "running")
+
     def test_an_empty_code_block_and_a_stop(self):
         # table 4: "！停" with a code block of spaces or a line break: its words read "！停", the block is there
         h = agent(self)
