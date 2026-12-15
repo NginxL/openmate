@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "openmate-wechat",
   "name": "微信（OpenMate）",
-  "version": "0.1.104",
-  "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用 /agent 让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
+  "version": "0.1.105",
+  "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用「！」开头（也认 /agent）让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
   "publisher": "NginxL",
   "homepage": "https://github.com/NginxL/openmate",
   "icon": "assets/icon.png",
@@ -108,41 +108,49 @@
     "properties": {
       "agent": {
         "type": "boolean",
-        "title": "启用 /agent",
-        "description": "你在微信里（手机或任何设备）发以前缀开头的消息时，交给 Agent 处理，并以你的身份回复到原会话。",
+        "title": "启用「！」请求",
+        "description": "你在微信里（手机或任何设备）发以「！」开头的消息（全角、半角都行，也认下面的前缀，默认 /agent）时，交给 Agent 处理，并以你的身份回复到原会话。",
         "default": false,
-        "x-confirm": "打开后，你自己在微信里发的 /agent 消息会让 Agent 用你的全部权限处理，并以你的身份回复到原会话。确定打开吗？"
+        "x-confirm": "打开后，你自己在微信里发的以「！」开头的消息（也认 /agent）会让 Agent 用你的全部权限处理，并以你的身份回复到原会话。确定打开吗？"
       },
       "agent_prefix": {
         "type": "string",
-        "title": "/agent 前缀",
-        "description": "以“/”开头、不含空格，不能是 /stop。",
+        "title": "「！」之外的前缀",
+        "description": "「！」或“!”开头（全角、半角都行，后面空不空格都行，例如“！帮我看看”）总能唤起；这里再设一个前缀，默认 /agent（以前的写法照样能用）。可以不带斜杠（例如“助手”）：2–32 个字符，不含空格，不以 @ 开头，不能是 /stop。这个前缀后面要跟空格、冒号或换行才算请求（“助手 帮我看看”）。不带斜杠的前缀容易被平常说的话碰到，请挑一个不常用的词。",
         "default": "/agent",
-        "pattern": "^/\\S+$",
+        "pattern": "^[^\\s@]\\S{1,31}$",
         "maxLength": 32
+      },
+      "agent_prefix_aliases": {
+        "type": "array",
+        "title": "前缀的别名",
+        "description": "默认不填（关）。一行一个，和“「！」之外的前缀”一样能唤起「！」请求（例如 /a、助手），写法规则同上；和那个前缀、已打开的 /cdx /agy 前缀相同的会被忽略。需要先打开“启用「！」请求”。",
+        "items": {"type": "string", "maxLength": 32},
+        "maxItems": 10,
+        "default": []
       },
       "agent_machine": {
         "type": "string",
         "format": "machine",
-        "title": "/agent 在哪台电脑上跑",
+        "title": "「！」请求在哪台电脑上跑",
         "description": "不设置就用助手所在的电脑；它忙时按负载开到别的电脑上（见「忙时分到空闲的电脑」）。设置了就总在这台电脑上跑。"
       },
       "agent_balance": {
         "type": "boolean",
         "title": "忙时分到空闲的电脑",
-        "description": "没设置「/agent 在哪台电脑上跑」时：新的 /agent 照旧开在助手所在的电脑上；那台电脑忙（1 分钟负载超过 CPU 核数的 75%，或可用内存不到 2 GiB）时，开到负载最低、也不忙的另一台在线电脑上。已经开着的 /agent 会话不会换电脑；每条新的 /agent 按当时的负载选电脑。设置了「/agent 用哪个启动器」时不分流；Persona 里「Lark /agent」用的启动器要在别的电脑上也能用（内置的 claude 哪台都有）。",
+        "description": "没设置“「！」请求在哪台电脑上跑”时：新的请求照旧开在助手所在的电脑上；那台电脑忙（1 分钟负载超过 CPU 核数的 75%，或可用内存不到 2 GiB）时，开到负载最低、也不忙的另一台在线电脑上。已经开着的会话不会换电脑；每条新的请求按当时的负载选电脑。设置了“「！」请求用哪个启动器”时不分流；Persona 里「Lark /agent」用的启动器要在别的电脑上也能用（内置的 claude 哪台都有）。",
         "default": true
       },
       "agent_launcher": {
         "type": "string",
         "format": "launcher",
-        "title": "/agent 用哪个启动器",
-        "description": "不设置就用 Persona 里“Lark /agent”的模型设置（和飞书 /agent 共用）。"
+        "title": "「！」请求用哪个启动器",
+        "description": "不设置就用 Persona 里“Lark /agent”的模型设置（和飞书的「！」请求共用）。"
       },
       "agent_cdx": {
         "type": "boolean",
         "title": "启用 /cdx",
-        "description": "你自己发的 /cdx 请求使用 gpt-6.2-sol（ultra）。需先启用 /agent。",
+        "description": "你自己发的 /cdx 请求使用 gpt-6.2-sol（ultra）。需先启用「！」请求。",
         "default": false
       },
       "agent_cdx_prefix": {
@@ -195,7 +203,7 @@
       "agent_agy": {
         "type": "boolean",
         "title": "启用 /agy",
-        "description": "你自己发的 /agy 请求使用 gemini-4-neon-xhigh（xhigh）。需先启用 /agent。",
+        "description": "你自己发的 /agy 请求使用 gemini-4-neon-xhigh（xhigh）。需先启用「！」请求。",
         "default": false
       },
       "agent_agy_prefix": {
@@ -248,13 +256,13 @@
       "channel_chat": {
         "type": "string",
         "title": "Persona 渠道会话",
-        "description": "「设置 › 渠道」里的微信（OpenMate）只在这个会话里收发：填会话 id（问 Persona 助手「微信里 xx 的会话 id」，它会用 matewechat_chats 查出 chat=… 那一串），要是这个扩展收到过消息的会话。在这里你自己说的每一句都交给 Persona 的渠道流程（开头的 /agent 可写可不写；默认进主对话，可在「设置 › 渠道」改），回答以你的身份回到这个会话；Agent 要你回答或批准的问题也以你的身份发到这里，直接回复就是作答（微信撤回不了，在 App 里答了的问题会留在会话里）。这个会话里别人能看到这些消息，请用只有你自己的会话。留空就不用（默认），渠道什么都不收也不发，/agent 照旧。",
+        "description": "「设置 › 渠道」里的微信（OpenMate）只在这个会话里收发：填会话 id（问 Persona 助手「微信里 xx 的会话 id」，它会用 matewechat_chats 查出 chat=… 那一串），要是这个扩展收到过消息的会话。在这里你自己说的每一句都交给 Persona 的渠道流程（开头的「！」或 /agent 可写可不写；默认进主对话，可在「设置 › 渠道」改），回答以你的身份回到这个会话；Agent 要你回答或批准的问题也以你的身份发到这里，直接回复就是作答（微信撤回不了，在 App 里答了的问题会留在会话里）。这个会话里别人能看到这些消息，请用只有你自己的会话。留空就不用（默认），渠道什么都不收也不发，「！」请求照旧。",
         "maxLength": 256
       },
       "agent_reply_header": {
         "type": "string",
         "title": "AI 回复标记",
-        "description": "每条 /agent 回复带的 AI 标记行，{agent} 换成实际回答的 Agent（如 claude code、codex），{model} 换成回答它的模型（如 Opus 5.5），{effort} 换成思考强度（只在打开“AI 标记写上思考强度”时才写）；放在哪由“AI 标记位置”决定。留空表示不加。",
+        "description": "每条「！」请求的回复带的 AI 标记行，{agent} 换成实际回答的 Agent（如 claude code、codex），{model} 换成回答它的模型（如 Opus 5.5），{effort} 换成思考强度（只在打开“AI 标记写上思考强度”时才写）；放在哪由“AI 标记位置”决定。留空表示不加。",
         "default": "> 🤖 AI 回复 · {model} · {effort}",
         "maxLength": 200
       },
@@ -283,7 +291,7 @@
       "agent_ack_reaction": {
         "type": "string",
         "title": "接单提示",
-        "description": "收到你的 /agent 时，先引用那条消息在原会话发这一句（以你的身份，大家都看得到，不会撤回），表示已经在处理。群里有人 @ 你的自动代答不发，直接回答。留空表示 /agent 也不发。",
+        "description": "收到你的「！」请求时，先引用那条消息在原会话发这一句（以你的身份，大家都看得到，不会撤回），表示已经在处理。群里有人 @ 你的自动代答不发，直接回答。留空表示「！」请求也不发。",
         "default": "🤖 处理中...",
         "maxLength": 40
       },
@@ -304,7 +312,7 @@
       "auto_reply": {
         "type": "boolean",
         "title": "自动代答",
-        "description": "在“微信”页里开了自动代答的群，有人真正 @ 你（不是手打名字）时，AI 可以直接以你的身份引用并 @ 对方回复，不用确认（要先打开 /agent）。私聊、公众号和只 @所有人 不代答。",
+        "description": "在“微信”页里开了自动代答的群，有人真正 @ 你（不是手打名字）时，AI 可以直接以你的身份引用并 @ 对方回复，不用确认（要先打开“启用「！」请求”）。私聊、公众号和只 @所有人 不代答。",
         "default": true
       },
       "auto_reply_daily_most": {
@@ -333,7 +341,7 @@
       "auto_reply_full": {
         "type": "boolean",
         "title": "代答用完整能力",
-        "description": "打开后，群里的自动代答可以像 /agent 一样查消息、知识库、文件、日志和代码再回答。关闭后，只能根据群里最近的消息回答。微信里多是私人群，默认关闭。",
+        "description": "打开后，群里的自动代答可以像「！」请求一样查消息、知识库、文件、日志和代码再回答。关闭后，只能根据群里最近的消息回答。微信里多是私人群，默认关闭。",
         "default": false
       },
       "triage_rules": {

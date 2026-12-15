@@ -294,7 +294,7 @@ class LinkWatch:
             return "declined"
         if f["need"] == "signin":
             title = "%s需要重新登录" % name
-            body = "%s的登录失效了：%s。重新登录之前收不到新消息，/agent 和自动代答也不工作。" % (
+            body = "%s的登录失效了：%s。重新登录之前收不到新消息，「！」请求和自动代答也不工作。" % (
                 name, self._why(f) or "需要重新扫码登录")
         elif f["kind"] == "expired":
             # a refused sign-in the link checks again by itself (SignInRefused): not known to be gone yet, so never
@@ -303,15 +303,15 @@ class LinkWatch:
             when = "会在 %s 自动再确认一次" % self._clock(at) if at > time.time() else "正在自动再确认"
             title = "%s连不上了" % name
             body = ("从 %s 起%s没有接受保存的登录，已经约 %d 分钟。扩展%s（也可以退出后重新扫码）：确认通过就会自动"
-                    "恢复，仍不通过会再提醒你重新登录。这段时间收不到新消息，/agent 和自动代答也不工作。") % (
+                    "恢复，仍不通过会再提醒你重新登录。这段时间收不到新消息，「！」请求和自动代答也不工作。") % (
                 self._clock(f["since"]), name, minutes, when)
         elif f["need"] == "user":
             title = "%s需要你处理一下" % name
-            body = "从 %s 起%s连不上：%s。已经约 %d 分钟，处理好之前收不到新消息，/agent 和自动代答也不工作。" % (
+            body = "从 %s 起%s连不上：%s。已经约 %d 分钟，处理好之前收不到新消息，「！」请求和自动代答也不工作。" % (
                 self._clock(f["since"]), name, self._why(f), minutes)
         else:
             title = "%s连不上了" % name
-            body = "从 %s 起连不上%s（%s），已经约 %d 分钟，扩展在自动重连。这段时间收不到新消息，/agent 和自动代答也不工作。" % (
+            body = "从 %s 起连不上%s（%s），已经约 %d 分钟，扩展在自动重连。这段时间收不到新消息，「！」请求和自动代答也不工作。" % (
                 self._clock(f["since"]), name, self._why(f) or "连接断开了", minutes)
         outcome = self._send(title, body, f["level"], f)
         if outcome in ("sent", "held", "unknown"):

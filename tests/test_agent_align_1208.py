@@ -1,7 +1,8 @@
 """The 2026-12-08 alignment of /agent on Feishu: where a quoted main-stream request is answered
 (agent_quoted_reply_target, larkx #1644), requests inside a direct chat's or a topic group's topic always back under
 its root (larkx #1719), a prefix without its "/" and its aliases (agent_prefix, agent_prefix_aliases) and a model
-picked by its alias (agent_models). Every new one is off, or as before, unless set; WeChat as before."""
+picked by its alias (agent_models). Every new one is off, or as before, unless set; WeChat as before, but for the
+prefix rule and its aliases, the same there since 2026-12-15 (test_agent_bang)."""
 
 try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
@@ -95,14 +96,14 @@ class QuotedTargetTest(unittest.TestCase):
                     _, sent = answer(h, msg)
                     self.assertEqual(where(sent), (msg.id, top.id), "a topic's request")
 
-    def test_wechat_has_no_such_setting(self):
+    def test_wechat_has_the_prefix_rule_but_no_quoted_target_or_models(self):
         app = ConnectorApp(openmate_wechat.platform(), env={})
         app._initialize({"protocol": 1, "config": {"agent": True, "agent_quoted_reply_target": "quoted",
                                                    "agent_prefix": "助手", "agent_prefix_aliases": ["/a"],
                                                    "agent_models": ["opus=claude-opus-5-5"]}})
         runner = AgentRunner(app)
         self.assertEqual((runner.quoted_target, runner.prefix, runner.aliases, runner.models),
-                         (False, "/agent", [], {}), "WeChat: its own prefix rule, no aliases or models")
+                         (False, "助手", ["/a"], {}), "WeChat: Feishu's prefix rule and aliases (2026-12-15), no models")
 
 
 class PrefixTest(unittest.TestCase):

@@ -456,7 +456,7 @@ class RoutesCommandTest(unittest.TestCase):
         s = wait_until(lambda: said(h, "当前路由"), what="the list")[0]
         self.assertEqual(s["reply_to"], m.id)
         lines = s["text"].split("\n")
-        self.assertIn("/agent（别名：/a）：默认启动器", lines)
+        self.assertIn("！（也认 /agent、/a）：默认启动器", lines)
         self.assertIn("/cdx：codex · GPT-6.2 Sol（ultra）", lines)
         self.assertIn("/c：L1；重试 2 次；备选：/d → opus", lines)
         self.assertIn("/d：L2；对话：全局共用一个对话", lines)

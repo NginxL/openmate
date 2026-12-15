@@ -424,7 +424,7 @@ class SentRecordTest(unittest.TestCase):
         self.assertEqual(rec["message_ref"], sent["id"])
         self.assertEqual((rec["session_id"], rec["machine_id"]), (self.sid, "mac-example"))
         self.assertEqual(rec["setting"], "agent")
-        self.assertEqual(rec["summary"], "/agent 以你的身份回复到飞书群「示例项目群」（5 人）")
+        self.assertEqual(rec["summary"], "「！」请求以你的身份回复到飞书群「示例项目群」（5 人）")
         self.assertNotIn("\n", rec["summary"])
         h.tool("agent_reply", request=self.run["id"], text="接口文档我这周五前更新。")  # answered from the journal
         time.sleep(0.3)

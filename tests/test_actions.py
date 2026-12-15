@@ -63,7 +63,7 @@ class ReadToolsTest(unittest.TestCase):
         text = self.h.tool("status")
         self.assertIn("已连接", text)
         self.assertIn("示例用户", text)
-        self.assertIn("/agent：已开启", text)
+        self.assertIn("「！」请求：已开启（以 ！ 或 ! 开头，也认 /agent）", text)
 
     def test_chats_tool(self):
         text = self.h.tool("chats")
