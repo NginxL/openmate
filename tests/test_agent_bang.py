@@ -585,6 +585,18 @@ class HeldBackTest(unittest.TestCase):
         time.sleep(0.4)
         self.assertEqual((requests(h), h.http.starts()), ([], []))
 
+    def test_no_prefix_and_no_stop_in_a_reading_not_decoded(self):
+        # an earlier reading kept "/agent 查一下" (or "/stop"); the live one could not decode it: none is read
+        h = agent(self)
+        self.ingest(h, 6, dict(text="/agent 查一下"), dict(text="", unreadable=True))
+        first = ask(h, "！跑一个长任务")
+        run = running(h, first)
+        where = dict(root_id=first.id, thread_id=first.id, parent_id=first.id, placement="thread")
+        self.ingest(h, 7, dict(text="/stop", **where), dict(text="", unreadable=True, **where))
+        time.sleep(0.5)
+        self.assertEqual([r["request_id"] for r in requests(h)], [first.id])
+        self.assertEqual(h.app.store.run_get(run["id"])["state"], "running")
+
     def test_no_routes_list_and_no_channel_command_in_a_reading_not_decoded(self):
         h = agent(self, agent_routes_command="/rt")
         self.ingest(h, 4, dict(text="/rt"), dict(text="", unreadable=True))
