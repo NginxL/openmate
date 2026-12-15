@@ -273,6 +273,8 @@ def _live_row(r: sqlite3.Row, m: Message) -> dict:
         d["post_title"] = m.title
     if getattr(m, "starts_quoted", False):
         d["starts_quoted"] = True
+    if getattr(m, "starts_code", False):
+        d["starts_code"] = True
     return d
 
 
@@ -1392,6 +1394,23 @@ class Store:
             "AND NOT (substr(key, 1, 6) = 'agent:' "
             "AND substr(key, 7, instr(substr(key, 7), ':') - 1) IN (SELECT id FROM runs))" + but,
             (before, *keep)), count=False)
+
+    def sent_any(self, msg_id: str) -> bool:
+        """Whether a completed send of any kind returned the service's message ID: one of this extension's own sends
+        (it outlives a restart, which what the agent keeps in memory does not)."""
+        if not msg_id:
+            return False
+        try:
+            return self._one("SELECT 1 FROM sends WHERE state = 'done' "
+                             "AND json_extract(result, '$.message_ref') = ? LIMIT 1", (msg_id,)) is not None
+        except sqlite3.OperationalError:  # an SQLite without JSON
+            for r in self._all("SELECT result FROM sends WHERE state = 'done'"):
+                try:
+                    if json.loads(r["result"]).get("message_ref") == msg_id:
+                        return True
+                except ValueError:
+                    continue
+            return False
 
     def sent_message(self, msg_id: str, kind: str) -> bool:
         """Whether a completed send of this kind returned the service's message ID."""

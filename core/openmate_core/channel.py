@@ -435,9 +435,12 @@ class ChannelBridge:
         said = (row.get("text") or "").strip()  # as the user said it (an @ in it is theirs to keep)
         if agent._other_ai(said) or self._ours(chat, row):
             return True  # an AI's line, or what this program sent there itself (a tool's, an inbox reply): not theirs
-        req = agent.trigger_body(said)  # the prefix or one of its aliases (agent_prefix_aliases)
-        if req is None:
-            req = agent.trigger_body(body or "")  # after the @s it starts with: "@x /agent …"
+        # the prefix, one of its aliases or a 「！」, and a stop, read where /agent reads them (agent.lead: after the @s
+        # it starts with, "@x /agent …"; a rich text's after its title, its code blocks kept; none in a card, a file,
+        # a quote block or a code block it starts with, nor in one held back): its words as said otherwise
+        lead = agent.lead(row, body or "")
+        found = agent.trigger(lead[0], preserve_indent=lead[1]) if lead is not None else None
+        req = found[1] if found is not None else None
         text = said if req is None else req
         unsupported = ""
         if (row.get("type") or "TEXT").upper() not in TEXT_TYPES:
@@ -446,7 +449,7 @@ class ChannelBridge:
             text, unsupported = "", "%s（这个渠道还转交不了，请在 App 里发）" % _KIND_WORDS.get(
                 (row.get("type") or "").upper(), "附件")
         # a stop: /stop (also after the prefix: "/agent /stop"), or its 「！」 spelling ("！停", "!stop": is_stop)
-        if text.lower() in STOP_WORDS or is_stop(said) or is_stop(body or ""):
+        if lead is not None and (is_stop(lead[0]) or (req is not None and req.strip().lower() in STOP_WORDS)):
             if self._stops_old(chat, row, epoch):
                 return True
             text = "/stop"

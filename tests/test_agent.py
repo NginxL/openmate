@@ -251,12 +251,18 @@ class SelfMentionReadingTest(unittest.TestCase):
         from openmate_core.backend import Message
 
         h = agent(self)
-        kw = dict(id="m-dlp", chat_id="chat_example_team", position=9002, sender_id=h.world.me.id, mine=True,
-                  at=time.time())
-        h.app.ingest([Message(text="[消息被拦截]", blocked=True, **kw)], live=False)  # a catch-up: held back
-        h.app.ingest([Message(text="@示例用户 查一下", at_me=True, text_after_mentions="查一下", **kw)], live=True)
-        time.sleep(0.3)
+        # (its live reading's text, type, @ of the user, text_after_mentions): a TEXT; rich texts without a title,
+        # whose live reading of their body (text_after_mentions) says what the held-back one did not
+        cases = (("@示例用户 查一下", "TEXT", True, "查一下"), ("！看下", "POST", False, "！看下"),
+                 ("/agent 检查", "POST", False, "/agent 检查"), ("@示例用户 ！查一下", "POST", True, "！查一下"))
+        for n, (text, kind, at_me, cut) in enumerate(cases):
+            kw = dict(id="m-dlp-%d" % n, chat_id="chat_example_team", position=9002 + n, sender_id=h.world.me.id,
+                      mine=True, at=time.time())
+            h.app.ingest([Message(text="[消息被拦截]", blocked=True, **kw)], live=False)  # a catch-up: held back
+            h.app.ingest([Message(text=text, type=kind, at_me=at_me, text_after_mentions=cut, **kw)], live=True)
+        time.sleep(0.4)
         self.assertEqual(h.http.starts(), [])
+        self.assertEqual([r for r in h.app.store.runs_in_chat("chat_example_team", 50) if r.get("kind") != "auto"], [])
 
     def test_a_stop_after_a_name_with_a_space_still_stops(self):
         h = agent(self)
