@@ -433,7 +433,7 @@ class HeldBackTest(unittest.TestCase):
         h = agent(self)
         first = ask(h, "！跑一个长任务")
         run = running(h, first)
-        self.ingest(h, 1, dict(text="[消息被拦截]", blocked=True),
+        self.ingest(h, 1, dict(text="[消息被拦截]", type="POST", blocked=True),
                     dict(text="！停", type="POST", text_after_mentions="！停", root_id=first.id, thread_id=first.id,
                          parent_id=first.id, placement="thread"))
         time.sleep(0.5)
@@ -448,7 +448,7 @@ class HeldBackTest(unittest.TestCase):
 
     def test_the_channel_takes_no_command_in_one_held_back(self):
         h = channel(self)
-        self.ingest(h, 3, dict(text="[消息被拦截]", blocked=True),
+        self.ingest(h, 3, dict(text="[消息被拦截]", type="POST", blocked=True),
                     dict(text="！停", type="POST", text_after_mentions="！停"), chat=SOLO)
         self.assertEqual(received(h)["message"]["text"], "[消息被拦截]", "as kept, never a stop")
 

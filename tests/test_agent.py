@@ -258,7 +258,8 @@ class SelfMentionReadingTest(unittest.TestCase):
         for n, (text, kind, at_me, cut) in enumerate(cases):
             kw = dict(id="m-dlp-%d" % n, chat_id="chat_example_team", position=9002 + n, sender_id=h.world.me.id,
                       mine=True, at=time.time())
-            h.app.ingest([Message(text="[消息被拦截]", blocked=True, **kw)], live=False)  # a catch-up: held back
+            # a catch-up: held back (a reading of the same message: its type too, which the store keeps)
+            h.app.ingest([Message(text="[消息被拦截]", type=kind, blocked=True, **kw)], live=False)
             h.app.ingest([Message(text=text, type=kind, at_me=at_me, text_after_mentions=cut, **kw)], live=True)
         time.sleep(0.4)
         self.assertEqual(h.http.starts(), [])
