@@ -1316,14 +1316,6 @@ class AgentRunner:
                 if first.strip() in (title, strip_leading_mentions(title).strip()) and rest.strip():
                     engine, req, route = self._prefixed(rest.lstrip(), allow_bang=False)
                     break
-        marked = False
-        bang = self.bang_words(row, body) if req is None else None
-        if bang is not None:
-            if self.bang_stop(row, bang):  # "！停": a stop (once no prefix set starts the line: an alias "!停" is one)
-                return "agent", None, True, None
-            again = match_bang(bang[0], preserve_indent=bang[1])
-            if again is not None:  # "！…": /agent's (its words as bang_words read them, their code blocks kept)
-                engine, req, route, marked = "agent", again, None, True
         # @自己: this live reading @-mentions the user (not a mark an earlier reading left in the store), is surely not
         # an edit (edited or not known: never a request) and was not held back. Its request is the message after its
         # leading @s, cut where the service's @ elements end when the backend read them ("@Jane Doe …", an @ right
@@ -1332,7 +1324,7 @@ class AgentRunner:
         mine_at = bool(self.self_mention and row.get("live_at_me") and not row.get("blocked"))
         cut = row.get("text_after_mentions") if mine_at and row.get("edited") is False else None
         if req is not None:
-            if cut is not None and not marked:  # "@自己 /agent …": its words as the cut reads them (with its code blocks)
+            if cut is not None:  # "@自己 /agent …": its words as the cut reads them (with its code blocks)
                 spec = self.engines[engine]
                 for prefix in [route["prefix"]] if route else [spec["prefix"]] + list(spec.get("aliases") or ()):
                     again = after_prefix(cut, prefix)
@@ -1340,17 +1332,30 @@ class AgentRunner:
                         req = again
                         break
         else:
-            if not mine_at:
-                return "agent", None, False, None
-            if row.get("edited") is not False:
-                log.info("@自己 not taken: the message %s (edited=%s)", "is an edit" if row.get("edited") else
-                         "may be an edit (the push does not say)", row.get("edited"))
-                return "agent", None, False, None
-            words = cut if cut is not None else body
-            if words.strip().lower() in STOP_WORDS:
-                return "agent", None, True, None
-            engine, prefixed, route = self._prefixed(words, preserve_indent=cut is not None, allow_bang=False)
-            req = prefixed if prefixed is not None else words
+            words = None
+            if mine_at:
+                if row.get("edited") is not False:
+                    log.info("@自己 not taken: the message %s (edited=%s)", "is an edit" if row.get("edited") else
+                             "may be an edit (the push does not say)", row.get("edited"))
+                    return "agent", None, False, None
+                words = cut if cut is not None else body
+                if words.strip().lower() in STOP_WORDS:
+                    return "agent", None, True, None
+                engine, req, route = self._prefixed(words, preserve_indent=cut is not None, allow_bang=False)
+            if req is None:
+                # every prefix set missed, the @自己 cut's too ("@我!go 查单" is the alias's): a 「！」, read the careful
+                # way (bang_words): "！停" a stop, "！…" /agent's request
+                bang = self.bang_words(row, body)
+                if bang is not None:
+                    if self.bang_stop(row, bang):
+                        return "agent", None, True, None
+                    again = self.bang_request(bang)
+                    if again is not None:
+                        engine, req, route = "agent", again, None
+            if req is None:
+                if words is None:
+                    return "agent", None, False, None
+                req = words  # @自己: all of it is the request, as always
         if engine != "agent":
             if row.get("edited") is True:
                 return engine, None, False, None  # still an engine command, so it cannot fall through to the channel
@@ -1383,11 +1388,23 @@ class AgentRunner:
     def bang_stop(row: dict, words: Tuple[str, bool]) -> bool:
         """Whether the 「！」 bang_words read is a stop ("！停", "!stop", "！/stop": is_stop), and nothing else is in
         the line: never with a code block (a code block's words are never a stop: "！" then a block "stop" is not one),
-        so where the words come with code blocks, the text, which leaves them out, ends with the very same words."""
+        whatever it holds (has_code: the backend saw one, an empty one too), and where the words come with code
+        blocks, the text, which leaves them out, ends with the very same words."""
         said, with_code = words
-        if _after_mark(said) is None or not is_stop(said):
+        if row.get("has_code") or _after_mark(said) is None or not is_stop(said):
             return False
         return not with_code or (row.get("text") or "").strip().endswith(said.strip())
+
+    @staticmethod
+    def bang_request(words: Tuple[str, bool]) -> Optional[str]:
+        """The request after the 「！」 bang_words read (match_bang, its code blocks kept), or None. None too for words
+        that read as a stop (is_stop: "！停" with a code block, "！" then a block "stop") or a request that is a stop
+        word ("！：/stop", "！：" then a block "/stop"): whether it stops is bang_stop's to say, and when it says no,
+        nothing is taken, nor are words that read as a stop handed on."""
+        req = match_bang(words[0], preserve_indent=words[1])
+        if req is None or is_stop(words[0]) or req.strip().lower() in STOP_WORDS:
+            return None
+        return req
 
     def _prefixed(self, words: str, *, preserve_indent: bool = False,
                   allow_bang: bool = True) -> Tuple[str, Optional[str], Optional[dict]]:

@@ -88,6 +88,8 @@ class Message:
     starts_quoted: bool = False
     #: …or in a code block: a command's example, never one of theirs (Feishu's rich text). Live-only, like placement
     starts_code: bool = False
+    #: …and whether it holds a code block anywhere, an empty one too ("！停" with one is no stop). Live-only
+    has_code: bool = False
     #: User IDs from the service's real @ elements, for live handling only.
     mention_ids: List[str] = field(default_factory=list)
     #: this reading says less than one before may have (a card read without its body, Feishu 2026-12-03): a text the

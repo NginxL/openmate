@@ -275,6 +275,8 @@ def _live_row(r: sqlite3.Row, m: Message) -> dict:
         d["starts_quoted"] = True
     if getattr(m, "starts_code", False):
         d["starts_code"] = True
+    if getattr(m, "has_code", False):
+        d["has_code"] = True
     return d
 
 

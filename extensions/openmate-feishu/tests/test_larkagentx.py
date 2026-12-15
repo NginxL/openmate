@@ -319,6 +319,17 @@ class MappingTest(Base):
                                                                             title="")).starts_code, "past its @s")
             self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["c", "p"]), title="周报")).starts_code,
                             "past its title")
+            self.assertTrue(first.has_code)
+            self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["p", "c"]), title="")).has_code)
+            # a code block of spaces only: no words of its own (text_after_mentions "这是一个例子"), and still there
+            blank = {"richText": {"elementIds": ["p", "c"], "elements": {"dictionary": {
+                "p": {"tag": 3, "childIds": ["t"]}, "t": {"tag": 1, "property": "！停".encode("utf-8")},
+                "c": {"tag": 31, "property": b" "}}}}}
+            empty = self.m(msg_type=2, from_id=ME, content_data=dict(blank, title=""))
+            self.assertEqual((empty.text_after_mentions, empty.starts_code, empty.has_code), ("！停", False, True))
+            plain = {"richText": {"elementIds": ["p"], "elements": {"dictionary": {
+                "p": {"tag": 3, "childIds": ["t"]}, "t": {"tag": 1, "property": "！停".encode("utf-8")}}}}}
+            self.assertFalse(self.m(msg_type=2, from_id=ME, content_data=dict(plain, title="")).has_code)
 
     def test_post_card_system_and_others(self):
         from larkx._fake import text_data
