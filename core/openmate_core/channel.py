@@ -444,7 +444,8 @@ class ChannelBridge:
         req = agent.trigger_body(said, allow_bang=False) if readable else None  # the prefix or one of its aliases
         if req is None and readable:
             req = agent.trigger_body(body or "", allow_bang=False)  # after the @s it starts with: "@x /agent …"
-        if req is None and readable:
+        if req is None and readable and not agent.prefixed_at_me(row):  # (an alias after a real @ of the user's is
+            # the alias's, as /agent read it: the line as said, as before; never a 「！」 read over it)
             bang = agent.bang_words(row, body or "")  # a 「！」, read the careful way /agent reads one
             if bang is not None:
                 bang_stop = agent.bang_stop(row, bang)

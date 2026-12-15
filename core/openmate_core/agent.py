@@ -1363,6 +1363,15 @@ class AgentRunner:
                 return "agent", None, False, None
         return engine, req, False, route
 
+    def prefixed_at_me(self, row: dict) -> bool:
+        """Whether row is an @自己 (a live reading's real @ of the user, surely no edit, not held back) whose cut
+        starts with a prefix set (a route's, an engine's, /agent's or an alias: "@我!停" with an alias "!停"), as
+        _request reads it after main's way: then no 「！」 is read in it, there or in the channel."""
+        if not (self.self_mention and row.get("live_at_me") and not row.get("blocked") and row.get("edited") is False):
+            return False
+        cut = row.get("text_after_mentions")
+        return isinstance(cut, str) and self._prefixed(cut, preserve_indent=True, allow_bang=False)[1] is not None
+
     def bang_words(self, row: dict, body: str) -> Optional[Tuple[str, bool]]:
         """Where a 「！」 of the user's (a request, or "！停") is read in their own line row, the careful way: (its
         words, whether they are the backend's reading with code blocks, text_after_mentions), or None when no 「！」
