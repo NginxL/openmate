@@ -2727,9 +2727,12 @@ class LarkXBackend(Backend):
         mentions |= set(marks.get("at_users") or ())  # the entity's own list (a card's, a history read's)
         # where the leading @ elements end (TEXT, and a POST without a title): the core cuts there, not at spaces
         cut = None
+        starts_quoted = False
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""
             body = rich_after_mentions(data.get("richText") or {}, self.lx.P, cut=not title)
+            # its first words (a POST's after its title) in a quote block: what was quoted, never a 「！」 of the sender's
+            starts_quoted = rich_starts_quoted(data.get("richText") or {}, self.lx.P)
             if title:  # a title first: nothing is cut, the title's words stay as typed
                 cut = (title + "\n" + (body or "")).strip()
             else:
@@ -2791,7 +2794,7 @@ class LarkXBackend(Backend):
             text=text, at=_seconds(d.get("create_time")),
             root_id=root if in_thread else "", thread_id=thread_id, parent_id=parent, at_me=at_me, at_all=at_all,
             media=media, placement=placement, same_as=same_as, markdown=markdown, title=title,
-            text_after_mentions=cut, mention_ids=sorted(mentions - {"all"}),
+            text_after_mentions=cut, starts_quoted=starts_quoted, mention_ids=sorted(mentions - {"all"}),
             edited=marks["edited"] if "edited" in marks else None,  # None: not known
             # not decoded, or a card without its body (what it shows is an earlier reading's): never answered by 自动代答
             unreadable=data is None or (mt == CARD and not has_body))
@@ -5364,6 +5367,22 @@ def rich_pieces(rich: dict, P) -> List[Tuple[str, str]]:
     """A rich text's pieces in order, as (kind, words): "text" runs, "at" names, "other" (links, placeholders),
     "code" (a code block's lines; in an @自己 request only, the message's text reads as before), and "break" (no
     words) where a block element starts (a paragraph, a heading, a list item, a rule…: BLOCK_TAGS)."""
+    return [(kind, words) for kind, words, _ in _rich_walk(rich, P)]
+
+
+def rich_starts_quoted(rich: dict, P) -> bool:
+    """Whether a rich text's first words (past the @ elements, line breaks and blank runs it starts with) are in a
+    quote block (QUOTE_TAG: that element or one it holds): what the sender quoted there, never a 「！」 request of their
+    own (the core reads none there: Message.starts_quoted)."""
+    for kind, words, quoted in _rich_walk(rich, P):
+        if kind in ("at", "break") or (kind == "text" and not words.strip()):
+            continue
+        return quoted
+    return False
+
+
+def _rich_walk(rich: dict, P) -> List[Tuple[str, str, bool]]:
+    """rich_pieces, each piece with whether its element is a quote block or inside one."""
     try:
         dictionary = (rich.get("elements") or {}).get("dictionary") or {}
     except AttributeError:
@@ -5376,21 +5395,26 @@ def rich_pieces(rich: dict, P) -> List[Tuple[str, str]]:
             ids = list(dictionary)
     order: List[str] = []
     seen: Set[str] = set()
+    quoted: Set[str] = set()  # the quote blocks and what they hold
 
-    def visit(k: str, depth: int = 0) -> None:
+    def visit(k: str, depth: int = 0, in_quote: bool = False) -> None:
         if k in seen or k not in dictionary or depth > 20:
             return
         seen.add(k)
         order.append(k)
         el = dictionary.get(k)
+        if isinstance(el, dict) and str(el.get("tag", "")) == str(QUOTE_TAG):
+            in_quote = True
+        if in_quote:
+            quoted.add(k)
         for c in (el.get("childIds") or []) if isinstance(el, dict) else []:
-            visit(str(c), depth + 1)
+            visit(str(c), depth + 1, in_quote)
 
     for k in ids:
         visit(k)
     for k in dictionary:
         visit(k)
-    out: List[Tuple[str, str]] = []
+    out: List[Tuple[str, str, bool]] = []
     for k in order:
         el = dictionary.get(k)
         if not isinstance(el, dict):
@@ -5402,22 +5426,22 @@ def rich_pieces(rich: dict, P) -> List[Tuple[str, str]]:
             tag = -1
         prop = el.get("property") or b""
         if tag in BLOCK_TAGS:
-            out.append(("break", ""))
+            out.append(("break", "", k in quoted))
         if tag in CODE_BLOCK_TAGS and prop:
             words = code_block_words(tag, prop)
             if words:
-                out.append(("code", words))
+                out.append(("code", words, k in quoted))
             continue
         if tag == MARKDOWN_TAG and prop:  # its Markdown as written (a bot's post, a formatted send's code)
             words = next((w for n, w in wire_fields(prop) if n == 1), "")
             if words.strip():
-                out.append(("text", words))
+                out.append(("text", words, k in quoted))
             continue
         if tag in TEXT_TAGS and prop:
             try:
                 tp = P.TextProperty()
                 tp.ParseFromString(prop)
-                out.append(("text", tp.content + ("\n" if tag == 3 else "")))
+                out.append(("text", tp.content + ("\n" if tag == 3 else ""), k in quoted))
                 continue
             except Exception:
                 pass
@@ -5425,17 +5449,17 @@ def rich_pieces(rich: dict, P) -> List[Tuple[str, str]]:
             try:
                 ap = P.AtProperty()
                 ap.ParseFromString(prop)
-                out.append(("at", ap.content or "[@]"))
+                out.append(("at", ap.content or "[@]", k in quoted))
             except Exception:
-                out.append(("at", "[@]"))
+                out.append(("at", "[@]", k in quoted))
             continue
         if tag == ANCHOR_TAG and prop:
             words = link_text(prop)
             if words:
-                out.append(("other", words))
+                out.append(("other", words, k in quoted))
                 continue
         if tag in PLACEHOLDERS:
-            out.append(("other", PLACEHOLDERS[tag]))
+            out.append(("other", PLACEHOLDERS[tag], k in quoted))
             continue
     return out
 

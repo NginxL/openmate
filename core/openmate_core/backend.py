@@ -83,6 +83,9 @@ class Message:
     #: a rich text's (a POST's) title, which text starts with on a line of its own: /agent reads the request after it.
     #: Live-only, like placement
     title: str = ""
+    #: its first words (after its leading @s; a POST's after its title) are in a quote block the sender put in (Feishu's
+    #: rich text): what they quoted, never a 「！」 request of their own. Live-only, like placement
+    starts_quoted: bool = False
     #: User IDs from the service's real @ elements, for live handling only.
     mention_ids: List[str] = field(default_factory=list)
     #: this reading says less than one before may have (a card read without its body, Feishu 2026-12-03): a text the

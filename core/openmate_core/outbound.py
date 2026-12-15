@@ -27,8 +27,10 @@ the sender picker asks with no text at all).
   known to be a group), and is refused otherwise rather than posted as a stray message. A plain quote always goes as
   a new message in the chat, and the option says so: the hub hands no other connector's reply_to to this one (it
   drops it when this one is chosen), so the option tells what really happens.
-- A text OpenMate itself would take as the user's command (/agent …, 「！…」, /stop) is refused: sent as the user,
-  its echo would read as their own line.
+- A text OpenMate itself would take as the user's command (/agent …, /stop) is refused: sent as the user, its echo
+  would read as their own line. One starting with a 「！」 that asks something (the agent's match_bang, "！停" too) only
+  where its echo would be taken: /agent switched on in the settings, or the chat set as the 渠道 chat ("!= …" or
+  "![图](…)" asks nothing, and goes).
 - Mentions are real @s: {ref, name} each, ref this platform's user id (it must be a member of the chat by that id) or
   another's (an open-platform "ou_…": found by that exact name, only in a complete member list, and only when exactly
   one member has it). Each goes where the text writes "@name" as an @ (not in an e-mail address, code or a link).
@@ -49,7 +51,7 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
-from .agent import BANGS, STOP_WORDS, match_prefix
+from .agent import STOP_WORDS, is_stop, match_prefix
 from .backend import BackendError, SendRejected
 from .textutil import strip_leading_mentions
 from .wire import RPCError
@@ -141,7 +143,7 @@ class Outbound:
                     out["canonical_target"] = open_id
             text = str(params.get("text") or "")
             if text:  # (the sender picker asks with none: which senders there are, before anything is written)
-                self._text(text)
+                self._text(text, chat_id)
             mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
             if text:
                 self._placed(text, mentions)
@@ -222,7 +224,7 @@ class Outbound:
         resolved = str(params.get("resolved_target") or "").strip()
         if resolved and resolved != chat_id:
             raise Refused("确认时的会话和现在认出的会话对不上，没有发送")
-        text = self._text(str(params.get("text") or ""))
+        text = self._text(str(params.get("text") or ""), chat_id)
         mentions = self._mentions(chat_id, text, params.get("mentions"), deadline)
         place = self._place(chat_id, chat, params, deadline, epoch)
         spans = self._placed(text, mentions)
@@ -435,7 +437,7 @@ class Outbound:
             line += "，会 @ " + "、".join(n for _, n in mentions)
         return line
 
-    def _text(self, text: str) -> str:
+    def _text(self, text: str, chat_id: str = "") -> str:
         if not text.strip():
             raise Refused("消息内容是空的")
         if len(text) > TEXT_MOST:
@@ -444,12 +446,28 @@ class Outbound:
         if agent is not None:
             # sent as the user, its echo reads as the user's own line: one /agent or /stop would act on
             body = strip_leading_mentions(text).strip()
-            trigger = getattr(agent, "trigger_body", None)  # the prefix or one of its aliases
-            if body.lower() in STOP_WORDS or (trigger(body) if trigger is not None else match_prefix(
-                    body, getattr(agent, "prefix", "") or "/agent")) is not None:
+            bang = self._takes_bang(chat_id)
+            trigger = getattr(agent, "trigger", None)  # the prefix, one of its aliases, then (bang) a 「！」
+            if trigger is not None:
+                found = trigger(body, allow_bang=bang)
+            else:
+                prefix = getattr(agent, "prefix", "") or "/agent"
+                found = (prefix, "") if match_prefix(body, prefix) is not None else None
+            if body.lower() in STOP_WORDS or (bang and is_stop(body)) or found is not None:
                 raise Refused("这条消息以 OpenMate 的命令开头（%s），以你的身份发出会被当成你自己下的命令，没有这样发"
-                              % (body[0] if body[0] in BANGS else body.split()[0][:20]))
+                              % (found[0] if found is not None else body.split()[0][:20]))
         return text
+
+    def _takes_bang(self, chat_id: str) -> bool:
+        """Whether a 「！」 at the start of a text sent as the user into chat_id would be read back as the user's own
+        request or stop: /agent switched on in the settings (whichever hub does the work: on a member hub this one's
+        AgentRunner is off, and the center's reads the same chat), or chat_id is the one set as the 渠道 chat (it takes
+        the user's lines whether /agent is on or not). /agent off and not that chat: nothing takes it, and it goes."""
+        if self.app.config.get("agent"):
+            return True
+        channel = getattr(self.app, "channel", None)
+        return bool(chat_id and channel is not None and getattr(channel, "declared", False)
+                    and chat_id == getattr(channel, "setting", ""))
 
     def _placed(self, text: str, mentions: List[Tuple[str, str]]) -> List[Tuple[str, str, int]]:
         """Where each mention is an @ in the approved text, found as the hub found it (nwverse/persona

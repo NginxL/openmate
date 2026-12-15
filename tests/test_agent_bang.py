@@ -1,8 +1,10 @@
 """「！」 in front of a message of the user's own is /agent (the user, 2026-12-15: a group's bot took "/agent …" for its
-own command and answered it in the group): one full-width 「！」 or half-width "!", then the request, with or without a
-space. Only at the start, only one mark, never a mark alone; the user's own messages only; whatever agent_prefix and
-its aliases are. /agent still works as it did. Feishu and WeChat the same: every case runs on both (PLATFORMS), and
-WeChat has Feishu's prefix rule and aliases now too."""
+own command and answered it in the group): one full-width 「！」 or half-width "!", then words that ask something (they
+start with a letter, a digit or a character of a script). Only at the start of what the user wrote there (not a rich
+text's title, a card, a quote block), only one mark; the user's own messages only, never someone else's (trusted or
+not); whatever agent_prefix and its aliases are. /agent still works as it did, and "！停" stops as /stop does. A send
+of a tool's read back is never one. Feishu and WeChat the same: every case runs on both (PLATFORMS), and WeChat has
+Feishu's prefix rule and aliases now too."""
 
 try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
@@ -13,14 +15,17 @@ import os
 import time
 import unittest
 
-from harness import ROOT, wait_until
-from openmate_core.agent import match_bang
+from harness import CID, ROOT, wait_until
+from openmate_core.agent import is_stop, match_bang
 from test_agent import agent, ask, running, started
 from test_agent_bindings import MID, SID, bind
-from test_channel import channel, received, say
+from test_agent_engines import engines
+from test_channel import SOLO, channel, received, say
+from test_outbound import TEAM_OC, prepare, signed
 from test_wechat_platform import openmate_wechat, wechat
 
-TEAM, DM_B = "chat_example_team", "chat_example_dm_b"
+TEAM, CHATTER = "chat_example_team", "chat_example_chatter"
+DM_A, DM_B = "chat_example_dm_a", "chat_example_dm_b"
 PLATFORMS = (("飞书", agent), ("微信", wechat))
 
 # (what the user sends, the request it makes)
@@ -33,14 +38,33 @@ TRIGGERS = (
     ("!\n第一行\n第二行", "第一行\n第二行"),
     ("！看下！", "看下！"),  # a mark later on is the request's own
     ("！help", "help"),
+    ("！3 点的会改到几点", "3 点的会改到几点"),  # a digit first
 )
 # what is never a request (the user's own)
-NOT_TRIGGERS = ("！", "!", "!!!", "！！", "！！看下", "!!! 紧急", "！!看下", "! !", "！ ！", "！ \n ", "看下！",
-                "看下 ! 这个", "a!b", "¡看下", "！！！大家注意")
+NOT_TRIGGERS = (
+    "！", "!", "!!!", "！！", "！！看下", "!!! 紧急", "！!看下", "！！！大家注意",  # a mark alone, or two and more
+    "! !", "! ! !", "！ ！", "！ ！看下", "！ \n ",  # nothing but marks after the mark
+    "看下！", "看下 ! 这个", "a!b",  # not at the start
+    "¡看下", "﹗看下", "︕看下", "❗看下", "‼看下", "ǃ看下",  # look-alikes are not the mark
+    # the words after the mark ask nothing: punctuation, a symbol, an emoji, a [表情] placeholder or an invisible
+    # character first
+    "！？", "!?", "！。。。", "！…", "！～", "！：看下", "！😂", "！[捂脸]", "！[捂脸][捂脸]", "! \u200b", "!\u200b看下",
+    "!= 和 !== 有什么区别", "![图](https://example.com/a.png) 这张图",
+)
+# a stop, as /stop is: the stop words after one mark, with their "/" or without
+STOPS = ("！停", "!stop", "！STOP", "!停止", "！ 停", "！/stop", "!/停")
 
 
 def requests(h, chat=TEAM):
     return [r for r in h.app.store.runs_in_chat(chat, 200) if r.get("kind") != "auto"]
+
+
+def in_thread(name, first):
+    """Where a follow-up to the request first goes on each platform: Feishu, its thread; WeChat, a quote of it (the
+    message it quotes only: WeChatBackend._message sets parent_id, never a root_id)."""
+    if name == "飞书":
+        return dict(root_id=first.id, thread_id=first.id, parent_id=first.id, placement="thread")
+    return dict(parent_id=first.id)
 
 
 class MatchBangTest(unittest.TestCase):
@@ -52,11 +76,18 @@ class MatchBangTest(unittest.TestCase):
         self.assertEqual(match_bang("  ！看下"), "看下", "leading spaces (the caller strips them anyway)")
 
     def test_an_at_me_cut_keeps_its_code(self):
-        self.assertEqual(match_bang("！\n    ::f();\n    g();", preserve_indent=True), "    ::f();\n    g();")
+        self.assertEqual(match_bang("！\n    print(1)\n    g()", preserve_indent=True), "    print(1)\n    g()")
         self.assertEqual(match_bang("！ \r\n  x", preserve_indent=True), "  x")
         self.assertEqual(match_bang("！  看下", preserve_indent=True), "看下")
         self.assertIsNone(match_bang("！\n  ", preserve_indent=True))
         self.assertIsNone(match_bang("！！\n  x", preserve_indent=True))
+        self.assertIsNone(match_bang("！\n    ::f();", preserve_indent=True), "a symbol first asks nothing, code or not")
+
+    def test_a_stop_in_its_mark_spelling(self):
+        for text in STOPS + ("/stop", "/停止", "/停", "/STOP"):
+            self.assertTrue(is_stop(text), text)
+        for text in ("！停一下", "！！停", "！ ！停", "!stopwatch", "停", "stop", "！", "!/", "看下 /stop", "/agent 停"):
+            self.assertFalse(is_stop(text), text)
 
 
 class TriggerTest(unittest.TestCase):
@@ -68,7 +99,7 @@ class TriggerTest(unittest.TestCase):
                     self.assertEqual(running(h, ask(h, text))["request_text"], req, text)
                 self.assertEqual(len(h.http.starts()), len(TRIGGERS))
 
-    def test_never_a_mark_alone_twice_or_later_on(self):
+    def test_never_a_mark_alone_twice_later_on_or_asking_nothing(self):
         for name, make in PLATFORMS:
             with self.subTest(platform=name):
                 h = make(self)
@@ -108,27 +139,45 @@ class TriggerTest(unittest.TestCase):
                 self.assertEqual(alias.get("alias_model"), "claude-opus-5-5" if name == "飞书" else None,
                                  "model aliases are Feishu's; on WeChat the alias is the request's words, as with /agent")
 
-    def test_a_follow_up_goes_on_in_the_same_conversation(self):
+    def test_a_follow_up_as_each_platform_reads_one(self):
+        # Feishu: a reply in the request's thread goes on in its conversation. WeChat has no threads: a quote of the
+        # request (parent_id only, as its backend reads one) is a request of its own in a new conversation, the same
+        # for 「！」 as for /agent
         for name, make in PLATFORMS:
-            with self.subTest(platform=name):
-                h = make(self)
-                first = ask(h, "！第一个问题")
-                run1 = running(h, first)
-                sid = run1["session_id"]
-                h.tool("agent_reply", request=run1["id"], text="第一个回答")
-                h.http.end_turn(sid)
-                where = (dict(root_id=first.id, thread_id=first.id, parent_id=first.id, placement="thread")
-                         if name == "飞书" else dict(root_id=first.id))
-                ask(h, "!接着问", **where)
-                wait_until(lambda: h.http.posts("/api/v1/sessions/mac-example/%s/messages" % sid), what="continued")
-                self.assertEqual(len(h.http.starts()), 1, "the same conversation")
+            for follow in ("!接着问", "/agent 接着问"):
+                with self.subTest(platform=name, follow=follow):
+                    h = make(self)
+                    first = ask(h, "！第一个问题")
+                    run1 = running(h, first)
+                    sid = run1["session_id"]
+                    h.tool("agent_reply", request=run1["id"], text="第一个回答")
+                    h.http.end_turn(sid)
+                    asked = ask(h, follow, **in_thread(name, first))
+                    posts = "/api/v1/sessions/mac-example/%s/messages" % sid
+                    if name == "飞书":
+                        wait_until(lambda: h.http.posts(posts), what="continued")
+                        self.assertEqual(len(h.http.starts()), 1, "the same conversation")
+                    else:
+                        self.assertEqual(running(h, asked)["request_text"], "接着问")
+                        self.assertEqual(len(h.http.starts()), 2, "a conversation of its own")
+                        self.assertEqual(h.http.posts(posts), [], "nothing handed to the first one")
 
-    def test_a_stop_is_still_only_a_stop_word(self):
+    def test_a_stop_in_its_mark_spelling_stops_and_asks_nothing(self):
         for name, make in PLATFORMS:
             with self.subTest(platform=name):
                 h = make(self)
-                self.assertEqual(running(h, ask(h, "！停止"))["request_text"], "停止", "words, as \"/agent 停止\" are")
-                self.assertEqual(running(h, ask(h, "/agent 停止"))["request_text"], "停止")
+                for word in STOPS:
+                    first = ask(h, "！跑一个长任务")
+                    run = running(h, first)
+                    ask(h, word, **in_thread(name, first))
+                    wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "stopped", what="stopped: " + word)
+                    self.assertEqual(h.http.posts("/api/v1/sessions/mac-example/%s/messages" % run["session_id"]), [],
+                                     "not a follow-up either: " + word)
+                time.sleep(0.3)
+                self.assertEqual(len(requests(h)), len(STOPS), "no stop made a request of its own")
+                self.assertEqual(len(h.http.starts()), len(STOPS))
+                self.assertEqual(running(h, ask(h, "/agent 停止"))["request_text"], "停止", "a request, as always")
+                self.assertEqual(running(h, ask(h, "！停一下再说"))["request_text"], "停一下再说")
 
 
 class PrefixTogetherTest(unittest.TestCase):
@@ -154,20 +203,164 @@ class PrefixTogetherTest(unittest.TestCase):
                 self.assertEqual(running(h, ask(h, "！看下"))["request_text"], "看下")
 
 
+class TrustedTest(unittest.TestCase):
+    """agent_trusted_senders / agent_trusted_chats (Feishu) keep what they allowed before 「！」 came (the prefix, its
+    aliases, the routes'); a 「！」 is only ever the user's own."""
+
+    def test_others_never_ask_with_a_mark_trusted_or_not(self):
+        h = agent(self, agent_trusted_senders=["user_example_a"], agent_trusted_chats=[CHATTER],
+                  agent_prefix_aliases=["!go"], agent_routes=["/c launcher=L1 machine=mac-example"])
+        h.world.push(TEAM, "user_example_a", "！帮我查一下周报")  # a trusted sender
+        h.world.push(CHATTER, "user_example_c", "！帮我查一下周报")  # anyone in a trusted chat
+        h.world.push(TEAM, "user_example_b", "！帮我查一下周报")  # a member who is neither
+        time.sleep(0.4)
+        self.assertEqual((requests(h), requests(h, CHATTER), h.http.starts()), ([], [], []))
+        for chat, who, text, req, route in ((TEAM, "user_example_a", "/agent 查周报", "查周报", None),
+                                            (CHATTER, "user_example_c", "/agent 查周报", "查周报", None),
+                                            (TEAM, "user_example_a", "!go 查周报", "查周报", None),
+                                            (TEAM, "user_example_a", "/c 走路由", "走路由", "/c")):
+            run = running(h, h.world.push(chat, who, text))
+            self.assertEqual((run["request_text"], run["asker"]["id"], run.get("route")), (req, who, route), text)
+        self.assertEqual(running(h, ask(h, "！我自己发的"))["request_text"], "我自己发的")
+
+
+class EchoTest(unittest.TestCase):
+    """A tool's send read back (a confirmed matefeishu_send or _send_dm in plain text) is never the user's request:
+    before its id is known (by its words, in that chat only) nor after (by its id). The user's own same words, in
+    another chat meanwhile or with an id of their own afterwards, are theirs."""
+
+    WORDS = "！今晚要改时间"
+
+    def do(self, h, name, args, key):
+        return h.c("actions.do", name=CID + name, args=args, request_id=key)
+
+    def test_a_send_s_echo_before_and_after_its_id(self):
+        h = agent(self)
+        self.do(h, "_send", {"chat": TEAM, "text": self.WORDS}, "before")  # (the fixture's echo: before the answer)
+        echoes = [h.sent()[-1]["id"]]
+        held = []
+
+        def hold(chat, sender, text, **kw):  # the push comes only once the send answered with the id
+            m = h.world.make(chat, sender, text, **kw)
+            held.append(m)
+            return m
+
+        h.world.push = hold
+        try:
+            self.do(h, "_send", {"chat": TEAM, "text": self.WORDS}, "after")
+        finally:
+            del h.world.push
+        h.world.listener(held[0])
+        echoes.append(held[0].id)
+        for mid in echoes:
+            wait_until(lambda: h.app.store.message(TEAM, mid), what="the echo kept")
+        time.sleep(0.4)
+        self.assertEqual((requests(h), h.http.starts()), ([], []))
+        mine = ask(h, self.WORDS)  # the user's own, its id its own
+        self.assertEqual(running(h, mine)["request_text"], "今晚要改时间")
+
+    def test_a_direct_message_s_echo(self):
+        h = agent(self)
+        self.do(h, "_send_dm", {"user": "user_example_b", "text": "！周五评审的材料我发你了"}, "dm")
+        sent = h.sent()[-1]
+        self.assertEqual(sent["chat"], DM_B)
+        wait_until(lambda: h.app.store.message(DM_B, sent["id"]), what="the echo kept")
+        time.sleep(0.4)
+        self.assertEqual((requests(h, DM_B), h.http.starts()), ([], []))
+
+    def test_the_same_words_elsewhere_or_later_are_the_user_s(self):
+        h = agent(self)
+        gen = h.app.agent.own_send(TEAM, self.WORDS, kind="TEXT")  # a send of them on its way in the team group
+        echo = ask(h, self.WORDS)
+        elsewhere = ask(h, self.WORDS, chat=DM_A)
+        self.assertEqual(running(h, elsewhere)["request_text"], "今晚要改时间", "another chat's line is the user's")
+        h.app.agent.own_send(TEAM, self.WORDS, "id-of-that-send", gen=gen, kind="TEXT")
+        later = ask(h, self.WORDS)
+        self.assertEqual(running(h, later)["request_text"], "今晚要改时间", "the send has its id: these words are theirs")
+        self.assertEqual([r["request_id"] for r in requests(h)], [later.id], "the echo itself: none")
+        self.assertNotEqual(echo.id, later.id)
+
+    def test_an_agent_reply_goes_out_and_asks_nothing(self):
+        h = agent(self, agent_reply_suffix=" ")  # no AI mark at all
+        run = running(h, ask(h, "！帮我回一下"))
+        h.tool("agent_reply", request=run["id"], text="！注意：这个操作不可逆")
+        sent = h.sent()[-1]
+        self.assertIn("！注意：这个操作不可逆", sent["text"])
+        wait_until(lambda: h.app.store.message(TEAM, sent["id"]), what="the echo kept")
+        time.sleep(0.4)
+        self.assertEqual((len(requests(h)), len(h.http.starts())), (1, 1))
+
+    def test_the_routes_command_sent_by_a_tool_lists_nothing(self):
+        h = agent(self, agent_routes_command="/rt")
+        self.do(h, "_send", {"chat": TEAM, "text": "/rt"}, "rt")
+        wait_until(lambda: h.app.store.message(TEAM, h.sent()[-1]["id"]), what="the echo kept")
+        time.sleep(0.4)
+        self.assertEqual([s for s in h.sent() if "当前路由" in s["text"]], [])
+        ask(h, "/rt")
+        wait_until(lambda: [s for s in h.sent() if "当前路由" in s["text"]], what="the user's own list")
+
+
+class RichAndCardTest(unittest.TestCase):
+    """Only the start of what the user wrote there: a rich text's title is not its start, a rich text without one
+    reads with its code blocks in place, and a card's, a file's or a quote block's words are no 「！」 of the user's."""
+
+    def test_a_title_is_not_where_the_mark_is_read(self):
+        h = engines(self, agent_routes=["/c launcher=L1 machine=mac-example"], agent_prefix_aliases=["!go"])
+        cases = (("/cdx 检查", "cdx", None), ("/agy 检查", "agy", None), ("/c 检查", "agent", "/c"),
+                 ("!go 检查", "agent", None), ("/agent 检查", "agent", None), ("！检查", "agent", None))
+        for body, engine, route in cases:
+            run = running(h, ask(h, "！提醒\n" + body, type="POST", title="！提醒"))
+            self.assertEqual((run["engine"], run.get("route"), run["request_text"]), (engine, route, "检查"), body)
+        ask(h, "！提醒\n今晚十点发版", type="POST", title="！提醒")  # nothing asked after the title
+        ask(h, "！提醒", type="POST", title="！提醒")
+        time.sleep(0.4)
+        self.assertEqual(len(requests(h)), len(cases))
+        # @自己 there too: its cut starts with the title, and the request read after it stays
+        at_me = ask(h, "！提醒\n@示例用户 /agent 看下", type="POST", title="！提醒", at_me=True, edited=False,
+                    text_after_mentions="！提醒\n/agent 看下", chat=DM_A)
+        self.assertEqual(running(h, at_me)["request_text"], "看下")
+
+    def test_a_rich_text_without_a_title_reads_as_it_shows(self):
+        h = agent(self)
+        # the text leaves a code block out; the backend's reading with it (text_after_mentions) has it in place
+        alone = ask(h, "！", type="POST", text_after_mentions="！\n    print(1)\n    g()")
+        self.assertEqual(running(h, alone)["request_text"], "    print(1)\n    g()", "「！」, then only code")
+        kept = ask(h, "！检查代码", type="POST", text_after_mentions="！检查代码\n    def f():\n        pass", chat=DM_A)
+        self.assertEqual(running(h, kept)["request_text"], "检查代码\n    def f():\n        pass", "its code kept")
+        ask(h, "！提醒", type="POST", text_after_mentions="x = 1\n！提醒", chat=DM_B)  # a code block first
+        time.sleep(0.4)
+        self.assertEqual(requests(h, DM_B), [])
+
+    def test_cards_files_and_quote_blocks_are_no_mark_of_the_user_s(self):
+        for name, make in PLATFORMS:
+            with self.subTest(platform=name):
+                h = make(self)
+                ask(h, "！告警\n要下雨", type="CARD")
+                ask(h, "！转述", type="FILE")
+                ask(h, "！转述一下\n我的看法", type="POST", starts_quoted=True)
+                ask(h, "周报\n！转述一下", type="POST", title="周报", starts_quoted=True)
+                time.sleep(0.4)
+                self.assertEqual((requests(h), h.http.starts()), ([], []))
+                self.assertEqual(running(h, ask(h, "！看下", type="POST"))["request_text"], "看下", "the user's own POST")
+
+
 class FeishuOnlyTest(unittest.TestCase):
-    """What only Feishu has (@自己, routes, trusted senders, group bindings, a rich text's title): 「！」 there is /agent
-    as it always was; WeChat has none of them (its own tests), so nothing to compare."""
+    """What only Feishu has (@自己, routes, group bindings, a rich text's title): 「！」 there is /agent as it always
+    was; WeChat has none of them (its own tests), so nothing to compare."""
 
     def test_at_me_with_a_mark(self):
         h = agent(self)
         m = ask(h, "@示例用户 ！看下", at_me=True, edited=False, text_after_mentions="！看下")
         self.assertEqual(running(h, m)["request_text"], "看下")
-        code = ask(h, "@示例用户 ！\n    ::f();\n    g();", at_me=True, edited=False,
-                   text_after_mentions="！\n    ::f();\n    g();", chat=DM_B)
-        self.assertEqual(running(h, code)["request_text"], "    ::f();\n    g();", "the cut's code as written")
-        bare = ask(h, "@示例用户 ！", at_me=True, edited=False, text_after_mentions="！\n    x = 1",
-                   chat="chat_example_dm_a")
+        code = ask(h, "@示例用户 ！\n    print(1)\n    g()", at_me=True, edited=False,
+                   text_after_mentions="！\n    print(1)\n    g()", chat=DM_B)
+        self.assertEqual(running(h, code)["request_text"], "    print(1)\n    g()", "the cut's code as written")
+        bare = ask(h, "@示例用户 ！", at_me=True, edited=False, text_after_mentions="！\n    x = 1", chat=DM_A)
         self.assertEqual(running(h, bare)["request_text"], "    x = 1", "the code only the cut has")
+        symbol = ask(h, "@示例用户 ！\n    ::f();", at_me=True, edited=False, text_after_mentions="！\n    ::f();",
+                     chat=CHATTER)
+        self.assertEqual(running(h, symbol)["request_text"], "！\n    ::f();",
+                         "@自己 asks anyway; a mark that asks nothing of its own stays in its words")
 
     def test_routes_keep_their_prefixes(self):
         h = agent(self, agent_routes=["/c launcher=L1 machine=mac-example"])
@@ -176,16 +369,6 @@ class FeishuOnlyTest(unittest.TestCase):
         plain = running(h, ask(h, "！c 不走路由"))
         self.assertEqual((plain.get("route"), plain["request_text"]), (None, "c 不走路由"),
                          "「！」 is /agent's: a route keeps its own prefix")
-
-    def test_a_trusted_sender_s_mark_is_taken_like_their_agent(self):
-        h = agent(self, agent_trusted_senders=["user_example_a"])
-        h.world.push(TEAM, "user_example_b", "！不是可信的人")
-        h.world.push(TEAM, "user_example_a", "!!! 只是强调")
-        time.sleep(0.3)
-        self.assertEqual(h.http.starts(), [])
-        m = h.world.push(TEAM, "user_example_a", "！帮我查一下周报")
-        run = running(h, m)
-        self.assertEqual((run["request_text"], run["asker"]["id"]), ("帮我查一下周报", "user_example_a"))
 
     def test_a_bound_group_takes_it_to_its_session(self):
         h = agent(self)
@@ -212,25 +395,64 @@ class ElsewhereTest(unittest.TestCase):
     def test_the_channel_takes_the_words_after_the_mark(self):
         for name, platform in (("飞书", None), ("微信", openmate_wechat.platform())):
             with self.subTest(platform=name):
-                h = channel(self, platform=platform)
+                h = channel(self, platform=platform, agent_prefix_aliases=["!go"])
                 m = say(h, "！帮我查一下明天的会")
                 self.assertEqual(received(h)["message"], {"id": m.id, "text": "帮我查一下明天的会"})
                 emphasis = say(h, "!!! 明天别忘了")
                 self.assertEqual(received(h, 2)["message"], {"id": emphasis.id, "text": "!!! 明天别忘了"})
+                alias = say(h, "!go 五")  # an alias set is read before the mark, as in any other chat
+                self.assertEqual(received(h, 3)["message"], {"id": alias.id, "text": "五"})
+                stop = say(h, "！停")
+                self.assertEqual(received(h, 4)["message"], {"id": stop.id, "text": "/stop"}, "a stop, as /stop")
                 self.assertEqual(h.http.starts(), [])
 
-    def test_an_outbound_send_starting_with_a_mark_is_refused(self):
-        # Persona's outbound sends are Feishu's (WeChat declares none: its app has no Outbound)
+
+class OutboundTest(unittest.TestCase):
+    """Persona's outbound sends (Feishu's; WeChat declares none: its app has no Outbound): a text whose echo OpenMate
+    would take as the user's command is refused, a 「！」 one only where it would be taken (/agent switched on, or the
+    channel's chat), and only one that asks something by the same rule."""
+
+    def refused(self, h, text, chat=TEAM):
         from openmate_core.outbound import Refused
 
-        h = agent(self)
-        for text in ("！帮我发", "!帮我发", "@张三 ！帮我发"):
-            with self.assertRaises(Refused) as e:
-                h.app.outbound._text(text)
-            self.assertIn("开头（！）" if "！" in text else "开头（!）", e.exception.reason)
-        for text in ("!!! 重要", "收到！", "！"):
-            self.assertEqual(h.app.outbound._text(text), text)
+        try:
+            h.app.outbound._text(text, chat)
+        except Refused as e:
+            return e.reason
+        return None
+
+    def test_a_mark_that_asks_is_refused_while_agent_is_on(self):
+        h = agent(self, agent_prefix_aliases=["!go"])
+        for text in ("！帮我发", "!帮我发", "@张三 ！帮我发", "！停", "！/stop", "!go 帮我发"):
+            self.assertIn("命令开头", self.refused(h, text) or "", text)
+        self.assertIn("开头（！）", self.refused(h, "！帮我发"))
+        self.assertIn("开头（!）", self.refused(h, "!帮我发"))
+        self.assertIn("开头（!go）", self.refused(h, "!go 帮我发"), "the alias, read before the mark")
+        for text in ("!!! 重要", "收到！", "！", "！？", "!= 和 !== 有什么区别", "![图](https://example.com/a.png)", "！[捂脸]"):
+            self.assertIsNone(self.refused(h, text), text)
         self.assertIsNone(wechat(self).app.outbound)
+
+    def test_with_agent_off_it_goes_unless_the_chat_is_the_channel_s(self):
+        h = agent(self, agent=False)
+        for text in ("！今晚要改时间", "！停", "！/stop"):
+            self.assertIsNone(self.refused(h, text), text)
+        for text in ("/agent 帮我看看", "/stop", "/停"):  # as always
+            self.assertIn("命令开头", self.refused(h, text) or "", text)
+        c = channel(self, agent=False)
+        self.assertIn("命令开头", self.refused(c, "！今晚要改时间", SOLO) or "", "the channel takes it, /agent on or off")
+        self.assertIsNone(self.refused(c, "！今晚要改时间", TEAM))
+
+    def test_on_a_member_hub_it_is_refused_too(self):
+        h = agent(self)
+        h.app.agent.enabled = False  # a member hub: this one's /agent is off, the center's reads the same chat
+        self.assertIn("命令开头", self.refused(h, "！今晚要改时间") or "")
+
+    def test_the_option_as_the_hub_sees_it(self):
+        for on, disabled in ((True, True), (False, False)):
+            with self.subTest(agent=on):
+                h = signed(self, config={"agent": on})
+                opt = prepare(h, target=TEAM_OC, text="！今晚要改时间")["options"][0]
+                self.assertEqual(bool(opt.get("disabled")), disabled)
 
 
 class WordsTest(unittest.TestCase):
@@ -254,6 +476,12 @@ class WordsTest(unittest.TestCase):
         same = ("type", "title", "default", "items", "maxItems")
         self.assertEqual({k: f["agent_prefix_aliases"][k] for k in same}, {k: w["agent_prefix_aliases"][k] for k in same})
 
+    def test_the_trusted_settings_say_the_mark_is_the_user_s_own(self):
+        f = self.manifest("openmate-feishu")["configuration"]["properties"]
+        for key in ("agent_trusted_senders", "agent_trusted_chats"):
+            self.assertNotIn("！", f[key]["title"], key)
+            self.assertIn("「！」只认你自己发的", f[key]["description"], key)
+
     def test_the_routes_list_and_status_name_the_mark(self):
         h = agent(self, agent_routes_command="/rt", agent_models=["opus=claude-opus-5-5 high"])
         ask(h, "/rt")
@@ -264,6 +492,8 @@ class WordsTest(unittest.TestCase):
             with self.subTest(platform=name):
                 h = make(self)
                 self.assertIn("「！」请求：已开启（以 ！ 或 ! 开头，也认 /agent）", h.tool("status"))
+                h = make(self, agent_prefix_aliases=["/a", "!go"])
+                self.assertIn("「！」请求：已开启（以 ！ 或 ! 开头，也认 /agent、/a、!go）", h.tool("status"))
 
 
 if __name__ == "__main__":

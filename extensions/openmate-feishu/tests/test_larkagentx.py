@@ -270,6 +270,29 @@ class MappingTest(Base):
                              ("b", {"tag": 7, "childIds": ["t2"]}), ("t2", {"tag": 1, "property": b"op"}))
         self.assertEqual(self.m(from_id=ME, content_data=bold).text_after_mentions, "/stop", "bold runs on in the line")
 
+    def test_a_quote_block_first_is_what_was_quoted(self):
+        """A rich text whose first words (past its @s; a POST's past its title) are in a quote block (QUOTE): its text
+        starts with them as if typed, so the message says so (starts_quoted), and the core reads no 「！」 there."""
+        from larkx._fake import at
+
+        def rich(order, lead=()):
+            dic = {"q": {"tag": larkagentx.QUOTE_TAG, "childIds": ["qp"]}, "qp": {"tag": 3, "childIds": ["qt"]},
+                   "qt": {"tag": 1, "property": "！转述一下".encode("utf-8")},
+                   "p": {"tag": 3, "childIds": ["t"]}, "t": {"tag": 1, "property": "我的看法".encode("utf-8")}}
+            dic.update(lead)
+            return {"richText": {"elementIds": order, "elements": {"dictionary": dic}}}
+
+        quoted = self.m(from_id=ME, content_data=rich(["q", "p"]))
+        self.assertTrue(quoted.text.startswith("！转述一下"), quoted.text)
+        self.assertTrue(quoted.starts_quoted)
+        self.assertFalse(self.m(from_id=ME, content_data=rich(["p", "q"])).starts_quoted, "its own words first")
+        mention = {"p0": {"tag": 3, "childIds": ["a"]}, "a": {"tag": 5, "property": at(ME, "@我")}}
+        self.assertTrue(self.m(from_id=ME, content_data=rich(["p0", "q", "p"], mention)).starts_quoted, "past its @s")
+        titled = dict(rich(["q", "p"]), title="周报")
+        self.assertTrue(self.m(msg_type=2, from_id=ME, content_data=titled).starts_quoted, "past its title")
+        self.assertFalse(self.m(msg_type=2, from_id=ME, content_data=dict(rich(["p", "q"]), title="周报")).starts_quoted)
+        self.assertFalse(larkagentx.rich_starts_quoted({}, None), "nothing to read")
+
     def test_post_card_system_and_others(self):
         from larkx._fake import text_data
 
