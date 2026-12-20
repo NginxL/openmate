@@ -305,9 +305,9 @@ class ReadTest(Base):
         self.assertEqual((status, out.get("code")), (409, "account_changed"), "nothing of two accounts in one answer")
 
     def test_recalls_and_anyones_reactions_name_the_chat(self):
-        msgs = self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")["messages"]
         asked = []
         self.app.backend.reaction_counts = lambda ids: asked.append(ids) or {i: [] for i in ids}
+        msgs = self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")["messages"]
         self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")
         n = len(self.events())
         self.app.store.seen_add("recalled:chat_example_dm_b:%s" % msgs[0]["id"])  # (a recall writes no message row)
