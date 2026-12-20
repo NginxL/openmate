@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.112",
+        "version": "0.11.113",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持用「！」开头让 Agent 处理（也认 /agent）。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -18,7 +18,8 @@
           "extension_protocol": 1
         },
         "runtime": {
-          "command": "bin/openmate-feishu"
+          "command": "bin/openmate-feishu",
+          "http": true
         },
         "activation_events": [
           "on_startup"
@@ -157,6 +158,19 @@
             {
               "id": "starkmesh",
               "name": "StarkMesh"
+            }
+          ],
+          "messaging": [
+            {
+              "id": "matefeishu",
+              "name": "飞书",
+              "icon": "chat",
+              "capabilities": [
+                "send",
+                "attachments",
+                "reactions",
+                "pinned"
+              ]
             }
           ]
         },
@@ -705,6 +719,12 @@
                 "maxLength": 2200
               },
               "maxItems": 30
+            },
+            "messaging_pinned_only": {
+              "type": "boolean",
+              "title": "消息页默认只看置顶会话",
+              "description": "Persona「消息」页的飞书列表顶层只列你在飞书里置顶的会话，其余收进一行「其他会话（N）」，点开再看。",
+              "default": false
             }
           }
         },
@@ -758,9 +778,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.112/openmate-feishu-0.11.112.tar.gz",
-          "sha256": "baccb52d92b19d208a860d2f6e3ac52792cd12ad998f2d20d312075020277476",
-          "size": 563267
+          "url": "packages/openmate-feishu/0.11.113/openmate-feishu-0.11.113.tar.gz",
+          "sha256": "845420e7fa57988651eea674591f17572d9ca4abd47a4eacac3fc0a20f8f2aae",
+          "size": 585121
         }
       ]
     },
