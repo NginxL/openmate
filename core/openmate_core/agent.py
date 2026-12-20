@@ -955,6 +955,8 @@ class AgentRunner:
         # and its pictures (agent_context_images) read once
         self._read_context: Dict[Tuple[int, str, str], Tuple[float, dict]] = {}
         self._read_context_lock = threading.Lock()
+        self._busy_due: Dict[str, float] = {}  # follow-ups sent into a busy turn → when BUSY_NOTE is due (_busy_sweep)
+        self._busy_lock = threading.Lock()
         self._asked: Dict[str, float] = {}  # run id → when its session's status was last asked
         self._ended_seen: Dict[str, int] = {}  # run id → transcript cursor at its first ended-unanswered status read
         self._held_read: Dict[str, float] = {}  # run id → when the conversation of a run held for a card was last read
@@ -2471,21 +2473,25 @@ class AgentRunner:
         return False
 
     def _busy_notice(self, run: dict) -> None:
-        """BUSY_NOTE once for a follow-up sent while the conversation's turn is under way (agent_busy_notice), when
-        BUSY_NOTICE_AFTER later it is still waiting with nothing said (no reply, no progress); apart from the send,
-        never in its way. A quick answer makes it none."""
-        key = "agent:%s:busy" % run["id"]
+        """A follow-up was sent while the conversation's turn is under way (agent_busy_notice): BUSY_NOTE is due
+        BUSY_NOTICE_AFTER from now (_busy_sweep, in the polling round), apart from the send, never in its way."""
+        with self._busy_lock:
+            self._busy_due[run["id"]] = time.time() + BUSY_NOTICE_AFTER
 
-        def notify():
-            if self.app.closing.wait(BUSY_NOTICE_AFTER):
-                return
-            cur = self.store.run_get(run["id"])
+    def _busy_sweep(self) -> None:
+        """BUSY_NOTE once for each follow-up whose time came while it still waits with nothing said (no reply, none
+        on its way, no progress): a quick answer makes it none. Kept in memory only: a restart forgets it."""
+        now = time.time()
+        with self._busy_lock:
+            due = [rid for rid, at in self._busy_due.items() if now >= at]
+            for rid in due:
+                del self._busy_due[rid]
+        for rid in due:
+            cur = self.store.run_get(rid)
             if (cur is None or cur["state"] not in ACTIVE or cur.get("replies") or cur.get("reply_inflight")
                     or cur.get("progress_id")):
-                return
-            self._post_once(cur, key, BUSY_NOTE, **self._where(cur))
-
-        threading.Thread(target=notify, name="openmate-agent-busy-notice", daemon=True).start()
+                continue
+            self._post_once(cur, "agent:%s:busy" % rid, BUSY_NOTE, **self._where(cur))
 
     def _bound_queue_deadline(self, run: dict) -> float:
         return run["created"] + min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
@@ -4776,6 +4782,11 @@ class AgentRunner:
             self._tasks_sweep()
         except Exception:
             log.exception("/agent: the requests waiting for their answers could not be looked at")
+        if self._busy_due:
+            try:
+                self._busy_sweep()
+            except Exception:
+                log.exception("/agent: the notes of follow-ups waiting on a busy turn could not be posted")
         for run in self.store.runs_in_state(["running"]):
             if self._stop.is_set():
                 return
