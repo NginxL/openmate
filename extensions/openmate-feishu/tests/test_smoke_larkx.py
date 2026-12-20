@@ -478,6 +478,22 @@ s6, d6 = dec.decode_message_content(14, per.SerializeToString())
 pcard = b._message({"msg_id": "403", "chat_id": "900", "msg_type": 14, "from_id": "7050", "content": s6, "content_data": d6,
                     "position": 32, "create_time": 1764660002, "_placement": {"card": pex}}, "7001", None)
 out["per_language"] = [sorted(pex), [f.split(":")[0] for f in pex["fields"]], pcard.text, pcard.at_me]
+gc = LA.entities.GeneralCalendarContent()
+gc.calendarType = gc.RSVP_CARD
+gc.rsvpCardInfo.cardStatus = gc.rsvpCardInfo.UPDATED
+gev = gc.rsvpCardInfo.basicEventInfo
+gev.summary, gev.description = "示例周会", "不读"
+gev.startTime, gev.endTime, gev.startTimezone = 1704067200, 1704070800, "Asia/Shanghai"
+gev.meetingRooms.extend(["示例会议室", "示例会议室"])
+push = LA.messages.PushMessagesRequest()
+x = push.messages["404"]; x.id = "404"; x.type = 18; x.status = 1; x.chatId = "900"; x.fromId = "7050"
+x.content = gc.SerializeToString()
+cmarks = larkagentx.pushed_threads(push.SerializeToString())
+s7, d7 = dec.decode_message_content(18, gc.SerializeToString())
+invite = b._message({"msg_id": "404", "chat_id": "900", "msg_type": 18, "from_id": "7050", "content": s7,
+                     "content_data": d7, "position": 33, "create_time": 1764660003, "_placement": cmarks["404"]},
+                    "7001", None)
+out["calendar"] = [cmarks["404"]["calendar"], invite.type, invite.text, larkagentx.general_calendar_text(b"\xff")]
 out["files"] = sorted(os.listdir(data))
 cache = os.path.join(data, "cache")
 cache_entries = os.listdir(cache)
@@ -738,6 +754,10 @@ class RealLarkAgentXTest(unittest.TestCase):
                          "a file message of its own (send_file) and the upload's and the pinned chats' messages, in"
                          " the slim definitions")
         self.assertEqual(out["protocol_types"], [632, 218, 53])
+        invite = "[日程已更新] 示例周会\n2024-01-01 08:00–09:00 Asia/Shanghai\n示例会议室"
+        self.assertEqual(out["calendar"], [invite, "GENERAL_CALENDAR", invite, ""],
+                         "a calendar invitation read from its own bytes with the pruned classes; bytes that do not read:"
+                         " nothing")
         self.assertTrue(out["home"])
         self.assertEqual(res.stderr, b"Loaded full LarkAgentX protobuf definitions for abbreviation\n",
                          "only OpenMate's deliberate protobuf fallback is logged")

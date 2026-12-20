@@ -33,6 +33,7 @@ DIRECT_TYPES = (
     "entities.RichTextElement",
     "entities.UniversalCardEntity",
     "entities.CardContent",
+    "entities.GeneralCalendarContent",
     "chats.PushChatsRequest",
     "reactions.PushReactions",
     "docs.PushDocFeedRequest",

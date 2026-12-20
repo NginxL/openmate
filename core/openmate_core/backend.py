@@ -409,6 +409,14 @@ class Backend(abc.ABC):
         from the service: a reply no push brought (a thread of an ordinary group). None when this service cannot."""
         return None
 
+    def topic_cards(self, chat_id: str, root_id: str, before: float, exclude_id: str = "",
+                    limit: int = 8) -> Optional[List[Message]]:
+        """The card messages of the thread whose root is root_id (the root too, when it is one), sent no later than
+        before (exclude_id left out), read from the service with their visible text just now: the root first, then the
+        newest, at most limit, oldest first. For one request's context only, never stored. None when this service
+        cannot."""
+        return None
+
     @abc.abstractmethod
     def recent_chats(self, limit: int) -> List[Chat]:
         """The account's most recently active conversations, newest first (the initial history; the catch-up after

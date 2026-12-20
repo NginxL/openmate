@@ -81,9 +81,11 @@ SHORTCUT_CHAT = 1  # feed.Shortcut.Type CHAT: a chat pinned to the top of the ac
 SHORTCUTS_MOST = 100  # pinned items asked for in one feed.PullShortcutsRequest
 MERGE_FORWARD, CALENDAR, SHARE_CALENDAR_EVENT, GENERAL_CALENDAR = 11, 12, 16, 18
 # message types whose text an older version read poorly: their chats are read again once (core: render_version)
-RENDER_VERSION = "10"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
+RENDER_VERSION = "11"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
 # 9: a newer card (JSON 2.0) is read from its entity, not from the "upgrade to the latest version" text older clients get;
-# 10: a card in Feishu's own format read block by block, and one whose content is kept apart read by its message id
+# 10: a card in Feishu's own format read block by block, and one whose content is kept apart read by its message id;
+# 11: a card's links and link buttons with their addresses, its fields and dividers; a calendar invitation
+# (GENERAL_CALENDAR) read from its own bytes
 DLP_IN_PROGRESS, DLP_BLOCK = (1, "IN_PROGRESS"), (3, "BLOCK")  # Message.ContentState.dlpReviewState
 RERENDER_EMPTY = ("TEXT", "POST")  # 6: a text that is only a link (an A element) was read as nothing
 RERENDER_TYPES = ("CARD", "CALENDAR", "SHARE_CALENDAR_EVENT", "GENERAL_CALENDAR", "MERGE_FORWARD")
@@ -101,13 +103,14 @@ _ID_LIKE = re.compile(r"^[0-9a-fA-F-]{8,}$|^\d+$|^https?://")
 CARD_TOO_NEW = re.compile(r"(?:\[图片\]\s*)?(?:Upgrade to the latest (?:app )?version to view (?:the|this) content\.?"
                           r"|请升级(?:至|到)最新版本(?:的)?(?:客户端|飞书)?[，,]?\s*(?:以)?查看(?:此|该)?(?:消息|内容)。?)"
                           r"(?:\s*\[图片\])?", re.I)
-# a card's Markdown, read as words: an @ (<at id=…>name</at>, its name, else the id), a link's words (never its address,
-# which may carry tokens), an image left out, the inline styles' tags and ** dropped
+# a card's Markdown, read as words: an @ (<at id=…>name</at>, its name, else the id), a link as its words and its http(s)
+# address without parameters (they may carry tokens: card_link), an image left out, the inline styles' tags and ** dropped
 # (bounded: a card full of unclosed "<at " must not take seconds)
 _CARD_AT = re.compile(r"<at\b([^<>]{0,300})>(.{0,300}?)</at>|<at\b([^<>]{0,300})/>", re.I | re.S)
 _CARD_AT_ID = re.compile(r"\b(?:user_id|open_id|union_id|id)\s*=\s*[\"']?([^\"'\s>/]+)", re.I)
 _MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
-_MD_LINK = re.compile(r"\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))+\)")
+_MD_LINK = re.compile(r"\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")  # its words, its address
+CARD_RULE = "——"  # a card's divider (hr), a line of its own
 _MD_STYLE_TAGS = re.compile(r"</?(?:font|text_tag|u|i|b|em|strong|del|s|local_datetime|number_tag|link|person)\b[^>]*>",
                             re.I)
 # a link's parameters (they may carry tokens): its path (Chinese in it too) up to a space or a bracket, then its
@@ -575,6 +578,8 @@ def pushed_threads(payload: bytes) -> Dict[str, dict]:
                         "edited": push_edited(m), "at_users": at_users(getattr(m, "atUserIdList", None))}
             if int(getattr(m, "type", 0) or 0) == CARD and getattr(m, "content", b""):
                 out[mid]["card"] = card_extras(m.content)  # (in memory only: what the card says, never logged)
+            elif int(getattr(m, "type", 0) or 0) == GENERAL_CALENDAR and getattr(m, "content", b""):
+                out[mid]["calendar"] = general_calendar_text(m.content)  # (LarkAgentX hands over nothing of it)
     return out
 
 
@@ -710,7 +715,9 @@ def entity_marks(entity: dict) -> dict:
             "sync_type": num(entity.get("syncToChatMessageType")),
             "sync_related": _id(entity.get("syncToChatRelatedMessageId")),
             "sync_root": _id(entity.get("syncToChatThreadRootId")), "at_users": at_users(entity.get("atUserIdList")),
-            **({"card": card_extras(entity.get("content"))} if str(entity.get("type") or "") in (str(CARD), "CARD") else {})}
+            **({"card": card_extras(entity.get("content"))} if str(entity.get("type") or "") in (str(CARD), "CARD") else {}),
+            **({"calendar": general_calendar_text(entity.get("content"))}
+               if str(entity.get("type") or "") in (str(GENERAL_CALENDAR), "GENERAL_CALENDAR") else {})}
 
 
 def _thread_reply_synced(marks: dict) -> bool:
@@ -3003,6 +3010,8 @@ class LarkXBackend(Backend):
                         del self._card_holes[next(iter(self._card_holes))]
         else:
             text = self._read_text(mt, name, data, str(d.get("content") or ""))
+            if mt == GENERAL_CALENDAR and marks.get("calendar"):
+                text = marks["calendar"]  # read from its own bytes (pushed_threads, entity_marks)
         if data is not None and mt in (TEXT, POST):
             title = str(data.get("title") or "") if mt == POST else ""  # as the text has it (its line, spaces and all)
             markdown = rich_markdown(data.get("richText") or {}, self.lx.P, title)
@@ -3263,7 +3272,7 @@ class LarkXBackend(Backend):
                 words = []
                 for x in lines:
                     words += CARD_TOO_NEW.sub("", card_words(x, names)).split("\n")
-                titles = {x.strip() for x in h["head"] if x.strip()}
+                titles = {x.strip() for x in h["head"] if x.strip()} | {CARD_RULE}  # (a divider is no body)
                 if not any(w.strip() and w.strip() not in titles for w in words):
                     self._card_noted(m.id, h, ("error %s" % r.get("errCode")) if r.get("errCode") else (
                         "a card without content" if r else "no answer for it (%s)" % (",".join(
@@ -3528,7 +3537,7 @@ class LarkXBackend(Backend):
             # not decoded: LarkAgentX's line is a placeholder or a decoding error; say what it is, nothing more. A text
             # or a rich text reads as empty (a body not read: re-read later, a placeholder in the Inbox, never answered)
             if mt == GENERAL_CALENDAR:
-                return "[日程邀请]（详情请在飞书里查看）"  # LarkAgentX hands over nothing of these
+                return GENERAL_CALENDAR_TEXT  # LarkAgentX hands over nothing of these (_message: their own bytes)
             return "" if mt in MEDIA_KINDS or mt in (SYSTEM, TEXT, POST) else "[不支持的消息：%s]" % name
         if mt == TEXT:
             return self._rich_text(data)
@@ -3691,6 +3700,7 @@ class LarkXBackend(Backend):
             hi = lo
         msgs = sorted(out.values(), key=lambda m: (m.position, m.at))[-limit:]
         self._fill_blank(client, chat_id, msgs)
+        self._fill_calendars(client, chat_id, msgs)
         self._fill_cards(client, msgs, me.id)
         return msgs
 
@@ -3701,6 +3711,34 @@ class LarkXBackend(Backend):
         thread.PullThreadMessagesByPositionsRequest the ones before. Only that thread's, of that chat; oldest first."""
         client, me = self._signed_in()
         limit = max(1, min(int(limit), THREAD_READ_MOST))
+        out = self._thread_read(client, me, chat_id, root_id, limit)
+        self._fill_cards(client, out, me.id)
+        out.sort(key=lambda m: (m.at, m.id))
+        if out:
+            log.info("thread %s read back: %d message(s)", root_id, len(out))
+        return out[-limit:]
+
+    def topic_cards(self, chat_id: str, root_id: str, before: float, exclude_id: str = "",
+                    limit: int = 8) -> List[Message]:
+        """The cards of the thread whose root is root_id (the root too, when it is one), sent no later than before,
+        exclude_id left out, read as thread_history reads (only that thread's, of that chat) with their bodies asked for
+        (_fill_cards): the root first, then the newest, at most limit; oldest first. For one request's context: the core
+        never stores them, and no card's action is ever called (after nwverse/persona-extensions
+        extensions/larkx/src/larkx_persona/topic_cards.py, PR #2037, merged as
+        41a69e18c4a7c4bda3d1c9d0c0168e0460631c8e)."""
+        client, me = self._signed_in()
+        got = [m for m in self._thread_read(client, me, chat_id, root_id, THREAD_READ_MOST, with_root=True)
+               if m.type == "CARD" and m.id != exclude_id and 0 < m.at <= before]
+        got.sort(key=lambda m: (m.id != str(root_id), -m.at))
+        got = got[:max(0, int(limit))]
+        self._fill_cards(client, got, me.id)
+        got.sort(key=lambda m: (m.at, m.id))
+        return got
+
+    def _thread_read(self, client, me: Account, chat_id: str, root_id: str, limit: int,
+                     with_root: bool = False) -> List[Message]:
+        """thread_history's read, its cards not asked for yet: the thread's messages of that chat (with_root: its
+        root among them), in no order."""
         what = "读取话题"
         try:
             ans = self._answer(client.api("messages.PullMessagesByIdsRequest", {"messageIds": [str(root_id)]}) or {},
@@ -3719,6 +3757,9 @@ class LarkXBackend(Backend):
             def keep(v) -> None:
                 if isinstance(v, dict) and _id(v.get("id")):
                     entities[_id(v.get("id"))] = v
+
+            if with_root:
+                keep(dict(root, id=str(root_id)))
 
             for v in (th.get("threadMessages") or {}).values():
                 for e in (v or {}).get("lastMessages") or []:
@@ -3739,9 +3780,10 @@ class LarkXBackend(Backend):
             raise self._net(e, what)
         out: List[Message] = []
         for mid, v in entities.items():
-            if mid == str(root_id) or str(v.get("status") or "") in ("2", "DELETED"):
+            if (mid == str(root_id) and not with_root) or str(v.get("status") or "") in ("2", "DELETED"):
                 continue
-            if _id(v.get("rootId")) != str(root_id) and _id(v.get("threadId")) not in (tid, str(root_id)):
+            if mid != str(root_id) and _id(v.get("rootId")) != str(root_id) and _id(v.get("threadId")) not in (
+                    tid, str(root_id)):
                 continue  # not of this thread
             try:
                 d = self._entity_dict(v, chat_id=str(chat_id))
@@ -3751,11 +3793,7 @@ class LarkXBackend(Backend):
                 continue
             if m is not None and m.chat_id == str(chat_id):
                 out.append(m)
-        self._fill_cards(client, out, me.id)
-        out.sort(key=lambda m: (m.at, m.id))
-        if out:
-            log.info("thread %s read back: %d message(s)", root_id, len(out))
-        return out[-limit:]
+        return out
 
     def _history_marks(self, client, chat_id: str, got: list, me_id: str) -> None:
         """History carries no thread marks (pushed_threads), and a quote in the main stream no one replied to in its
@@ -3818,6 +3856,27 @@ class LarkXBackend(Backend):
                 m.text = " ".join(links)
             else:
                 note_flags(m.type, entity_flags(ent))
+
+    def _fill_calendars(self, client, chat_id: str, msgs: List[Message]) -> None:
+        """Calendar invitations a history page read as the placeholder (LarkAgentX's history hands over nothing of
+        them): their entities asked for once, by position, and their summary read from their bytes (entity_marks).
+        One not read keeps the placeholder; the next re-read tries again."""
+        wanted = [m for m in msgs if m.type == "GENERAL_CALENDAR" and m.text == GENERAL_CALENDAR_TEXT and m.position > 0]
+        if not wanted:
+            return
+        try:
+            raw = self._answer(client.api("messages.PullMessagesByPositionsRequest",
+                                          {"chatId": str(chat_id), "positions": sorted({m.position for m in wanted})}),
+                               "读取历史消息")
+        except Exception as e:
+            log.info("the entities of calendar invitations could not be read (%s)", type(e).__name__)
+            return
+        entities = {_id(v.get("id")): v for v in (raw.get("messages") or {}).values() if isinstance(v, dict)}
+        for m in wanted:
+            v = entities.get(m.id)
+            text = entity_marks(v).get("calendar") if v is not None else ""
+            if text:
+                m.text = text
 
     def _chat_raw(self, client, chat_id: str, me: Optional[Account] = None) -> dict:
         return self._chat_read(client, chat_id, me)[0]
@@ -4899,10 +4958,78 @@ def clip_lines(lines: List[str], most: int) -> str:
     return text if len(text) <= most else text[: most - 1] + "…"
 
 
-def card_words(line: str, names=None) -> str:
+def card_url(value) -> str:
+    """The http(s) address a card's link or button opens, without its parameters and fragment (they may carry tokens,
+    as a bare address loses them in card_words); "" for anything else: no host, a user name or password in it, another
+    scheme (javascript:…), a card's own callback endpoint. value: the address, or a dict that has it as "url". (These
+    checks, and inner_card_lines reading fields, actions and leaving out what is not visible, follow
+    nwverse/persona-extensions, extensions/larkx/src/larkx_persona/cards.py: _link, _visible; PR #2016, merged as
+    04a89897c632e1e40ee9c39acdd0ff96f294d9d2.)"""
+    if isinstance(value, dict):
+        value = value.get("url")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in '<>\\"' for c in value):
+        return ""
+    try:
+        parts = urlsplit(value)
+        ok = parts.scheme.lower() in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+    except ValueError:
+        return ""
+    if not ok or _CARD_ACTION_URL.search(value):
+        return ""
+    return re.split(r"[?#]", value, maxsplit=1)[0]
+
+
+def card_href(p) -> str:
+    """card_url of what a card element opens (its property, or the element itself in the format bots write): its url,
+    href or multi_url, else a behavior of type open_url (JSON 2.0). "" when it only calls back: an action, which is
+    never read and never triggered."""
+    if not isinstance(p, dict):
+        return ""
+    for key in ("url", "href", "multi_url"):
+        url = card_url(p.get(key))
+        if url:
+            return url
+    for b in p.get("behaviors") or []:
+        if isinstance(b, dict) and b.get("type") == "open_url":
+            url = card_url(b.get("default_url") or b.get("url"))
+            if url:
+                return url
+    return ""
+
+
+def card_label(node, depth: int = 0) -> str:
+    """The words a card element shows on itself (a button's text): its content or text, a string or an element."""
+    if isinstance(node, str):
+        return node
+    if not isinstance(node, dict) or depth > 8:
+        return ""
+    p = node.get("property") if isinstance(node.get("property"), dict) else node
+    for key in ("content", "text"):
+        got = card_label(p.get(key), depth + 1)
+        if got.strip():
+            return got
+    return "".join(card_label(x, depth + 1) for x in p.get("elements") or [] if isinstance(x, (str, dict)))
+
+
+def card_link(label: str, href: str) -> str:
+    """A card's link as words: "label address" (href: card_url's), the address alone when the label is that address,
+    the label alone when there is no address to read."""
+    label = str(label or "").strip()
+    if not href:
+        return label
+    if not label or label == href or card_url(label) == href:
+        return href
+    return label + " " + href
+
+
+def card_words(line: str, names=None, links: bool = True) -> str:
     """A line of a card's Markdown as words: an @ as "@name" (its own words, else the name names gives its id; one
-    not known by name left out), a link as its words (the address left out: it may carry tokens and parameters), an
-    image left out, the style tags and the ** of bold dropped; a bare address keeps its path, not its parameters."""
+    not known by name left out), a link as its words and its http(s) address without parameters (card_link; links
+    False: its words only), an image left out, the style tags and the ** of bold dropped; a bare address keeps its
+    path, not its parameters."""
     def at(m) -> str:
         attrs = m.group(1) if m.group(1) is not None else (m.group(3) or "")
         shown = _TAGS.sub("", m.group(2) or "").strip().lstrip("@")
@@ -4915,7 +5042,7 @@ def card_words(line: str, names=None) -> str:
 
     t = _CARD_AT.sub(at, str(line or ""))
     t = _MD_IMAGE.sub("", t)
-    t = _MD_LINK.sub(lambda m: m.group(1).strip(), t)
+    t = _MD_LINK.sub(lambda m: card_link(m.group(1), card_url(m.group(2)) if links else ""), t)
     t = _MD_STYLE_TAGS.sub("", t)
     t = _URL_PARAMS.sub(r"\1", t)
     t = _INVISIBLE.sub("", html.unescape(t)) if "&" in t or _INVISIBLE.search(t) else t
@@ -5047,7 +5174,9 @@ def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, nam
                 cur.append("@" + name)
             return
         content = p.get("content")
-        if isinstance(content, str):
+        if tag in ("link", "a"):  # its words and the http(s) address it opens (card_link)
+            cur.append(card_link(content if isinstance(content, str) else card_label(p.get("text")), card_href(p)))
+        elif isinstance(content, str):
             cur.append(content)
         elif isinstance(p.get("text"), dict):
             walk(p["text"], 0)
@@ -5057,9 +5186,19 @@ def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, nam
             return
         tag = str(el.get("tag") or "")
         p = el.get("property") if isinstance(el.get("property"), dict) else {}
-        if tag in _CARD_NOT_WORDS:
-            if tag == "hr":
+        if el.get("visible") is False or p.get("visible") is False:
+            return  # not drawn
+        if tag == "button":  # one that opens an http(s) address: its words and the address; a callback says nothing
+            href = card_href(p)
+            if href:
                 flush()
+                lines.append(card_link(card_label(p.get("text")), href))
+            return
+        if tag == "hr":
+            flush()
+            lines.append(CARD_RULE)
+            return
+        if tag in _CARD_NOT_WORDS and tag != "action":  # (an action block: its buttons, as above)
             return
         if tag == "br":
             flush()
@@ -5095,8 +5234,17 @@ def inner_card_lines(card: dict, at_users: Optional[Dict[str, dict]] = None, nam
             walk(x, depth + 1)  # (a body may hold its elements itself)
         for col in p.get("columns") or []:
             walk(col, depth + 1)
+        for x in p.get("actions") or []:
+            walk(x, depth + 1)
         if isinstance(p.get("text"), dict):
             walk(p["text"], depth + 1)
+        for f in p.get("fields") or []:  # a field may have no tag: its text, then the field itself; a line each
+            if isinstance(f, dict):
+                flush()
+                if isinstance(f.get("text"), dict):
+                    walk(f["text"], depth + 1)
+                walk(f, depth + 1)
+                flush()
         flush()
 
     for part in ("header", "body"):
@@ -5270,9 +5418,10 @@ def card_read(data: dict, rich_reader: Callable[[dict], str], names=None) -> Tup
             words = ""
         body.append(words)
     titles = {_TAGS.sub("", x).strip() for x in head if x.strip()}
+    not_body = titles | {CARD_RULE}  # a divider alone is no body either
 
     def has_words() -> bool:
-        return any(str(x).strip() and _TAGS.sub("", str(x)).strip() not in titles for x in body)
+        return any(str(x).strip() and _TAGS.sub("", str(x)).strip() not in not_body for x in body)
 
     got, a = card_json_lines(data.get("jsonCard"), at_users, names)
     body += got
@@ -5324,14 +5473,27 @@ def card_text(data: dict, rich_reader: Callable[[dict], str], names=None) -> str
 
 
 def card_json_texts(node, out: Optional[List[str]] = None) -> List[str]:
-    """The text a card's JSON draws, in order: text-like fields, not buttons, pickers, styles or other languages."""
+    """The text a card's JSON draws, in order: text-like fields, a divider as CARD_RULE, a button that opens an http(s)
+    address as its words and the address (card_link); not the buttons that call back, pickers, styles or other
+    languages."""
     if out is None:
         out = []
     if isinstance(node, list):
         for x in node:
             card_json_texts(x, out)
     elif isinstance(node, dict):
-        if str(node.get("tag") or "") in _CARD_SKIP_TAGS:
+        tag = str(node.get("tag") or "")
+        if tag == "button":
+            href = card_href(node)
+            if href:
+                out.append(card_link(card_label(node.get("text")), href))
+            return out
+        if tag == "hr":
+            out.append(CARD_RULE)
+            return out
+        if tag == "action":  # its buttons, as above (its pickers and menus say nothing)
+            return card_json_texts(node.get("actions") or [], out)
+        if tag in _CARD_SKIP_TAGS:
             return out
         for k, v in node.items():
             if k in _CARD_SKIP_KEYS:
@@ -5388,6 +5550,146 @@ def calendar_text(raw) -> str:
     if not parts and d.get("summary"):
         parts.append(str(d["summary"]))
     return ("[日程] " + " · ".join(parts)) if parts else ""
+
+
+# A calendar invitation (GENERAL_CALENDAR): LarkAgentX's decoder hands over only a placeholder for it, so its own bytes
+# (entities.GeneralCalendarContent) are read here, from the push (pushed_threads) or the entity (entity_marks). The
+# summary follows nwverse/persona-extensions, extensions/larkx/src/larkx_persona/calendar_card.py (_summary,
+# _time_range), PR #2016, merged as 04a89897c632e1e40ee9c39acdd0ff96f294d9d2.
+GENERAL_CALENDAR_TEXT = "[日程邀请]（详情请在飞书里查看）"  # one whose bytes do not read
+_CALENDAR_KINDS = {1: "日程转让", 2: "日程回复", 3: "日历变更", 5: "预约通知", 6: "预约通知"}  # GeneralCalendarContent.Type
+_RSVP_UPDATED, _RSVP_INVALID = 1, 2  # RSVPCardInfo.EventRSVPCardStatus
+
+
+def general_calendar_text(content) -> str:
+    """A calendar invitation's summary from its content (bytes or their base64): "[kind] title", its time and its
+    places, a line each (calendar_summary); "" when the bytes do not read."""
+    buf = _as_bytes(content)
+    if not buf:
+        return ""
+    try:
+        from larkx.proto import lark_all_pb2
+
+        kind = lark_all_pb2.entities.GeneralCalendarContent
+    except Exception:  # the full classes cannot be had: field by field
+        card = calendar_by_hand(buf)
+        return calendar_summary(card) if card else ""
+    try:
+        c = kind.FromString(buf)
+        info = c.rsvpCardInfo
+        ev = info.basicEventInfo if c.HasField("rsvpCardInfo") and info.HasField("basicEventInfo") else c.eventCard
+        card = {"type": int(c.calendarType), "status": int(info.cardStatus),
+                "event": {"summary": ev.summary, "start": int(ev.startTime), "end": int(ev.endTime),
+                          "all_day": bool(ev.isAllDay), "tz": ev.startTimezone, "location": ev.location,
+                          "rooms": list(ev.meetingRooms)}}
+    except Exception:
+        return ""
+    return calendar_summary(card)
+
+
+def calendar_by_hand(buf: bytes) -> dict:
+    """general_calendar_text's fields read one by one, for when the full classes cannot be had (GeneralCalendarContent:
+    1 calendarType, 2 eventCard, 4 rsvpCardInfo → 3 basicEventInfo, 5 cardStatus; an event, EventCardTemplate: 1
+    summary, 4 startTime, 5 endTime, 7 isAllDay, 9 startTimezone, 16 meetingRooms, 21 location). {} when they do not
+    read."""
+    def text(v) -> str:
+        return bytes(v).decode("utf-8") if isinstance(v, (bytes, bytearray)) else ""
+
+    def event(b: bytes) -> dict:
+        ev = {"summary": "", "start": 0, "end": 0, "all_day": False, "tz": "", "location": "", "rooms": []}
+        for f, v in _proto_fields(b):
+            if isinstance(v, int):
+                if f in (4, 5):
+                    ev["start" if f == 4 else "end"] = v if v < 1 << 63 else 0
+                elif f == 7:
+                    ev["all_day"] = bool(v)
+            elif f == 1:
+                ev["summary"] = text(v)
+            elif f == 9:
+                ev["tz"] = text(v)
+            elif f == 16:
+                ev["rooms"].append(text(v))
+            elif f == 21:
+                ev["location"] = text(v)
+        return ev
+
+    try:
+        card = {"type": 0, "status": 0}
+        fallback = rsvp = None
+        for f, v in _proto_fields(buf):
+            if f == 1 and isinstance(v, int):
+                card["type"] = v
+            elif f == 2 and isinstance(v, (bytes, bytearray)):
+                fallback = event(v)
+            elif f == 4 and isinstance(v, (bytes, bytearray)):
+                for g, w in _proto_fields(v):
+                    if g == 3 and isinstance(w, (bytes, bytearray)):
+                        rsvp = event(w)
+                    elif g == 5 and isinstance(w, int):
+                        card["status"] = w
+        if rsvp is None and fallback is None:
+            return {}
+        card["event"] = rsvp if rsvp is not None else fallback
+        return card
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def calendar_summary(card: dict) -> str:
+    """A calendar invitation ({"type", "status", "event"}) as Feishu shows it: "[kind] title" (an update or a card no
+    longer valid says so), then its time and its places (a card no longer valid: neither), a line each."""
+    ev = card.get("event") or {}
+    status = card.get("status")
+    kind = _CALENDAR_KINDS.get(card.get("type"), "日程")
+    if status == _RSVP_UPDATED:
+        kind = "日程已更新"
+    elif status == _RSVP_INVALID:
+        kind = "日程卡片已失效"
+    title = " ".join(str(ev.get("summary") or "").split())
+    lines = ["[%s] %s" % (kind, title or "请在飞书中查看详情")]
+    if status != _RSVP_INVALID:
+        when = calendar_when(ev)
+        places = dict.fromkeys(" ".join(str(p).split()) for p in [ev.get("location") or "", *(ev.get("rooms") or [])]
+                               if str(p).strip())
+        if when:
+            lines.append(when)
+        if places:
+            lines.append("、".join(places))
+    return "\n".join(lines)
+
+
+def calendar_when(ev: dict) -> str:
+    """An event's time in its own time zone (UTC when it names none or one not known here): "2024-01-01 08:00–09:00
+    Asia/Shanghai", a day "2024-01-01 全天" (a span "… 至 …"); "" without a start."""
+    from datetime import datetime, timedelta, timezone
+
+    start_at, end_at = _int(ev.get("start")), _int(ev.get("end"))
+    if start_at <= 0:
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo(str(ev["tz"])) if ev.get("tz") else timezone.utc
+    except Exception:  # (an unknown or malformed name, no time zone data here)
+        zone = timezone.utc
+
+    def local(stamp: int):
+        return datetime.fromtimestamp(stamp / 1000 if stamp >= 10 ** 12 else stamp, zone)
+
+    try:
+        start = local(start_at)
+        end = local(end_at) if end_at > 0 else None
+    except (OverflowError, OSError, ValueError):
+        return ""
+    if ev.get("all_day"):
+        dates = start.date().isoformat()
+        if end and end.date() > start.date() + timedelta(days=1):
+            dates += " 至 " + (end.date() - timedelta(days=1)).isoformat()
+        return dates + " 全天"
+    when = start.strftime("%Y-%m-%d %H:%M")
+    if end and end > start:
+        when += "–" + end.strftime("%H:%M" if start.date() == end.date() else "%Y-%m-%d %H:%M")
+    return when + " " + str(zone)
 
 
 def _proto_fields(buf: bytes):
@@ -5521,7 +5823,7 @@ def share_calendar_text(data: dict) -> str:
     if not raw:
         return ""
     words, times = loose_texts(raw, decode=isinstance(raw, (str, bytes, bytearray)))
-    words = [w for w in (card_words(x).strip() for x in words[:3]) if w]  # a link as its words, an address unparameterised
+    words = [w for w in (card_words(x, links=False).strip() for x in words[:3]) if w]  # a link as its words, an address unparameterised
     if not words:
         return ""
     parts = [" · ".join(words)]

@@ -159,6 +159,12 @@ PROTOCOL = 1
 THREAD_MOST = 50
 THREAD_FILL_MOST = 50  # a thread's newest messages read back from the service at once (fill_thread)
 THREAD_FILL_AGAIN = 120.0  # …at most this often a thread
+# a thread's cards read for one request's context (read_topic_cards): at most this many, each at most this long, all of
+# them at most this long (after nwverse/persona-extensions extensions/larkx/src/larkx_persona/topic_cards.py, PR #2037,
+# merged as 41a69e18c4a7c4bda3d1c9d0c0168e0460631c8e)
+TOPIC_CARDS_MOST = 8
+TOPIC_CARD_TEXT_MOST = 12000
+TOPIC_CARDS_TEXT_MOST = 24000
 THREAD_MEDIA_MOST = 4 << 20
 ARCHIVE_MEDIA_MOST = 20 << 20
 ARCHIVE_ROWS_MOST = 2000
@@ -3729,6 +3735,41 @@ class ConnectorApp:
                 if ok and not self.store.seen_has("recalled:%s:%s" % (chat_id, message_id)):
                     return message
         return None
+
+    def read_topic_cards(self, chat_id: str, root_id: str, before: float, exclude_id: str = "",
+                         epoch: Optional[int] = None) -> List[Message]:
+        """A thread's cards read from the service with their text, for one request's context, never put into the store
+        (backend.topic_cards): only this chat's cards, none recalled, read for the account that asks (epoch); the root
+        first, then the newest, TOPIC_CARDS_MOST at most, each TOPIC_CARD_TEXT_MOST and all TOPIC_CARDS_TEXT_MOST
+        characters at most; oldest first. [] when they cannot be read."""
+        if epoch is None:
+            epoch = self.account_epoch()
+        if not self.platform.message_retention or self.backend is None or not self.owns(epoch) or not root_id:
+            return []
+        try:
+            got = self.backend.topic_cards(chat_id, root_id, before, exclude_id, TOPIC_CARDS_MOST) or []
+        except BackendError as e:
+            log.info("a thread's cards could not be read (%s)", e.kind)
+            return []
+        except Exception as e:  # the request goes on with what the store has
+            log.info("a thread's cards could not be read (%s)", type(e).__name__)
+            return []
+        got = [m for m in got if isinstance(m, Message) and m.chat_id == chat_id and m.type == "CARD"
+               and m.id != exclude_id and 0 < (m.at or 0) <= before and (m.text or "").strip()]
+        with self.owned(epoch) as ok:
+            if not ok:
+                return []
+            got = [m for m in got if not self.store.seen_has("recalled:%s:%s" % (chat_id, m.id))]
+        got.sort(key=lambda m: (m.id != root_id, -m.at))
+        out: List[Message] = []
+        left = TOPIC_CARDS_TEXT_MOST
+        for m in got[:TOPIC_CARDS_MOST]:
+            size = len(m.text)
+            if size <= TOPIC_CARD_TEXT_MOST and size <= left:
+                out.append(m)
+                left -= size
+        out.sort(key=lambda m: (m.at, m.id))
+        return out
 
     def fill_older(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None) -> Optional[bool]:
         """Read older messages into the store. True at the start of history, None when the read is unavailable."""

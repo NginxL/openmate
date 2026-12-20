@@ -399,9 +399,10 @@ class MappingTest(Base):
                 "i18n_elements": {"en_us": [{"tag": "markdown", "content": "English copy"}]}}
         card = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例告警"}, "cardDesc": "",
                                                   "jsonCard": _json.dumps(body, ensure_ascii=False)})
-        self.assertEqual(card.text, "示例告警\n服务 示例服务 出现异常\n影响：示例接口\n级别：P1\n来自 示例平台",
-                         "bold's ** dropped; an @ of one not known by name left out")
-        self.assertNotIn("查看详情", card.text)
+        self.assertEqual(card.text, "示例告警\n服务 示例服务 出现异常\n影响：示例接口\n级别：P1\n查看详情 https://example.com\n"
+                                    "来自 示例平台",
+                         "bold's ** dropped; an @ of one not known by name left out; a button that opens an address: "
+                         "its words and the address")
         self.assertNotIn("English", card.text)
         long = self.m(msg_type=14, content_data={"jsonCard": _json.dumps({"elements": [
             {"tag": "markdown", "content": "行%d" % i * 50} for i in range(200)]})})
@@ -3940,8 +3941,10 @@ class BotCardTest(Base):
         token_link = "https://applink.feishu.cn/client/web_url/open?mode=sidebar&url=http%3A%2F%2Fh%2Fs%3FviewToken%3DSECRET"
         data = newer_card("🖥️ 示例助手 · 等待输入", "ctx 4% · **示例模型**\n[🖥️ 打开 Web 终端](" + token_link + ") 第二段")
         card = self.m(msg_type=14, content_data=data)
-        self.assertEqual(card.text, "🖥️ 示例助手 · 等待输入\nctx 4% · 示例模型\n🖥️ 打开 Web 终端 第二段")
-        for noise in ("Upgrade", "[图片]", "SECRET", "applink", "压缩", "关闭会话", "摘要不算正文", "**"):
+        self.assertEqual(card.text, "🖥️ 示例助手 · 等待输入\nctx 4% · 示例模型\n"
+                                    "🖥️ 打开 Web 终端 https://applink.feishu.cn/client/web_url/open 第二段",
+                         "a link: its words and its address, without its parameters")
+        for noise in ("Upgrade", "[图片]", "SECRET", "viewToken", "mode=sidebar", "压缩", "关闭会话", "摘要不算正文", "**"):
             self.assertNotIn(noise, card.text)
         self.assertFalse(card.at_me)
 
@@ -3967,7 +3970,7 @@ class BotCardTest(Base):
         card = self.m(msg_type=14, content_data=newer_card(
             "示例发布", "发布单：https://example.com/delivery/42?viewToken=SECRET&lc=cn 已创建",
             "[链接](https://example.com/a?t=SECRET2)"))
-        self.assertEqual(card.text, "示例发布\n发布单：https://example.com/delivery/42 已创建\n链接")
+        self.assertEqual(card.text, "示例发布\n发布单：https://example.com/delivery/42 已创建\n链接 https://example.com/a")
         linked = self.m(msg_type=14, content_data={"actionUrl": "https://example.com/card?viewToken=SECRET3"})
         self.assertEqual(linked.text, "[卡片] https://example.com/card")
         for line, words in (("报告（https://example.com/r?token=yy）已生成", "报告（https://example.com/r）已生成"),
@@ -4150,7 +4153,7 @@ ANSWER = inner_card(
     {"id": "hr", "property": {}, "tag": "hr"},
     _md(_run("示例模型 ·⁣⁣ 等待 3.9 秒 · 发送给："), {"id": "at", "property": {"userID": "ou_example_key"}, "tag": "at"}))
 ANSWER_TEXT = ("示例答复\n我可以协助你处理 测试全链路，核心能力包括：\n1. 日志排查\n- 按 request_id 查日志\n- 压测\n"
-               "示例命令 --resume 1\n给旧客户端的副本不算\n示例模型 · 等待 3.9 秒 · 发送给：@示例用户")
+               "示例命令 --resume 1\n给旧客户端的副本不算\n——\n示例模型 · 等待 3.9 秒 · 发送给：@示例用户")
 
 
 class InnerCardTest(Base):
@@ -4846,3 +4849,199 @@ class MessagingBackendTest(Base):
         with self.assertRaises(SendRejected):
             self.b.send_image("500", png, account="7999")
         self.assertEqual(len(S.posts), before)
+
+
+# ---------------------------------------------------------------- a card's links, link buttons, fields and dividers
+
+
+class CardLinkTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    m = MappingTest.m
+
+    def test_feishu_s_own_card_reads_fields_links_link_buttons_and_dividers(self):
+        card = inner_card(
+            "示例巡检",
+            {"id": "d", "tag": "div", "property": {"text": _run("概况"), "fields": [{"text": _run("字段甲")}, _run("字段乙")]}},
+            _md(_run("详情见 "),
+                {"id": "l1", "tag": "link", "property": {"content": "报告",
+                                                          "url": {"url": "https://example.com/r?token=SECRET#p"}}},
+                _run(" 和 "),
+                {"id": "l2", "tag": "link", "property": {"content": "https://example.com/s?x=1",
+                                                          "url": {"url": "https://example.com/s?x=1"}}},
+                _run(" 或 "),
+                {"id": "l3", "tag": "a", "property": {"content": "脚本", "url": {"url": "javascript:alert(1)"}}}),
+            {"id": "x", "tag": "markdown", "property": {"elements": [_run("看不见")], "visible": False}},
+            {"id": "hr", "property": {}, "tag": "hr"},
+            {"id": "a", "tag": "action", "property": {"actions": [
+                {"id": "b1", "tag": "button", "property": {"text": _run("去处理"), "url": "https://example.com/go?t=SECRET2"}},
+                {"id": "b2", "tag": "button", "property": {"text": _run("▶️ 恢复会话")}},
+                {"id": "b3", "tag": "button", "property": {"text": "坏按钮", "url": "javascript:bad"}},
+                {"id": "b4", "tag": "button", "property": {"text": _run("带账号"),
+                                                            "url": {"url": "https://user:pw@example.com/a"}}}]}})
+        calls = len(S.api_calls)
+        got = self.m(msg_type=14, content_data={"cardHeader": {"title": "示例巡检"}, "jsonCard": json.dumps(card)})
+        self.assertEqual(got.text, "示例巡检\n概况\n字段甲\n字段乙\n详情见 报告 https://example.com/r 和 https://example.com/s"
+                                   " 或 脚本\n——\n去处理 https://example.com/go")
+        for gone in ("SECRET", "看不见", "恢复会话", "坏按钮", "带账号", "javascript", "user:pw"):
+            self.assertNotIn(gone, got.text)
+        self.assertEqual(len(S.api_calls), calls, "reading a card asks for nothing: no button's action is called")
+
+    def test_a_bot_s_card_reads_link_buttons_and_dividers_not_callbacks(self):
+        old = {"header": {"title": {"tag": "plain_text", "content": "示例发布"}}, "elements": [
+            {"tag": "markdown", "content": "[发布单](https://example.com/d/42?viewToken=SECRET#top) "
+                                           "[https://example.com/x?y=1](https://example.com/x?y=1) [内网](ftp://example.com/f)"
+                                           " [脚本](javascript:alert(1)) [账号](https://u:p@example.com/)"},
+            {"tag": "hr"},
+            {"tag": "action", "actions": [
+                {"tag": "button", "text": {"tag": "plain_text", "content": "详情"}, "url": "https://example.com/v"},
+                {"tag": "button", "text": {"tag": "plain_text", "content": "查看"},
+                 "multi_url": {"url": "https://example.com/m?k=SECRET2", "pc_url": ""}},
+                {"tag": "button", "text": {"tag": "plain_text", "content": "同意"}, "value": {"k": "v"}},
+                {"tag": "select_static", "placeholder": {"tag": "plain_text", "content": "选一个"}}]}]}
+        got = self.m(msg_type=14, content_data={"jsonCard": json.dumps(old, ensure_ascii=False)})
+        self.assertEqual(got.text, "示例发布\n发布单 https://example.com/d/42 https://example.com/x 内网 脚本 账号\n——\n"
+                                   "详情 https://example.com/v\n查看 https://example.com/m")
+        new = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "示例"}}, "body": {"elements": [
+            {"tag": "button", "text": {"tag": "plain_text", "content": "打开"},
+             "behaviors": [{"type": "open_url", "default_url": "https://example.com/o?k=SECRET3"}]},
+            {"tag": "button", "text": {"tag": "plain_text", "content": "同意"},
+             "behaviors": [{"type": "callback", "value": {"k": "v"}}]},
+            {"tag": "button", "text": {"tag": "plain_text", "content": "回调地址"},
+             "url": "https://example.feishu.cn/lark/card/api/action?x=1"}]}}
+        got = self.m(msg_type=14, content_data={"jsonCard": json.dumps(new, ensure_ascii=False)})
+        self.assertEqual(got.text, "示例\n打开 https://example.com/o")
+        for gone in ("SECRET", "同意", "回调地址", "选一个"):
+            self.assertNotIn(gone, got.text)
+
+    def test_a_divider_alone_is_no_body(self):
+        card = {"header": {"title": {"tag": "plain_text", "content": "只有标题"}}, "elements": [{"tag": "hr"}]}
+        text, has_body, _ = larkagentx.card_read({"cardHeader": {"title": "只有标题"}, "jsonCard": json.dumps(card)},
+                                                 lambda d: "")
+        self.assertFalse(has_body, "its content is still to be asked for by its message id")
+        self.assertTrue(text.startswith("只有标题"))
+
+    def test_card_url_takes_only_http_addresses_without_their_parameters(self):
+        for value, url in (("https://example.com/a?b=1#c", "https://example.com/a"), ({"url": "HTTP://e.org"}, "HTTP://e.org"),
+                           ("http://example.com/a_(b)", "http://example.com/a_(b)"), ("ftp://example.com/f", ""),
+                           ("javascript:alert(1)", ""), ("https://u:p@example.com/", ""), ("https:///path", ""),
+                           ("https://example.com/a b", ""), ("https://internal-api.feishu.cn/lark/card/api/action", ""),
+                           (None, ""), (7, "")):
+            self.assertEqual(larkagentx.card_url(value), url, value)
+        self.assertEqual(larkagentx.card_link("文档", ""), "文档")
+        self.assertEqual(larkagentx.card_link("", "https://example.com/a"), "https://example.com/a")
+
+
+# ---------------------------------------------------------------- a calendar invitation (GENERAL_CALENDAR), its own bytes
+
+# entities.GeneralCalendarContent as LarkAgentX's own classes serialize it: an RSVP card, updated ("Team  sync",
+# 2024-01-01 08:00–09:00 Asia/Shanghai, location "Floor 3", rooms "Room A" twice, a description not shown), and a
+# transfer of an all-day event (the same, as its eventCard, to 2024-01-03)
+CAL_UPDATED = bytes.fromhex(
+    "080422501a4c0a0a5465616d202073796e63208081c8ac0628909dc8ac064a0d417369612f5368616e67686169820106526f6f6d2041820106"
+    "526f6f6d2041aa0107466c6f6f722033b2010668696464656e2801")
+CAL_ALL_DAY = bytes.fromhex(
+    "0801124e0a0a5465616d202073796e63208081c8ac062880c7d2ac0638014a0d417369612f5368616e67686169820106526f6f6d2041820106"
+    "526f6f6d2041aa0107466c6f6f722033b2010668696464656e")
+
+
+def _zone_known(name):
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(name)
+        return True
+    except Exception:
+        return False
+
+
+class CalendarInvitationTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        if not _zone_known("Asia/Shanghai"):
+            self.skipTest("no time zone data here")
+
+    m = MappingTest.m
+    UPDATED = "[日程已更新] Team sync\n2024-01-01 08:00–09:00 Asia/Shanghai\nFloor 3、Room A"
+
+    @staticmethod
+    def entity(mid, content, position):
+        import base64 as _b64
+
+        return {"id": mid, "type": 18, "fromId": "7050", "chatId": "500", "chatType": "GROUP", "position": position,
+                "createTime": "1763000100", "content": _b64.b64encode(content).decode(), "status": "NORMAL"}
+
+    def test_its_summary_is_read_from_its_bytes(self):
+        self.assertEqual(larkagentx.general_calendar_text(CAL_UPDATED), self.UPDATED)
+        self.assertEqual(larkagentx.general_calendar_text(CAL_ALL_DAY),
+                         "[日程转让] Team sync\n2024-01-01 至 2024-01-02 全天\nFloor 3、Room A")
+        gone = {"type": 4, "status": 2, "event": {"summary": "Team sync", "start": 1704067200, "location": "Floor 3"}}
+        self.assertEqual(larkagentx.calendar_summary(gone), "[日程卡片已失效] Team sync", "no longer valid: no time, no place")
+        bare = {"type": 0, "status": 0, "event": {"summary": " ", "start": 1704067200000, "end": 0}}
+        self.assertEqual(larkagentx.calendar_summary(bare), "[日程] 请在飞书中查看详情\n2024-01-01 00:00 UTC",
+                         "milliseconds; no zone named: UTC")
+        for bad in (b"", b"\xff", b"\x12\x05ab"):
+            self.assertEqual(larkagentx.general_calendar_text(bad), "", bad)
+
+    def test_an_entity_s_invitation_shows_its_summary_and_one_that_does_not_read_the_placeholder(self):
+        for content, text in ((CAL_UPDATED, self.UPDATED), (b"\xff", larkagentx.GENERAL_CALENDAR_TEXT)):
+            d = self.b._entity_dict(self.entity("120", content, 12), chat_id="500")
+            m = self.b._message(d, ME, self.b._client)
+            self.assertEqual((m.type, m.text), ("GENERAL_CALENDAR", text))
+
+    def test_history_reads_its_invitations_from_their_entities(self):
+        S.chats["500"] = {"id": "500", "type": 2, "name": "示例项目群", "lastMessagePosition": 3}
+        S.history["500"] = {p: frame_msg(str(300 + p), "500", p, None, msg_type=18) for p in (1, 2)}
+        S.api_answers["messages.PullMessagesByPositionsRequest"] = {"messages": {
+            "1": self.entity("301", CAL_UPDATED, 1), "2": self.entity("302", b"\xff", 2)}}
+        got = self.b.history("500")
+        self.assertEqual([m.text for m in got], [self.UPDATED, larkagentx.GENERAL_CALENDAR_TEXT])
+        asked = [c[1] for c in S.api_calls if c[0] == "messages.PullMessagesByPositionsRequest"]
+        self.assertEqual(asked, [{"chatId": "500", "positions": [1, 2]}], "one ask a page")
+
+
+# ---------------------------------------------------------------- a thread's cards for one request (topic_cards)
+
+
+class TopicCardsTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        from larkx._fake import text_data
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"90": _entity(
+            "90", root="", threadId="90", parentId="", createTime="1763000100",
+            content=newer_card("话题根卡片", "根的正文"), threadMessageType="THREAD_ROOT_MESSAGE")}}
+        S.api_answers["thread.PullThreadsByIDsRequest"] = {"threads": {"90": {"id": "90", "lastMessagePosition": 6}}}
+        S.api_answers["thread.PullThreadMessagesByPositionsRequest"] = {"messages": {
+            "0": _entity("310", content=newer_card("示例机器人", "第一张")),  # 1763000110
+            "1": _entity("311", type=4, content=text_data("一句话")),  # a text: left out
+            "2": _entity("312", createTime="1763009999"),  # after the request: left out
+            "3": _entity("313"),  # the request itself: left out
+            "4": _entity("399", root="88", threadId="88"),  # another thread's: left out
+            "5": _entity("314", status=2),  # recalled
+            "6": _entity("315", chat="501")}}  # another chat's
+
+    def test_only_this_thread_s_cards_up_to_the_request_the_root_first(self):
+        got = self.b.topic_cards("500", "90", 1763000120, "313", 8)
+        self.assertEqual([(m.id, m.type, m.text) for m in got],
+                         [("90", "CARD", "话题根卡片\n根的正文"), ("310", "CARD", "示例机器人\n第一张")])
+        self.assertEqual([m.id for m in self.b.topic_cards("500", "90", 1763000120, "313", 1)], ["90"],
+                         "the root first, then the newest")
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {"90": {"id": "90", "chatId": "501"}}}
+        self.assertEqual(self.b.topic_cards("500", "90", 1763000120, "313", 8), [], "a root of another chat: nothing")
+
+    def test_a_card_without_its_body_is_asked_for_and_nothing_else_is_called(self):
+        S.api_answers["thread.PullThreadMessagesByPositionsRequest"]["messages"]["0"] = _entity(
+            "310", content={"cardHeader": {"title": "只有标题"}})
+        S.api_answers["entities.BatchPullUniversalCardsByBizRequest"] = {"bizResults": {"310": {"errCode": 0, "card": {
+            "bizId": "310", "content": {"card": json.dumps(inner_card("只有标题", _md(_run("补来的正文"))))}}}}}
+        calls = len(S.api_calls)
+        got = self.b.topic_cards("500", "90", 1763000120, "313", 8)
+        self.assertEqual([m.text for m in got if m.id == "310"], ["只有标题\n补来的正文"])
+        self.assertEqual({c[0] for c in S.api_calls[calls:]}, {
+            "messages.PullMessagesByIdsRequest", "thread.PullThreadsByIDsRequest",
+            "thread.PullThreadMessagesByPositionsRequest", "entities.BatchPullUniversalCardsByBizRequest"},
+            "reads only: no card's action")

@@ -474,6 +474,95 @@ class ConnectorRetentionTest(unittest.TestCase):
             self.assertIsNone(self.app.read_quoted_message(CHAT, "501", self.app.account_epoch() + 1))
         lookup.assert_not_called()
 
+    def topic(self):
+        """A thread whose root and one reply are cards the store has without their body, and a request in it."""
+        root = Message("601", CHAT, 1, type="CARD", text="[卡片]（内容请在飞书里查看）", at=self.now - 30)
+        reply = Message("602", CHAT, 2, type="CARD", text="示例机器人", root_id=root.id, placement="thread",
+                        at=self.now - 20)
+        request = Message("605", CHAT, 900, text="/agent 总结", root_id=root.id, mine=True, at=self.now,
+                          placement="thread")
+        rows = self.store.add_messages([root, reply, request], from_history=False)
+        row = next(r for r in rows if r["id"] == request.id)
+        return root, reply, request, row, self.app.agent._new_run(row, "总结", self.now)
+
+    def test_prompt_reads_a_topic_s_cards_for_this_request_without_storing_them(self):
+        root, reply, request, row, run = self.topic()
+        cards = [replace(root, text="示例看板\n根卡片的正文"), replace(reply, text="示例机器人\n回复卡片的正文"),
+                 Message("604", CHAT, -1, type="CARD", text="示例机器人\n没推来的卡片", root_id=root.id,
+                         sender_name="示例机器人", at=self.now - 10)]
+        with patch.object(self.app.backend, "topic_cards", return_value=cards) as read:
+            prompt = self.app.agent.build_prompt(run, row, None)
+        read.assert_called_once_with(CHAT, root.id, request.at, request.id, 8)
+        for text in ("根卡片的正文", "回复卡片的正文", "没推来的卡片"):
+            self.assertIn(text, prompt)
+        self.assertNotIn("[卡片]（内容请在飞书里查看）", prompt)
+        context = prompt.split('title="话题里的消息"')[1].split("</persona-context>")[0]
+        self.assertLess(context.index("回复卡片的正文"), context.index("没推来的卡片"))
+        self.assertLess(context.index("没推来的卡片"), context.index("/agent 总结"), "by its time, before the request")
+        self.assertEqual(self.store.message(CHAT, root.id)["text"], root.text, "nothing read here is stored")
+        self.assertEqual(self.store.message(CHAT, reply.id)["text"], reply.text)
+        self.assertIsNone(self.store.message(CHAT, "604"))
+
+    def test_after_an_earlier_request_only_the_cards_after_it_come_in(self):
+        root, reply, request, row, run = self.topic()
+        self.store.add_messages([Message("603", CHAT, 3, text="/agent 上一个", root_id=root.id, mine=True,
+                                         at=self.now - 15, placement="thread")], from_history=False)
+        cards = [replace(reply, text="示例机器人\n上次之前的回复卡片"),
+                 Message("607", CHAT, -1, type="CARD", text="上次之前没推来的卡片", root_id=root.id, at=self.now - 16),
+                 Message("608", CHAT, -1, type="CARD", text="上次之后没推来的卡片", root_id=root.id, at=self.now - 5)]
+        with patch.object(self.app.backend, "topic_cards", return_value=cards):
+            prompt = self.app.agent.build_prompt(run, row, {"request_id": "603"})
+        self.assertIn("上次之后没推来的卡片", prompt)
+        self.assertNotIn("上次之前没推来的卡片", prompt)
+        self.assertNotIn("上次之前的回复卡片", prompt)
+
+    def test_prompt_keeps_the_stored_topic_when_its_cards_cannot_be_read(self):
+        root, reply, request, row, run = self.topic()
+        for failure in (BackendError("down", "unreachable"), RuntimeError("unexpected")):
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(self.app.backend, "topic_cards", side_effect=failure):
+                prompt = self.app.agent.build_prompt(run, row, None)
+                self.assertIn("示例机器人", prompt)
+                self.assertTrue(prompt.endswith("总结"), prompt[-40:])
+        kept = replace(reply, text="示例机器人", keep_text=True)  # a reading that still lacks its body
+        with patch.object(self.app.backend, "topic_cards", return_value=[kept]):
+            self.assertIn("示例机器人", self.app.agent.build_prompt(run, row, None))
+        self.assertIsNone(self.app.backend.topic_cards(CHAT, root.id, self.now), "a service that cannot: None")
+        self.assertEqual(self.app.read_topic_cards(CHAT, root.id, self.now, request.id), [])
+
+    def test_a_guest_s_request_or_one_outside_a_topic_reads_no_cards(self):
+        root, reply, request, row, run = self.topic()
+        with patch.object(self.app.backend, "topic_cards") as read, \
+                patch.object(self.app.agent, "_guest", return_value=True):
+            self.app.agent.build_prompt(run, row, None)
+        read.assert_not_called()
+        plain = self.store.add_messages([Message("606", CHAT, 901, text="/agent 看看", mine=True, at=self.now)],
+                                        from_history=False)[0]
+        with patch.object(self.app.backend, "topic_cards") as read:
+            self.app.agent.build_prompt(self.app.agent._new_run(plain, "看看", self.now), plain, None)
+        read.assert_not_called()
+
+    def test_topic_cards_are_this_chat_s_cards_up_to_the_request_within_their_limits(self):
+        def card(mid, at, size=10, **kw):
+            return Message(mid, kw.pop("chat", CHAT), -1, type=kw.pop("type", "CARD"), text="卡" * size, at=at, **kw)
+
+        now = self.now
+        self.store.seen_add("recalled:%s:%s" % (CHAT, "c-recalled"))
+        got = [card("c-other-chat", now - 9, chat="another-chat"), card("c-text", now - 9, type="TEXT"),
+               card("c-later", now + 1), card("605", now - 9), card("c-recalled", now - 9), card("c-empty", now - 9, 0),
+               card("c-long", now - 8, 12001), card("601", now - 100, 12000), card("c-big", now - 7, 12000)]
+        small = [card("c-%d" % i, now - 50 + i) for i in range(10)]
+        with patch.object(self.app.backend, "topic_cards", return_value=got + small):
+            out = self.app.read_topic_cards(CHAT, "601", now, "605")
+        self.assertEqual([m.id for m in out], ["601", "c-big"],
+                         "the root first, then the newest; 12000 characters each, 24000 in all")
+        with patch.object(self.app.backend, "topic_cards", return_value=got[:6] + [card("601", now - 100)] + small):
+            out = self.app.read_topic_cards(CHAT, "601", now, "605")
+        self.assertEqual([m.id for m in out], ["601"] + ["c-%d" % i for i in range(3, 10)], "8 at most, oldest first")
+        with patch.object(self.app.backend, "topic_cards") as read:
+            self.assertEqual(self.app.read_topic_cards(CHAT, "601", now, "605", self.app.account_epoch() + 1), [])
+        read.assert_not_called()
+
     def test_first_live_edit_reaches_normal_handlers_only_within_ten_minutes(self):
         agent, channel = self.app.agent, Mock()
         self.app.channel = channel

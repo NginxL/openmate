@@ -4564,6 +4564,33 @@ class AgentRunner:
             self._read_context[key] = (now, row)
         return dict(row)
 
+    def _with_topic_cards(self, chat_id: str, root_id: str, row: dict, rows: List[dict], since: Optional[float],
+                          epoch: Optional[int]) -> List[dict]:
+        """A thread's rows with its cards' text read just now (app.read_topic_cards), for this prompt only: a row's copy
+        takes the card's text (not a reading that lacks its body: the stored text stays), a card the store does not have
+        comes in by its time, before the request (one after since, when the context starts after an earlier request;
+        never the root, which has a block of its own). Nothing is stored; the rows as they were when no card was read.
+        After nwverse/persona-extensions extensions/larkx/src/larkx_persona/connector.py (_topic_context), PR #2037,
+        merged as 41a69e18c4a7c4bda3d1c9d0c0168e0460631c8e."""
+        cards = self.app.read_topic_cards(chat_id, root_id, row.get("at") or 0, row["id"], epoch)
+        if not cards:
+            return rows
+        out = list(rows)
+        where = {r["id"]: i for i, r in enumerate(out)}
+        added = []
+        for m in cards:
+            if m.id in where:
+                i = where[m.id]
+                if not m.keep_text and m.text != out[i].get("text"):
+                    out[i] = dict(out[i], text=m.text)
+            elif m.id != root_id and (since is None or m.at > since):
+                added.append(dict(vars(m), media=[x.to_dict() for x in m.media],
+                                  sender_name=m.sender_name or self.store.name(m.sender_id, chat_id)))
+        for r in added:
+            i = next((k for k, x in enumerate(out) if x["id"] == row["id"] or (x.get("at") or 0) > r["at"]), len(out))
+            out.insert(i, r)
+        return out
+
     def build_prompt(self, run: dict, row: dict, prev: Optional[dict], epoch: Optional[int] = None) -> str:
         app = self.app
         store = app.store
@@ -4591,12 +4618,16 @@ class AgentRunner:
                 app.fill_older(chat_id, rows[0]["position"] if rows else upto, CONTEXT_MESSAGES + 1 - len(rows), epoch)
                 rows = store.messages_before(chat_id, upto, CONTEXT_MESSAGES + 1)
             title = "最近 %d 条消息" % CONTEXT_MESSAGES
+        since = None  # the context starts after an earlier request: its time
         if prev is not None:
             prev_row = store.message(chat_id, self._asked_last(prev)["request_id"])
             if prev_row is not None:
                 rows = [r for r in rows if r["position"] > prev_row["position"]]
                 title = "上次请求之后的消息"
+                since = prev_row.get("at") or 0
         rows = [r for r in rows if views.has_content(r) and r["position"] <= int(row["position"]) or r["id"] == row["id"]]
+        if run["root_id"] and not self._guest(run):
+            rows = self._with_topic_cards(chat_id, run["root_id"], row, rows, since, epoch)
         hint = self._hint_tool(run)
         parent_id, root_id = row.get("parent_id"), run["root_id"]
         quoted = self._message_context(chat_id, parent_id, epoch) if parent_id else None
