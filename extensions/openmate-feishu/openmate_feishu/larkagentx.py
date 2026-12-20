@@ -4299,14 +4299,16 @@ class LarkXBackend(Backend):
     image_threads = True
 
     def send_image(self, chat_id: str, path: str, reply_to: Optional[str] = None, root: Optional[str] = None,
-                   to_chat: bool = False) -> str:
+                   to_chat: bool = False, account: str = "") -> str:
         """Backend.send_image: the picture at path (a PNG or JPEG the core checked) uploaded as the web client does
         (the file host's /api/image, with the session's cookies), then sent as an IMAGE message in the place send()
         gives a text with the same reply_to and root. SendRejected while nothing was sent: an upload that failed sends
-        nothing."""
-        client, _ = self._session()  # the session asked for it: it uploads and posts, or nothing goes
+        nothing. account: only as that account (Persona's Messages page), checked where the session is taken."""
+        client, me = self._session()  # the session asked for it: it uploads and posts, or nothing goes
         if client is None:
             raise SendRejected("还没有登录%s" % self.region.label)
+        if account and (me is None or me.id != account):
+            raise SendRejected("刚换了%s账号，这张图片没有发出" % self.region.label)
         try:
             with open(path, "rb") as f:
                 data = f.read(IMAGE_MOST + 1)
@@ -4348,16 +4350,18 @@ class LarkXBackend(Backend):
     #: send_file: a file of any kind, uploaded to the file host and sent as a FILE message (Persona's Messages page)
     can_send_files = True
 
-    def send_file(self, chat_id: str, data: bytes, name: str, mime: str = "") -> str:
+    def send_file(self, chat_id: str, data: bytes, name: str, mime: str = "", account: str = "") -> str:
         """Backend.send_file: the file (its bytes and its name) uploaded as the web client does (the file host's
         /upload/create, then each part, then /upload/complete, with the session's cookies; the upload's id is the
         file's key), then sent as a FILE message of its own into the chat, the place send() gives a new text. Only by
         the session that uploaded it. SendRejected while nothing was sent: an upload that failed sends nothing. After
         nwverse/persona-extensions extensions/larkx/src/larkx_persona/real.py (upload, _upload_file, send_media) at
-        4a1d71b580ab9674d455bf4bf9396832a97e6487."""
-        client, _ = self._session()
+        4a1d71b580ab9674d455bf4bf9396832a97e6487. account: only as that account, as send_image's."""
+        client, me = self._session()
         if client is None:
             raise SendRejected("还没有登录%s" % self.region.label)
+        if account and (me is None or me.id != account):
+            raise SendRejected("刚换了%s账号，这个文件没有发出" % self.region.label)
         data = bytes(data or b"")
         if not data or len(data) > FILE_MOST:
             raise SendRejected("文件是空的或超过 %d MB" % (FILE_MOST >> 20))

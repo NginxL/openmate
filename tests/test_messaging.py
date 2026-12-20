@@ -344,6 +344,17 @@ class ReadTest(Base):
         self.assertEqual((msg["text"], msg["mine"], msg["client_id"]),
                          ("回显还没到", True, "12121212-0000-4000-8000-000000000001"))
 
+    def test_a_chat_feishu_cannot_be_read_for_is_not_shown_as_its_start(self):
+        quiet = Chat("chat_example_quiet", "group", "示例安静群", members=3)
+        self.world.add_chat(quiet)
+        self.app.store.upsert_chat(quiet)
+        self.world.history_fail_chats.add("chat_example_quiet")
+        status, out = self.call("GET", "conversations/chat_example_quiet/messages")
+        self.assertEqual(status, 503, "a read to try again, not an empty chat at its start: %r" % (out,))
+        self.world.history_fail_chats.discard("chat_example_quiet")
+        page = self.get("conversations/chat_example_quiet/messages", "MessagingMessagePage")
+        self.assertEqual((page["messages"], page["has_older"]), ([], False), "Feishu says it is empty")
+
     def test_unknown_routes_and_chats(self):
         self.assertEqual(self.call("GET", "conversations/chat_nope/messages")[0], 404)
         status, out = self.call("GET", "accounts")
@@ -512,8 +523,8 @@ class WriteTest(Base):
         self.assertEqual((status, bad.get("code")), (501, "unsupported"), "no attachment replies")
         files = []
 
-        def send_file(chat_id, data, name, mime=""):
-            files.append((chat_id, data, name, mime))
+        def send_file(chat_id, data, name, mime="", account=""):
+            files.append((chat_id, data, name, mime, account))
             return self.world.push(chat_id, "me", "[文件]", type="FILE").id
 
         b = self.app.backend
@@ -522,7 +533,8 @@ class WriteTest(Base):
         status, out = self.call("POST", fq + "&client_id=eeeeeeee-0000-4000-8000-000000000004", raw=b"%PDF-1.4 x",
                                 schema="MessagingSendReceipt")
         self.assertEqual(status, 200, out)
-        self.assertEqual(files, [("chat_example_team", b"%PDF-1.4 x", "周报.pdf", "application/pdf")])
+        self.assertEqual(files, [("chat_example_team", b"%PDF-1.4 x", "周报.pdf", "application/pdf", self.world.me.id)],
+                         "only as the account asked for (checked where the backend takes its session)")
         status, _ = self.call("POST", fq.replace("%E5%91%A8%E6%8A%A5.pdf", "..%2Fx") +
                               "&client_id=eeeeeeee-0000-4000-8000-000000000005", raw=b"x")
         self.assertEqual(status, 400, "a name with a path")

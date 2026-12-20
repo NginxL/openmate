@@ -171,6 +171,7 @@ class Messaging:
         self._poked: Set[str] = set()  # chats to name in the next event (a send, a reaction)
         self._poke_all = False
         self._seen_recall = 0.0  # the newest recall mark the watch has named (the store's seen "recalled:…" keys)
+        self._seen_recall_keys: Set[str] = set()  # the marks of that very time already named
 
     # ------------------------------------------------------------------ serving
 
@@ -303,8 +304,8 @@ class Messaging:
         epoch, owner = _account(app, q)
         if method == "GET":
             out = self._get(app, epoch, owner, seg, q)
-            if not app.owns(epoch, owner=owner, settle=False):  # another account came in while it was read
-                raise _account_changed()
+            if not app.owns(epoch, owner=owner):  # another account came in while it was read (a hand-over in
+                raise _account_changed()                # progress is waited for: its wipe comes before the generation)
             return out
         n = len(seg)
         if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
@@ -475,13 +476,16 @@ class Messaging:
             ids = list(app.backend.pinned_chats())
             missing = [c for c in ids if app.store.get_chat(c) is None and
                        (self._pinned_info.get(c) or (None,))[0] != epoch][:PINNED_INFO_MOST]
+            infos = {}
             for cid in missing:
                 try:
-                    self._pinned_info[cid] = (epoch, app.backend.chat_info(cid))
+                    infos[cid] = (epoch, app.backend.chat_info(cid))
                 except BackendError:
                     pass
-            if not app.owns(epoch, settle=False):
-                return
+            with self._mu:
+                if not app.owns(epoch, settle=False):
+                    return
+                self._pinned_info.update(infos)
             before = self._pinned
             self._pinned = (epoch, time.monotonic(), ids)
             if before[0] != epoch or before[2] != ids:
@@ -554,7 +558,9 @@ class Messaging:
         if more or len(rows) >= want:
             return main, True, floor
         if at_start is None:  # not known (not signed in, or Feishu did not answer): older ones while some are shown
-            return main, bool(main), floor
+            if not main:  # nothing to show: not the chat's start, a read to try again
+                raise Problem(503, "暂时读不到这个会话的消息，请稍后再试")
+            return main, True, floor
         return main, not at_start, floor
 
     def _others_page(self, app, epoch: int, before: Optional[int], limit: int) -> dict:
@@ -759,10 +765,12 @@ class Messaging:
             self._still(app, epoch, owner)
             if kind == "image":
                 path, _ = images.keep(data, app.data_dir)  # (RPCError: refused, nothing sent)
-                mid = backend.send_image(chat_id, path)
+                mid = (backend.send_image(chat_id, path, account=owner) if _takes_account(backend.send_image)
+                       else backend.send_image(chat_id, path))
                 said, words = "[图片]", "一张图片"
             else:
-                mid = backend.send_file(chat_id, data, name, mime)
+                mid = (backend.send_file(chat_id, data, name, mime, account=owner)
+                       if _takes_account(backend.send_file) else backend.send_file(chat_id, data, name, mime))
                 said, words = "[文件] " + name, "一个文件"
             mid = str(mid or "")
             if not mid:
@@ -826,7 +834,8 @@ class Messaging:
                 done = self._sent_before(app, owner, client, digest, what)
                 if done is not None:
                     return done
-                raise _unknown(what)
+                if not store.send_claim(key, "messaging"):  # (its claim was freed meanwhile: surely refused)
+                    raise _unknown(what)
             try:
                 mid = go()
             except Problem:
@@ -939,9 +948,9 @@ class Messaging:
         if state != self._seen:  # (also the first look: a setting changed restarts the program)
             self._seen = state
             self._seen_changes, self._seen_seq, self._seen_gen, self._seen_versions = changes, _max_seq(store), None, {}
-            self._seen_recall = _recall_mark(store)
+            self._seen_recall, self._seen_recall_keys = _recall_mark(store), set()
             self._forget_other(state[2])
-            self._emit({"source": SOURCE, "settings_changed": True})  # (no conversations named: read everything)
+            self._emit({"source": SOURCE, "conversations": [], "settings_changed": True})  # (empty: read everything)
             return
         if state[0] not in ("up", "down"):
             return
@@ -951,8 +960,9 @@ class Messaging:
             ids |= self._poked
             every = self._poke_all
             self._poked, self._poke_all = set(), False
-        recalled, self._seen_recall = _newest_recall(store, self._seen_recall)  # (a recall writes no message row)
-        ids |= recalled
+        recalled, self._seen_recall, self._seen_recall_keys = _newest_recall(store, self._seen_recall,
+                                                                             self._seen_recall_keys)
+        ids |= recalled  # (a recall writes no message row)
         if changes != self._seen_changes:
             self._seen_changes = changes
             new, top = _rows_since(store, self._seen_seq)
@@ -966,7 +976,7 @@ class Messaging:
                 every = True  # something changed that cannot be placed (a name, a picture, a mute)
             self._seen_gen, self._seen_versions = gen, versions
         if every or len(ids) > CHANGED_MOST:
-            self._emit({"source": SOURCE})
+            self._emit({"source": SOURCE, "conversations": []})
         elif ids:
             self._emit({"source": SOURCE, "conversations": sorted(ids)})
 
@@ -1146,16 +1156,21 @@ def _recall_mark(store) -> float:
         return 0.0
 
 
-def _newest_recall(store, since: float) -> Tuple[Set[str], float]:
-    """The chats with a message recalled (the store's seen key "recalled:<chat>:<message>") after since, and the
-    newest such mark's time."""
+def _newest_recall(store, since: float, named: Set[str]) -> Tuple[Set[str], float, Set[str]]:
+    """The chats with a message recalled (the store's seen key "recalled:<chat>:<message>") since then that were not
+    named yet (named: the keys of that very time already named), the newest such mark's time and its keys."""
     try:
-        rows = store._all("SELECT key, at FROM seen WHERE key >= 'recalled:' AND key < 'recalled;' AND at > ? "
-                          "ORDER BY at LIMIT ?", (float(since), CHANGED_MOST + 1))
+        rows = store._all("SELECT key, at FROM seen WHERE key >= 'recalled:' AND key < 'recalled;' AND at >= ? "
+                          "ORDER BY at LIMIT ?", (float(since), CHANGED_MOST + len(named) + 1))
     except Exception:
-        return set(), since
+        return set(), since, named
+    rows = [r for r in rows if not (float(r["at"]) == since and str(r["key"]) in named)]
+    if not rows:
+        return set(), since, named
     chats = {str(r["key"]).split(":", 2)[1] for r in rows if str(r["key"]).count(":") >= 2}
-    return chats, max([float(r["at"]) for r in rows] + [since])
+    top = max(float(r["at"]) for r in rows)
+    keys = {str(r["key"]) for r in rows if float(r["at"]) == top} | (named if top == since else set())
+    return chats, top, keys
 
 
 def _rows_since(store, seq: int) -> Tuple[Set[str], int]:

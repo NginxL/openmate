@@ -4734,3 +4734,14 @@ class MessagingBackendTest(Base):
         for data, name in ((b"", "a.txt"), (b"abc", ""), (b"abc", "../a"), (b"abc", "a\nb"), (b"abc", "x" * 256)):
             with self.assertRaises(SendRejected):
                 self.b.send_file("500", data, name)
+        self._uploading([])
+        with self.assertRaises(SendRejected) as caught:
+            self.b.send_file("500", b"abc", "a.txt", account="7999")
+        self.assertIn("换了", caught.exception.message)
+        self.assertEqual(self._posted, [], "nothing uploaded for another account")
+        png = os.path.join(self.data, "p.png")
+        with open(png, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        with self.assertRaises(SendRejected):
+            self.b.send_image("500", png, account="7999")
+        self.assertEqual(len(S.posts), before)
