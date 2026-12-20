@@ -55,7 +55,7 @@ def platform(manifest_path: str = "") -> Platform:
         login_hint_expired="二维码过期了，已换一张新的，请重新扫码",
         ui_pages=_agenda_pages,
         start_services=_start_services,
-        archive_feeds={"meetings": _archive_meetings, "mail": _archive_mail},
+        archive_feeds={"meetings": _archive_meetings, "mail": _archive_mail, "reactions": _archive_reactions},
         message_retention=True,
         items_list=_meeting_items,
         items_doc_title=_meeting_doc_title,
@@ -79,7 +79,17 @@ def platform(manifest_path: str = "") -> Platform:
         agent_restart_gone=True,  # a follow-up whose conversation was deleted in Persona starts a new one
         agent_refusal_codes=True,  # a start the hub refused with a code: the code, the reason and what to do
         inbox_last_text=True,  # an unanswered thing carries its newest message in full for watch rules (larkx #1774)
+        agent_context_images=True,  # /agent sees the quoted message's and the topic's first message's pictures too
+        agent_unread_promote=True,  # a follow-up to an ended /agent marks its Persona conversation unread again
+        agent_busy_notice=True,  # a follow-up sent while the turn is under way says so once
+        archive_reactions=True,  # archived messages carry their reactions; the user's later ones update them
     )
+
+
+def _archive_reactions(app, checkpoint, room):
+    from openmate_core.archive_reactions import archive_feed
+
+    return archive_feed(app, checkpoint, room)
 
 
 def _verify_at(app, chat_id, wanted):
@@ -93,14 +103,16 @@ def _read_tools(app):
     from .media import media_tools
     from .meetings import tools as meeting_tools
     from .members import members_tools
+    from .reactions import emotion_tools
 
-    return {**media_tools(app), **members_tools(app), **meeting_tools(app), **mail_tools(app)}
+    return {**media_tools(app), **members_tools(app), **meeting_tools(app), **mail_tools(app), **emotion_tools(app)}
 
 
 def _write_tools(app):
     from .mail import write_tools
+    from .reactions import write_tools as reaction_writes
 
-    return write_tools(app)
+    return {**write_tools(app), **reaction_writes(app)}
 
 
 def _start_services(app):

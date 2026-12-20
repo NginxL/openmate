@@ -503,6 +503,44 @@ def reacted_by(d: dict, user_id: str, only: Optional[Set[str]] = None, ignore: T
     return out
 
 
+def reaction_summary(d: dict, user_id: str, asked: Set[str]) -> Dict[str, List[dict]]:
+    """Each asked message's reactions in a reactions.PullReactionsResponse (protobuf_to_dict), [{key, count, mine}]
+    by type: the count Feishu gives (the users it lists when it gives none), mine when user_id is among them or the
+    answer's selfReactionStatus says so (not a cancelled one). Every asked message is in it, one with no reaction
+    with [] (an empty answer leaves it out). A type that is not a plain key is left out. Only counts and the
+    account's own part: nobody else's id leaves here (larkx #2003's reaction_counts, #2006's include_mine)."""
+    out: Dict[str, List[dict]] = {mid: [] for mid in asked}
+    uid = str(user_id or "")
+    if not isinstance(d, dict):
+        return out
+    self_keys: Set[Tuple[str, str]] = set()
+    for st in d.get("selfReactionStatus") or []:
+        if isinstance(st, dict) and not st.get("isCancelled") and str(st.get("userId") or uid) == uid:
+            self_keys.add((str(st.get("messageId") or ""), str(st.get("reactionType") or "")))
+    for mr in d.get("messageReactions") or []:
+        mid = str((mr or {}).get("messageId") or "") if isinstance(mr, dict) else ""
+        if mid not in asked:
+            continue
+        by_key: Dict[str, dict] = {}
+        for r in mr.get("reactions") or []:
+            if not isinstance(r, dict):
+                continue
+            key = str(r.get("type") or "")
+            if not EMOTION_KEY_RE.fullmatch(key):
+                continue
+            users = {str(x) for x in (r.get("userIds") or []) + (r.get("chatterIds") or []) if x}
+            count = r.get("count")
+            count = count if type(count) is int and count > 0 else len(users)
+            mine = bool(uid) and (uid in users or (mid, key) in self_keys)
+            if count <= 0 and not mine:
+                continue
+            item = by_key.setdefault(key, {"key": key, "count": 0, "mine": False})
+            item["count"] = max(item["count"], count, 1 if mine else 0)
+            item["mine"] = item["mine"] or mine
+        out[mid] = list(by_key.values())
+    return out
+
+
 def pushed_done(payload: bytes) -> Dict[str, float]:
     """The chats a feed.PushFeedCardsRequest moved to 完成 (done_cards)."""
     from google.protobuf.json_format import MessageToDict
@@ -2666,6 +2704,54 @@ class LarkXBackend(Backend):
                 out[mid] = position <= upto
         return out
 
+    def reaction_counts(self, message_ids: List[str]) -> Dict[str, List[dict]]:
+        """Backend.reaction_counts: reaction_summary of each message, through the reactions.PullReactionsRequest
+        my_reactions makes (REACTIONS_ASK_MOST a request). A batch that failed leaves its messages out; BackendError
+        when none was answered."""
+        client, me = self._signed_in()
+        ids = list(dict.fromkeys(_id(m) for m in message_ids if _id(m)))
+        out: Dict[str, List[dict]] = {}
+        failed: Optional[BackendError] = None
+        answered = False
+        for i in range(0, len(ids), REACTIONS_ASK_MOST):
+            part = ids[i:i + REACTIONS_ASK_MOST]
+            try:
+                resp = self._answer(client.api("reactions.PullReactionsRequest", {"messageIds": part}) or {},
+                                    "读取表情回应")
+            except BackendError as e:
+                failed = failed or e
+                continue
+            except Exception as e:
+                failed = failed or self._net(e, "读取表情回应")
+                continue
+            if _packet_only(resp, ("messageReactions", "selfReactionStatus", "reactions")):
+                failed = failed or BackendError("飞书没有给出表情回应", "unreachable")
+                continue
+            answered = True
+            out.update(reaction_summary(resp, me.id, set(part)))
+        if failed is not None and not answered:
+            raise failed
+        return out
+
+    def mark_read(self, chat_id: str, message_id: str, position: int) -> bool:
+        """Backend.mark_read: the chat read up to this message, as the account (messages.PutReadMessagesRequest,
+        with the fields LarkAgentX's own LarkClient.mark_read sends: chatId, maxPosition, messageIds), then read back
+        (my_reads: the chat's readPosition now): True only when Feishu says it is read. BackendError when the request
+        was refused or not answered; False when it was answered and the read-back does not say read."""
+        client, _ = self._signed_in()
+        chat, mid = _id(chat_id), _id(message_id)
+        if not chat or not mid or _int(position) <= 0:
+            raise BackendError("没有要标成已读的消息", "not_found")
+        what = "标记已读"
+        try:
+            self._answer(client.api("messages.PutReadMessagesRequest",
+                                    {"chatId": chat, "maxPosition": _int(position), "messageIds": [mid]}), what)
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what)
+        return self.my_reads([mid]).get(mid) is True
+
     def _pushed_reactions(self, payload: bytes, me: Account) -> None:
         """A message's reactions changed (reactions.PushReactions): the ones with the account's go to the core."""
         try:
@@ -2700,6 +2786,18 @@ class LarkXBackend(Backend):
                 cb(ids)
             except Exception as e:
                 log.warning("a reaction was not taken (%s)", type(e).__name__)
+        # the account's own reactions changed (one put or taken back): the archive's reaction lines (archive_reactions)
+        changed = set(ids)
+        if isinstance(extra, dict) and any(isinstance(x, dict) and str(x.get("reactionChatterId") or "") == me.id
+                                           for x in extra.values()):
+            changed.update(str(mr.get("messageId")) for mr in d.get("messageReactions") or []
+                           if isinstance(mr, dict) and mr.get("messageId"))
+        hint = self.on_own_reactions
+        if changed and hint is not None:
+            try:
+                hint(sorted(changed))
+            except Exception as e:
+                log.warning("a reaction change was not taken (%s)", type(e).__name__)
 
     # ------------------------------------------------------------ 完成 (a chat's done mark)
 
@@ -5462,7 +5560,9 @@ def shape_of(value, depth: int = 0) -> str:
 TEXT_TAGS = (1, 3, 7, 8, 9, 17, 23, 24, 25, 28, 29, 30, 31)  # text, p, b, i, u, link, h1-h3, li, quote, code: TextProperty
 AT_TAG_RICH = 5
 ANCHOR_TAG = 6  # A: a link, its address and words in the property
-PLACEHOLDERS = {2: "[图片]", 10: "[表情]", 18: "[视频]"}
+EMOTION_TAG = 10  # an inline emoji: RichTextElement.EmotionProperty, its key (field 1) names Feishu's own artwork
+PLACEHOLDERS = {2: "[图片]", EMOTION_TAG: "[表情]", 18: "[视频]"}
+EMOTION_KEY_RE = re.compile(r"[A-Za-z0-9_+-]{1,64}")
 URL_RE = re.compile(r"^https?://\S+$")
 WORDLESS_RE = re.compile(r"^[A-Za-z0-9_.:/#-]+$")  # a key, a target, an id: not the words a link shows
 
@@ -5700,6 +5800,9 @@ def _rich_walk(rich: dict, P) -> List[Tuple[str, str, bool]]:
             if words:
                 out.append(("other", words, k in quoted))
                 continue
+        if tag == EMOTION_TAG:
+            out.append(("other", emotion_text(prop), k in quoted))
+            continue
         if tag in PLACEHOLDERS:
             out.append(("other", PLACEHOLDERS[tag], k in quoted))
             continue
@@ -5721,6 +5824,15 @@ def code_block_words(tag: int, prop: bytes) -> str:
         return "\n".join("".join(c.content for c in line.contents) for line in v2.contents)
     except Exception:
         return ""
+
+
+def emotion_text(prop: bytes) -> str:
+    """An inline emoji as text: 「[表情:KEY]」 with its key (EmotionProperty.key, field 1: "SMILE", "THUMBSUP"), so a
+    reader knows which one it is; 「[表情]」 when the key is missing or not a plain key (nothing else ever goes into
+    the text: no markup, no control character). As larkx's real.py _emotion (nwverse/persona-extensions #2003,
+    c62f78dc), written here against this module's own wire reader."""
+    key = next((w for n, w in wire_fields(prop or b"") if n == 1), "")
+    return "[表情:%s]" % key if EMOTION_KEY_RE.fullmatch(key) else "[表情]"
 
 
 def rich_text(rich: dict, P) -> str:

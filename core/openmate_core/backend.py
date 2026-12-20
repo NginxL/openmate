@@ -312,6 +312,10 @@ class Backend(abc.ABC):
     #: Set by the core: call it with the ids of messages the live link hears the account put a reaction on (from the
     #: listener's own thread; it returns at once). The core takes it as a hint and asks my_reactions. With done_marks.
     on_reacted: Optional[Callable[[List[str]], None]] = None
+    #: Set by the core: call it with the ids of messages whose reactions of the account's changed (one put or taken
+    #: back), as the live link hears it (from the listener's own thread; it returns at once). The core reads their
+    #: reactions again (reaction_counts) for the archive (Platform.archive_reactions). A backend with reaction_counts.
+    on_own_reactions: Optional[Callable[[List[str]], None]] = None
     #: The service has a per-chat done mark (Feishu's 完成: the chat leaves the message list until a new message): the
     #: core asks chat_done_states about the chats that need the user and counts the marked ones as 处理完.
     done_marks: bool = False
@@ -450,6 +454,18 @@ class Backend(abc.ABC):
         one it cannot tell about left out. BackendError when it could ask about none. Only a backend that overrides it
         (the core asks for the Inbox's read-then-replied evidence, inbox_read_reply, only then)."""
         return {}
+
+    def reaction_counts(self, message_ids: List[str]) -> Dict[str, List[dict]]:
+        """Each message's reactions now: {message_id: [{"key": the service's emoji key, "count": how many put it,
+        "mine": whether the account is one of them}]}, [] for one without any; one it could not ask about left out.
+        Never who else put one. BackendError when it could ask about none."""
+        raise BackendError("这个平台读不了表情回应", "unsupported")
+
+    def mark_read(self, chat_id: str, message_id: str, position: int) -> bool:
+        """Mark the chat read up to this message (at position), as the account: the other people may see it. True
+        when the service then says it is read, False when it answered and does not; BackendError when it refused or
+        did not answer. Only a confirmed action asks for it: reading, history and the live link never do."""
+        raise BackendError("这个平台不支持标为已读", "unsupported")
 
     def doc_text(self, doc_url: str, most: int) -> str:
         """A document's text (read as the user), at most `most` characters; "" when it can't be read. For a guest

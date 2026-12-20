@@ -5,6 +5,9 @@ A line's options (words "key=value" after what the line always had):
 
     conv=global | chat | message   one Persona conversation for the command everywhere; one per Feishu chat; one per
                                    request (as without it)
+    conv=scoped                    one going on in the chat with oneself, one per other private chat, one per topic
+                                   (chat and root message) in a group; a private chat not surely the one with oneself
+                                   keeps its own (larkx #2067)
     group=<name>                   commands with the same group share that conversation (conv=global or chat)
     ttl=<hours>                    conv=chat: the chat's conversation is left this long after its last request (72)
     reset=<flag>                   a request that starts with the flag (say --new) starts a new conversation
@@ -27,8 +30,9 @@ from typing import Dict, List, Optional, Tuple
 
 from .hub import NOT_CONNECTED, HubError
 
-CONV_MODES = {"global": "global", "chat": "chat", "message": ""}
-CONV_WORDS = {"global": "全局共用一个对话", "chat": "每个会话一个对话", "": "每条新开对话"}
+CONV_MODES = {"global": "global", "chat": "chat", "message": "", "scoped": "scoped"}
+CONV_WORDS = {"global": "全局共用一个对话", "chat": "每个会话一个对话", "": "每条新开对话",
+              "scoped": "和自己的私聊一个对话、其他私聊每个会话一个、群里每个话题一个"}
 TTL_HOURS = 72.0
 RETRIES_MOST = 5
 BACKOFF = (1.0, 30.0)

@@ -231,6 +231,10 @@ STOP_WORDS = ("/stop", "/停止", "/停")
 FORWARDED_NOTE = "已转给正在做这件事的 Agent"
 NOTE_RETRY = 60.0  # seconds between tries of a note that surely did not go out
 HELD_NOTE = "；它那台电脑上有个确认还没处理，处理后它才会看到这条"
+BUSY_NOTE = "上一条还在处理中，这条已经接着发给它了"  # agent_busy_notice
+BUSY_NOTICE_AFTER = 60.0  # seconds a follow-up waits without a word before BUSY_NOTE says why
+READ_CONTEXT_KEEP = 120.0  # seconds a referenced message read from the service is kept for the same request
+READ_CONTEXT_MOST = 64
 ASK_ASSISTANT = re.compile(r"问\s*(?:persona|助手)", re.IGNORECASE)  # a follow-up the conversation is asked, not the task
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # what agents.control refuses in a message (newline, tab kept)
 ACTIVE = ("starting", "running")
@@ -461,6 +465,45 @@ def parse_routes(v, main_prefix: str = DEFAULT_PREFIX) -> List[dict]:
     return sorted(out, key=lambda r: -len(r["prefix"]))
 
 
+FILTER_KINDS = {"私聊": "dm", "dm": "dm", "群聊": "group", "群": "group", "group": "group"}
+FILTER_ENTRIES = {"agent": "agent", "/agent": "agent", "routes": "routes", "路由": "routes"}
+FILTER_MODES = {"allow": "allow", "allowlist": "allow", "允许": "allow", "deny": "deny", "denylist": "deny", "禁止": "deny"}
+DENY_ALL = ("allow", frozenset())
+
+
+def parse_chat_filters(v) -> Dict[Tuple[str, str], Tuple[str, frozenset]]:
+    """agent_chat_filters (larkx #2066): which chats /agent and the routes' commands are taken in, apart for private
+    chats and groups. Each line "<私聊|群聊> <agent|routes> <allow|deny> <chat id> …": allow takes only the chats
+    listed (none when it lists none), deny all but those. agent is the prefix, its aliases, 「！」, @自己 and /cdx,
+    /agy; routes the agent_routes commands. {(kind, entry): (mode, chat ids)}; a kind and entry not written: every
+    chat, as before. A line that is not usable, or a second one for the same kind and entry, makes that one take no
+    chat (fail closed: its chats are left to whoever they were meant for), and only that one; a line whose kind or
+    entry cannot be read is left out. The warnings never quote a chat id."""
+    out: Dict[Tuple[str, str], Tuple[str, frozenset]] = {}
+    seen: set = set()
+    for line in (v if isinstance(v, (list, tuple)) else []):
+        words = [w for w in re.split(r"[\s,，]+", str(line or "").strip()) if w]
+        if not words:
+            continue
+        kind = FILTER_KINDS.get(words[0].lower()) if words else None
+        entry = FILTER_ENTRIES.get(words[1].lower()) if len(words) > 1 else None
+        if kind is None or entry is None:
+            log.warning("agent_chat_filters: a line names no chat kind and command it is for: left out")
+            continue
+        mode = FILTER_MODES.get(words[2].lower()) if len(words) > 2 else None
+        if (kind, entry) in seen:
+            log.warning("agent_chat_filters: %s %s is written twice: it takes no chat", kind, entry)
+            out[(kind, entry)] = DENY_ALL
+            continue
+        seen.add((kind, entry))
+        if mode is None:
+            log.warning("agent_chat_filters: %s %s says neither allow nor deny: it takes no chat", kind, entry)
+            out[(kind, entry)] = DENY_ALL
+            continue
+        out[(kind, entry)] = (mode, frozenset(words[3:]))
+    return out
+
+
 def match_prefix(body: str, prefix: str) -> Optional[str]:
     """The request after the prefix (maybe empty), or None when body does not start with it as a word."""
     if not body.lower().startswith(prefix.lower()):
@@ -482,7 +525,8 @@ def _after_mark(body: str) -> Optional[str]:
     return body[1:]
 
 
-_STICKER = re.compile(r"\[[^\[\]\s]{1,8}\]")  # a [表情] placeholder ("[捂脸]", WeChat's and Feishu's)
+# a [表情] placeholder ("[捂脸]", WeChat's and Feishu's), and Feishu's inline emoji with its key ("[表情:THUMBSUP]")
+_STICKER = re.compile(r"\[(?:[^\[\]\s]{1,8}|表情:[A-Za-z0-9_+-]{1,64})\]")
 # right after the mark, another exclamation mark of any form is emphasis, as "！！" is ("！ ！看下", "！❗重要")
 _MARKS = BANGS + "﹗︕❗❕‼⁉"
 # what _asks reads the same on every Python, whichever Unicode its unicodedata has (3.9's is 13.0: a newer emoji reads
@@ -803,6 +847,8 @@ class AgentRunner:
         # agent_routes (empty by default): "<prefix> launcher=<id> machine=<id>" lines; a request with that prefix
         # starts its conversation with that launcher, on that computer (parse_routes)
         self.routes = parse_routes(declared("agent_routes"), self.prefix)
+        # agent_chat_filters (not written by default: every chat, as before): which chats /agent and the routes take
+        self.chat_filters = parse_chat_filters(declared("agent_chat_filters"))
         self.suffix = parse_suffix(cfg.get("agent_reply_suffix"))
         self.header = parse_header(cfg.get("agent_reply_header"))
         pos = str(cfg.get("agent_mark_position") or "end").strip().lower()
@@ -905,6 +951,10 @@ class AgentRunner:
         self._posted: Dict[str, float] = {}  # hashes of what /agent posted lately: their echoes are never requests
         self._own: Dict[tuple, List[float]] = {}  # a tool's formatted sends (own_send): their echoes are none either
         self._own_gen = 0  # one more at each forget: a send's end from the account before is none of the next one's
+        # referenced messages read from the service lately ((account epoch, chat, id) → (when, row)): a prompt's quote
+        # and its pictures (agent_context_images) read once
+        self._read_context: Dict[Tuple[int, str, str], Tuple[float, dict]] = {}
+        self._read_context_lock = threading.Lock()
         self._asked: Dict[str, float] = {}  # run id → when its session's status was last asked
         self._ended_seen: Dict[str, int] = {}  # run id → transcript cursor at its first ended-unanswered status read
         self._held_read: Dict[str, float] = {}  # run id → when the conversation of a run held for a card was last read
@@ -1247,6 +1297,9 @@ class AgentRunner:
         view = getattr(self.app.platform, "mark_view", None)
         # WeChat: right after the real @s (a typed "@x" before /agent is text); elsewhere after any leading @s
         body = (view(text) if view is not None else strip_leading_mentions(text)).strip()
+        alone = self._before_self_at(row, body)
+        if alone.lower() in STOP_WORDS or (self.routes_command and alone.lower() == self.routes_command.lower()):
+            body = alone  # "/stop @自己", "/rt @自己": the command, never an @自己 request of those words
         bang = self.bang_words(row, body)
         if not (body.lower() in STOP_WORDS or (bang is not None and self.bang_stop(row, bang))):
             self._take_auto_answer(row, epoch)
@@ -1290,9 +1343,37 @@ class AgentRunner:
             else:
                 self._take_stop(row, epoch)
             return
-        if req is None:
+        if req is None or not self._chat_admits(row, route):
             return
         self._claim(row, req, now, epoch, engine, route, binding=binding if use_binding else None)
+
+    def _chat_admits(self, row: dict, route: Optional[dict]) -> bool:
+        """agent_chat_filters: whether this chat takes this kind of request (a route's command: routes; the rest:
+        agent), decided before anything is said, put or handed over. Not written: yes."""
+        if not self.chat_filters:
+            return True
+        kind = views.chat_kind(self.store.get_chat(row["chat_id"]))
+        rule = self.chat_filters.get((kind, "routes" if route is not None else "agent"))
+        if rule is None:
+            return True
+        mode, chats = rule
+        if (str(row["chat_id"]).strip() in chats) == (mode == "allow"):
+            return True
+        log.info("/agent: a %s request in a %s is not taken (agent_chat_filters)",
+                 "route's" if route is not None else "prefixed", "private chat" if kind == "dm" else "group")
+        return False
+
+    def _before_self_at(self, row: dict, body: str) -> str:
+        """body without a real @ of the account at its end ("/stop @Jane Doe" → "/stop"), when @自己 is read
+        (agent_self_mention) and this live reading @-mentions the account; else body as it is."""
+        account = getattr(self.app, "account", None)
+        name = str(getattr(account, "name", "") or "").strip()
+        if not (self.self_mention and row.get("live_at_me") and name):
+            return body
+        tail = "@" + name
+        if body.endswith(tail) and len(body) > len(tail):
+            return body[:-len(tail)].rstrip()
+        return body
 
     def _request(self, row: dict, body: str) -> Tuple[str, Optional[str], bool, Optional[dict]]:
         """Interpret the owner's line with the usual /agent and real self-mention rules: (engine, request or None,
@@ -1474,6 +1555,8 @@ class AgentRunner:
         engine, req, route = self._prefixed(body, allow_bang=False)
         if req is None or engine != "agent":
             return False
+        if not self._chat_admits(row, route):
+            return True  # not taken here, and not 自动代答's either: the chat is left to whoever it was meant for
         sender = str(row.get("sender_id") or "")
         self._claim(row, req, now, epoch, "agent", route,
                     asker={"id": sender, "name": str(row.get("sender_name") or "").strip() or sender})
@@ -1511,7 +1594,10 @@ class AgentRunner:
                 run["start_machine"] = route["machine"] or self.machine
                 if route.get("conv"):  # the conversation its requests share (_conv_previous), not one per thread
                     name = route.get("group") or route["prefix"].lower()
-                    run["conv_key"] = "g:" + name if route["conv"] == "global" else "c:%s:%s" % (name, row["chat_id"])
+                    if route["conv"] == "scoped":
+                        run["conv_key"] = self._scoped_key(name, row)
+                    else:
+                        run["conv_key"] = "g:" + name if route["conv"] == "global" else "c:%s:%s" % (name, row["chat_id"])
                     run["conv_ttl"] = float(route.get("ttl") or routing.TTL_HOURS) * 3600 if route["conv"] == "chat" else 0.0
                     if reset:
                         run["conv_reset"] = True
@@ -1537,10 +1623,55 @@ class AgentRunner:
                 if earlier:
                     run["waiting_start"] = earlier
             self.store.run_put(run)
+            ended = self._ended_target(run, row)
         self._prune()
         threading.Thread(target=self._start_run, args=(run, row, epoch), name="openmate-agent-start",
                          daemon=True).start()
+        if ended is not None:  # (its own thread: never in the way of the request)
+            threading.Thread(target=self._promote_unread, args=(ended,), name="openmate-agent-unread",
+                             daemon=True).start()
 
+    def _ended_target(self, run: dict, row: dict) -> Optional[dict]:
+        """agent_unread_promote: the earlier /agent run a follow-up asks about, in its topic or by quoting it, when
+        that run's conversation is over (answered, failed, stopped) and is one this extension opened."""
+        if not getattr(self.app.platform, "agent_unread_promote", False) or self._engine(run) != "agent":
+            return None
+        chat_id, parent, root = row["chat_id"], str(row.get("parent_id") or ""), str(row.get("root_id") or "")
+        target = self._quoted_run(chat_id, parent, root) if parent and parent != row["id"] else None
+        if target is None and root and root != row["id"]:
+            target = next((r for r in self.store.runs_in_thread(chat_id, root) if r["id"] != run["id"]), None)
+        if (target is None or target["id"] == run["id"] or target["state"] not in ("done", "failed", "stopped")
+                or not target.get("machine_id") or not target.get("session_id") or self._is_bound(target)
+                or self._engine(target) != "agent"):
+            return None
+        return target
+
+    def _promote_unread(self, target: dict) -> None:
+        """Mark the ended run's Persona conversation unread again (POST …/unread-promote), at best: a hub without the
+        route, or one that does not let this extension (403, 404, 405, 501), is left be; nothing is said in the chat."""
+        try:
+            self.hub.unread_promote(target["machine_id"], target["session_id"])
+            log.info("/agent %s: its conversation is marked unread again (a follow-up asked about it)", target["id"])
+        except HubError as e:
+            if e.status not in (403, 404, 405, 501):
+                log.info("/agent %s: its conversation was not marked unread again (HTTP %s)", target["id"], e.status)
+        except Exception as e:
+            log.info("/agent %s: its conversation was not marked unread again (%s)", target["id"], type(e).__name__)
+
+
+    def _scoped_key(self, name: str, row: dict) -> str:
+        """conv=scoped's conversation (larkx #2067): the chat with oneself one going on (its peer is the signed-in
+        account), every other private chat one of its own, a group one per topic (the chat and the topic's first
+        message; a request outside a topic opens its own). A private chat not surely the one with oneself (no account,
+        no peer) keeps its own."""
+        chat = self.store.get_chat(row["chat_id"])
+        if views.chat_kind(chat) == "dm":
+            me = getattr(self.app, "account", None)
+            peer = str((chat or {}).get("peer_id") or "")
+            if me is not None and getattr(me, "id", "") and peer == str(me.id):
+                return "s:%s:self" % name
+            return "s:%s:dm:%s" % (name, row["chat_id"])
+        return "s:%s:topic:%s:%s" % (name, row["chat_id"], row.get("root_id") or row["id"])
 
     def _recalled(self, chat_id: str, message_id: str) -> bool:
         return self.store.seen_has("recalled:%s:%s" % (chat_id, message_id))
@@ -2330,6 +2461,32 @@ class AgentRunner:
 
         threading.Thread(target=notify, name="openmate-agent-queue-notice", daemon=True).start()
 
+    def _turn_under_way(self, run_ids: List[str]) -> bool:
+        """One of these runs is still in its conversation's turn: running, neither waiting for a card's owner nor for
+        work it handed out (those turns are over)."""
+        for rid in dict.fromkeys(run_ids):
+            r = self.store.run_get(rid)
+            if r is not None and r["state"] == "running" and not r.get("awaiting") and not r.get("card_hold"):
+                return True
+        return False
+
+    def _busy_notice(self, run: dict) -> None:
+        """BUSY_NOTE once for a follow-up sent while the conversation's turn is under way (agent_busy_notice), when
+        BUSY_NOTICE_AFTER later it is still waiting with nothing said (no reply, no progress); apart from the send,
+        never in its way. A quick answer makes it none."""
+        key = "agent:%s:busy" % run["id"]
+
+        def notify():
+            if self.app.closing.wait(BUSY_NOTICE_AFTER):
+                return
+            cur = self.store.run_get(run["id"])
+            if (cur is None or cur["state"] not in ACTIVE or cur.get("replies") or cur.get("reply_inflight")
+                    or cur.get("progress_id")):
+                return
+            self._post_once(cur, key, BUSY_NOTE, **self._where(cur))
+
+        threading.Thread(target=notify, name="openmate-agent-busy-notice", daemon=True).start()
+
     def _bound_queue_deadline(self, run: dict) -> float:
         return run["created"] + min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
 
@@ -2721,8 +2878,11 @@ class AgentRunner:
                 waiting += [r["id"] for r in self.store.runs_in_state(["running"])
                             if r["id"] != run["id"] and r.get("conv_key") == run["conv_key"]
                             and r.get("session_id") == prev.get("session_id")]
+            busy = bool(getattr(self.app.platform, "agent_busy_notice", False)) and self._turn_under_way(waiting)
             if not all([self._supersede(w, run["id"], epoch) for w in dict.fromkeys(waiting)]):
                 return  # another account's sign-in took the store: prev may be that account's, never gone on in
+            if busy:
+                self._busy_notice(run)
         elif not sending:
             # The hub answers retries with the receipt for this operation and request body.
             run, op, prompt = self._start_op(run, prompt, epoch)
@@ -3276,8 +3436,16 @@ class AgentRunner:
         """The pictures inside the request itself (a rich text's, a POST's), for the conversation to see with it: the
         first REQUEST_IMAGES_MOST that can be fetched, each at most REQUEST_IMAGE_MOST, as the hub takes a message's
         ([{mime, data}]). Fetched once per run and kept in the data directory till its start is over, so every try of
-        the start, a resume after a restart too, sends the very same body (one operation id, one body)."""
-        if (row.get("type") or "").upper() != "POST" or not getattr(self.app, "data_dir", ""):
+        the start, a resume after a restart too, sends the very same body (one operation id, one body).
+        With agent_context_images (Feishu, larkx #1993) the pictures of the message it quotes and, in a topic, of the
+        topic's first message follow the request's own, in that order: REQUEST_IMAGES_MOST distinct ones in all, each
+        message of the request's own chat only (read by its id when the store does not have it), one that cannot be
+        fetched skipped: the words go to the conversation all the same."""
+        if not getattr(self.app, "data_dir", ""):
+            return []
+        context = bool(getattr(self.app.platform, "agent_context_images", False))
+        if (row.get("type") or "").upper() != "POST" and not (
+                context and (_other_id(row, row.get("parent_id")) or _other_id(row, run.get("root_id")))):
             return []
         folder = self._images_dir(run["id"])
         index = os.path.join(folder, "index.json")
@@ -3292,7 +3460,15 @@ class AgentRunner:
         except (OSError, ValueError, KeyError, TypeError):
             pass
         backend = getattr(self.app, "backend", None)
-        refs = [m.get("ref") for m in row.get("media") or [] if isinstance(m, dict) and m.get("kind") == "image" and m.get("ref")]
+        sources = [row] if (row.get("type") or "").upper() == "POST" else []
+        if context:
+            sources += self._context_image_sources(run, row)
+        refs: List[str] = []
+        for src in sources:
+            for m in src.get("media") or []:
+                ref = m.get("ref") if isinstance(m, dict) and m.get("kind") == "image" else ""
+                if ref and ref not in refs:
+                    refs.append(ref)
         got: List[Tuple[str, bytes]] = []
         for ref in refs[:2 * REQUEST_IMAGES_MOST]:  # the first ones that can be fetched (a few tries more at most)
             if len(got) >= REQUEST_IMAGES_MOST:
@@ -3317,6 +3493,23 @@ class AgentRunner:
             log.info("/agent: the request's pictures could not be kept: they go without")
             return []  # (kept or none: never a body a resume could not send again; none kept too, an empty index)
         return [{"mime": m, "data": base64.b64encode(d).decode("ascii")} for m, d in got]
+
+    def _context_image_sources(self, run: dict, row: dict) -> List[dict]:
+        """The quoted message, then the topic's first message (a request inside a topic), of the request's chat:
+        each once, never the request itself; one that cannot be read is left out."""
+        out: List[dict] = []
+        chat_id = row.get("chat_id") or run.get("chat_id") or ""
+        for mid in (_other_id(row, row.get("parent_id")), _other_id(row, run.get("root_id"))):
+            if not mid or not chat_id or any(m.get("id") == mid for m in out):
+                continue
+            try:
+                found = self._message_context(chat_id, mid, None)
+            except Exception as e:
+                log.info("/agent: a referenced message was not read for its pictures (%s)", type(e).__name__)
+                found = None
+            if found is not None and found.get("chat_id", chat_id) == chat_id:
+                out.append(found)
+        return out
 
     def _drop_request_images(self, run_id: str) -> None:
         if getattr(self.app, "data_dir", ""):
@@ -4156,10 +4349,15 @@ class AgentRunner:
                 if not ok or self.store.run_get(run_id) is None:
                     return False
                 cur = self.store.run_get(prev_id)
-                if cur is not None and cur["state"] in ACTIVE:
+                taken = cur is not None and cur["state"] in ACTIVE
+                if taken:
                     cur["state"] = "done"
                     cur["superseded_by"] = run_id
                     self.store.run_put(cur)
+        if taken:
+            # its 🤔 goes (the newer request's answers it now), never a ✅ of its own; not in the way of the send
+            threading.Thread(target=self._end_reaction, args=(prev_id, "stopped"), name="openmate-agent-reaction",
+                             daemon=True).start()
         return True
 
     def _latest_seq(self, mid: str, sid: str, *, strict: bool = False, timeout: Optional[float] = None) -> int:
@@ -4343,6 +4541,12 @@ class AgentRunner:
         row = self.store.message(chat_id, message_id)
         if row is not None:
             return row
+        key = (self.app.account_epoch() if epoch is None else epoch, chat_id, message_id)
+        now = time.time()
+        with self._read_context_lock:
+            got = self._read_context.get(key)
+            if got is not None and now - got[0] < READ_CONTEXT_KEEP:
+                return dict(got[1])
         try:
             message = self.app.read_quoted_message(chat_id, message_id, epoch)
         except BackendError as e:
@@ -4350,8 +4554,15 @@ class AgentRunner:
             return None
         if message is None:
             return None
-        return dict(vars(message), media=[m.to_dict() for m in message.media],
-                    sender_name=message.sender_name or self.store.name(message.sender_id, chat_id))
+        row = dict(vars(message), media=[m.to_dict() for m in message.media],
+                   sender_name=message.sender_name or self.store.name(message.sender_id, chat_id))
+        with self._read_context_lock:
+            for k in [k for k, (at, _) in self._read_context.items() if now - at >= READ_CONTEXT_KEEP]:
+                del self._read_context[k]
+            while len(self._read_context) >= READ_CONTEXT_MOST:
+                del self._read_context[next(iter(self._read_context))]
+            self._read_context[key] = (now, row)
+        return dict(row)
 
     def build_prompt(self, run: dict, row: dict, prev: Optional[dict], epoch: Optional[int] = None) -> str:
         app = self.app
@@ -4732,6 +4943,7 @@ class AgentRunner:
                 cur["state"], cur["stopped_at"] = "stopped", interrupted_at or 1.0
                 self.store.run_put(cur)
             self._post_once(cur, "agent:%s:app-stop" % run["id"], "已在 Persona 里停止", **self._where(cur))
+            self._end_reaction(run["id"], "stopped")  # its 🤔 goes, never a ✅
         elif ended:
             self._turn_ended(run["id"])
 
@@ -5051,6 +5263,9 @@ class AgentRunner:
                     post = text
             cur["state"] = "done"
             self.store.run_put(cur)
+            # nothing said in it (no reply, none on its way, no last words to post): no ✅, only the 🤔 goes
+            said = bool(cur["replies"] or cur["reply_inflight"] or post is not None
+                        or cur.get("fallback") in ("claimed", "sent"))
         if awaiting:
             self._await_progress(cur)
             return
@@ -5058,7 +5273,7 @@ class AgentRunner:
         defer_reaction = post is not None and cur.get("kind") not in QUIET_KINDS and getattr(
             self.app.backend, "reports_recalls", False)
         if not defer_reaction:
-            self._end_reaction(run_id, "done")
+            self._end_reaction(run_id, "done" if said else "stopped")
         me = None
         if post is not None and cur.get("kind") not in QUIET_KINDS:
             header = self.header
@@ -6308,6 +6523,12 @@ def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thre
     if placement == "thread_chat" and root_id:
         return {"reply_to": request_id, "root": root_id, "to_chat": True}
     return {"reply_to": request_id, "root": root_id or old_root, "to_chat": False}
+
+
+def _other_id(row: dict, mid) -> str:
+    """A message id another message names (its quote, its topic's first message), "" when none or the message itself."""
+    mid = str(mid or "").strip()
+    return "" if mid in ("", "0", str(row.get("id") or "")) else mid
 
 
 def _conversation_gone(e: HubError) -> bool:

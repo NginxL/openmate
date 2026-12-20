@@ -289,6 +289,8 @@ class FakeHubHTTP:
         self.refuse_on: Dict[str, Any] = {}  # machine id → (status, code, delivered) a start there is refused with
         # POST /api/v1/notify (notify): what the next ones answer, in order, as (status, body); then {"sent": true}
         self.notify_answers: List[tuple] = []
+        # POST /api/v1/sessions/{mid}/{sid}/unread-promote: the status it answers (None: 200, the session promoted)
+        self.promote_status: Optional[int] = None
         self._n = itertools.count(1)
         hub = self
 
@@ -623,6 +625,11 @@ class FakeHubHTTP:
                 if s is None or s["machine"] != mid:
                     return 404, {"error": "no such session"}
                 rest = parts[5:]
+                if method == "POST" and rest == ["unread-promote"]:
+                    if self.promote_status is not None:
+                        return self.promote_status, {"error": "refused"}
+                    s["promoted"] = s.get("promoted", 0) + 1
+                    return 200, {"ok": True, "machine_id": mid, "session_id": sid, "promoted": True}
                 if method == "POST" and rest == ["messages"]:
                     if self.send_auth:
                         return 401, {"error": "令牌无效"}, {"X-Persona-Auth-Refused": "token"} if self.send_auth.pop(0) else {}

@@ -59,8 +59,10 @@ class ToolListTest(unittest.TestCase):
         actions = h.c("actions.list")["tools"]
         names = [t["name"] for t in tools]
         self.assertEqual(names, [CID + "_" + n for n in ("status", "chats", "messages", "search", "docs", "agent_reply",
-                                                         "starkmesh", "media", "members", "meetings", "mail")])
-        self.assertEqual([a["name"] for a in actions], [CID + "_send", CID + "_send_dm", CID + "_mail_reply"])
+                                                         "starkmesh", "media", "members", "meetings", "mail",
+                                                         "message_emotions")])
+        self.assertEqual([a["name"] for a in actions], [CID + "_send", CID + "_send_dm", CID + "_mail_reply",
+                                                        CID + "_react", CID + "_mark_read"])
         for t in tools + actions:
             self.assertTrue(t["description"])
             self.assertEqual(t["input_schema"]["type"], "object")

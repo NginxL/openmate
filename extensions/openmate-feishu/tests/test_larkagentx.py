@@ -154,6 +154,27 @@ class MappingTest(Base):
         d.update(kw)
         return self.b._message(d, ME, self.b._client)
 
+    def test_inline_emotions_keep_their_key(self):
+        """An inline emoji (RichTextElement tag 10) reads as 「[表情:KEY]」 with its key (EmotionProperty field 1), not
+        a bare 「[表情]」 (larkx #2003); a missing or odd key still reads 「[表情]」. The words after the leading @s are
+        cut from the same rendered pieces, so the text an @ request reads has the key too."""
+        from larkx._fake import at
+
+        def pb(n, words):
+            raw = words.encode("utf-8")
+            return bytes([(n << 3) | 2, len(raw)]) + raw
+
+        dic = {"p": {"tag": 3, "childIds": ["a", "t", "e1", "e2", "e3", "t2"]}, "a": {"tag": 5, "property": at(ME, "@我")},
+               "t": {"tag": 1, "property": " 看下".encode("utf-8")}, "e1": {"tag": 10, "property": pb(1, "THUMBSUP")},
+               "e2": {"tag": 10, "property": pb(1, "<b>x</b>")}, "e3": {"tag": 10},
+               "t2": {"tag": 1, "property": "好的".encode("utf-8")}}
+        m = self.m(from_id="7002", content_data={"richText": {"elementIds": ["p"], "elements": {"dictionary": dic}}})
+        self.assertEqual(m.text, "@我 看下[表情:THUMBSUP][表情][表情]好的")
+        self.assertEqual(m.text_after_mentions, "看下[表情:THUMBSUP][表情][表情]好的")
+        self.assertEqual(larkagentx.emotion_text(pb(1, "OK") + pb(2, "x")), "[表情:OK]")
+        self.assertEqual(larkagentx.emotion_text(pb(1, "A" * 65)), "[表情]", "a key longer than 64 is not one")
+        self.assertEqual(larkagentx.emotion_text(b"\xff\x01"), "[表情]", "a property that does not read")
+
     def test_a_post_s_title_pictures_and_markdown(self):
         def pb(*fields):
             out = b""
@@ -2883,6 +2904,85 @@ class ReadTest(Base):
         with self.assertRaises(BackendError):
             self.b.my_reads(["301"])
 
+    def test_reaction_counts_say_how_many_and_whether_mine_never_who(self):
+        client, me = self.b._signed_in()
+        S.api_answers["reactions.PullReactionsRequest"] = {
+            "messageReactions": [
+                {"messageId": "201", "reactions": [{"type": "THUMBSUP", "userIds": ["7002", "7003"], "count": 5},
+                                                    {"type": "OK", "userIds": [me.id]},
+                                                    {"type": "<b>", "userIds": ["7002"]}]},
+                {"messageId": "202", "reactions": [{"type": "DONE", "chatterIds": ["7002"]}]},
+                {"messageId": "209", "reactions": [{"type": "OK", "userIds": ["7002"]}]}],
+            "selfReactionStatus": [{"userId": me.id, "messageId": "202", "reactionType": "DONE"},
+                                   {"userId": me.id, "messageId": "201", "reactionType": "THUMBSUP",
+                                    "isCancelled": True}]}
+        got = self.b.reaction_counts(["201", "202", "203", "201", ""])
+        self.assertEqual(got, {"201": [{"key": "THUMBSUP", "count": 5, "mine": False},
+                                       {"key": "OK", "count": 1, "mine": True}],
+                               "202": [{"key": "DONE", "count": 1, "mine": True}],
+                               "203": []}, "a message not asked about stays out; a key that is not one too")
+        self.assertNotIn("7002", json.dumps(got))
+        self.assertEqual(S.api_calls[-1], ("reactions.PullReactionsRequest", {"messageIds": ["201", "202", "203"]}))
+        S.api_answers["reactions.PullReactionsRequest"] = {"status": 503}
+        with self.assertRaises(BackendError):
+            self.b.reaction_counts(["201"])
+
+    def test_mark_read_sends_what_larkagentx_sends_then_reads_it_back(self):
+        S.api_answers["messages.PutReadMessagesRequest"] = {}
+        S.api_answers["messages.PullMessagesByIdsRequest"] = {"messages": {
+            "301": {"id": "301", "chatId": "500", "position": 40}}}
+        S.api_answers["chats.PullChatsByIdsRequest"] = {"chats": {"500": {"id": "500", "readPosition": 40}}}
+        self.assertTrue(self.b.mark_read("500", "301", 40))
+        put = [d for c, d in S.api_calls if c == "messages.PutReadMessagesRequest"]
+        self.assertEqual(put, [{"chatId": "500", "maxPosition": 40, "messageIds": ["301"]}])
+        S.api_answers["chats.PullChatsByIdsRequest"] = {"chats": {"500": {"id": "500", "readPosition": 39}}}
+        self.assertFalse(self.b.mark_read("500", "301", 40), "answered, but not read by the read-back")
+        S.api_answers["messages.PutReadMessagesRequest"] = {"status": 403}
+        with self.assertRaises(BackendError):
+            self.b.mark_read("500", "301", 40)
+        for chat, mid, position in (("", "301", 40), ("500", "", 40), ("500", "301", 0)):
+            with self.subTest(chat=chat, mid=mid, position=position), self.assertRaises(BackendError):
+                self.b.mark_read(chat, mid, position)
+        self.assertEqual(len([c for c, _ in S.api_calls if c == "messages.PutReadMessagesRequest"]), 3)
+
+    def test_reading_never_marks_read(self):
+        self.b.history("500", limit=50)
+        self.b.history("500", limit=3, before_position=5)
+        self.assertNotIn("messages.PutReadMessagesRequest", [c for c, _ in S.api_calls])
+
+    def test_the_account_s_own_reaction_changes_reach_the_archive(self):
+        class Push:
+            def ParseFromString(self, payload):
+                self.d = json.loads(payload)
+
+        pb2 = types.SimpleNamespace(reactions=types.SimpleNamespace(PushReactions=Push))
+        p2d = types.ModuleType("protobuf_to_dict")
+        p2d.protobuf_to_dict = lambda req: req.d
+        import larkx.proto
+
+        patches = (patch.dict(sys.modules, {"larkx.proto.lark_all_pb2": pb2, "protobuf_to_dict": p2d}),
+                   patch.object(larkx.proto, "lark_all_pb2", pb2, create=True))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        client, me = self.b._signed_in()
+        reacted, own = [], []
+        self.b.on_reacted, self.b.on_own_reactions = reacted.append, own.append
+
+        def push(d):
+            self.b._pushed_reactions(json.dumps(d).encode(), me)
+
+        push({"messageReactions": [{"messageId": "71", "reactions": [{"type": "OK", "userIds": [me.id]}]}]})
+        push({"messageReactions": [{"messageId": "72", "reactions": []}],
+              "reactionExtraInfos": {"x": {"reactionChatterId": me.id, "isCancelled": True}}})
+        push({"messageReactions": [{"messageId": "73", "reactions": [{"type": "OK", "userIds": ["7002"]}]}],
+              "reactionExtraInfos": {"x": {"reactionChatterId": "7002"}}})
+        self.assertEqual(reacted, [["71"]], "a taken-back one is not a reaction the /agent's done mark follows")
+        self.assertEqual(own, [["71"], ["72"]], "one put and one taken back; somebody else's is not the account's")
+        self.b.on_own_reactions = lambda ids: 1 / 0
+        push({"messageReactions": [{"messageId": "74", "reactions": [{"type": "OK", "userIds": [me.id]}]}]})
+        self.assertEqual(reacted, [["71"], ["74"]], "a failing listener changes nothing else")
+
     def test_chat_members_people_and_bots_kept_for_a_while(self):
         S.api_answers["chats.PullChatChattersRequest"] = {
             "chatters": {"7001": {"id": "7001", "name": "张三", "type": 1, "displayName": {"defaultVal": "不是名字"}},
@@ -3299,6 +3399,7 @@ class ListenTest(Base):
         self.assertFalse(t.is_alive())
         self.assertEqual(self.error, [])
         self.assertEqual(self.links, ["up"])
+        self.assertNotIn("messages.PutReadMessagesRequest", [c for c, _ in S.api_calls], "receiving marks nothing read")
 
     def test_pushed_messages_say_where_they_show(self):
         from larkx._fake import frame, text_data

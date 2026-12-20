@@ -4,7 +4,8 @@ asks for (docs/extensions/extensions.md "Hub API: scopes"):
 
     assistant.ask   POST /api/v1/assistant/conversations, POST …/conversations/{id}/stop,
                     GET  /api/v1/assistant/reporters (a reporting conversation stopped at the hub)
-    agents.control  POST /api/v1/sessions/{mid}/{sid}/messages (a conversation's, or a task's Agent's), …/interrupt
+    agents.control  POST /api/v1/sessions/{mid}/{sid}/messages (a conversation's, or a task's Agent's), …/interrupt,
+                    …/unread-promote (a conversation this extension opened, marked unread again: {"promoted": true})
     agents.read     GET  /api/v1/sessions/{mid}/{sid}/items, …/items/{item}/full,
                     GET  /api/v1/sessions?machine_id=&session_id= (the session's status),
                     GET  /api/v1/sessions?state=working&include_hidden=1 (placement: how many sessions each computer
@@ -363,6 +364,12 @@ class HubAPI:
 
     def stop_conversation(self, session_id: str) -> dict:
         return self.request("POST", "/api/v1/assistant/conversations/%s/stop" % _seg(session_id), {})
+
+    def unread_promote(self, machine_id: str, session_id: str, timeout: float = 10) -> dict:
+        """Mark a conversation this extension opened unread again in Persona (an extension may only promote, and only
+        the sessions it opened: 403 otherwise)."""
+        return self.request("POST", "/api/v1/sessions/%s/%s/unread-promote" % (_seg(machine_id), _seg(session_id)),
+                            {"promoted": True}, timeout=timeout)
 
     def interrupt(self, machine_id: str, session_id: str) -> dict:
         return self.request("POST", "/api/v1/sessions/%s/%s/interrupt" % (_seg(machine_id), _seg(session_id)), {})

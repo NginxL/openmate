@@ -17,7 +17,7 @@
         "id": "matefeishu",
         "name": "飞书（OpenMate）",
         "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads", "outbound_send", "items"],
-        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_meetings", "matefeishu_mail", "matefeishu_mail_reply"],
+        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_meetings", "matefeishu_mail", "matefeishu_message_emotions", "matefeishu_mail_reply"],
         "confirm_always": ["matefeishu_*"],
         "sends_as_user": true,
         "poll_seconds": 60,
@@ -286,12 +286,23 @@
       "agent_routes": {
         "type": "array",
         "title": "按前缀交给不同的 Agent",
-        "description": "默认不填（关）。一行一条：前缀 launcher=启动器 id machine=电脑 id（两项至少写一个），例如 /c launcher=xxx。以这个前缀开头的请求按「！」请求处理，但新开的对话用这里写的启动器、在这里写的电脑上跑，不按负载分配；同一话题里只接着同一个前缀开过的对话。前缀要以 / 开头，不能和“「！」之外的前缀”或已打开的 /cdx、/agy 前缀相同；群绑定了 Persona 会话时，路由前缀的请求也新开对话。写错的行会被忽略。需要先打开“启用「！」请求”。可选（都不写就和以前一样），写在同一行后面：① 对话方式 conv=global（这个命令在所有会话、话题里共用一个 Persona 对话；注意：这会把不同会话里的内容放进同一个对话）、conv=chat（每个飞书会话一个对话，距上一条请求超过 ttl=小时数 后下一条新开，默认 72，重启后不丢）、conv=message（每条新开，即不写时的做法）；group=名字 让几个命令共用同一个对话；reset=标记（例如 reset=--new）之后在命令后面先写这个标记就新开对话。写了 conv= 的行可以不写启动器和电脑。飞书里回复发在哪不变。② 失败时重试和改用备选：fallback=备选1,备选2（别的前缀或“「！」请求的模型简称”里的简称，按顺序）、retries=次数（0 到 5）、backoff=下限-上限（秒，默认 1-30）、cooldown=秒数（默认 300）；改用备选成功后会在飞书里说一句。③ 接单文字 ack=一句话（单行、80 字内、不以 / 开头，要写在这一行的最后）：收到请求后先在请求下面发这句，发不出去也不影响交给助手。",
+        "description": "默认不填（关）。一行一条：前缀 launcher=启动器 id machine=电脑 id（两项至少写一个），例如 /c launcher=xxx。以这个前缀开头的请求按「！」请求处理，但新开的对话用这里写的启动器、在这里写的电脑上跑，不按负载分配；同一话题里只接着同一个前缀开过的对话。前缀要以 / 开头，不能和“「！」之外的前缀”或已打开的 /cdx、/agy 前缀相同；群绑定了 Persona 会话时，路由前缀的请求也新开对话。写错的行会被忽略。需要先打开“启用「！」请求”。可选（都不写就和以前一样），写在同一行后面：① 对话方式 conv=global（这个命令在所有会话、话题里共用一个 Persona 对话；注意：这会把不同会话里的内容放进同一个对话）、conv=chat（每个飞书会话一个对话，距上一条请求超过 ttl=小时数 后下一条新开，默认 72，重启后不丢）、conv=message（每条新开，即不写时的做法）、conv=scoped（和自己的私聊一直接着同一个对话，其他私聊每个会话一个，群里每个话题一个；认不出哪个是和自己的私聊时，私聊各管各的）；group=名字 让几个命令共用同一个对话；reset=标记（例如 reset=--new）之后在命令后面先写这个标记就新开对话。写了 conv= 的行可以不写启动器和电脑。飞书里回复发在哪不变。② 失败时重试和改用备选：fallback=备选1,备选2（别的前缀或“「！」请求的模型简称”里的简称，按顺序）、retries=次数（0 到 5）、backoff=下限-上限（秒，默认 1-30）、cooldown=秒数（默认 300）；改用备选成功后会在飞书里说一句。③ 接单文字 ack=一句话（单行、80 字内、不以 / 开头，要写在这一行的最后）：收到请求后先在请求下面发这句，发不出去也不影响交给助手。",
         "items": {
           "type": "string",
           "maxLength": 400
         },
         "maxItems": 20,
+        "default": []
+      },
+      "agent_chat_filters": {
+        "type": "array",
+        "title": "「！」请求和路由命令在哪些会话里接",
+        "description": "默认不填（所有会话都接，和以前一样）。按私聊和群聊分别限定「！」请求（含前缀、别名、@自己、/cdx、/agy）和上面“按前缀交给不同的 Agent”里的命令在哪些会话里接。一行一条：范围 命令 方式 会话 id…；范围写 私聊 或 群聊，命令写 agent 或 routes，方式写 allow（只接列出的会话，一个都不列就都不接）或 deny（列出的会话不接），会话 id 用空格隔开。例如“群聊 agent allow 会话id1 会话id2”“私聊 routes deny 会话id3”。某一类不写就和以前一样；某一类写错或写了两行，只有那一类一个会话都不接，别的不受影响。不接的请求不打表情、不发接单文字、不交给助手。需要先打开“启用「！」请求”。",
+        "items": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "maxItems": 8,
         "default": []
       },
       "agent_routes_command": {

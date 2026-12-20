@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from threading import Timer
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
+from . import archive_reactions
 from . import tools as toolmod
 from . import views
 from .agent import AgentRunner, settle_cut_off
@@ -314,6 +315,7 @@ class ConnectorApp:
         self.done_rounds = 0  # finished rounds (tests wait on it)
         self.ready = threading.Event()
         self.closing = threading.Event()
+        self.reaction_archive = archive_reactions.ReactionArchive(self)  # (Platform.archive_reactions only)
         self._inflight: set = set()
         self._names: Dict[str, str] = {}
         self.changed: Optional[Changed] = None
@@ -492,6 +494,8 @@ class ConnectorApp:
                 self.backend.on_doc_mention = self._doc_mention
                 self.backend.on_chats_done = self._chats_done
                 self.backend.on_reacted = self._reacted
+                if self.platform.archive_reactions:
+                    self.backend.on_own_reactions = self.reaction_archive.heard
             except BackendError as e:
                 self.setup_error = e.message
                 self.setup_kind = e.kind
@@ -4017,8 +4021,10 @@ class ConnectorApp:
             if chat_id in mutes:
                 info["muted"] = mutes[chat_id]
             self.mark_senders(msgs)
-            out.append({"chat": info,
-                        "messages": [views.archive_message(r, me, self.platform.handle_kind) for r in msgs]})
+            lines = [views.archive_message(r, me, self.platform.handle_kind) for r in msgs]
+            if self.platform.archive_reactions:  # each with the reactions last read for it (nwverse/persona #35858)
+                lines = archive_reactions.with_reactions(self, chat_id, lines)
+            out.append({"chat": info, "messages": lines})
         next_cursor = str(scanned)
         if feeds:
             for name, read in feeds.items():

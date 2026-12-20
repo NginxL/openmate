@@ -18,6 +18,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from .backend import Chat, Message
 
 SCHEMA_VERSION = 2  # 2: messages.blocked
+REACTION_UPDATES_MOST = 20000  # reaction_updates rows kept (the archive reads them soon after they come)
 
 SNAPSHOT_MAX_BYTES = 1024 * 1024
 
@@ -133,6 +134,12 @@ _SCHEMA = [
     # messages the service says the account has read (inbox_read_reply: Backend.my_reads), those of the Inbox's items
     # that the user spoke after in the same chat; read stays read, so only those found read are kept
     "CREATE TABLE IF NOT EXISTS owner_reads (chat_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat_id, id))",
+    # a message's reactions each time they were read changed ([{key, count, mine}] as JSON), for archive.changes
+    # (Platform.archive_reactions): its "reactions" feed hands the rows after its checkpoint (seq); AUTOINCREMENT, so a
+    # wipe never brings a seq back and the hub's cursor stays good
+    "CREATE TABLE IF NOT EXISTS reaction_updates (seq INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, "
+    "id TEXT NOT NULL, reactions TEXT NOT NULL, at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS reaction_updates_message ON reaction_updates (chat_id, id, seq)",
     "CREATE TABLE IF NOT EXISTS mutes (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked REAL NOT NULL, "
     "owner TEXT NOT NULL DEFAULT '')",
     # one row per automatic reply started (自动代答, 文档代答): the hourly and daily most count these, not the pruned runs
@@ -617,6 +624,50 @@ class Store:
                            "ON CONFLICT(chat_id, id) DO UPDATE SET type = excluded.type", put)
             db.executemany("DELETE FROM owner_reactions WHERE chat_id = ? AND id = ?", gone)
         self._tx(go, chat_ids=chats)
+
+    def reactions_latest(self, chat_id: str, message_ids: Iterable[str]) -> Dict[str, list]:
+        """{message id: its reactions as last read ([{key, count, mine}])} of these messages of the chat, those read."""
+        ids = sorted({str(i) for i in message_ids if i})
+        out: Dict[str, list] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in self._all("SELECT id, reactions FROM reaction_updates WHERE seq IN (SELECT MAX(seq) FROM "
+                               "reaction_updates WHERE chat_id = ? AND id IN (%s) GROUP BY id)" % ",".join("?" * len(part)),
+                               [chat_id] + part):
+                try:
+                    out[r["id"]] = json.loads(r["reactions"])
+                except ValueError:
+                    continue
+        return out
+
+    def reaction_update_put(self, chat_id: str, message_id: str, reactions: list, now: Optional[float] = None) -> bool:
+        """A message's reactions as read now: kept as an update when they differ from the last read (a message never
+        read before only when it has some). Whether one was kept. The oldest go past REACTION_UPDATES_MOST rows."""
+        value = json.dumps(sorted(reactions, key=lambda x: str(x.get("key"))), ensure_ascii=False, sort_keys=True)
+        at = time.time() if now is None else now
+
+        def go(db):
+            last = db.execute("SELECT reactions FROM reaction_updates WHERE chat_id = ? AND id = ? ORDER BY seq DESC "
+                              "LIMIT 1", (chat_id, message_id)).fetchone()
+            if (last is None and not reactions) or (last is not None and last["reactions"] == value):
+                return False
+            seq = db.execute("INSERT INTO reaction_updates (chat_id, id, reactions, at) VALUES (?, ?, ?, ?)",
+                             (chat_id, message_id, value, at)).lastrowid
+            db.execute("DELETE FROM reaction_updates WHERE seq <= ?", (seq - REACTION_UPDATES_MOST,))
+            return True
+        return bool(self._tx(go, count=False))  # bookkeeping: no chat read changes with it
+
+    def reaction_updates_after(self, after_seq: int, limit: int) -> List[dict]:
+        """The reaction updates after a seq, oldest first: [{seq, chat_id, id, reactions, at}]."""
+        out = []
+        for r in self._all("SELECT seq, chat_id, id, reactions, at FROM reaction_updates WHERE seq > ? ORDER BY seq "
+                           "LIMIT ?", (after_seq, limit)):
+            try:
+                reactions = json.loads(r["reactions"])
+            except ValueError:
+                reactions = []
+            out.append({"seq": r["seq"], "chat_id": r["chat_id"], "id": r["id"], "reactions": reactions, "at": r["at"]})
+        return out
 
     def owner_reads(self, chat_ids: Iterable[str]) -> Dict[str, set]:
         """{chat id: {message ids the account has read, as the service said (inbox_read_reply)}} of these chats."""
@@ -1850,7 +1901,7 @@ class Store:
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
-                          "owner_reactions", "owner_reads", "catchup_progress", "auto_answers"):
+                          "owner_reactions", "owner_reads", "reaction_updates", "catchup_progress", "auto_answers"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)

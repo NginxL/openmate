@@ -84,6 +84,63 @@ class PostAgentTest(unittest.TestCase):
         self.assertEqual(h.app.agent._request_images(none, {"type": "POST", "media": [{"kind": "image", "ref": "fail:x"}]}), [])
         self.assertEqual(h.app.agent._request_images(none, row), [], "none kept is kept too: a resume sends none")
 
+    def test_quoted_and_topic_first_pictures_follow_its_own(self):
+        """Feishu (larkx #1993): the request's own pictures first, then the quoted message's, then the topic's first
+        message's: four distinct ones at most, each at most REQUEST_IMAGE_MOST; one that cannot be fetched is skipped
+        and the words still go; a message the store does not have is read by its id."""
+        h = agent(self)
+        fetched = []
+        media = h.app.backend.media
+
+        def recording(ref, most):
+            fetched.append((ref, most))
+            return media(ref, most)
+
+        h.app.backend.media = recording
+        root = h.world.push(TEAM, "user_example_a", "话题第一条", type="POST",
+                            media=[Media("image", ref="img:root1"), Media("image", ref="img:shared")])
+        quoted = h.world.push(TEAM, "user_example_b", "[图片]", type="IMAGE", root_id=root.id,
+                              media=[Media("image", ref="fail:not_found"), Media("image", ref="img:quoted")])
+        wait_until(lambda: h.app.store.message(TEAM, quoted.id), what="kept")
+        ask(h, "/agent 看下这几张图", type="POST", root_id=root.id, parent_id=quoted.id,
+            media=[Media("image", ref="img:own"), Media("image", ref="img:shared")])
+        body = started(h)["body"]
+        self.assertEqual([r for r, _ in fetched], ["img:own", "img:shared", "fail:not_found", "img:quoted", "img:root1"])
+        self.assertEqual({most for _, most in fetched}, {3 << 20})
+        self.assertEqual(len(body.get("images") or []), 4, "own, shared (once), quoted, the topic's first")
+        self.assertTrue(body["prompt"].endswith("看下这几张图"), body["prompt"][-40:])
+
+        # a plain-text request quoting a picture: the quoted one only; one the store lacks is read by its id
+        h2 = agent(self)
+        from openmate_core.backend import Message
+        away = Message(id="m_not_kept", chat_id=TEAM, position=1, sender_id="user_example_a", type="IMAGE",
+                       text="[图片]", at=time.time() - 60, media=[Media("image", ref="img:far")])
+        other = Message(id="m_other_chat", chat_id="chat_example_chatter", position=1, sender_id="user_example_a",
+                        type="IMAGE", text="[图片]", at=time.time() - 60, media=[Media("image", ref="img:leak")])
+        h2.app.backend.quoted_message = lambda chat, mid: {"m_not_kept": away, "m_other_chat": other}.get(mid)
+        ask(h2, "/agent 这张图是什么", parent_id="m_not_kept")
+        self.assertEqual(len(started(h2)["body"].get("images") or []), 1)
+        ask(h2, "/agent 那这张呢", parent_id="m_other_chat")
+        self.assertNotIn("images", started(h2, 2)["body"], "a message of another chat is never read")
+
+    def test_a_download_that_fails_leaves_the_words(self):
+        h = agent(self)
+        quoted = h.world.push(TEAM, "user_example_b", "[图片]", type="IMAGE", media=[Media("image", ref="fail:unreachable")])
+        wait_until(lambda: h.app.store.message(TEAM, quoted.id), what="kept")
+        ask(h, "/agent 看下这张", parent_id=quoted.id)
+        body = started(h)["body"]
+        self.assertNotIn("images", body)
+        self.assertTrue(body["prompt"].endswith("看下这张"))
+
+    def test_wechat_hands_over_the_request_s_own_pictures_only(self):
+        from test_wechat_platform import wechat
+
+        h = wechat(self)
+        quoted = h.world.push(TEAM, "user_example_b", "[图片]", type="IMAGE", media=[Media("image", ref="img:quoted")])
+        wait_until(lambda: h.app.store.message(TEAM, quoted.id), what="kept")
+        ask(h, "/agent 看下这张", parent_id=quoted.id)
+        self.assertNotIn("images", started(h)["body"])
+
     def test_no_title_no_second_line(self):
         h = agent(self)
         ask(h, "先说一句\n/agent 帮我看下", type="POST")  # a second paragraph is no request without a title

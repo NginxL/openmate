@@ -103,7 +103,7 @@ def rich_markdown(rich: dict, P_, title: str = "") -> str:
 
 
 def _render(rich: dict, P_, title: str) -> str:
-    from .larkagentx import code_block_words, link_text_parts, wire_fields
+    from .larkagentx import code_block_words, emotion_text, link_text_parts, wire_fields
 
     dictionary = (rich.get("elements") or {}).get("dictionary") or {} if isinstance(rich, dict) else {}
     if not isinstance(dictionary, dict) or not dictionary:
@@ -160,6 +160,8 @@ def _render(rich: dict, P_, title: str) -> str:
             except Exception:
                 own = escape("@")
             return own + kids
+        if tag == EMOTION:
+            return escape(emotion_text(prop)) + kids  # 「[表情:KEY]」 as the message's text reads it
         if tag in PLACEHOLDERS:
             return escape(PLACEHOLDERS[tag]) + kids
         own = escape(words_of(prop)) if tag in (TEXT, B, I, U, LI) else ""

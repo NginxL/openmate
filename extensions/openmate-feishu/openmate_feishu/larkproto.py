@@ -39,6 +39,7 @@ DIRECT_TYPES = (
 )
 API_REQUESTS = (
     "messages.PullMessagesByIdsRequest",
+    "messages.PutReadMessagesRequest",
     "messages.PullMessagesByPositionsRequest",
     "messages.EditMessageRequest",
     "messages.DeleteMessageRequest",

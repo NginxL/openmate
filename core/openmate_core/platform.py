@@ -149,6 +149,21 @@ class Platform:
     #: launcher_missing …; 503 terminal_not_ready) is said in the chat with the code, the reason and what to do, in
     #: this program's own words (routing.refusal_words). Feishu: yes. WeChat: no (the hub's words, as before)
     agent_refusal_codes: bool = False
+    #: /agent hands its conversation the pictures of the message the request quotes and, in a topic, of the topic's
+    #: first message too, after the request's own (REQUEST_IMAGES_MOST distinct ones in all; the same chat only; one
+    #: that cannot be fetched is skipped, the words go on). Feishu: yes (larkx #1993). WeChat: no (the request's own)
+    agent_context_images: bool = False
+    #: a follow-up (in the topic, or quoting) to an /agent request whose conversation is over (answered, failed,
+    #: stopped) marks that Persona conversation unread again (POST /api/v1/sessions/{mid}/{sid}/unread-promote, scope
+    #: agents.control), at best, never holding the request. Feishu: yes. WeChat: no
+    agent_unread_promote: bool = False
+    #: archive.changes says each message's reactions as the protocol has them ({key, count, mine}: nwverse/persona
+    #: #35858) and, when the account's own reactions on an archived message change later, hands the message again
+    #: with reactions_updated (the knowledge base lists the messages the user reacted to). Feishu: yes. WeChat: no
+    archive_reactions: bool = False
+    #: a follow-up sent into an /agent conversation whose turn is still under way says so once in the chat (BUSY_NOTE)
+    #: while its 🤔 waits, as a bound session's queue does. Feishu: yes. WeChat: no (as before)
+    agent_busy_notice: bool = False
 
 
 @dataclass

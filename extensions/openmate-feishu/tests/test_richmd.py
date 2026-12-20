@@ -123,6 +123,12 @@ class MarkdownTest(unittest.TestCase):
         r = rich(["m"], m={"tag": 49, "property": pb((1, "```\nls -la\n```"))})
         self.assertEqual(richmd.rich_markdown(r, P), "```\nls -la\n```")
 
+    def test_inline_emotions_keep_their_key(self):
+        r = rich(["p"], p={"tag": 3, "property": b"", "childIds": ["b", "e", "f"]},
+                 b=text("赞", style={"fontWeight": "bold"}), e={"tag": 10, "property": pb((1, "THUMBSUP"))},
+                 f={"tag": 10, "property": pb((1, "bad key"))})
+        self.assertEqual(richmd.rich_markdown(r, P), "**赞**\\[表情\\:THUMBSUP]\\[表情]")
+
     def test_odd_trees_never_raise(self):
         loop = rich(["a"], a={"tag": 3, "property": b"", "childIds": ["b"]}, b={"tag": 7, "property": b"", "childIds": ["a"]})
         self.assertIsInstance(richmd.rich_markdown(loop, P), str)

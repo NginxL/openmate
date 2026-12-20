@@ -66,11 +66,21 @@ class FixtureWorld:
         self.reactions_fail = False  # my_reactions raises
         self.reactions_unasked = False  # my_reactions answers, its batches all failed (every id unknown)
         self.reacted_listener: Optional[Callable] = None
+        self.own_reactions_listener: Optional[Callable] = None  # the backend's on_own_reactions while listening
         self.reactions_asks: List[List[str]] = []
         self.read_by_me: Dict[str, bool] = {}  # message id → whether the account has read it (my_reads; missing: not known)
         self.reads_asks: List[List[str]] = []
         self.reads_fail = False  # my_reads raises
         self.react_fail = False
+        # message id → {key: count} of everyone's reactions besides the account's own (reaction_counts adds those
+        # react put: the account's)
+        self.others_reacted: Dict[str, Dict[str, int]] = {}
+        self.counts_fail = False  # reaction_counts raises
+        self.counts_asks: List[List[str]] = []
+        self.react_unapplied = False  # react / unreact answer, and change nothing (a gateway that did not apply it)
+        self.marked_read: List[Tuple[str, str, int]] = []  # (chat, message, position) by mark_read
+        self.mark_read_fail = False  # mark_read raises
+        self.mark_read_unconfirmed = False  # mark_read answers, and the read-back does not say read
         self.edits: List[Tuple[str, str, str]] = []  # (chat, message, new text) by edit
         self.edit_fail = False
         self.recalls: List[Tuple[str, str]] = []  # (chat, message) taken back by recall
@@ -210,8 +220,19 @@ class FixtureWorld:
         with self.lock:
             self.my_reacted[message_id] = (time.time() if when is None else when, kind)
             listener = self.reacted_listener if push else None
+            own = self.own_reactions_listener if push else None
         if listener is not None:
             listener([message_id])
+        if own is not None:
+            own([message_id])
+
+    def unreact_as_me(self, message_id: str, push: bool = True) -> None:
+        """The user takes their reaction off a message in the service's own client (only on_own_reactions hears it)."""
+        with self.lock:
+            self.my_reacted.pop(message_id, None)
+            own = self.own_reactions_listener if push else None
+        if own is not None:
+            own([message_id])
 
     def mark_inbox(self, chat_id: str) -> None:
         """The user moves a chat back from 完成 in the service's own client (no new message)."""
@@ -292,6 +313,8 @@ class FixtureBackend(Backend):
             w.doc_listener = lambda m: self.on_doc_mention(m) if self.on_doc_mention is not None else None
             w.done_listener = lambda d: self.on_chats_done(d) if self.on_chats_done is not None else None
             w.reacted_listener = lambda ids: self.on_reacted(ids) if self.on_reacted is not None else None
+            w.own_reactions_listener = (lambda ids: self.on_own_reactions(ids)
+                                        if self.on_own_reactions is not None else None)
         w.up_event.set()
         on_link("up", "")
         try:
@@ -314,6 +337,7 @@ class FixtureBackend(Backend):
                     w.doc_listener = None
                     w.done_listener = None
                     w.reacted_listener = None
+                    w.own_reactions_listener = None
                     w.up_event.clear()
 
     # reads
@@ -469,15 +493,44 @@ class FixtureBackend(Backend):
         with w.lock:
             if w.react_fail:
                 raise BackendError("表情回应失败", "unavailable")
-            w.reactions.append((chat_id, message_id, reaction))
+            if not w.react_unapplied:
+                w.reactions.append((chat_id, message_id, reaction))
 
     def unreact(self, chat_id: str, message_id: str, reaction: str) -> None:
         w = self.world
         with w.lock:
             if w.react_fail:
                 raise BackendError("撤回表情失败", "unavailable")
-            if (chat_id, message_id, reaction) in w.reactions:
+            if (chat_id, message_id, reaction) in w.reactions and not w.react_unapplied:
                 w.reactions.remove((chat_id, message_id, reaction))
+
+    def reaction_counts(self, message_ids: List[str]) -> Dict[str, List[dict]]:
+        w = self.world
+        with w.lock:
+            w.counts_asks.append(list(message_ids))
+            if w.counts_fail:
+                raise BackendError("连不上（读取表情回应时）", "unreachable")
+            out: Dict[str, List[dict]] = {}
+            for mid in message_ids:
+                counts = dict(w.others_reacted.get(mid) or {})
+                mine = {r for (_, m, r) in w.reactions if m == mid}
+                if mid in w.my_reacted:  # react_as_me: put in the service's own client
+                    mine.add(w.my_reacted[mid][1])
+                for key in mine:
+                    counts[key] = counts.get(key, 0) + 1
+                out[mid] = [{"key": k, "count": n, "mine": k in mine} for k, n in counts.items() if n > 0]
+            return out
+
+    def mark_read(self, chat_id: str, message_id: str, position: int) -> bool:
+        w = self.world
+        with w.lock:
+            if w.mark_read_fail:
+                raise BackendError("连不上（标记已读时）", "unreachable")
+            w.marked_read.append((chat_id, message_id, int(position)))
+            if w.mark_read_unconfirmed:
+                return False
+            w.read_by_me[message_id] = True
+            return True
 
     def edit(self, chat_id: str, message_id: str, text: str) -> None:
         w = self.world
