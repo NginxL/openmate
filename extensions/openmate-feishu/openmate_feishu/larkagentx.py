@@ -506,44 +506,6 @@ def reacted_by(d: dict, user_id: str, only: Optional[Set[str]] = None, ignore: T
     return out
 
 
-def reaction_summary(d: dict, user_id: str, asked: Set[str]) -> Dict[str, List[dict]]:
-    """Each asked message's reactions in a reactions.PullReactionsResponse (protobuf_to_dict), [{key, count, mine}]
-    by type: the count Feishu gives (the users it lists when it gives none), mine when user_id is among them or the
-    answer's selfReactionStatus says so (not a cancelled one). Every asked message is in it, one with no reaction
-    with [] (an empty answer leaves it out). A type that is not a plain key is left out. Only counts and the
-    account's own part: nobody else's id leaves here (larkx #2003's reaction_counts, #2006's include_mine)."""
-    out: Dict[str, List[dict]] = {mid: [] for mid in asked}
-    uid = str(user_id or "")
-    if not isinstance(d, dict):
-        return out
-    self_keys: Set[Tuple[str, str]] = set()
-    for st in d.get("selfReactionStatus") or []:
-        if isinstance(st, dict) and not st.get("isCancelled") and str(st.get("userId") or uid) == uid:
-            self_keys.add((str(st.get("messageId") or ""), str(st.get("reactionType") or "")))
-    for mr in d.get("messageReactions") or []:
-        mid = str((mr or {}).get("messageId") or "") if isinstance(mr, dict) else ""
-        if mid not in asked:
-            continue
-        by_key: Dict[str, dict] = {}
-        for r in mr.get("reactions") or []:
-            if not isinstance(r, dict):
-                continue
-            key = str(r.get("type") or "")
-            if not EMOTION_KEY_RE.fullmatch(key):
-                continue
-            users = {str(x) for x in (r.get("userIds") or []) + (r.get("chatterIds") or []) if x}
-            count = r.get("count")
-            count = count if type(count) is int and count > 0 else len(users)
-            mine = bool(uid) and (uid in users or (mid, key) in self_keys)
-            if count <= 0 and not mine:
-                continue
-            item = by_key.setdefault(key, {"key": key, "count": 0, "mine": False})
-            item["count"] = max(item["count"], count, 1 if mine else 0)
-            item["mine"] = item["mine"] or mine
-        out[mid] = list(by_key.values())
-    return out
-
-
 def pushed_done(payload: bytes) -> Dict[str, float]:
     """The chats a feed.PushFeedCardsRequest moved to 完成 (done_cards)."""
     from google.protobuf.json_format import MessageToDict
@@ -2709,35 +2671,6 @@ class LarkXBackend(Backend):
             upto = read_at.get((kind, where))
             if upto is not None and upto >= 0 and position >= 0:
                 out[mid] = position <= upto
-        return out
-
-    def reaction_counts(self, message_ids: List[str]) -> Dict[str, List[dict]]:
-        """Backend.reaction_counts: reaction_summary of each message, through the reactions.PullReactionsRequest
-        my_reactions makes (REACTIONS_ASK_MOST a request). A batch that failed leaves its messages out; BackendError
-        when none was answered."""
-        client, me = self._signed_in()
-        ids = list(dict.fromkeys(_id(m) for m in message_ids if _id(m)))
-        out: Dict[str, List[dict]] = {}
-        failed: Optional[BackendError] = None
-        answered = False
-        for i in range(0, len(ids), REACTIONS_ASK_MOST):
-            part = ids[i:i + REACTIONS_ASK_MOST]
-            try:
-                resp = self._answer(client.api("reactions.PullReactionsRequest", {"messageIds": part}) or {},
-                                    "读取表情回应")
-            except BackendError as e:
-                failed = failed or e
-                continue
-            except Exception as e:
-                failed = failed or self._net(e, "读取表情回应")
-                continue
-            if _packet_only(resp, ("messageReactions", "selfReactionStatus", "reactions")):
-                failed = failed or BackendError("飞书没有给出表情回应", "unreachable")
-                continue
-            answered = True
-            out.update(reaction_summary(resp, me.id, set(part)))
-        if failed is not None and not answered:
-            raise failed
         return out
 
     def mark_read(self, chat_id: str, message_id: str, position: int) -> bool:

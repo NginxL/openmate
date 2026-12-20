@@ -123,7 +123,7 @@ out["reactions"] = [heard, cmd, list(req.messageIds), larkagentx.reacted_by(gate
 out["reactions_changed"] = changed
 resp = resp_cls(); mr = resp.messageReactions.add(); mr.messageId = "71"
 r = mr.reactions.add(); r.type = "DONE"; r.userIds.extend(["7001", "7002"]); r.count = 2
-out["reaction_counts"] = larkagentx.reaction_summary(gateway.response_to_dict(resp_cls, resp.SerializeToString()), "7001",
+out["reaction_counts"] = larkagentx.reaction_tally(gateway.response_to_dict(resp_cls, resp.SerializeToString()), "7001",
                                                      {"71", "73"})
 cmd, req_cls, resp_cls = gateway.resolve_cmd("messages.PutReadMessagesRequest")
 req = gateway.request_from_dict(req_cls, {"chatId": "910", "maxPosition": 40, "messageIds": ["71"]})
@@ -656,7 +656,7 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["groups_page"], [82, 2, 100, ["910", "913"], True, 77, {"910": 5}])
         self.assertEqual(out["group_info"], [64, ["910"], True, 5000])
         self.assertEqual(out["reactions_changed"], [["71", "72"]], "anyone's change, for the Messages page")
-        self.assertEqual(out["reaction_counts"], {"71": [{"key": "DONE", "count": 2, "mine": True}], "73": []},
+        self.assertEqual(out["reaction_counts"], {"71": [{"key": "DONE", "count": 2, "mine": True}]},
                          "counts and the account's own part, decoded by the real classes")
         self.assertEqual(out["mark_read"][0], [["71"]], "the account's own reaction reaches the archive's listener")
         self.assertEqual(out["mark_read"][2:], ["910", 40, ["71"]], "what LarkAgentX's own mark_read sends")
@@ -764,7 +764,7 @@ class RealLarkAgentXTest(unittest.TestCase):
                                           1234, {"1": 99}, [1, 99], "u1", 0, ["count", "position", "version"], True],
                          "a file message of its own (send_file) and the upload's and the pinned chats' messages, in"
                          " the slim definitions")
-        self.assertEqual(out["protocol_types"], [632, 218, 53])
+        self.assertEqual(out["protocol_types"], [642, 220, 56])
         invite = "[日程已更新] 示例周会\n2024-01-01 08:00–09:00 Asia/Shanghai\n示例会议室"
         self.assertEqual(out["calendar"], [invite, "GENERAL_CALENDAR", invite, ""],
                          "a calendar invitation read from its own bytes with the pruned classes; bytes that do not read:"

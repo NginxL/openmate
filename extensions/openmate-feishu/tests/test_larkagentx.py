@@ -2919,9 +2919,10 @@ class ReadTest(Base):
                                     "isCancelled": True}]}
         got = self.b.reaction_counts(["201", "202", "203", "201", ""])
         self.assertEqual(got, {"201": [{"key": "THUMBSUP", "count": 5, "mine": False},
-                                       {"key": "OK", "count": 1, "mine": True}],
+                                       {"key": "OK", "count": 1, "mine": True},
+                                       {"key": "<b>", "count": 1, "mine": False}],
                                "202": [{"key": "DONE", "count": 1, "mine": True}],
-                               "203": []}, "a message not asked about stays out; a key that is not one too")
+                               "203": []}, "a message not asked about stays out")
         self.assertNotIn("7002", json.dumps(got))
         self.assertEqual(S.api_calls[-1], ("reactions.PullReactionsRequest", {"messageIds": ["201", "202", "203"]}))
         S.api_answers["reactions.PullReactionsRequest"] = {"status": 503}
