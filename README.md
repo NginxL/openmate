@@ -35,6 +35,7 @@ OpenMate 是一组开源（MIT）的 [Persona](https://github.com/nwverse/person
 | 启动被拒绝时的提示 | Persona 用协议里的错误码拒绝开对话时（409 的 `no_machine`、`machine_pending`、`machine_unhealthy`、`node_outdated`、`claude_missing`、`not_logged_in`、`claude_not_logged_in`、`codex_not_logged_in`、`codex_invalid_config_model`、`launcher_incompatible`、`launcher_missing`、`launcher_kind_missing`、`model_not_offered`，503 的 `terminal_not_ready`），飞书里回“这次没能开始处理（错误码 …）：原因和下一步”。电脑、启动器、模型的名字只留纯名字（不带路径、主机名、地址、链接、@ 和 Markdown），电脑那边带来的原话不转述。别的错误照旧。 |
 | Persona 渠道 | 在 Persona 的“设置 › 渠道”里显示为“飞书（OpenMate）”（绑定、账号、开关跟着连接器走），不用装官方 larkx 也能把飞书当成 Persona 的一个渠道。只在你指定的一个会话里生效：扩展设置里的“Persona 渠道会话”填会话 id（问 Persona 助手“飞书里 xx 群的 chat id”即可，要是这个扩展收到过消息的会话），请用只有你自己的群；默认留空，留空时渠道什么都不收也不发。那个会话就是你和 Persona 的对话，相当于官方飞书机器人的私聊：你自己说的每一句都交给 Persona 统一的渠道流程（开头的 `！` 或 `/agent` 可写可不写；默认进主对话，可在“设置 › 渠道”改目标；`/new`、`/status` 等 Persona 渠道命令也能用），回答以你的身份回到提问处（话题里问的回到话题，主界面问的引用回复）；`/stop`、`/停止`、`/停`（或 `！停`、`！stop`、`！停止`）打断渠道正在跑的对话。Agent 要你回答或批准时（渠道驱动的对话，或“设置 › 渠道”里打开了“所有 Agent 的问题”），问题以你的身份发到这个会话，直接回复就是作答；你在 App 等别处答了，这条问题会自动撤回。别的会话里的 `/agent`、进度原地更新、自动代答、话题追问转给 Agent 都和原来一样 |
 | 历史补收 | 首次登录和每次重连后补收最近会话里漏掉的消息。普通群话题里的回复（比如机器人在话题里回的卡片）不在群聊主界面里：话题推送和话题更新通知都会收；用 `matefeishu_messages` 按话题读时，会先从飞书补读这个话题最新的回复 |
+| Persona 消息页 | 在 Persona App 的「消息」里显示飞书（来源 `matefeishu`）：会话列表、飞书里置顶的会话、分页历史（本地没有的旧消息从飞书补拉，话题里的回复不混进主界面）、图片和文件、表情回应数；卡片只读出看得见的文字，按钮不能点。可以发文字、在会话里引用回复、单独发一张图片（PNG 或 JPG，10 MB 以内）或一个文件（30 MB 以内）、加或撤表情。只接受你自己登录的、有完整权限的设备发起的写；发之前核对账号（换了账号就不发）和会话；同一个 `client_id` 只发一次，重试拿到第一次的结果，结果不确定时如实报不确定、不重发；发出的内容记进 Persona「以你身份发出的消息」记录，算你自己写的（读回来是你自己的话，不当成工具发的）。数据变了会通知 App 刷新。设置「消息页默认只看置顶会话」默认关，打开后列表顶层只列飞书里置顶的会话，其余收进一行「其他会话（N）」，点开是只读的会话清单。App 端要在「设置 › 消息」里打开（每台设备默认关）。不做：标已读、按人发私聊、@人、发进话题、图片和文件带引用 |
 | 卡片 | 机器人发的卡片读成标题加正文：新版卡片（JSON 2.0）不再读成“Upgrade to the latest app version…”，按钮不算，链接只留文字（不留地址和参数），卡片里 @ 你算 @我 |
 
 ### 将飞书群绑定到 Persona 会话
@@ -184,5 +185,9 @@ It may break or trigger account risk controls. OpenMate is not affiliated with F
 LarkAgentX. The core and the LarkAgentX backend are complete and tested (against a stand-in of LarkAgentX, plus an
 offline smoke test against the real one), and in daily use on the author's own accounts (sign-in, messages, `！` requests,
 group answers, the Today page; the document answers have not run on a real account yet). Messages Feishu's data-loss
-policy holds back never reach this client and are not worked around: a blocked one says so. Run the tests with
+policy holds back never reach this client and are not worked around: a blocked one says so. Feishu also shows up in Persona's Messages (source `matefeishu`, turned on per device under Settings ›
+Messages): chats, pinned chats, paged history, pictures, files and reaction counts; what you type there yourself
+(a text, a quoted reply, a picture or a file, a reaction) goes out as you, only from your own full-access device,
+once per `client_id` (an unknown outcome is reported, never resent), and is recorded in the ledger as your own words.
+Run the tests with
 `scripts/test.sh` (standard library only).

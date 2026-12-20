@@ -25,6 +25,11 @@ DIRECT_TYPES = (
     "messages.PutMessageRequest",
     "thread.PushThreadUpdatedNotice",
     "pan.PutImageResponse",
+    "pan.CreateFileUploadRequest",
+    "pan.CreateFileUploadResponse",
+    "pan.UploadFilePartResponse",
+    "pan.CompleteFileUploadRequest",
+    "pan.CompleteFileUploadResponse",
     "entities.RichTextElement",
     "entities.UniversalCardEntity",
     "entities.CardContent",
@@ -49,6 +54,7 @@ API_REQUESTS = (
     "reactions.DeleteReactionRequest",
     "feed.PullFeedCardsRequest",
     "feed.PullFeedCardsByIdsRequest",
+    "feed.PullShortcutsRequest",
     "entities.BatchPullUniversalCardsByBizRequest",
 )
 PRUNER_VERSION = b"1"

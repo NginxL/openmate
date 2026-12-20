@@ -311,6 +311,19 @@ li = LA.messages.PutMessageRequest(); li.ParseFromString(pi_pkt.payload)
 out["as_new_topic"] = [lr.isThreadGroupTopic, lr.chatId, lr.rootId, lr.isReplyInThread, lr.type,
                        list(lr.content.richText.atIds) != [], list(lr.atUserIdList), tc_pkt.cmd,
                        li.isThreadGroupTopic, li.type, li.content.cryptoToken]
+fl_pkt = larkagentx.as_file(b.lx.builders.build_send_message_packet("[文件]", "900", "rid"),
+                           {"key": "file_v3_example", "name": "周报.pdf", "size": 1234, "mime": "application/pdf"})
+lf = LA.messages.PutMessageRequest(); lf.ParseFromString(fl_pkt.payload)
+created = LA.pan.CreateFileUploadRequest(fileType=1, fileName="周报.pdf", fileSize=1234)
+done = LA.pan.CompleteFileUploadRequest(uploadId="u1", fileType=1, fileName="周报.pdf", mime="application/pdf")
+done.partToCrc32[1] = 99
+part = LA.pan.UploadFilePartResponse.FromString(LA.pan.UploadFilePartResponse(partId=1, crc32=99).SerializeToString())
+_, short_req, short_resp = gateway.resolve_cmd("feed.PullShortcutsRequest")
+out["as_file"] = [lf.type, lf.content.fileKey, lf.content.fileName, lf.content.fileSize, lf.content.fileMime,
+                  lf.content.HasField("richText"), lf.chatId, fl_pkt.cmd, created.fileSize, dict(done.partToCrc32),
+                  [part.partId, part.crc32], LA.pan.CreateFileUploadResponse(uploadId="u1").uploadId,
+                  LA.pan.CompleteFileUploadResponse(code=0).code, sorted(f.name for f in short_req.DESCRIPTOR.fields),
+                  "shortcuts" in short_resp.DESCRIPTOR.fields_by_name]
 def varint(n):
     out = b""
     while True:
@@ -716,7 +729,11 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["deeper"][1:], [True, True], "a PNG without its end is not sent as it is; a bomb is"
                                                           " not handed on")
         self.assertEqual(out["files"], ["cache"], "only the protocol cache is written to the data directory")
-        self.assertEqual(out["protocol_types"], [622, 214, 46])
+        self.assertEqual(out["as_file"], [3, "file_v3_example", "周报.pdf", 1234, "application/pdf", False, "900", 5,
+                                          1234, {"1": 99}, [1, 99], "u1", 0, ["count", "position", "version"], True],
+                         "a file message of its own (send_file) and the upload's and the pinned chats' messages, in"
+                         " the slim definitions")
+        self.assertEqual(out["protocol_types"], [632, 218, 53])
         self.assertTrue(out["home"])
         self.assertEqual(res.stderr, b"Loaded full LarkAgentX protobuf definitions for abbreviation\n",
                          "only OpenMate's deliberate protobuf fallback is logged")

@@ -136,6 +136,9 @@ def _start_services(app):
                 service.start()
         except Exception as error:
             logging.getLogger("openmate.feishu").warning("could not start %s (%s)", name, type(error).__name__)
+    from . import messaging
+
+    messaging.attach(app)  # Persona's Messages page: reads and the user's own sends (messaging.py)
 
 
 def _archive_meetings(app, after, limit):
@@ -228,4 +231,13 @@ def main() -> int:
 
     early = ConnectorApp(platform(), env={})  # answers what comes before initialize, as the real one will
     first = launch.handoff(os.path.join(ROOT, "bin", "openmate-feishu"), early=early.handle)  # may become larkx_python
-    return run(platform(), first=first)
+    from . import messaging
+
+    # Persona's Messages page (contributes.messaging): its socket answers /health from now on, the host checks it
+    # right after the start; the routes serve once the program is up (_start_services)
+    source = messaging.serve()
+    try:
+        return run(platform(), first=first)
+    finally:
+        if source is not None:
+            source.stop()

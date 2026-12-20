@@ -4574,3 +4574,153 @@ class CardKeptTest(Base):
         fill()
         self.b.logout()
         self.assertEqual((self.b._card_kept, self.b._card_due), ({}, {}))
+
+
+class _FakePb:
+    """A protobuf message class stand-in for the file upload (the real ones: test_smoke_larkx): JSON on the wire."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(dict(self.defaults, **kw))
+        if "partToCrc32" in self.defaults:
+            self.partToCrc32 = {}
+
+    def SerializeToString(self):
+        return json.dumps(self.__dict__, sort_keys=True).encode()
+
+    @classmethod
+    def FromString(cls, raw):
+        return cls(**json.loads(raw.decode()))
+
+
+def _fake_pan():
+    def kind(name, **defaults):
+        return type(name, (_FakePb,), {"defaults": defaults})
+
+    pan = types.SimpleNamespace(
+        CreateFileUploadRequest=kind("CreateFileUploadRequest", fileType=0, fileName="", fileSize=0),
+        CreateFileUploadResponse=kind("CreateFileUploadResponse", uploadId=""),
+        UploadFilePartResponse=kind("UploadFilePartResponse", partId=0, crc32=0),
+        CompleteFileUploadRequest=kind("CompleteFileUploadRequest", uploadId="", fileType=0, fileName="", mime="",
+                                       partToCrc32={}),
+        CompleteFileUploadResponse=kind("CompleteFileUploadResponse", code=0))
+    proto = types.ModuleType("larkx.proto")
+    proto.lark_all_pb2 = types.SimpleNamespace(pan=pan)
+    return pan, {"larkx.proto": proto, "larkx.proto.lark_all_pb2": proto.lark_all_pb2}
+
+
+class MessagingBackendTest(Base):
+    """What Persona's Messages page asks of the backend (messaging.py): reaction counts, the pinned chats, a file."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+        S.chats.update({"500": {"id": "500", "type": 2, "name": "示例项目群"}})
+
+    def test_reaction_tally_counts_each_type_once_with_mine(self):
+        d = {"messageReactions": [
+            {"messageId": "201", "reactions": [{"type": "THUMBSUP", "count": 3, "userIds": [ME, "7002"]},
+                                               {"type": "OK", "chatterIds": ["7003", "7004"]},
+                                               {"type": "THUMBSUP", "count": 9}, {"type": "GONE", "count": 0}]},
+            {"messageId": "202", "reactions": [{"type": "HEART", "count": 1}]},
+            {"messageId": "203", "reactions": []}, {"messageId": "299", "reactions": [{"type": "OK", "count": 1}]}],
+            "selfReactionStatus": [{"userId": ME, "messageId": "202", "reactionType": "HEART", "isCancelled": False},
+                                   {"userId": ME, "messageId": "201", "reactionType": "OK", "isCancelled": True}]}
+        got = larkagentx.reaction_tally(d, ME, {"201", "202", "203"})
+        self.assertEqual(got, {"201": [{"key": "THUMBSUP", "count": 3, "mine": True},
+                                       {"key": "OK", "count": 2, "mine": False}],
+                               "202": [{"key": "HEART", "count": 1, "mine": True}], "203": []},
+                         "a type once, its count or more people listed, mine by the list or an uncancelled own status;"
+                         " a message not asked about left out, one without reactions there and empty")
+        self.assertEqual(larkagentx.reaction_tally(d, "", None)["202"], [{"key": "HEART", "count": 1, "mine": False}])
+
+    def test_reaction_counts_asks_by_message_and_leaves_out_what_was_not_answered(self):
+        S.api_answers["reactions.PullReactionsRequest"] = {"messageReactions": [
+            {"messageId": "201", "reactions": [{"type": "DONE", "count": 2, "userIds": [ME]}]}]}
+        got = self.b.reaction_counts(["201", "202", "201", ""])
+        self.assertEqual(got, {"201": [{"key": "DONE", "count": 2, "mine": True}], "202": []})
+        self.assertEqual(S.api_calls[-1], ("reactions.PullReactionsRequest", {"messageIds": ["201", "202"]}))
+        S.api_answers["reactions.PullReactionsRequest"] = {"status": 503}
+        with self.assertRaises(BackendError):
+            self.b.reaction_counts(["201"])
+
+    def test_pinned_chats_are_the_chat_shortcuts_in_order(self):
+        S.api_answers["feed.PullShortcutsRequest"] = {"shortcuts": [
+            {"id": "502", "type": 1, "position": 0}, {"id": "doc_x", "type": 2}, {"id": "500", "type": "1"},
+            {"id": "502", "type": 1}, {"id": "abc", "type": 1}], "hasMore": False}
+        self.assertEqual(self.b.pinned_chats(), ["502", "500"], "chats only, each once, as Feishu orders them")
+        self.assertEqual(S.api_calls[-1], ("feed.PullShortcutsRequest", {"position": 0, "count": 100}))
+        S.api_answers["feed.PullShortcutsRequest"] = {"shortcuts": [], "hasMore": False}
+        self.assertEqual(self.b.pinned_chats(), [])
+        S.api_answers["feed.PullShortcutsRequest"] = {"status": 500}
+        with self.assertRaises(BackendError):
+            self.b.pinned_chats()
+
+    def _uploading(self, answers):
+        """The file host answers these in turn (requests.post faked once a test); what was posted."""
+        if not hasattr(self, "_answers"):
+            import requests
+
+            self._answers, self._posted = [], []
+
+            def post(url, **kw):
+                self._posted.append(dict(kw, url=url))
+                a = self._answers.pop(0)
+                if isinstance(a, BaseException):
+                    raise a
+                return a
+
+            requests.post = post
+            self.addCleanup(delattr, requests, "post")
+            self.addCleanup(setattr, larkagentx, "as_file", larkagentx.as_file)
+            larkagentx.as_file = lambda pkt, uploaded: dict(pkt, file=dict(uploaded))
+            patcher = patch.dict(sys.modules, _fake_pan()[1])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self._answers[:] = answers
+        del self._posted[:]
+        return self._posted
+
+    def test_a_file_is_uploaded_in_checked_parts_then_sent_as_a_file_message(self):
+        import zlib
+
+        data = b"x" * (larkagentx.UPLOAD_PART + 10)
+        pan = _fake_pan()[0]
+        answers = [_Upload(200, pan.CreateFileUploadResponse(uploadId="file_v3_up1").SerializeToString()),
+                   _Upload(200, pan.UploadFilePartResponse(partId=1, crc32=zlib.crc32(data[:larkagentx.UPLOAD_PART]))
+                           .SerializeToString()),
+                   _Upload(200, pan.UploadFilePartResponse(partId=2, crc32=zlib.crc32(data[larkagentx.UPLOAD_PART:]))
+                           .SerializeToString()),
+                   _Upload(200, pan.CompleteFileUploadResponse(code=0).SerializeToString())]
+        posted = self._uploading(answers)
+        mid = self.b.send_file("500", data, "周报.pdf", "application/pdf")
+        self.assertTrue(mid)
+        self.assertEqual([p["url"].rsplit("/", 2)[-2:] for p in posted],
+                         [["upload", "create"], ["upload", "part"], ["upload", "part"], ["upload", "complete"]])
+        self.assertEqual([p["params"] for p in posted[1:3]], [{"upload_id": "file_v3_up1", "part_id": 1},
+                                                              {"upload_id": "file_v3_up1", "part_id": 2}])
+        self.assertIs(posted[0]["cookies"], self.b._client.auth.cookies, "the session's own cookies")
+        self.assertEqual(json.loads(posted[3]["data"])["partToCrc32"],
+                         {"1": zlib.crc32(data[:larkagentx.UPLOAD_PART]), "2": zlib.crc32(data[larkagentx.UPLOAD_PART:])})
+        self.assertEqual(S.posts[-1]["file"], {"key": "file_v3_up1", "name": "周报.pdf", "size": len(data),
+                                               "mime": "application/pdf"})
+
+    def test_nothing_is_sent_when_any_upload_step_fails(self):
+        before = len(S.posts)
+        pan = _fake_pan()[0]
+        good_create = _Upload(200, pan.CreateFileUploadResponse(uploadId="up2").SerializeToString())
+        for answers, words in (([_Upload(500)], "HTTP 500"), ([_Upload(401)], "登录已失效"),
+                               ([R.ConnectionError("down")], "连不上"),
+                               ([_Upload(200, pan.CreateFileUploadResponse(uploadId="").SerializeToString())], "编号"),
+                               ([good_create, _Upload(200, pan.UploadFilePartResponse(partId=1, crc32=1)
+                                                      .SerializeToString())], "校验和"),
+                               ([good_create, _Upload(200, pan.UploadFilePartResponse(partId=1, crc32=891568578)
+                                                      .SerializeToString()),
+                                 _Upload(200, pan.CompleteFileUploadResponse(code=7).SerializeToString())], "code 7")):
+            self._uploading(list(answers))
+            with self.assertRaises(SendRejected) as caught:
+                self.b.send_file("500", b"abc", "a.txt")
+            self.assertIn(words, caught.exception.message)
+        self.assertEqual(len(S.posts), before, "no message went out")
+        for data, name in ((b"", "a.txt"), (b"abc", ""), (b"abc", "../a"), (b"abc", "a\nb"), (b"abc", "x" * 256)):
+            with self.assertRaises(SendRejected):
+                self.b.send_file("500", data, name)

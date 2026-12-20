@@ -9,7 +9,7 @@
   "icon": "assets/icon.png",
   "tags": ["飞书", "Lark", "聊天", "收件箱", "知识库", "OpenMate"],
   "engines": {"persona": ">=202611220000", "extension_protocol": 1},
-  "runtime": {"command": "bin/openmate-feishu"},
+  "runtime": {"command": "bin/openmate-feishu", "http": true},
   "activation_events": ["on_startup"],
   "contributes": {
     "connectors": [
@@ -57,6 +57,9 @@
     ],
     "usage": [
       {"id": "starkmesh", "name": "StarkMesh"}
+    ],
+    "messaging": [
+      {"id": "matefeishu", "name": "飞书", "icon": "chat", "capabilities": ["send", "attachments", "reactions", "pinned"]}
     ]
   },
   "configuration": {
@@ -565,6 +568,12 @@
         "description": "“今天”页的书签，一行一个：标题 | https://链接 | 说明（说明可以不写）。只认 https 链接，最多 30 个。",
         "items": {"type": "string", "maxLength": 2200},
         "maxItems": 30
+      },
+      "messaging_pinned_only": {
+        "type": "boolean",
+        "title": "消息页默认只看置顶会话",
+        "description": "Persona「消息」页的飞书列表顶层只列你在飞书里置顶的会话，其余收进一行「其他会话（N）」，点开再看。",
+        "default": false
       }
     }
   },

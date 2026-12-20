@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import types
+import zlib
 from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
@@ -67,6 +68,17 @@ MEMBERS_PAGES = 20  # …at most this many pages (2000 people and bots; a longer
 TEXT, POST, SYSTEM, CARD = 4, 2, 6, 14
 IMAGE = 5
 IMAGE_MOST = 10 << 20  # a picture sent (the core checks and copies it first: images.take)
+# a file sent (send_file, Persona's Messages page): its message type, at most this big, uploaded in parts this big as
+# file type 1 (pan.CompleteFileUploadRequest.FileType); the upload's id is the file's key. After nwverse/persona-extensions
+# extensions/larkx/src/larkx_persona/real.py (MESSAGE_FILE, UPLOAD_*) at 4a1d71b580ab9674d455bf4bf9396832a97e6487
+FILE = 3
+FILE_MOST = 30 << 20
+UPLOAD_FILE_TYPE = 1
+UPLOAD_PART = 4 << 20
+UPLOAD_WAIT = 60
+_UPLOAD_KEY = re.compile(r"[\w\-.]{1,200}")  # fullmatch
+SHORTCUT_CHAT = 1  # feed.Shortcut.Type CHAT: a chat pinned to the top of the account's feed (置顶)
+SHORTCUTS_MOST = 100  # pinned items asked for in one feed.PullShortcutsRequest
 MERGE_FORWARD, CALENDAR, SHARE_CALENDAR_EVENT, GENERAL_CALENDAR = 11, 12, 16, 18
 # message types whose text an older version read poorly: their chats are read again once (core: render_version)
 RENDER_VERSION = "10"  # 7: a text whose content is empty takes the links of its preview hang points; 8: DLP marks;
@@ -696,6 +708,15 @@ def also_to_chat(pkt, parent_id: str, mark: str):
     return pkt
 
 
+def _upload_headers(auth) -> Dict[str, str]:
+    """The headers the web client sends to the file host with an upload (a picture, a file's parts)."""
+    region = auth.region
+    return {"origin": region.web_origin, "referer": region.web_origin + "/", "x-source": "web",
+            "x-appid": str(getattr(auth, "gateway_app_id", "") or ""), "locale": region.locale,
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/150.0.0.0 Safari/537.36"}
+
+
 def as_image(pkt, token: str):
     """LarkAgentX's text packet (build_send_message_packet, its place already decided: a thread, a topic, a quote)
     made a picture: type IMAGE, its content only the uploaded picture's cryptoToken (what the web client sends)."""
@@ -708,6 +729,54 @@ def as_image(pkt, token: str):
     req.content.cryptoToken = str(token)
     pkt.payload = req.SerializeToString()
     return pkt
+
+
+def as_file(pkt, uploaded: dict):
+    """LarkAgentX's text packet (its place already decided, as for as_image) made a file: type FILE, its content only
+    the uploaded file's key, name, size and type (send_file). After nwverse/persona-extensions
+    extensions/larkx/src/larkx_persona/real.py (send_media) at 4a1d71b580ab9674d455bf4bf9396832a97e6487."""
+    from larkx.proto import lark_all_pb2
+
+    req = lark_all_pb2.messages.PutMessageRequest()
+    req.ParseFromString(pkt.payload)
+    req.type = FILE
+    req.ClearField("content")
+    req.content.fileKey = str(uploaded["key"])
+    req.content.fileName = str(uploaded["name"])
+    req.content.fileSize = int(uploaded["size"])
+    if uploaded.get("mime"):
+        req.content.fileMime = str(uploaded["mime"])
+    pkt.payload = req.SerializeToString()
+    return pkt
+
+
+def reaction_tally(d: dict, user_id: str, only: Optional[Set[str]] = None) -> Dict[str, List[dict]]:
+    """{message id: [{"key", "count", "mine"}]} from a reactions.PullReactionsResponse read back (protobuf_to_dict):
+    each reaction type on each message once, in Feishu's order, with how many put it (its count, or the people listed
+    when that is more) and whether user_id is one of them (listed, or the response's own selfReactionStatus, not
+    cancelled). Every message of only that Feishu answered about is there, an empty list when it has none."""
+    out: Dict[str, List[dict]] = {}
+    uid = str(user_id or "")
+    if not isinstance(d, dict):
+        return out
+    mine = set()
+    for st in d.get("selfReactionStatus") or []:
+        if isinstance(st, dict) and not st.get("isCancelled") and uid and str(st.get("userId") or uid) == uid:
+            mine.add((str(st.get("messageId") or ""), str(st.get("reactionType") or "")))
+    for mr in d.get("messageReactions") or []:
+        mid = str((mr or {}).get("messageId") or "") if isinstance(mr, dict) else ""
+        if not mid or (only is not None and mid not in only):
+            continue
+        rows = out.setdefault(mid, [])
+        for r in mr.get("reactions") or []:
+            key = str(r.get("type") or "") if isinstance(r, dict) else ""
+            if not key or len(key) > 100 or any(x["key"] == key for x in rows):
+                continue
+            users = {str(x) for x in (r.get("userIds") or []) + (r.get("chatterIds") or []) if x}
+            count = max(_int(r.get("count")), len(users))
+            if count > 0:
+                rows.append({"key": key, "count": count, "mine": bool(uid) and (uid in users or (mid, key) in mine)})
+    return out
 
 
 def image_token(body: bytes) -> str:
@@ -2487,6 +2556,59 @@ class LarkXBackend(Backend):
             raise failed
         return out
 
+    def reaction_counts(self, message_ids: List[str]) -> Dict[str, List[dict]]:
+        """The reactions on these messages, for Persona's Messages page (reaction_tally): {message id: [{"key",
+        "count", "mine"}]} of those Feishu answered about, the others left out (not known). Read-only. BackendError
+        when none could be asked."""
+        client, me = self._signed_in()
+        ids = list(dict.fromkeys(_id(m) for m in message_ids if _id(m)))
+        out: Dict[str, List[dict]] = {}
+        failed: Optional[BackendError] = None
+        answered = False
+        for i in range(0, len(ids), REACTIONS_ASK_MOST):
+            part = ids[i:i + REACTIONS_ASK_MOST]
+            try:
+                resp = self._answer(client.api("reactions.PullReactionsRequest", {"messageIds": part}) or {},
+                                    "读取表情回应")
+            except BackendError as e:
+                failed = failed or e
+                continue
+            except Exception as e:
+                failed = failed or self._net(e, "读取表情回应")
+                continue
+            if _packet_only(resp, ("messageReactions", "selfReactionStatus")):
+                failed = failed or BackendError("飞书没有给出表情回应", "unreachable")
+                continue
+            answered = True
+            got = reaction_tally(resp, me.id, set(part))
+            out.update({mid: got.get(mid, []) for mid in part})
+        if failed is not None and not answered:
+            raise failed
+        return out
+
+    def pinned_chats(self) -> List[str]:
+        """The chats the account pinned to the top of its feed (置顶), in Feishu's order: the chat shortcuts of a
+        feed.PullShortcutsRequest (other kinds, a document or a mailbox, left out). Read-only. BackendError when it
+        could not be read."""
+        client, _ = self._signed_in()
+        try:
+            resp = self._answer(client.api("feed.PullShortcutsRequest", {"position": 0, "count": SHORTCUTS_MOST}) or {},
+                                "读取置顶会话")
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, "读取置顶会话")
+        if _packet_only(resp, ("shortcuts", "hasMore", "currentVersion")):
+            raise BackendError("飞书没有给出置顶会话", "unreachable")
+        out: List[str] = []
+        for s in resp.get("shortcuts") or []:
+            if not isinstance(s, dict) or _int(s.get("type")) != SHORTCUT_CHAT:
+                continue
+            cid = _id(s.get("id"))
+            if cid.isdigit() and cid not in out:
+                out.append(cid)
+        return out
+
     def my_reads(self, message_ids: List[str]) -> Dict[str, bool]:
         """Backend.my_reads (inbox_read_reply): whether the account has read each message, by where its own read
         position is now: a line in the main stream (a direct chat's too) by its chat's readPosition (entities.Chat), a
@@ -4188,13 +4310,9 @@ class LarkXBackend(Backend):
         auth = client.auth
         region = auth.region
         R = self.lx.requests
-        headers = {"origin": region.web_origin, "referer": region.web_origin + "/", "x-source": "web",
-                   "x-appid": str(getattr(auth, "gateway_app_id", "") or ""), "locale": region.locale,
-                   "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                                 "Chrome/150.0.0.0 Safari/537.36"}
         try:
-            r = R.post(region.file_host + "/api/image", files={"image": ("image", data, mime)}, headers=headers,
-                       cookies=auth.cookies, timeout=60)
+            r = R.post(region.file_host + "/api/image", files={"image": ("image", data, mime)},
+                       headers=_upload_headers(auth), cookies=auth.cookies, timeout=60)
         except R.exceptions.RequestException as e:
             raise SendRejected("上传图片时连不上%s（%s）" % (self.region.label, type(e).__name__))
         status = _int(getattr(r, "status_code", 0))
@@ -4210,6 +4328,81 @@ class LarkXBackend(Backend):
             raise SendRejected("%s收下了图片，但回答里没有图片的凭据，图片没有发出" % self.region.label)
         return token
 
+    #: send_file: a file of any kind, uploaded to the file host and sent as a FILE message (Persona's Messages page)
+    can_send_files = True
+
+    def send_file(self, chat_id: str, data: bytes, name: str, mime: str = "") -> str:
+        """Backend.send_file: the file (its bytes and its name) uploaded as the web client does (the file host's
+        /upload/create, then each part, then /upload/complete, with the session's cookies; the upload's id is the
+        file's key), then sent as a FILE message of its own into the chat, the place send() gives a new text. Only by
+        the session that uploaded it. SendRejected while nothing was sent: an upload that failed sends nothing. After
+        nwverse/persona-extensions extensions/larkx/src/larkx_persona/real.py (upload, _upload_file, send_media) at
+        4a1d71b580ab9674d455bf4bf9396832a97e6487."""
+        client, _ = self._session()
+        if client is None:
+            raise SendRejected("还没有登录%s" % self.region.label)
+        data = bytes(data or b"")
+        if not data or len(data) > FILE_MOST:
+            raise SendRejected("文件是空的或超过 %d MB" % (FILE_MOST >> 20))
+        name = str(name or "").strip()
+        if (not name or name in (".", "..") or len(name.encode("utf-8")) > 255
+                or re.search(r"[/\\\x00-\x1f\x7f]", name)):
+            raise SendRejected("文件名不对（不能为空、不能有斜杠或控制字符，最长 255 字节）")
+        mime = str(mime or "").strip()[:100]
+        uploaded = self._upload_file(client, data, name, mime)
+        return self.send(chat_id, "[文件]", _file=uploaded, _client=client)
+
+    def _upload_file(self, client, data: bytes, name: str, mime: str) -> dict:
+        """{"key", "name", "size", "mime"} of the file uploaded to the file host in parts, each checked by its CRC-32
+        (pan.CreateFileUploadRequest, pan.UploadFilePartResponse, pan.CompleteFileUploadRequest); SendRejected when
+        any step was not taken (nothing is sent without it)."""
+        from larkx.proto import lark_all_pb2
+
+        created = self._file_post(client, "/upload/create", "创建上传", lark_all_pb2.pan.CreateFileUploadResponse,
+                                  lark_all_pb2.pan.CreateFileUploadRequest(
+                                      fileType=UPLOAD_FILE_TYPE, fileName=name, fileSize=len(data)).SerializeToString(),
+                                  "application/x-protobuf")
+        upload_id = str(created.uploadId or "")
+        if not _UPLOAD_KEY.fullmatch(upload_id):
+            raise SendRejected("%s没有给出这次上传的编号，文件没有发出" % self.region.label)
+        complete = lark_all_pb2.pan.CompleteFileUploadRequest(uploadId=upload_id, fileType=UPLOAD_FILE_TYPE,
+                                                              fileName=name, mime=mime)
+        for part_id, start in enumerate(range(0, len(data), UPLOAD_PART), 1):
+            chunk = data[start:start + UPLOAD_PART]
+            what = "上传第 %d 块" % part_id
+            part = self._file_post(client, "/upload/part", what, lark_all_pb2.pan.UploadFilePartResponse, chunk,
+                                   "application/octet-stream", params={"upload_id": upload_id, "part_id": part_id})
+            crc = zlib.crc32(chunk)
+            if part.partId != part_id or part.crc32 != crc:
+                raise SendRejected("%s时校验和对不上，文件没有发出" % what)
+            complete.partToCrc32[part_id] = crc
+        done = self._file_post(client, "/upload/complete", "完成上传", lark_all_pb2.pan.CompleteFileUploadResponse,
+                               complete.SerializeToString(), "application/x-protobuf")
+        if done.code != 0:
+            raise SendRejected("%s没有完成这次上传（code %d），文件没有发出" % (self.region.label, _int(done.code)))
+        return {"key": upload_id, "name": name, "size": len(data), "mime": mime}
+
+    def _file_post(self, client, path: str, what: str, answer, data: bytes, content_type: str, params=None):
+        """One step of a file's upload to the file host, its answer read as answer (a protobuf message class);
+        SendRejected when the step was not taken or its answer cannot be read."""
+        auth = client.auth
+        R = self.lx.requests
+        headers = dict(_upload_headers(auth), **{"content-type": content_type})
+        try:
+            r = R.post(auth.region.file_host + path, data=data, params=params, headers=headers, cookies=auth.cookies,
+                       timeout=UPLOAD_WAIT, allow_redirects=False)
+        except R.exceptions.RequestException as e:
+            raise SendRejected("%s时连不上%s（%s），文件没有发出" % (what, self.region.label, type(e).__name__))
+        status = _int(getattr(r, "status_code", 0))
+        if status == 401:
+            raise SendRejected("%s登录已失效，文件没有发出" % self.region.label)
+        if status != 200:
+            raise SendRejected("%s时%s回答 HTTP %d，文件没有发出" % (what, self.region.label, status))
+        try:
+            return answer.FromString(bytes(r.content or b""))
+        except Exception:
+            raise SendRejected("%s时%s的回答看不懂，文件没有发出" % (what, self.region.label))
+
     def formatted_words(self, text: str, mentions: list) -> str:
         """Backend.formatted_words: the post's words as they read back (tree_words)."""
         try:
@@ -4220,15 +4413,16 @@ class LarkXBackend(Backend):
 
     def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
              to_chat: bool = False, mentions: Optional[List[Tuple[str, str]]] = None, rich: bool = False,
-             _image: str = "", _client=None, account: str = "", in_thread: bool = False) -> str:
+             _image: str = "", _client=None, account: str = "", in_thread: bool = False,
+             _file: Optional[dict] = None) -> str:
         """Backend.send. mentions [(user id, name, offset)]: real @s (with_mentions). rich: the text in the Markdown
         subset, sent as a POST (post_tree, as_post; its @s made there), placed as a text would be. A group in topic mode
         (topic_mode) takes a reply only into its topic, the thread way, and a new message (a topic of its own) only
         from a newer client: a new message it refused so goes once more that way (newer_post), and only that one.
         _image: an uploaded picture's cryptoToken (send_image): the message is that picture, in the same place, sent
-        only by _client, the session that uploaded it. account: only as this account, checked where the session that
-        sends is taken (another one signed in by then: SendRejected, nothing sent). in_thread: into root's thread or
-        not at all (a direct chat, which has none here: SendRejected)."""
+        only by _client, the session that uploaded it. _file: an uploaded file (send_file), the same way. account: only
+        as this account, checked where the session that sends is taken (another one signed in by then: SendRejected,
+        nothing sent). in_thread: into root's thread or not at all (a direct chat, which has none here: SendRejected)."""
         if not (text or "").strip():
             raise SendRejected("消息内容是空的")
         chat_id = str(chat_id or "").strip()
@@ -4240,7 +4434,7 @@ class LarkXBackend(Backend):
                 raise SendRejected("要回复的%s消息 id 不对" % self.region.label)
         if in_thread and not root:
             raise SendRejected("没有说回到哪个话题，没有发出")
-        text, people = self._mention_list(text, mentions, rich and not _image)
+        text, people = self._mention_list(text, mentions, rich and not (_image or _file))
         client, me = self._session()
         if client is None:
             raise SendRejected("还没有登录%s" % self.region.label)
@@ -4274,13 +4468,14 @@ class LarkXBackend(Backend):
             if dm:
                 raise SendRejected("%s私聊里没有话题，没有发出" % self.region.label)
         tree = None
-        if rich and not _image:  # (after the session is taken, as a text's packet is: no wider gap before it)
+        if rich and not (_image or _file):  # (after the session is taken, as a text's packet is: no wider gap before it)
             try:
                 tree = post_tree(text, people)
             except ValueError:
                 raise SendRejected("这条消息的格式没法照写的样子发出（@ 的人要写在普通文字里，不能在代码或链接里）")
+        upload = "这个文件" if _file else "这张图片"  # what an uploaded message is, in words
         if _client is not None and client is not _client:
-            raise SendRejected("刚换了%s账号，这张图片没有发出" % self.region.label)
+            raise SendRejected("刚换了%s账号，%s没有发出" % (self.region.label, upload))
         b = self.lx.builders
         new_topic = False  # a new message to a thread-first group: a topic of its own, marked so (as_new_topic)
 
@@ -4292,6 +4487,8 @@ class LarkXBackend(Backend):
                 pkt = b.build_send_message_packet(text, chat_id, rid)
             if _image:
                 pkt = as_image(pkt, _image)
+            elif _file:
+                pkt = as_file(pkt, _file)
             elif tree is not None:
                 pkt = as_post(pkt, tree)
             elif people:
@@ -4345,8 +4542,8 @@ class LarkXBackend(Backend):
             with self._lock:
                 same = self._client is client  # right before it goes: the session that took it is still the one
             if not same:
-                raise SendRejected(("刚换了%s账号，这张图片没有发出" if _client is not None else "刚换了%s账号，这条没有发出")
-                                   % self.region.label)
+                raise SendRejected("刚换了%s账号，%s没有发出" % (self.region.label,
+                                                          upload if _client is not None else "这条"))
         try:
             content = client._gateway_post(pkt)
         except Exception as e:
