@@ -109,7 +109,7 @@ class ManifestTest(unittest.TestCase):
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
-                                       "needs_hours", "bookmarks"])
+                                       "needs_hours", "bookmarks", "messaging_pinned_only"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]], [("starkmesh_key", "last4")])
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])
         self.assertNotIn("default", props["larkx_python"])
@@ -124,6 +124,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((line["type"], line["minimum"], line["maximum"], d["starkmesh_alert_left"]), ("integer", 5, 50, 10))
         self.assertEqual((d["auto_reply"], d["auto_reply_daily_most"], d["auto_reply_header"], d["auto_reply_at_asker"]),
                          (True, 20, "> 🤖 AI 代答 · {model} · {effort}", True))
+        self.assertIs(d["messaging_pinned_only"], False, "Persona's Messages list as it is unless turned on")
         self.assertEqual(props["auto_reply_full"]["type"], "boolean")
         self.assertIs(d["auto_reply_full"], True)
         self.assertIs(openmate_feishu.platform().auto_reply_full, True)
