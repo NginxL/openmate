@@ -106,9 +106,8 @@ req = gateway.request_from_dict(req_cls, {"chatIds": ["910"]})
 resp = resp_cls(); g = resp.chats["910"]; g.id = "910"; g.type = 2; g.name = "新建的群"; g.joinTimeMs = 5000; g.isDissolved = False
 d = gateway.response_to_dict(resp_cls, resp.SerializeToString())
 out["group_info"] = [cmd, list(req.chatIds), larkagentx.group_alive(d["chats"]["910"]), d["chats"]["910"]["joinTimeMs"]]
-heard = []
-b.on_reacted = heard.append
-changed = []
+heard, own, changed = [], [], []
+b.on_reacted, b.on_own_reactions = heard.append, own.append
 b.on_reactions_changed = changed.append
 pr = LA.reactions.PushReactions()
 mr = pr.messageReactions.add(); mr.messageId = "71"
@@ -122,6 +121,13 @@ resp = resp_cls(); st = resp.selfReactionStatus.add(); st.userId = "7001"; st.me
 st.nanoUpdateTime = 1763000000000000000
 out["reactions"] = [heard, cmd, list(req.messageIds), larkagentx.reacted_by(gateway.response_to_dict(resp_cls, resp.SerializeToString()), "7001")]
 out["reactions_changed"] = changed
+resp = resp_cls(); mr = resp.messageReactions.add(); mr.messageId = "71"
+r = mr.reactions.add(); r.type = "DONE"; r.userIds.extend(["7001", "7002"]); r.count = 2
+out["reaction_counts"] = larkagentx.reaction_summary(gateway.response_to_dict(resp_cls, resp.SerializeToString()), "7001",
+                                                     {"71", "73"})
+cmd, req_cls, resp_cls = gateway.resolve_cmd("messages.PutReadMessagesRequest")
+req = gateway.request_from_dict(req_cls, {"chatId": "910", "maxPosition": 40, "messageIds": ["71"]})
+out["mark_read"] = [own, cmd, req.chatId, req.maxPosition, list(req.messageIds)]
 pm = LA.messages.PushMessagesRequest()
 x = pm.messages["81"]; x.id = "81"; x.rootId = "80"; x.threadId = "80"; x.threadMessageType = 2
 x.syncToChatMessageType = 2; x.syncToChatRelatedMessageId = 82; x.syncToChatThreadRootId = 80
@@ -650,6 +656,11 @@ class RealLarkAgentXTest(unittest.TestCase):
         self.assertEqual(out["groups_page"], [82, 2, 100, ["910", "913"], True, 77, {"910": 5}])
         self.assertEqual(out["group_info"], [64, ["910"], True, 5000])
         self.assertEqual(out["reactions_changed"], [["71", "72"]], "anyone's change, for the Messages page")
+        self.assertEqual(out["reaction_counts"], {"71": [{"key": "DONE", "count": 2, "mine": True}], "73": []},
+                         "counts and the account's own part, decoded by the real classes")
+        self.assertEqual(out["mark_read"][0], [["71"]], "the account's own reaction reaches the archive's listener")
+        self.assertEqual(out["mark_read"][2:], ["910", 40, ["71"]], "what LarkAgentX's own mark_read sends")
+        self.assertIsInstance(out["mark_read"][1], int)
         self.assertEqual(out["reactions"], [[["71"]], 24, ["71", "73"], {"73": 1763000000.0}],
                          "a real push names the message with the account's reaction; a real answer's own status")
         none = {"thread_type": 2, "thread_known": True, "send_to_chat": False, "sync_type": 0, "sync_related": "",
