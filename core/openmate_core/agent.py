@@ -1681,9 +1681,10 @@ class AgentRunner:
         kind = _known_kind(chat, row["chat_id"])
         topic = thread_key or row.get("root_id") or row["id"]
         if not kind:
-            # its kind not known (its details could not be read): in a topic, the topic's; outside one, the chat's
-            # own as a private chat's (once it is known to be one, it goes on with it)
-            if topic != row["id"]:
+            # its kind not known (its details could not be read): in a topic (a thread-first group's root too: its
+            # thread_id is its own), the topic's; outside one, the chat's own as a private chat's (once it is known to
+            # be one, it goes on with it)
+            if topic != row["id"] or row.get("thread_id"):
                 return "s:%s:topic:%s:%s" % (name, row["chat_id"], topic)
             return "s:%s:dm:%s" % (name, row["chat_id"])
         if kind == "dm":

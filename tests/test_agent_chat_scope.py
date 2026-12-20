@@ -178,6 +178,8 @@ class ScopedTest(unittest.TestCase):
         self.assertEqual((second["conv_key"], second["session_id"]), (first["conv_key"], first["session_id"]))
         row = {"chat_id": unseen, "id": "m9", "root_id": "m1"}
         self.assertEqual(h.app.agent._scoped_key("/w", row), "s:/w:topic:%s:m1" % unseen, "in a topic: the topic's")
+        root = {"chat_id": unseen, "id": "m1", "root_id": "", "thread_id": "m1"}  # a thread-first group's root
+        self.assertEqual(h.app.agent._scoped_key("/w", root, "m1"), "s:/w:topic:%s:m1" % unseen, "its replies' one")
 
     def test_without_the_account_each_private_chat_keeps_its_own(self):
         h = self.h
