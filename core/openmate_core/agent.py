@@ -1357,10 +1357,9 @@ class AgentRunner:
         agent), decided before anything is said, put or handed over. Not written: yes."""
         if not self.chat_filters:
             return True
-        chat = self.store.get_chat(row["chat_id"])
-        kind = (chat or {}).get("kind")
+        kind = _known_kind(self.store.get_chat(row["chat_id"]), row["chat_id"])
         # a chat whose kind is not known (its details could not be read): each kind's rule must take it
-        kinds = [kind] if kind in ("dm", "group") else ["dm", "group"]
+        kinds = [kind] if kind else ["dm", "group"]
         entry = "routes" if route is not None else "agent"
         for k in kinds:
             rule = self.chat_filters.get((k, entry))
@@ -1679,18 +1678,21 @@ class AgentRunner:
         message; a request outside a topic opens its own). A private chat not surely the one with oneself (no account,
         no peer) keeps its own."""
         chat = self.store.get_chat(row["chat_id"])
-        kind = (chat or {}).get("kind")
-        if kind not in ("dm", "group"):
-            # its kind not known (its details could not be read): the request's thread, as a group's topic would
-            # be, though a private chat's has none (row["id"]): a later one of it, its kind known, goes on as usual
-            return "s:%s:topic:%s:%s" % (name, row["chat_id"], thread_key or row.get("root_id") or row["id"])
+        kind = _known_kind(chat, row["chat_id"])
+        topic = thread_key or row.get("root_id") or row["id"]
+        if not kind:
+            # its kind not known (its details could not be read): in a topic, the topic's; outside one, the chat's
+            # own as a private chat's (once it is known to be one, it goes on with it)
+            if topic != row["id"]:
+                return "s:%s:topic:%s:%s" % (name, row["chat_id"], topic)
+            return "s:%s:dm:%s" % (name, row["chat_id"])
         if kind == "dm":
             me = getattr(self.app, "account", None)
             peer = str((chat or {}).get("peer_id") or "")
             if me is not None and getattr(me, "id", "") and peer == str(me.id):
                 return "s:%s:self" % name
             return "s:%s:dm:%s" % (name, row["chat_id"])
-        return "s:%s:topic:%s:%s" % (name, row["chat_id"], thread_key or row.get("root_id") or row["id"])
+        return "s:%s:topic:%s:%s" % (name, row["chat_id"], topic)
 
     def _recalled(self, chat_id: str, message_id: str) -> bool:
         return self.store.seen_has("recalled:%s:%s" % (chat_id, message_id))
@@ -6582,6 +6584,20 @@ def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thre
     if placement == "thread_chat" and root_id:
         return {"reply_to": request_id, "root": root_id, "to_chat": True}
     return {"reply_to": request_id, "root": root_id or old_root, "to_chat": False}
+
+
+def _known_kind(chat: Optional[dict], chat_id: str) -> str:
+    """"dm" or "group" when the store surely knows the chat's kind, else "": a chat a message was stored in before its
+    details could be read is a "group" with no name (as ConnectorApp.ingest asks again: no name, or the id as one)."""
+    if not chat:
+        return ""
+    if chat.get("kind") == "dm":
+        return "dm"
+    name = str(chat.get("name") or "")
+    if chat.get("kind") == "group" and ((name and name != chat_id) or int(chat.get("members") or 0) > 0
+                                        or chat.get("topic")):
+        return "group"
+    return ""
 
 
 def _other_id(row: dict, mid) -> str:

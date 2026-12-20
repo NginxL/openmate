@@ -99,6 +99,14 @@ class FiltersTest(unittest.TestCase):
                 self.assertIsNone(h.app.store.get_chat(row["chat_id"]))
                 self.assertIs(h.app.agent._chat_admits(row, None), taken)
 
+    def test_a_chat_stored_before_its_details_were_read_is_of_a_kind_not_known(self):
+        unseen = "chat_example_unseen"  # the service says nothing of it: the store keeps a nameless "group"
+        h = agent(self, agent_ack_reaction="THINKING", agent_chat_filters=["私聊 agent deny " + unseen])
+        nothing_taken(self, h, ask(h, "/agent 详情没读到的会话", chat=unseen))
+        self.assertEqual(h.app.store.get_chat(unseen)["kind"], "group", "what the store says: not sure")
+        h2 = agent(self, agent_chat_filters=["群聊 agent allow " + unseen])
+        running(h2, ask(h2, "/agent 两类规则都放行就接", chat=unseen))
+
     def test_wechat_has_no_such_setting(self):
         from test_wechat_platform import wechat
 
@@ -161,9 +169,15 @@ class ScopedTest(unittest.TestCase):
         self.assertEqual(again["session_id"], first["session_id"])
         self.assertEqual(len(h.http.starts()), 1)
 
-    def test_a_chat_of_a_kind_not_known_keeps_its_thread(self):
-        row = {"chat_id": "chat_example_not_known", "id": "m1", "root_id": ""}
-        self.assertEqual(self.h.app.agent._scoped_key("/w", row), "s:/w:topic:chat_example_not_known:m1")
+    def test_a_chat_of_a_kind_not_known_is_one_outside_topics(self):
+        h = self.h
+        unseen = "chat_example_unseen"
+        first = running(h, ask(h, "/w 第一件", chat=unseen))
+        self.assertEqual(first["conv_key"], "s:/w:dm:" + unseen, "as a private chat's: it goes on once known")
+        second = running(h, ask(h, "/w 第二件", chat=unseen))  # (nothing can be posted there: no answer waited for)
+        self.assertEqual((second["conv_key"], second["session_id"]), (first["conv_key"], first["session_id"]))
+        row = {"chat_id": unseen, "id": "m9", "root_id": "m1"}
+        self.assertEqual(h.app.agent._scoped_key("/w", row), "s:/w:topic:%s:m1" % unseen, "in a topic: the topic's")
 
     def test_without_the_account_each_private_chat_keeps_its_own(self):
         h = self.h

@@ -179,10 +179,11 @@ def _react_do(app, a: Dict, key: str, as_asked) -> dict:
 
     row, emoji, active = _react_target(app, a)
     chat_id, mid = row["chat_id"], row["id"]
+    # the account it is done as, taken before as_asked checks it: the archive takes its reactions only for that one
+    epoch = app.account_epoch()
 
     def run():
         as_asked()
-        epoch = app.account_epoch()  # the account it is done as: the archive takes its reactions only for that one
         if not app.signed_in:
             raise _error("还没有登录飞书，没有改表情回应")
         (app.backend.react if active else app.backend.unreact)(chat_id, mid, emoji)
