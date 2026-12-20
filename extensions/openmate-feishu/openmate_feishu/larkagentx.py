@@ -1378,6 +1378,8 @@ class LarkXBackend(Backend):
     """Thread-safe: the session, the sign-in flows and the caches are behind one lock; network calls run outside it."""
 
     render_version = RENDER_VERSION
+    #: Persona's Messages page (messaging.py): told the messages whose reactions changed, anyone's (a push)
+    on_reactions_changed: Optional[Callable[[List[str]], None]] = None
     rerender_types = RERENDER_TYPES
     rerender_empty = RERENDER_EMPTY
     done_marks = True  # a chat's 完成
@@ -2676,6 +2678,15 @@ class LarkXBackend(Backend):
         except Exception as e:
             log.info("a reaction change could not be decoded (%s)", type(e).__name__)
             return
+        seen = self.on_reactions_changed
+        if seen is not None:
+            changed = sorted({str(mr.get("messageId")) for mr in d.get("messageReactions") or []
+                              if isinstance(mr, dict) and mr.get("messageId")})
+            if changed:
+                try:
+                    seen(changed)
+                except Exception as e:
+                    log.warning("a reaction change was not shown (%s)", type(e).__name__)
         ids = set(reacted_by(d, me.id))
         extra = d.get("reactionExtraInfos") or {}
         if isinstance(extra, dict) and any(isinstance(x, dict) and str(x.get("reactionChatterId") or "") == me.id
@@ -4120,8 +4131,11 @@ class LarkXBackend(Backend):
                 self._prune_expired_caches_locked(time.monotonic())
         return name
 
-    def react(self, chat_id: str, message_id: str, reaction: str) -> None:
-        client, _ = self._signed_in()
+    def react(self, chat_id: str, message_id: str, reaction: str, account: str = "") -> None:
+        """Backend.react. account: only as that account (SendRejected, nothing put, when another is signed in)."""
+        client, me = self._signed_in()
+        if account and me.id != account:
+            raise SendRejected("刚换了%s账号，没有回应" % self.region.label)
         mid = _id(message_id)
         if not mid or not reaction:
             raise BackendError("没有要回应的消息", "not_found")
@@ -4130,8 +4144,11 @@ class LarkXBackend(Backend):
         except Exception as e:  # the service's words stay out of the user's sight; the kind is enough
             raise BackendError("飞书没有接受这个表情回应（%s）" % e.__class__.__name__, "unavailable")
 
-    def unreact(self, chat_id: str, message_id: str, reaction: str) -> None:
-        client, _ = self._signed_in()
+    def unreact(self, chat_id: str, message_id: str, reaction: str, account: str = "") -> None:
+        """Backend.unreact. account: as react's."""
+        client, me = self._signed_in()
+        if account and me.id != account:
+            raise SendRejected("刚换了%s账号，没有撤回表情" % self.region.label)
         mid = _id(message_id)
         if not mid or not reaction:
             raise BackendError("没有要撤回的表情回应", "not_found")

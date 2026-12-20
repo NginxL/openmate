@@ -38,6 +38,7 @@ folded into one row 「其他会话（N）」, which opens as a read-only list o
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -169,6 +170,7 @@ class Messaging:
         self._seen_versions: Dict[str, int] = {}
         self._poked: Set[str] = set()  # chats to name in the next event (a send, a reaction)
         self._poke_all = False
+        self._seen_recall = 0.0  # the newest recall mark the watch has named (the store's seen "recalled:…" keys)
 
     # ------------------------------------------------------------------ serving
 
@@ -221,6 +223,8 @@ class Messaging:
 
     def attach(self, app) -> None:
         self.app = app
+        if hasattr(app.backend, "on_reactions_changed"):  # anyone's reactions changed (a push): counts read again
+            app.backend.on_reactions_changed = self._reactions_pushed
         if self._watch is None:
             self._watch = threading.Thread(target=self._watch_loop, name="openmate-messaging-watch", daemon=True)
             self._watch.start()
@@ -297,36 +301,43 @@ class Messaging:
         elif method != "GET":
             raise Problem(501, "不支持这个操作", "unsupported")
         epoch, owner = _account(app, q)
-        n = len(seg)
         if method == "GET":
-            if seg == ["me"]:
-                out = {"account": "", "user_id": owner}
-                name = str(getattr(app.account, "name", "") or "")[:200]
-                if name:
-                    out["name"] = name
-                return out
-            if seg == ["conversations"]:
-                return self.conversations(app, epoch, owner, q)
-            if seg == ["pinned"]:
-                return self.pinned(app, epoch, owner)
-            if seg == ["emojis"]:
-                return {"emojis": {k: {"label": v} for k, v in EMOJI.items()},
-                        "groups": [{"title": "常用", "keys": list(EMOJI)}]}
-            if seg == ["reactions", "quick"]:
-                return {"keys": list(QUICK)}
-            if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
-                return self.timeline(app, epoch, owner, seg[1], q)
-            if n == 2 and seg[0] == "messages":
-                return self.one(app, epoch, owner, seg[1])
-            if n == 4 and seg[0] == "messages" and seg[2] == "media":
-                return self.media(app, epoch, seg[1], seg[3])
-        else:
-            if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
-                return self.send_text(app, epoch, owner, seg[1], _json(body))
-            if n == 3 and seg[0] == "conversations" and seg[2] == "attachments":
-                return self.send_attachment(app, epoch, owner, seg[1], q, body)
-            if n == 3 and seg[0] == "messages" and seg[2] == "reactions":
-                return self.react(app, epoch, owner, seg[1], _json(body))
+            out = self._get(app, epoch, owner, seg, q)
+            if not app.owns(epoch, owner=owner, settle=False):  # another account came in while it was read
+                raise _account_changed()
+            return out
+        n = len(seg)
+        if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
+            return self.send_text(app, epoch, owner, seg[1], _json(body))
+        if n == 3 and seg[0] == "conversations" and seg[2] == "attachments":
+            return self.send_attachment(app, epoch, owner, seg[1], q, body)
+        if n == 3 and seg[0] == "messages" and seg[2] == "reactions":
+            return self.react(app, epoch, owner, seg[1], _json(body))
+        raise Problem(501, "飞书（OpenMate）不支持这个操作", "unsupported")
+
+    def _get(self, app, epoch: int, owner: str, seg: List[str], q: Dict[str, str]):
+        n = len(seg)
+        if seg == ["me"]:
+            out = {"account": "", "user_id": owner}
+            name = str(getattr(app.account, "name", "") or "")[:200]
+            if name:
+                out["name"] = name
+            return out
+        if seg == ["conversations"]:
+            return self.conversations(app, epoch, owner, q)
+        if seg == ["pinned"]:
+            return self.pinned(app, epoch, owner)
+        if seg == ["emojis"]:
+            return {"emojis": {k: {"label": v} for k, v in EMOJI.items()},
+                    "groups": [{"title": "常用", "keys": list(EMOJI)}]}
+        if seg == ["reactions", "quick"]:
+            return {"keys": list(QUICK)}
+        if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
+            return self.timeline(app, epoch, owner, seg[1], q)
+        if n == 2 and seg[0] == "messages":
+            return self.one(app, epoch, owner, seg[1])
+        if n == 4 and seg[0] == "messages" and seg[2] == "media":
+            return self.media(app, epoch, seg[1], seg[3])
         raise Problem(501, "飞书（OpenMate）不支持这个操作", "unsupported")
 
     # ---- status
@@ -507,7 +518,8 @@ class Messaging:
             main, has_older, floor = self._older(app, epoch, chat_id, before, limit)
             if not main and has_older and floor is not None:
                 cursor = str(max(0, floor))  # a page of thread replies only: the next one starts below them
-        out: Dict[str, Any] = {"account": "", "messages": self._render(app, epoch, chat, main), "has_older": has_older}
+        out: Dict[str, Any] = {"account": "", "messages": self._render(app, epoch, owner, chat, main),
+                               "has_older": has_older}
         if has_newer:
             out["has_newer"] = True
         if cursor:
@@ -530,6 +542,8 @@ class Messaging:
                 raise Problem(502, str(e.args[0] if e.args else "") or "暂时读不到更早的消息，请稍后再试")
             if at_start:
                 with self._mu:
+                    if len(self._at_start) > 5000:
+                        self._at_start.clear()
                     self._at_start[(epoch, chat_id)] = True
         elif len(rows) < want:
             at_start = True
@@ -582,6 +596,7 @@ class Messaging:
     def one(self, app, epoch: int, owner: str, message_id: str) -> dict:
         row = app.store.find_message(message_id)
         if row is None:
+            self._client_ids(app, epoch, owner)  # (the journal's sends too: this message may be one from before a restart)
             hit = self._sent.get(message_id)
             if hit is not None and hit[0] == epoch and link_state(app) == "up":
                 try:  # this run's own send, its echo not in yet: read from Feishu
@@ -593,7 +608,7 @@ class Messaging:
         if row is None:
             raise Problem(404, "没有这条消息", "not_found")
         chat = self._chat(app, epoch, row["chat_id"])
-        return {"account": "", "message": self._render(app, epoch, chat, [row])[0]}
+        return {"account": "", "message": self._render(app, epoch, owner, chat, [row])[0]}
 
     def media(self, app, epoch: int, message_id: str, index: str):
         row = app.store.find_message(message_id)
@@ -614,7 +629,7 @@ class Messaging:
             raise _account_changed()
         return (mime or "application/octet-stream"), bytes(data or b"")
 
-    def _render(self, app, epoch: int, chat: dict, rows: List[dict]) -> List[dict]:
+    def _render(self, app, epoch: int, owner: str, chat: dict, rows: List[dict]) -> List[dict]:
         store = app.store
         me = _me(app)
         chat_id = chat["id"]
@@ -624,7 +639,7 @@ class Messaging:
             avatar = (store.avatars([chat_id]).get(chat_id) or ("",))[0]
             avatar = avatar if avatar.startswith("https://") and len(avatar) <= 2000 else ""
         counts = self._reaction_counts(app, epoch, [r["id"] for r in rows if not views.is_system(r)])
-        cids = self._client_ids(app, epoch)
+        cids = self._client_ids(app, epoch, owner)
         out = []
         for r in rows:
             parent = store.message(chat_id, r["parent_id"]) if r.get("parent_id") else None
@@ -658,10 +673,10 @@ class Messaging:
                 out.update(got)
         return out
 
-    def _client_ids(self, app, epoch: int) -> Dict[str, str]:
-        """message id → client id of the sends made here (this run's, and the journal's of this account)."""
+    def _client_ids(self, app, epoch: int, owner: str) -> Dict[str, str]:
+        """message id → client id of the sends made here (this run's, and the journal's of owner, the account of
+        epoch)."""
         if self._sent_loaded != epoch:
-            owner = str(getattr(app.account, "id", "") or "")
             prefix = "%s%s:" % (JOURNAL, owner)
             loaded = {}
             for key, res in app.store.sends_done(prefix, time.time() - KEEP_SENT):
@@ -769,11 +784,16 @@ class Messaging:
             raise Problem(400, "系统消息不能回应表情")
         self._destination(app, epoch, row["chat_id"])
         self._still(app, epoch, owner)
+        put = app.backend.unreact if remove else app.backend.react
         try:
-            if remove:
-                app.backend.unreact(row["chat_id"], message_id, key)
+            if _takes_account(put):  # (LarkXBackend: only as this account, checked where its session is taken)
+                put(row["chat_id"], message_id, key, account=owner)
             else:
-                app.backend.react(row["chat_id"], message_id, key)
+                put(row["chat_id"], message_id, key)
+        except SendRejected as e:  # surely not put
+            if not app.owns(epoch, owner=owner, settle=False):
+                raise _account_changed()
+            raise Problem(400, "没有回应：%s" % (e.message or "飞书拒绝了"))
         except BackendError as e:
             if e.kind == "expired":
                 raise _not_signed_in()
@@ -802,7 +822,10 @@ class Messaging:
                 raise _unknown(what)
             self._inflight.add(key)
         try:
-            if not store.send_claim(key, "messaging"):
+            if not store.send_claim(key, "messaging"):  # another request with it got there first
+                done = self._sent_before(app, owner, client, digest, what)
+                if done is not None:
+                    return done
                 raise _unknown(what)
             try:
                 mid = go()
@@ -878,6 +901,20 @@ class Messaging:
 
     # ------------------------------------------------------------------ messaging.changed
 
+    def _reactions_pushed(self, message_ids: List[str]) -> None:
+        store = self.app.store if self.app is not None else None
+        if store is None:
+            return
+        chats = set()
+        for mid in message_ids[:CHANGED_MOST]:
+            with self._mu:
+                self._reactions.pop(mid, None)
+            row = store.find_message(mid)
+            if row is not None:
+                chats.add(row["chat_id"])
+        for cid in chats:
+            self._poke(cid)
+
     def _poke(self, chat_id: Optional[str]) -> None:
         with self._mu:
             if chat_id:
@@ -902,7 +939,9 @@ class Messaging:
         if state != self._seen:  # (also the first look: a setting changed restarts the program)
             self._seen = state
             self._seen_changes, self._seen_seq, self._seen_gen, self._seen_versions = changes, _max_seq(store), None, {}
-            self._emit({"source": SOURCE, "settings_changed": True})
+            self._seen_recall = _recall_mark(store)
+            self._forget_other(state[2])
+            self._emit({"source": SOURCE, "settings_changed": True})  # (no conversations named: read everything)
             return
         if state[0] not in ("up", "down"):
             return
@@ -912,6 +951,8 @@ class Messaging:
             ids |= self._poked
             every = self._poke_all
             self._poked, self._poke_all = set(), False
+        recalled, self._seen_recall = _newest_recall(store, self._seen_recall)  # (a recall writes no message row)
+        ids |= recalled
         if changes != self._seen_changes:
             self._seen_changes = changes
             new, top = _rows_since(store, self._seen_seq)
@@ -928,6 +969,14 @@ class Messaging:
             self._emit({"source": SOURCE})
         elif ids:
             self._emit({"source": SOURCE, "conversations": sorted(ids)})
+
+    def _forget_other(self, epoch: int) -> None:
+        """What was kept for another generation (another account's, or before a sign-out) goes."""
+        with self._mu:
+            self._at_start = {k: v for k, v in self._at_start.items() if k[0] == epoch}
+            self._pinned_info = {k: v for k, v in self._pinned_info.items() if v[0] == epoch}
+            self._reactions = {k: v for k, v in self._reactions.items() if v[1] == epoch}
+            self._sent = {k: v for k, v in self._sent.items() if v[0] == epoch}
 
     def _emit(self, params: dict) -> None:
         peer = getattr(self.app, "peer", None)
@@ -980,8 +1029,11 @@ def _own_device(h) -> None:
 
 def _account(app, q: Dict[str, str]) -> Tuple[int, str]:
     """(generation, account id) of the account signed in now; not_signed_in, or account_changed for another asked."""
-    acct = getattr(app, "account", None)
-    owner = str(getattr(acct, "id", "") or "")
+    if not app.settle():  # (a sign-in being taken in: decided once it is bound; False: closing)
+        raise Problem(503, "飞书扩展正在关闭")
+    with app.lock:  # the account and its generation read together
+        owner = str(getattr(getattr(app, "account", None), "id", "") or "")
+        epoch = app.account_epoch()
     state = link_state(app)
     if state in ("loading", "error"):  # the saved sign-in not read yet (or not readable now): not signed out
         raise Problem(503, "飞书扩展正在读取登录信息，请稍后再试")
@@ -990,7 +1042,14 @@ def _account(app, q: Dict[str, str]) -> Tuple[int, str]:
     asked = q.get("account") or ""
     if asked and asked != owner:
         raise _account_changed()
-    return app.account_epoch(), owner
+    return epoch, owner
+
+
+def _takes_account(fn) -> bool:
+    try:
+        return "account" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _expect(o: dict, owner: str) -> None:
@@ -1076,6 +1135,27 @@ def _max_seq(store) -> int:
         return int(rows[0]["s"] or 0) if rows else 0
     except Exception:
         return 0
+
+
+def _recall_mark(store) -> float:
+    """The time of the newest recall mark stored (0: none)."""
+    try:
+        rows = store._all("SELECT MAX(at) AS at FROM seen WHERE key >= 'recalled:' AND key < 'recalled;'")
+        return float(rows[0]["at"] or 0.0) if rows else 0.0
+    except Exception:
+        return 0.0
+
+
+def _newest_recall(store, since: float) -> Tuple[Set[str], float]:
+    """The chats with a message recalled (the store's seen key "recalled:<chat>:<message>") after since, and the
+    newest such mark's time."""
+    try:
+        rows = store._all("SELECT key, at FROM seen WHERE key >= 'recalled:' AND key < 'recalled;' AND at > ? "
+                          "ORDER BY at LIMIT ?", (float(since), CHANGED_MOST + 1))
+    except Exception:
+        return set(), since
+    chats = {str(r["key"]).split(":", 2)[1] for r in rows if str(r["key"]).count(":") >= 2}
+    return chats, max([float(r["at"]) for r in rows] + [since])
 
 
 def _rows_since(store, seq: int) -> Tuple[Set[str], int]:

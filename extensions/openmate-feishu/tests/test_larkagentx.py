@@ -4643,6 +4643,16 @@ class MessagingBackendTest(Base):
         with self.assertRaises(BackendError):
             self.b.reaction_counts(["201"])
 
+    def test_a_reaction_only_as_the_account_asked_for(self):
+        with self.assertRaises(SendRejected):
+            self.b.react("500", "201", "OK", account="7999")
+        with self.assertRaises(SendRejected):
+            self.b.unreact("500", "201", "OK", account="7999")
+        self.assertFalse([c for c in S.api_calls if "Reaction" in c[0] and "Pull" not in c[0]], "nothing put")
+        S.api_answers["reactions.PutReactionRequest"] = {}
+        self.b.react("500", "201", "OK", account=ME)
+        self.assertEqual(S.api_calls[-1], ("reactions.PutReactionRequest", {"messageId": "201", "reactionType": "OK"}))
+
     def test_pinned_chats_are_the_chat_shortcuts_in_order(self):
         S.api_answers["feed.PullShortcutsRequest"] = {"shortcuts": [
             {"id": "502", "type": 1, "position": 0}, {"id": "doc_x", "type": 2}, {"id": "500", "type": "1"},

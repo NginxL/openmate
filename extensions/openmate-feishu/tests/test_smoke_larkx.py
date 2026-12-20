@@ -108,6 +108,8 @@ d = gateway.response_to_dict(resp_cls, resp.SerializeToString())
 out["group_info"] = [cmd, list(req.chatIds), larkagentx.group_alive(d["chats"]["910"]), d["chats"]["910"]["joinTimeMs"]]
 heard = []
 b.on_reacted = heard.append
+changed = []
+b.on_reactions_changed = changed.append
 pr = LA.reactions.PushReactions()
 mr = pr.messageReactions.add(); mr.messageId = "71"
 r = mr.reactions.add(); r.type = "DONE"; r.userIds.append("7001"); r.count = 1
@@ -119,6 +121,7 @@ req = gateway.request_from_dict(req_cls, {"messageIds": ["71", "73"]})
 resp = resp_cls(); st = resp.selfReactionStatus.add(); st.userId = "7001"; st.messageId = "73"; st.reactionType = "DONE"
 st.nanoUpdateTime = 1763000000000000000
 out["reactions"] = [heard, cmd, list(req.messageIds), larkagentx.reacted_by(gateway.response_to_dict(resp_cls, resp.SerializeToString()), "7001")]
+out["reactions_changed"] = changed
 pm = LA.messages.PushMessagesRequest()
 x = pm.messages["81"]; x.id = "81"; x.rootId = "80"; x.threadId = "80"; x.threadMessageType = 2
 x.syncToChatMessageType = 2; x.syncToChatRelatedMessageId = 82; x.syncToChatThreadRootId = 80
@@ -630,6 +633,7 @@ class RealLarkAgentXTest(unittest.TestCase):
                          "a real push: renamed (members kept), a new group read again soon")
         self.assertEqual(out["groups_page"], [82, 2, 100, ["910", "913"], True, 77, {"910": 5}])
         self.assertEqual(out["group_info"], [64, ["910"], True, 5000])
+        self.assertEqual(out["reactions_changed"], [["71", "72"]], "anyone's change, for the Messages page")
         self.assertEqual(out["reactions"], [[["71"]], 24, ["71", "73"], {"73": 1763000000.0}],
                          "a real push names the message with the account's reaction; a real answer's own status")
         none = {"thread_type": 2, "thread_known": True, "send_to_chat": False, "sync_type": 0, "sync_related": "",

@@ -20,7 +20,7 @@ import zlib
 
 from harness import Harness, wait_until
 
-from openmate_core.backend import Chat  # noqa: E402
+from openmate_core.backend import Chat, SendRejected  # noqa: E402
 from openmate_feishu import messaging  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -291,6 +291,59 @@ class ReadTest(Base):
                           "MessagingMessagePage")["messages"]
         self.assertIn(newest[1]["id"], [m["id"] for m in around])
 
+    def test_a_read_another_account_came_in_during_is_not_answered(self):
+        def switching(ids):  # Feishu answers while another account's sign-in is taken in
+            self.app._account_epoch += 1
+            return {}
+
+        self.app.backend.reaction_counts = switching
+        epoch = self.app._account_epoch
+        try:
+            status, out = self.call("GET", "conversations/chat_example_dm_a/messages")
+        finally:
+            self.app._account_epoch = epoch
+        self.assertEqual((status, out.get("code")), (409, "account_changed"), "nothing of two accounts in one answer")
+
+    def test_recalls_and_anyones_reactions_name_the_chat(self):
+        msgs = self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")["messages"]
+        asked = []
+        self.app.backend.reaction_counts = lambda ids: asked.append(ids) or {i: [] for i in ids}
+        self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")
+        n = len(self.events())
+        self.app.store.seen_add("recalled:chat_example_dm_b:%s" % msgs[0]["id"])  # (a recall writes no message row)
+        wait_until(lambda: [e for e in self.events()[n:] if e.get("conversations") == ["chat_example_dm_b"]],
+                   what="messaging.changed for the recall")
+        page = self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")["messages"]
+        self.assertEqual((page[0]["recalled"], page[0]["parts"], page[0]["text"]), (True, [], ""))
+        self.assertEqual(len(asked), 1, "counts still kept")
+        n = len(self.events())
+        self.src._reactions_pushed([msgs[-1]["id"], "msg_not_stored"])  # someone else reacted (the backend's push)
+        wait_until(lambda: [e for e in self.events()[n:] if e.get("conversations") == ["chat_example_dm_b"]],
+                   what="messaging.changed for the reaction")
+        self.get("conversations/chat_example_dm_b/messages", "MessagingMessagePage")
+        self.assertEqual(asked[-1], [msgs[-1]["id"]], "that message's counts read again")
+
+    def test_one_sent_before_a_restart_is_found_while_its_echo_is_not_in(self):
+        from openmate_core.backend import Message
+
+        me = self.world.me.id
+        key = "messaging:%s:%s" % (me, "12121212-0000-4000-8000-000000000001")
+        self.assertTrue(self.app.store.send_claim(key, "messaging"))
+        self.app.store.send_finish(key, "done", {"digest": "x", "chat": "chat_example_dm_a",
+                                                 "message_id": "msg_example_unstored"})
+        self.app.backend.quoted_message = lambda chat, mid: Message(
+            id=mid, chat_id=chat, position=99, sender_id=me, mine=True, text="回显还没到")
+        d = tempfile.mkdtemp(prefix="om-msg-")
+        self.addCleanup(shutil.rmtree, d, True)
+        again = messaging.Messaging(os.path.join(d, "s"))  # the next run: nothing of the last in memory
+        again.start()
+        self.addCleanup(again.stop)
+        again.attach(self.app)
+        self.sock = os.path.join(d, "s")
+        msg = self.get("messages/msg_example_unstored", "MessagingMessageAnswer")["message"]
+        self.assertEqual((msg["text"], msg["mine"], msg["client_id"]),
+                         ("回显还没到", True, "12121212-0000-4000-8000-000000000001"))
+
     def test_unknown_routes_and_chats(self):
         self.assertEqual(self.call("GET", "conversations/chat_nope/messages")[0], 404)
         status, out = self.call("GET", "accounts")
@@ -491,6 +544,17 @@ class WriteTest(Base):
         self.assertEqual(self.call("POST", "messages/msg_nope/reactions", {"key": "OK"})[0], 404)
         system = self.app.store.messages_before("chat_example_team", None, 10)[0]
         self.assertEqual(self.call("POST", "messages/%s/reactions" % system["id"], {"key": "OK"})[0], 400)
+        asked = []
+
+        def react(chat_id, message_id, reaction, account=""):
+            asked.append(account)
+            if account != "user_someone_else":
+                raise SendRejected("刚换了账号，没有回应")
+
+        self.app.backend.react = react
+        status, out = self.call("POST", path, {"key": "OK"})
+        self.assertEqual(asked, [self.world.me.id], "only as the account asked for")
+        self.assertEqual(status, 400, "surely not put: not unknown")
 
 
 class PinnedTest(Base):
