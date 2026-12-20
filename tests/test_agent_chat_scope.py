@@ -88,6 +88,17 @@ class FiltersTest(unittest.TestCase):
         m = h.world.push(TEAM, "user_example_a", "/agent 帮忙查一下")
         nothing_taken(self, h, m)
 
+    def test_a_chat_of_a_kind_not_known_must_pass_each_kind_s_rule(self):
+        row = {"chat_id": "chat_example_not_known", "id": "m1"}
+        for lines, taken in ((["私聊 agent deny chat_example_not_known"], False),
+                             (["群聊 agent allow chat_example_not_known"], True),
+                             (["群聊 agent allow chat_example_not_known", "私聊 agent allow " + DM], False),
+                             (["群聊 routes deny chat_example_not_known"], True)):
+            with self.subTest(lines=lines):
+                h = agent(self, agent_chat_filters=lines)
+                self.assertIsNone(h.app.store.get_chat(row["chat_id"]))
+                self.assertIs(h.app.agent._chat_admits(row, None), taken)
+
     def test_wechat_has_no_such_setting(self):
         from test_wechat_platform import wechat
 
@@ -136,6 +147,23 @@ class ScopedTest(unittest.TestCase):
         self.assertNotEqual(b["session_id"], run_a["session_id"])
         elsewhere = running(h, ask(h, "/w 别的群", chat=CHATTER))
         self.assertNotIn(elsewhere["session_id"], (run_a["session_id"], b["session_id"]))
+
+    def test_a_topic_opened_on_the_quoted_message_is_one(self):
+        h = agent(self, agent_routes=["/w conv=scoped"], agent_quoted_reply_target="quoted",
+                  agent_reply_in_thread=True)
+        said = h.world.push(TEAM, "user_example_a", "方案在这里")
+        wait_until(lambda: h.app.store.message(TEAM, said.id), what="kept")
+        first = running(h, ask(h, "/w 看下这个", parent_id=said.id, placement="chat"))
+        self.assertEqual((first["thread_key"], first["conv_key"]), (said.id, "s:/w:topic:%s:%s" % (TEAM, said.id)))
+        h.tool("agent_reply", request=first["id"], text="答")
+        again = running(h, ask(h, "/w 接着问", root_id=said.id, placement="thread"))
+        self.assertEqual(again["conv_key"], first["conv_key"])
+        self.assertEqual(again["session_id"], first["session_id"])
+        self.assertEqual(len(h.http.starts()), 1)
+
+    def test_a_chat_of_a_kind_not_known_keeps_its_thread(self):
+        row = {"chat_id": "chat_example_not_known", "id": "m1", "root_id": ""}
+        self.assertEqual(self.h.app.agent._scoped_key("/w", row), "s:/w:topic:chat_example_not_known:m1")
 
     def test_without_the_account_each_private_chat_keeps_its_own(self):
         h = self.h

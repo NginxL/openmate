@@ -82,6 +82,7 @@ def platform(manifest_path: str = "") -> Platform:
         agent_context_images=True,  # /agent sees the quoted message's and the topic's first message's pictures too
         agent_unread_promote=True,  # a follow-up to an ended /agent marks its Persona conversation unread again
         agent_busy_notice=True,  # a follow-up sent while the turn is under way says so once
+        inline_emotion_keys=True,  # "[表情:KEY]" (larkx #2003): no 「！」 request of placeholders alone
         archive_reactions=True,  # archived messages carry their reactions; the user's later ones update them
     )
 
@@ -105,7 +106,7 @@ def _read_tools(app):
     from .members import members_tools
     from .reactions import emotion_tools
 
-    return {**media_tools(app), **members_tools(app), **meeting_tools(app), **mail_tools(app), **emotion_tools(app)}
+    return {**media_tools(app), **members_tools(app), **emotion_tools(app), **meeting_tools(app), **mail_tools(app)}
 
 
 def _write_tools(app):

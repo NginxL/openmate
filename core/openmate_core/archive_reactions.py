@@ -166,12 +166,15 @@ def with_reactions(app, chat_id: str, messages: List[dict]) -> List[dict]:
 
 def archive_feed(app, checkpoint: int, room: int) -> Tuple[List[dict], int, bool]:
     """Platform.archive_feeds["reactions"]: the messages whose reactions changed since the checkpoint, each whole
-    with its reactions and reactions_updated, as batches of their chats; (batches, the new checkpoint, more)."""
+    with its reactions and reactions_updated, as batches of their chats; (batches, the new checkpoint, more). A
+    group's batch says whether it is muted as the messages' own batches do (ConnectorApp._archive_mutes: one not surely
+    normal goes as muted; one whose state is not known yet waits, and every later change with it)."""
     store = app.store
     if store is None:
         return [], checkpoint, False
     if room <= 0:
         return [], checkpoint, True
+    epoch = app.account_epoch()  # (taken before the rows are read, as archive.changes does)
     rows = store.reaction_updates_after(checkpoint, READ_MOST)
     more = len(rows) == READ_MOST
     latest: Dict[Tuple[str, str], dict] = {}
@@ -185,13 +188,20 @@ def archive_feed(app, checkpoint: int, room: int) -> Tuple[List[dict], int, bool
             order.append(r["chat_id"])
         latest[(r["chat_id"], r["id"])] = r  # a message changed twice in one read: its last reading
         scanned = r["seq"]
+    chats = {chat_id: store.get_chat(chat_id) for chat_id in order}
+    order = [c for c in order if app._history_open(c, chats[c])]
+    mutes, waiting, asked = app._archive_mutes([c for c in order if views.chat_kind(chats[c]) == "group"], epoch)
+    if waiting:
+        # a group whose mute state is not known yet: its changes and every later one wait for a later read
+        cut = min(r["seq"] for r in rows if r["chat_id"] in waiting)
+        latest = {k: r for k, r in latest.items() if r["seq"] < cut}
+        scanned = min(scanned, cut - 1)
+        more = asked
     me = app.me_name()
     handle = app.platform.handle_kind
     out = []
     for chat_id in order:
-        chat = store.get_chat(chat_id)
-        if not app._history_open(chat_id, chat):
-            continue
+        chat = chats[chat_id]
         msgs = []
         for (cid, mid), r in latest.items():
             if cid != chat_id:
@@ -210,5 +220,8 @@ def archive_feed(app, checkpoint: int, room: int) -> Tuple[List[dict], int, bool
             line["reactions"] = wire(r["reactions"])
             line["reactions_updated"] = True
             lines.append(line)
-        out.append({"chat": views.archive_chat(chat, chat_id), "messages": lines})
+        info = views.archive_chat(chat, chat_id)
+        if chat_id in mutes:
+            info["muted"] = mutes[chat_id]
+        out.append({"chat": info, "messages": lines})
     return out, scanned, more

@@ -96,7 +96,7 @@ class ManifestTest(unittest.TestCase):
                                        "agent_prefix_aliases", "agent_self_mention",
                                        "agent_machine", "agent_balance", "agent_launcher", "agent_models", *engines,
                                        "agent_forward", "agent_trusted_senders", "agent_trusted_chats", "agent_routes",
-                                       "agent_routes_command", "agent_reply_in_thread", "agent_quoted_reply_target", "channel_chat",
+                                       "agent_chat_filters", "agent_routes_command", "agent_reply_in_thread", "agent_quoted_reply_target", "channel_chat",
                                        "agent_reply_header", "agent_mark_position",
                                        "agent_mark_effort",
                                        "agent_ack_reaction",

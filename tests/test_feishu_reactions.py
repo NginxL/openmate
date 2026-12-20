@@ -76,6 +76,22 @@ class EmotionsToolTest(unittest.TestCase):
                 h.tool("message_emotions", chat=TEAM, message_ids=ids)
 
 
+class BangWithEmotionsTest(unittest.TestCase):
+    def test_a_mark_with_only_keyed_emotions_asks_nothing_on_feishu_only(self):
+        from openmate_core.agent import match_bang
+
+        self.assertIsNone(match_bang("！[表情:THUMBSUP]", keyed=True))
+        self.assertIsNone(match_bang("！😂[表情:THUMBSUP][捂脸]", keyed=True))
+        self.assertEqual(match_bang("！看下这个[表情:OK]", keyed=True), "看下这个[表情:OK]")
+        self.assertEqual(match_bang("！😂[表情:THUMBSUP]"), "😂[表情:THUMBSUP]", "elsewhere as before")
+        self.assertTrue(agent(self, agent=False).app.agent.keyed_emotions)
+
+    def test_wechat_reads_it_as_before(self):
+        from test_wechat_platform import wechat
+
+        self.assertFalse(wechat(self).app.agent.keyed_emotions)
+
+
 class ReactTest(unittest.TestCase):
     def setUp(self):
         self.h = agent(self, agent=False)
@@ -245,6 +261,21 @@ class ArchiveReactionsTest(unittest.TestCase):
         wait_until(lambda: h.app.store.reactions_latest(TEAM, [m.id])[m.id][0]["mine"] is False, what="taken back")
         gone = self.lines(self.archive(h, later["next"]), m.id)
         self.assertEqual(gone[0]["reactions"], [{"key": "THUMBSUP", "count": 2, "mine": False}])
+
+    def test_a_group_s_changed_reactions_say_whether_it_is_muted(self):
+        from test_inbox_topics import CHATTER, signed_in
+
+        h = signed_in(self, mute_ok=True, mutes={CHATTER: True, TEAM: False})
+        loud, quiet = kept(h, TEAM, "普通群里的"), kept(h, CHATTER, "免打扰群里的")
+        cursor = self.archive(h)["next"]
+        for m in (loud, quiet):
+            h.world.react_as_me(m.id, kind="OK")
+        wait_until(lambda: h.app.store.reactions_latest(CHATTER, [quiet.id])
+                   and h.app.store.reactions_latest(TEAM, [loud.id]), what="read again")
+        got = {b["chat"]["id"]: b for b in self.archive(h, cursor)["batches"]}
+        self.assertIs(got[CHATTER]["chat"].get("muted"), True, "as its messages' own batches say")
+        self.assertIs(got[TEAM]["chat"].get("muted"), False)
+        self.assertEqual([m["id"] for m in got[CHATTER]["messages"]], [quiet.id])
 
     def test_a_message_archived_after_its_reactions_were_read_carries_them(self):
         h = agent(self, agent=False)

@@ -182,6 +182,7 @@ def _react_do(app, a: Dict, key: str, as_asked) -> dict:
 
     def run():
         as_asked()
+        epoch = app.account_epoch()  # the account it is done as: the archive takes its reactions only for that one
         if not app.signed_in:
             raise _error("还没有登录飞书，没有改表情回应")
         (app.backend.react if active else app.backend.unreact)(chat_id, mid, emoji)
@@ -193,7 +194,9 @@ def _react_do(app, a: Dict, key: str, as_asked) -> dict:
         if now is None or any(r.get("key") == emoji and r.get("mine") for r in now) != active:
             raise BackendError("飞书没有确认这次表情回应的改动", "uncertain")
         if app.platform.archive_reactions:
-            app.reaction_archive.note(chat_id, mid, now)
+            with app.owned(epoch) as ok:  # another account's sign-in meanwhile: none of its archive's
+                if ok:
+                    app.reaction_archive.note(chat_id, mid, now)
         return {"text": "已%s表情回应 %s" % ("添加" if active else "撤掉", emoji)}
 
     return app.send_once(key, REACT_TOOL, run)

@@ -420,7 +420,7 @@ class MeetingsTest(unittest.TestCase):
         self.assertEqual(chat["batches"][0]["chat"]["id"], "chat_example")
         self.assertTrue(chat["more"])
         first = self.archive(chat["next"], limit=1)
-        self.assertEqual(first["next"], "v1:1:mail=0:meetings=1")
+        self.assertEqual(first["next"], "v1:1:mail=0:meetings=1:reactions=0")
         batch = first["batches"][0]
         self.assertEqual(batch["chat"], {"id": "meeting-example1", "name": "周会", "kind": "meeting",
                                          "updated_at": "2026-11-16T01:30:00Z"})
@@ -443,7 +443,7 @@ class MeetingsTest(unittest.TestCase):
         self.assertTrue(first["more"])
         self.app.config["meetings_kb"] = False
         skipped = self.archive(first["next"])
-        self.assertEqual(skipped, {"batches": [], "next": "v1:0:mail=0:meetings=22", "more": False})
+        self.assertEqual(skipped, {"batches": [], "next": "v1:0:mail=0:meetings=22:reactions=0", "more": False})
         self.assertEqual(self.app.handle("connector.items.list", {}), {"items": []})
         self.app.config["meetings_kb"] = True
         self.assertFalse(self.archive(skipped["next"])["batches"])

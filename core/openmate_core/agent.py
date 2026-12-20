@@ -525,8 +525,10 @@ def _after_mark(body: str) -> Optional[str]:
     return body[1:]
 
 
-# a [表情] placeholder ("[捂脸]", WeChat's and Feishu's), and Feishu's inline emoji with its key ("[表情:THUMBSUP]")
-_STICKER = re.compile(r"\[(?:[^\[\]\s]{1,8}|表情:[A-Za-z0-9_+-]{1,64})\]")
+# a [表情] placeholder ("[捂脸]", WeChat's and Feishu's)
+_STICKER = re.compile(r"\[[^\[\]\s]{1,8}\]")
+# Feishu's inline emoji with its key ("[表情:THUMBSUP]", larkx #2003): a placeholder too where the platform writes them
+_KEYED_STICKER = re.compile(r"\[表情:[A-Za-z0-9_+-]{1,64}\]")
 # right after the mark, another exclamation mark of any form is emphasis, as "！！" is ("！ ！看下", "！❗重要")
 _MARKS = BANGS + "﹗︕❗❕‼⁉"
 # what _asks reads the same on every Python, whichever Unicode its unicodedata has (3.9's is 13.0: a newer emoji reads
@@ -550,14 +552,14 @@ def _kind(c: str) -> str:
     return unicodedata.category(c)[:1]
 
 
-def _asks(rest: str) -> bool:
+def _asks(rest: str, keyed: bool = False) -> bool:
     """Words after the mark that ask something. Past their spaces, the first character: a letter or a digit (Unicode L
     or N: "看下", "help", "3 点"), an "@" or a "#" ("！@张三 帮我回他", "！#123 看下"), or punctuation, a bracket, a
     quote or an emoji that is not ASCII ("！《周报》总结一下", "！：看下", "！😂 看下"); never other ASCII punctuation
     or symbols ("!=", "![图](…)", "!?", "! !", "!:"), another exclamation mark ("！ ！看下") or an invisible character.
     And the words, their [表情] placeholders left out, have a letter, a digit or a character of a script: "！？",
     "！。。。", "！😂", "！[捂脸]", "！@" ask nothing. Read by _kind: the same on every Python ("！🫠看下" asks; "！" then a Hangul
-    filler, or a keycap alone, does not)."""
+    filler, or a keycap alone, does not). keyed: Feishu's "[表情:KEY]" is a placeholder too (Platform.inline_emotion_keys)."""
     s = _KEYCAP.sub("\U0001f522", rest or "").lstrip()  # (a keycap read as the emoji it is)
     if not s:
         return False
@@ -565,7 +567,7 @@ def _asks(rest: str) -> bool:
     if not (kind in ("L", "N") or c in "@#"):
         if c in _MARKS or ord(c) < 128 or kind not in ("P", "S", "emoji"):
             return False
-    return any(_kind(x) in ("L", "N") for x in _STICKER.sub("", s))
+    return any(_kind(x) in ("L", "N") for x in _STICKER.sub("", _KEYED_STICKER.sub("", s) if keyed else s))
 
 
 def is_stop(body: str) -> bool:
@@ -582,7 +584,7 @@ def is_stop(body: str) -> bool:
     return rest in STOP_WORDS or "/" + rest in STOP_WORDS
 
 
-def match_bang(body: str, preserve_indent: bool = False) -> Optional[str]:
+def match_bang(body: str, preserve_indent: bool = False, keyed: bool = False) -> Optional[str]:
     """The request after the 「！」 or "!" body starts with (BANGS), or None. Whatever agent_prefix and its aliases are,
     on every platform (the user, 2026-12-15: a group's bot took "/agent …" for its own command and answered it in the
     group). One mark, then the request, with or without a space ("！看下", "! 看下"); never two marks or more ("！！",
@@ -591,7 +593,7 @@ def match_bang(body: str, preserve_indent: bool = False) -> Optional[str]:
     nothing). preserve_indent: as after_prefix (an @自己 cut, a rich text's code blocks kept): only the spaces after the
     mark on its line, one "：" and the spaces after it, and the one line break after them go."""
     rest = _after_mark(body)
-    if rest is None or not _asks(rest):
+    if rest is None or not _asks(rest, keyed):
         return None
     if preserve_indent:
         i = 0
@@ -835,6 +837,7 @@ class AgentRunner:
         # agent_reply_in_thread (Feishu, off by default): a request in a group's main stream is answered in a thread
         # opened on it, not quoted in the main stream (larkx #1500); a request in a thread is answered there either way
         self.in_thread = bool(cfg.get("agent_reply_in_thread", False))
+        self.keyed_emotions = bool(getattr(app.platform, "inline_emotion_keys", False))  # "[表情:KEY]" (match_bang)
         declared = getattr(app, "_declared", None) or cfg.get  # only where the manifest has the setting (Feishu)
         # agent_quoted_reply_target (Feishu, "request" by default: as before): a main-stream request that quotes another
         # message is answered under that quoted message ("quoted"), in a thread opened on it with agent_reply_in_thread,
@@ -1354,16 +1357,22 @@ class AgentRunner:
         agent), decided before anything is said, put or handed over. Not written: yes."""
         if not self.chat_filters:
             return True
-        kind = views.chat_kind(self.store.get_chat(row["chat_id"]))
-        rule = self.chat_filters.get((kind, "routes" if route is not None else "agent"))
-        if rule is None:
-            return True
-        mode, chats = rule
-        if (str(row["chat_id"]).strip() in chats) == (mode == "allow"):
-            return True
-        log.info("/agent: a %s request in a %s is not taken (agent_chat_filters)",
-                 "route's" if route is not None else "prefixed", "private chat" if kind == "dm" else "group")
-        return False
+        chat = self.store.get_chat(row["chat_id"])
+        kind = (chat or {}).get("kind")
+        # a chat whose kind is not known (its details could not be read): each kind's rule must take it
+        kinds = [kind] if kind in ("dm", "group") else ["dm", "group"]
+        entry = "routes" if route is not None else "agent"
+        for k in kinds:
+            rule = self.chat_filters.get((k, entry))
+            if rule is None:
+                continue
+            mode, chats = rule
+            if (str(row["chat_id"]).strip() in chats) != (mode == "allow"):
+                log.info("/agent: a %s request in a %s is not taken (agent_chat_filters)",
+                         "route's" if route is not None else "prefixed",
+                         {"dm": "private chat", "group": "group"}.get(kind or "", "chat of a kind not known"))
+                return False
+        return True
 
     def _before_self_at(self, row: dict, body: str) -> str:
         """body without a real @ of the account at its end ("/stop @Jane Doe" → "/stop"), when @自己 is read
@@ -1487,13 +1496,12 @@ class AgentRunner:
             return False
         return not with_code or (row.get("text") or "").strip().endswith(said.strip())
 
-    @staticmethod
-    def bang_request(words: Tuple[str, bool]) -> Optional[str]:
+    def bang_request(self, words: Tuple[str, bool]) -> Optional[str]:
         """The request after the 「！」 bang_words read (match_bang, its code blocks kept), or None. None too for words
         that read as a stop (is_stop: "！停" with a code block, "！" then a block "stop") or a request that is a stop
         word ("！：/stop", "！：" then a block "/stop"): whether it stops is bang_stop's to say, and when it says no,
         nothing is taken, nor are words that read as a stop handed on."""
-        req = match_bang(words[0], preserve_indent=words[1])
+        req = match_bang(words[0], preserve_indent=words[1], keyed=self.keyed_emotions)
         if req is None or is_stop(words[0]) or req.strip().lower() in STOP_WORDS:
             return None
         return req
@@ -1514,7 +1522,7 @@ class AgentRunner:
                 req = match(words, prefix)
                 if req is not None:
                     return engine, req, None
-        req = match_bang(words, preserve_indent) if allow_bang else None
+        req = match_bang(words, preserve_indent, self.keyed_emotions) if allow_bang else None
         if req is not None:
             return "agent", req, None
         return "agent", None, None
@@ -1527,7 +1535,7 @@ class AgentRunner:
             req = match_prefix(text, prefix)
             if req is not None:
                 return prefix, req
-        req = match_bang(text) if allow_bang else None
+        req = match_bang(text, keyed=self.keyed_emotions) if allow_bang else None
         return (text.lstrip()[0], req) if req is not None else None
 
     def trigger_body(self, text: str, allow_bang: bool = True) -> Optional[str]:
@@ -1616,6 +1624,10 @@ class AgentRunner:
                 run["quoted_target"] = parent  # agent_quoted_reply_target "quoted": the replies go under it (_where)
                 if self.in_thread and binding is None:
                     run["thread_key"] = parent  # into the thread opened on it: a follow-up there goes on with this one
+            if route is not None and route.get("conv") == "scoped":
+                # a group's topic is the thread its replies go to (opened on the quoted message, as just decided)
+                run["conv_key"] = self._scoped_key(route.get("group") or route["prefix"].lower(), row,
+                                                   run["thread_key"])
             if binding is not None:
                 run["binding"] = {k: binding[k] for k in ("id", "owner", "machine_id", "session_id", "kind")}
                 run["binding_cursor"] = (row.get("at") or row.get("received") or now, row.get("seq") or 0)
@@ -1661,19 +1673,24 @@ class AgentRunner:
             log.info("/agent %s: its conversation was not marked unread again (%s)", target["id"], type(e).__name__)
 
 
-    def _scoped_key(self, name: str, row: dict) -> str:
+    def _scoped_key(self, name: str, row: dict, thread_key: str = "") -> str:
         """conv=scoped's conversation (larkx #2067): the chat with oneself one going on (its peer is the signed-in
         account), every other private chat one of its own, a group one per topic (the chat and the topic's first
         message; a request outside a topic opens its own). A private chat not surely the one with oneself (no account,
         no peer) keeps its own."""
         chat = self.store.get_chat(row["chat_id"])
-        if views.chat_kind(chat) == "dm":
+        kind = (chat or {}).get("kind")
+        if kind not in ("dm", "group"):
+            # its kind not known (its details could not be read): the request's thread, as a group's topic would
+            # be, though a private chat's has none (row["id"]): a later one of it, its kind known, goes on as usual
+            return "s:%s:topic:%s:%s" % (name, row["chat_id"], thread_key or row.get("root_id") or row["id"])
+        if kind == "dm":
             me = getattr(self.app, "account", None)
             peer = str((chat or {}).get("peer_id") or "")
             if me is not None and getattr(me, "id", "") and peer == str(me.id):
                 return "s:%s:self" % name
             return "s:%s:dm:%s" % (name, row["chat_id"])
-        return "s:%s:topic:%s:%s" % (name, row["chat_id"], row.get("root_id") or row["id"])
+        return "s:%s:topic:%s:%s" % (name, row["chat_id"], thread_key or row.get("root_id") or row["id"])
 
     def _recalled(self, chat_id: str, message_id: str) -> bool:
         return self.store.seen_has("recalled:%s:%s" % (chat_id, message_id))

@@ -271,11 +271,11 @@ class MailTest(unittest.TestCase):
         meetings.db.save(owner, "example", {"start": self.now - 600, "end": self.now - 300,
                                            "state": "ready", "summary": "虚构会议摘要"})
         first = self.rpc("archive.changes", cursor="0", limit=1)
-        self.assertEqual(first["next"], "v1:0:mail=0:meetings=1")
+        self.assertEqual(first["next"], "v1:0:mail=0:meetings=1:reactions=0")
         self.assertEqual(first["batches"][0]["chat"]["kind"], "meeting")
         self.assertTrue(first["more"])
         follow = self.rpc("archive.changes", cursor=first["next"], limit=1)
-        self.assertEqual(follow["next"], "v1:0:mail=2:meetings=1")
+        self.assertEqual(follow["next"], "v1:0:mail=2:meetings=1:reactions=0")
         batch, = follow["batches"]
         self.assertEqual((batch["chat"]["id"], batch["chat"]["kind"]), ("mail-Thread==", "mail"))
         self.assertEqual([m["id"] for m in batch["messages"]], ["mail-Incoming==", "mail-Outgoing=="])
@@ -291,7 +291,7 @@ class MailTest(unittest.TestCase):
         self.mail.sync()
         self.app.config["mail_kb"] = False
         off = self.rpc("archive.changes", cursor=follow["next"])
-        self.assertEqual(off, {"batches": [], "next": "v1:0:mail=3:meetings=1", "more": False})
+        self.assertEqual(off, {"batches": [], "next": "v1:0:mail=3:meetings=1:reactions=0", "more": False})
 
     def test_today_mail_and_detail_are_local_with_return_and_truncation(self):
         page, _, _ = make(self, clock=lambda: self.now)
@@ -351,8 +351,9 @@ class MailTest(unittest.TestCase):
         for name in ("approvals", "mail", "mail_inbox", "mail_kb"):
             self.assertTrue(settings[name]["default"])
         actions = self.rpc("actions.list")["tools"]
-        self.assertEqual([a["name"] for a in actions], ["matefeishu_send", "matefeishu_send_dm", REPLY])
-        for action in actions[:2]:
+        self.assertEqual([a["name"] for a in actions], ["matefeishu_send", "matefeishu_send_dm", REPLY,
+                                                        "matefeishu_react", "matefeishu_mark_read"])
+        for action in actions[:2] + actions[3:]:
             self.assertIn("每次都要我在确认卡片上确认", action["description"])
 
     def test_mail_send_setting_defaults_to_false(self):

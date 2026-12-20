@@ -164,6 +164,9 @@ class Platform:
     #: a follow-up sent into an /agent conversation whose turn is still under way says so once in the chat (BUSY_NOTE)
     #: while its 🤔 waits, as a bound session's queue does. Feishu: yes. WeChat: no (as before)
     agent_busy_notice: bool = False
+    #: its messages write an inline emoji with its key ("[表情:THUMBSUP]", larkx #2003): a 「！」 followed by only such
+    #: placeholders asks nothing, as "！[捂脸]" does not. Feishu: yes. WeChat: no (as before)
+    inline_emotion_keys: bool = False
 
 
 @dataclass
