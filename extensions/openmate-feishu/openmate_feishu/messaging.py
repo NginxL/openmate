@@ -821,7 +821,11 @@ class Messaging:
                                                      "error": e.message if isinstance(e, BackendError) else "发送时出错"})
                 log.warning("a Messages send ended with an unknown outcome (%s)", type(e).__name__)
                 raise _unknown(what)
-            store.send_finish(key, "done", {"digest": digest, "chat": chat_id, "message_id": mid})
+            try:
+                store.send_finish(key, "done", {"digest": digest, "chat": chat_id, "message_id": mid})
+            except Exception as e:  # noqa: BLE001 (it went, but the journal still says sending: never sent again)
+                log.warning("a Messages send went out but its journal could not be written (%s)", type(e).__name__)
+                raise _unknown(what)
             with self._mu:
                 self._sent[mid] = (epoch, chat_id, client)
             self._poke(chat_id)
