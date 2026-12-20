@@ -685,22 +685,27 @@ class Messaging:
             raise Problem(400, "消息内容是空的")
         if len(text) > TEXT_MOST:
             raise Problem(400, "消息太长了（最多 %d 个字）" % TEXT_MOST)
-        _expect(o, owner)
-        chat = self._destination(app, epoch, chat_id)
         reply_to = o.get("reply_to") or ""
+        if not isinstance(reply_to, str):
+            raise Problem(400, "要引用的消息不在这个会话里")
+        _expect(o, owner)
+        digest = _digest(["text", chat_id, text, reply_to])
+        done = self._sent_before(app, owner, client, digest, "这条消息")
+        if done is not None:  # a retry of one that went: its first result, whatever changed since
+            return done
+        chat = self._destination(app, epoch, chat_id)
         if reply_to:
-            target = app.store.message(chat_id, str(reply_to)) if isinstance(reply_to, str) else None
+            target = app.store.message(chat_id, reply_to)
             if target is None or views.is_system(target) or target.get("root_id"):
                 raise Problem(400, "要引用的消息不在这个会话里")
-        digest = _digest(["text", chat_id, text, reply_to])
 
         def go() -> str:
             self._still(app, epoch, owner)
             mid = str(app.backend.send(chat_id, text, reply_to or None, None, account=owner) or "")
             if not mid:
                 raise BackendError("飞书没有给出消息 id", "unknown")
-            app.record_sent(chat_id, text, mid, reply_to=reply_to, authored="owner",
-                            summary="你在 Persona 的消息页里以你的身份发到" + views.where(app.platform.name, chat, chat_id))
+            _record(app, chat_id, text, mid, reply_to,
+                    "你在 Persona 的消息页里以你的身份发到" + views.where(app.platform.name, chat, chat_id))
             return mid
 
         return self._once(app, epoch, owner, client, digest, chat_id, go, "这条消息")
@@ -728,9 +733,12 @@ class Messaging:
         elif len(data) > FILE_MOST:
             raise Problem(413, "文件太大了（最多 %d MB）" % (FILE_MOST >> 20))
         _expect(q, owner)
-        chat = self._destination(app, epoch, chat_id)
         digest = _digest(["attachment", chat_id, kind, name, mime, hashlib.sha256(data).hexdigest()])
         what = "这张图片" if kind == "image" else "这个文件"
+        done = self._sent_before(app, owner, client, digest, what)
+        if done is not None:
+            return done
+        chat = self._destination(app, epoch, chat_id)
 
         def go() -> str:
             self._still(app, epoch, owner)
@@ -744,9 +752,8 @@ class Messaging:
             mid = str(mid or "")
             if not mid:
                 raise BackendError("飞书没有给出消息 id", "unknown")
-            app.record_sent(chat_id, said, mid, authored="owner",
-                            summary="你在 Persona 的消息页里以你的身份发了%s到" % words
-                                    + views.where(app.platform.name, chat, chat_id))
+            _record(app, chat_id, said, mid, "", "你在 Persona 的消息页里以你的身份发了%s到" % words
+                    + views.where(app.platform.name, chat, chat_id))
             return mid
 
         return self._once(app, epoch, owner, client, digest, chat_id, go, what)
@@ -787,14 +794,9 @@ class Messaging:
         (result_unknown); one surely refused may be tried again."""
         store = app.store
         key = "%s%s:%s" % (JOURNAL, owner, client)
-        row = store.send_get(key)
-        if row is not None:
-            res = row.get("result") or {}
-            if row.get("state") == "done":
-                if res.get("digest") != digest:
-                    raise Problem(409, "这个 client_id 已经用来发过另一条内容了", "op_id_reused")
-                return {"message_id": str(res.get("message_id") or "")}
-            raise _unknown(what)
+        done = self._sent_before(app, owner, client, digest, what)
+        if done is not None:
+            return done
         with self._mu:
             if key in self._inflight:
                 raise _unknown(what)
@@ -827,6 +829,19 @@ class Messaging:
         finally:
             with self._mu:
                 self._inflight.discard(key)
+
+    def _sent_before(self, app, owner: str, client: str, digest: str, what: str) -> Optional[dict]:
+        """The first result of this account's client id when it went out (op_id_reused under another body); None when
+        it has not been tried, or was surely refused; result_unknown while it is going or its outcome is not known."""
+        row = app.store.send_get("%s%s:%s" % (JOURNAL, owner, client))
+        if row is None:
+            return None
+        res = row.get("result") or {}
+        if row.get("state") == "done":
+            if res.get("digest") != digest:
+                raise Problem(409, "这个 client_id 已经用来发过另一条内容了", "op_id_reused")
+            return {"message_id": str(res.get("message_id") or "")}
+        raise _unknown(what)
 
     def _destination(self, app, epoch: int, chat_id: str) -> dict:
         """A chat of the account signed in now that can take the user's message, with sends allowed here."""
@@ -984,6 +999,14 @@ def _client_id(v) -> str:
     if not isinstance(v, str) or not _CLIENT_ID.fullmatch(v):
         raise Problem(400, "client_id 不对（要小写的 UUID）")
     return v
+
+
+def _record(app, chat_id: str, text: str, message_id: str, reply_to: str, summary: str) -> None:
+    """The hub's sent-as-user ledger: the owner's own words (a failed record never makes a send's outcome unknown)."""
+    try:
+        app.record_sent(chat_id, text, message_id, reply_to=reply_to, authored="owner", summary=summary)
+    except Exception as e:  # noqa: BLE001
+        log.warning("a Messages send could not be told to the hub's ledger (%s)", type(e).__name__)
 
 
 def _digest(parts: list) -> str:

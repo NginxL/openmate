@@ -343,6 +343,20 @@ class WriteTest(Base):
                    what="messaging.changed after the send")
         self.assertFalse(self.app.store.sent_any(mid), "not a tool's send: its echo is the user's own line")
 
+    def test_a_retry_answers_the_first_result_even_when_the_sign_in_expired_since(self):
+        cid = "abababab-0000-4000-8000-000000000001"
+        status, out = self.send("chat_example_dm_a", "先发出去", cid)
+        self.assertEqual(status, 200, out)
+        link = self.app.link
+        self.app.link = "expired"  # (the account is still the one its store belongs to)
+        try:
+            self.assertEqual(self.send("chat_example_dm_a", "先发出去", cid), (200, out), "it went: its first result")
+            status, err = self.send("chat_example_dm_a", "新的一条", "abababab-0000-4000-8000-000000000002")
+            self.assertEqual((status, err.get("code")), (409, "not_signed_in"), "a new one is refused")
+        finally:
+            self.app.link = link
+        self.assertEqual(len(self.world.sent), 1)
+
     def test_a_reply_quotes_a_message_of_the_same_chat_only(self):
         target = self.app.store.messages_before("chat_example_dm_a", None, 10)[0]
         cid = "aaaaaaaa-0000-4000-8000-000000000001"
