@@ -51,9 +51,10 @@ class ManifestTest(unittest.TestCase):
 
     def test_connector(self):
         self.assertEqual(CONN["id"], openmate_feishu.CONNECTOR_ID)
-        self.assertEqual(CONN["capabilities"], ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads",
+        self.assertEqual(CONN["capabilities"], ["status", "tools", "actions", "events", "inbox", "settle", "snapshot", "archive",
+                                                 "history", "history_anchors", "history_local_anchors", "login", "threads",
                                                  "outbound_send", "items"])
-        self.assertEqual(CONN["kinds"], ["dm", "mention", "group", "mail"])
+        self.assertEqual(CONN["kinds"], ["dm", "mention", "group", "mail", "bot"])
         self.assertEqual(sorted(CONN["kind_descriptions"]), sorted(CONN["kinds"]))
         descs = list(CONN["kind_descriptions"].values())
         self.assertEqual(len(set(descs)), len(descs))
@@ -105,7 +106,8 @@ class ManifestTest(unittest.TestCase):
                                        "auto_reply_header", "auto_reply_at_asker", "auto_reply_full",
                                        "agent_reply_suffix",
                                        "message_retention_days", "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
-                                       "inbox_reply_text_ats", "inbox_read_reply", "sender_kinds",
+                                       "inbox_reply_text_ats", "inbox_read_reply", "inbox_exclude_chats",
+                                       "inbox_exclude_direct_chats", "inbox_bot_kind", "sender_kinds",
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",

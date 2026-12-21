@@ -352,7 +352,7 @@ class MailTest(unittest.TestCase):
             self.assertTrue(settings[name]["default"])
         actions = self.rpc("actions.list")["tools"]
         self.assertEqual([a["name"] for a in actions], ["matefeishu_send", "matefeishu_send_dm", REPLY,
-                                                        "matefeishu_react", "matefeishu_mark_read"])
+                                                        "matefeishu_react", "matefeishu_mark_read", "matefeishu_edit"])
         for action in actions[:2] + actions[3:]:
             self.assertIn("每次都要我在确认卡片上确认", action["description"])
 
