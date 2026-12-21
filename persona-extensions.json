@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.115",
+        "version": "0.11.116",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持用「！」开头让 Agent 处理（也认 /agent）。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -573,6 +573,12 @@
               "description": "打开后，自动代答和文档代答可以像「！」请求一样查消息、知识库、文件、日志和代码再回答。关闭后，群代答只能根据群里最近的消息回答，文档代答只能根据评论和文档节选回答。",
               "default": true
             },
+            "auto_reply_in_thread": {
+              "type": "boolean",
+              "title": "群里的代答在话题里回复",
+              "description": "默认关，和以前一样：群主界面有人 @ 你时，AI 直接发的代答在那条消息下开话题，起草后经你批准的代答在主消息流里引用那条消息发出。打开后，批准的草稿也在被 @ 的那条消息下开话题回复（确认卡片上写明），代答都不发到群主界面；本来就在话题里的 @ 只回到这个话题，勾了“也发到群里”的也不同步到群里。只管开了自动代答的普通群里回复发在哪，私聊、话题群、文档评论代答和「！」请求照旧。",
+              "default": false
+            },
             "agent_reply_suffix": {
               "type": "string",
               "title": "AI 代答标记",
@@ -823,9 +829,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.115/openmate-feishu-0.11.115.tar.gz",
-          "sha256": "d2c28a660421b486d44e40e028a9f468ccaa27a82cefef4604309cb37d7e0232",
-          "size": 633260
+          "url": "packages/openmate-feishu/0.11.116/openmate-feishu-0.11.116.tar.gz",
+          "sha256": "6313ad34e77f9d25013332dc040bf590c1b6474fad2c524e8baab2cc268a22c8",
+          "size": 635306
         }
       ]
     },
@@ -834,7 +840,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.109",
+        "version": "0.1.110",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用「！」开头（也认 /agent）让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1250,9 +1256,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.109/openmate-wechat-0.1.109.tar.gz",
-          "sha256": "2c478b98383b88511575a973c1da2baaadf9c9d61a7df717a45501244b8c7b93",
-          "size": 460073
+          "url": "packages/openmate-wechat/0.1.110/openmate-wechat-0.1.110.tar.gz",
+          "sha256": "175884db798cafc79d420679aa6c238ef1e11091908d9acc1f729149c03dcbdb",
+          "size": 461865
         }
       ]
     }
