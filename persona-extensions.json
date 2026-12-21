@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.114",
+        "version": "0.11.115",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持用「！」开头让 Agent 处理（也认 /agent）。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -35,8 +35,12 @@
                 "actions",
                 "events",
                 "inbox",
+                "settle",
+                "snapshot",
                 "archive",
                 "history",
+                "history_anchors",
+                "history_local_anchors",
                 "login",
                 "threads",
                 "outbound_send",
@@ -53,6 +57,10 @@
                 "matefeishu_media",
                 "matefeishu_members",
                 "matefeishu_message_emotions",
+                "matefeishu_search_messages",
+                "matefeishu_context",
+                "matefeishu_read_state",
+                "matefeishu_search_docs",
                 "matefeishu_meetings",
                 "matefeishu_mail",
                 "matefeishu_mail_reply"
@@ -66,13 +74,15 @@
                 "dm",
                 "mention",
                 "group",
-                "mail"
+                "mail",
+                "bot"
               ],
               "kind_descriptions": {
                 "dm": "类型：飞书私聊里别人发给我、我还没回的消息",
                 "mention": "类型：飞书群里有人 @我、我还没回的消息",
                 "group": "类型：飞书群里的新消息，没有 @我",
-                "mail": "类型：飞书邮箱里发给我、标为重要、还没读的邮件"
+                "mail": "类型：飞书邮箱里发给我、标为重要、还没读的邮件",
+                "bot": "类型：飞书里机器人或应用发来的私聊消息（打开“机器人和应用的私聊归为仅供参考”后才有）"
               }
             }
           ],
@@ -626,6 +636,29 @@
               "description": "默认关。打开后，私聊和 @你 的消息：飞书显示你已读过最新那条，之后你又在同一个会话里发过言（不一定是回复那条，比如在群主界面或另一个话题里），就把你这次发言作为“你已回复”的证据交给收件箱，由收件箱判断要不要收起。只交证据，不会替你标成已处理。",
               "default": false
             },
+            "inbox_exclude_chats": {
+              "type": "array",
+              "title": "收件箱和知识库排除的会话",
+              "description": "这些会话不进收件箱、实时快照、知识库归档和历史导入，收件箱里已有的条目按“已排除”收掉。填会话 id（matefeishu_chats 给出），一行一个，最多 100 个。默认不填：照旧。不影响「！」请求和自动代答。",
+              "items": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "maxItems": 100,
+              "default": []
+            },
+            "inbox_exclude_direct_chats": {
+              "type": "boolean",
+              "title": "全部私聊不进收件箱和知识库",
+              "description": "默认关。打开后，所有私聊都不进收件箱、实时快照、知识库归档和历史导入，收件箱里已有的私聊条目按“已排除”收掉；还没读到详情、不知道是不是私聊的会话先按私聊算。不影响「！」请求和自动代答。",
+              "default": false
+            },
+            "inbox_bot_kind": {
+              "type": "boolean",
+              "title": "机器人和应用的私聊归为仅供参考",
+              "description": "默认关。打开后，和机器人、应用、AI 助手的私聊在收件箱里归为“机器人消息”，按“仅供参考”放，不交给 AI 分拣（是不是机器人按飞书说的类型认，还没认出来的先算人）。默认关：照旧按私聊处理。",
+              "default": false
+            },
             "sender_kinds": {
               "type": "boolean",
               "title": "消息带上发送者类型",
@@ -790,9 +823,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.114/openmate-feishu-0.11.114.tar.gz",
-          "sha256": "7a872475ab9711e6039ed7f54befc60e53fa944d28c3adc6ddbd09a2897e261a",
-          "size": 605786
+          "url": "packages/openmate-feishu/0.11.115/openmate-feishu-0.11.115.tar.gz",
+          "sha256": "d2c28a660421b486d44e40e028a9f468ccaa27a82cefef4604309cb37d7e0232",
+          "size": 633260
         }
       ]
     },
@@ -801,7 +834,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.108",
+        "version": "0.1.109",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用「！」开头（也认 /agent）让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1217,9 +1250,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.108/openmate-wechat-0.1.108.tar.gz",
-          "sha256": "9c2cd1b4fc6a5033b56813a12ba5b4c6640f26c1e10db834397e8f393d67ab9a",
-          "size": 447412
+          "url": "packages/openmate-wechat/0.1.109/openmate-wechat-0.1.109.tar.gz",
+          "sha256": "2c478b98383b88511575a973c1da2baaadf9c9d61a7df717a45501244b8c7b93",
+          "size": 460073
         }
       ]
     }
