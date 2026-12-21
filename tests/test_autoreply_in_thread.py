@@ -5,8 +5,10 @@ a direct chat, a thread-first group, a document's comment, a 「！」 request a
 
 import _runtmp  # noqa: F401
 import unittest
+from unittest.mock import patch
 
 from harness import CID, HubSideError, wait_until
+from openmate_core.agent import AUTO_THREAD_META
 from openmate_core.backend import Chat
 from test_agent import ask, running
 from test_autoreply import TEAM, make
@@ -137,6 +139,33 @@ class InThreadTest(unittest.TestCase):
         h.c("actions.do", name=CID + "_send", request_id="draft-pruned", args=args)
         self.assertEqual(place(h.sent()[-1]), (msg.id, msg.id, False))
 
+    def test_only_a_card_shown_is_remembered_and_only_for_its_draft(self):
+        h = make(self, auto_reply_in_thread=True)
+        h.app.backend.reports_recalls = True
+        msg, _ = at_me(h)
+        with patch.object(h.app.backend, "message_gone", return_value=True):  # recalled: the card is never shown
+            with self.assertRaisesRegex(HubSideError, "已撤回"):
+                card(h, msg)
+        self.assertEqual(h.app.store.meta_get(AUTO_THREAD_META), "", "a card refused leaves nothing behind")
+        other, _ = at_me(h, "@示例用户 那周六呢？")
+        card(h, other)
+        self.assertNotEqual(h.app.store.meta_get(AUTO_THREAD_META), "")
+        # its run pruned and the @'s answer no draft's (nobody holds it): a send quoting it is no draft of it
+        h.app.store._tx(lambda db: db.execute("DELETE FROM runs"), count=False)
+        h.app.store._tx(lambda db: db.execute("DELETE FROM auto_answers"), count=False)
+        args = {"chat": TEAM, "reply_to": other.id, "text": "周六也行。"}
+        self.assertNotIn("开话题", h.c("actions.describe", name=CID + "_send", args=args)["summary"])
+        h.c("actions.do", name=CID + "_send", request_id="not-a-draft", args=args)
+        self.assertEqual(place(h.sent()[-1]), (other.id, None, False))
+
+    def test_an_account_switch_forgets_the_cards(self):
+        h = make(self, auto_reply_in_thread=True)
+        msg, _ = at_me(h)
+        card(h, msg)
+        self.assertNotEqual(h.app.store.meta_get(AUTO_THREAD_META), "")
+        h.app.store.wipe_account_data("user_example_other")
+        self.assertEqual(h.app.store.meta_get(AUTO_THREAD_META), "")
+
     def test_the_place_is_the_one_set_when_the_at_came(self):
         h = make(self)
         msg, run = at_me(h)
@@ -161,6 +190,17 @@ class OthersUnchangedTest(unittest.TestCase):
                 sent = [s for s in h.sent() if s["reply_to"] == msg.id and "看过了" in s["text"]][-1]
                 # quoting it in the main stream, or a thread opened on it with agent_reply_in_thread
                 self.assertEqual(place(sent), (msg.id, msg.id if in_thread else None, False))
+
+    def test_a_direct_chat(self):
+        h = make(self, auto_reply_in_thread=True)
+        h.app.store.autoreply_set("chat_example_dm_a", True)  # even if a direct chat got marked somehow
+        dm = h.world.push("chat_example_dm_a", "user_example_a", "在吗？", at_me=True)
+        wait_until(lambda: h.app.store.message("chat_example_dm_a", dm.id), what="stored")
+        self.assertEqual(h.app.store.runs_for_request("chat_example_dm_a", dm.id), [], "never answered")
+        args = {"chat": "chat_example_dm_a", "reply_to": dm.id, "text": "在的。"}
+        self.assertNotIn("开话题", h.c("actions.describe", name=CID + "_send", args=args)["summary"])
+        h.c("actions.do", name=CID + "_send", request_id="dm", args=args)
+        self.assertEqual(place(h.sent()[-1]), (dm.id, None, False))
 
     def test_a_manual_send_quoting_a_message_is_not_a_draft(self):
         h = make(self, auto_reply_in_thread=True)

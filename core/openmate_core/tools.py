@@ -683,10 +683,10 @@ def _topic_of(app, a: dict) -> Tuple[str, str]:
     return chat_id, ""
 
 
-def _send_card(app, a: dict, confirmed: bool = False) -> tuple:
+def _send_card(app, a: dict) -> tuple:
     """(chat id, text, reply_to, root, visible, the card's words, @ spans, rich) of a send to a chat: root is the thread
-    it goes into (None: none), an Inbox topic's, the quoted message's, or one opened on an automatic reply's request its
-    draft opens (auto_draft_root: the card says so; confirmed, the approval goes where that card said)."""
+    it goes into (None: none), an Inbox topic's, the quoted message's, or one an automatic reply's draft opens on its
+    request (auto_draft_root: the card says so, and its approval goes there)."""
     chat_id, topic = _topic_of(app, a)
     text = _check_text(_need(a, "text", "消息内容"))
     reply_to = str(a.get("reply_to") or "").strip() or topic
@@ -729,7 +729,7 @@ def _send_card(app, a: dict, confirmed: bool = False) -> tuple:
         agent = getattr(app, "agent", None)
         opened = ""  # an automatic reply's draft (auto_reply_in_thread): in a thread opened on its main-stream request
         if not send_root and agent is not None and app.store is not None and (chat or {}).get("kind") != "dm":
-            opened = send_root = agent.auto_draft_root(chat_id, reply_to, card=not confirmed)
+            opened = send_root = agent.auto_draft_root(chat_id, reply_to)
         if opened:
             lines.append(("在这条消息下开话题回复 %s：“%s”" % (views.sender_of(quoted, app.me_name()),
                                                        one_line(views.text_of(quoted), 80)))
@@ -878,7 +878,7 @@ def describe(app, params: dict) -> dict:
     c = app.cid
     if name == c + "_send":
         epoch = app.account_epoch()
-        chat_id, _, reply_to, _, visible, summary, _, _ = _send_card(app, a)
+        chat_id, _, reply_to, root, visible, summary, _, _ = _send_card(app, a)
         pic = _card_image(app, name, a, confirmed=False)
         if pic is not None:
             summary += "\n——\n" + _image_line(pic)
@@ -887,6 +887,8 @@ def describe(app, params: dict) -> dict:
             app.agent.auto_card_check(chat_id, reply_to, _conversation(params), at_ids(a.get("at")))
             app.agent.check_auto_draft(chat_id, reply_to, epoch, lookup=True)
             app.agent.auto_answer_card(chat_id, reply_to)
+            # shown, every check passed: a thread it opens on an automatic reply's request is remembered for its approval
+            app.agent.auto_draft_shown(chat_id, reply_to, root or "", epoch)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     if name == c + "_send_dm":
         _, _, visible, summary, _ = _dm_card(app, a)
@@ -926,7 +928,7 @@ def do(app, params: dict) -> dict:
         try:
             # root: an Inbox topic's page into that topic, a reply into the quoted message's thread, an automatic
             # reply's draft into the thread its card said it opens on the request
-            chat_id, text, reply_to, root, visible, _, mentions, rich = _send_card(app, a, confirmed=True)
+            chat_id, text, reply_to, root, visible, _, mentions, rich = _send_card(app, a)
         except Exception as e:
             known = app.send_known(key)  # a request seen before: the journal answers, never taken (RPCError: going
             if known is not None:  # or may have gone), whatever the card reads now (its names may be gone)

@@ -2020,7 +2020,7 @@ class Store:
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
-                       "'account_name', 'catchup_owed', 'missed_ats', 'catchup_unfinished')")
+                       "'account_name', 'catchup_owed', 'missed_ats', 'catchup_unfinished', 'auto_thread_cards')")
             db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
             db.execute("DELETE FROM meta WHERE key GLOB 'agent_conv:*'")  # its routes' shared conversations (agent.py)
             if owner:

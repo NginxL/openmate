@@ -64,8 +64,8 @@ POLL_BACKOFF_MOST = 60.0  # a polling round that keeps failing as a whole is tri
 CARD_SKEW = 30.0  # a card raised this long before its request (the hub's clock against this one's) is still the request's
 # What the chat is told, in the user's own words, when a request held for a card stops waiting (_timeout)
 CARD_TIMEOUT_WORDS = "这个请求在等我本人确认一步操作，超过一天没有处理，先不等了。"
-# a confirmation card that opens a thread on an automatic reply's request (auto_draft_root) is remembered this long (a
-# card is answered within a day), in one record of the store's meta
+# a confirmation card shown that opens a thread on an automatic reply's request (auto_draft_shown) is remembered this
+# long (a card is answered within a day), in one record of the store's meta (an account switch's wipe forgets it)
 AUTO_THREAD_KEEP = 25 * 3600.0
 AUTO_THREAD_META = "auto_thread_cards"
 _AUTO_THREAD_LOCK = threading.Lock()
@@ -6040,30 +6040,44 @@ class AgentRunner:
         if held is not None:
             raise RPCError(self._answered_words(held) + "，这张确认卡片不再发")
 
-    def auto_draft_root(self, chat_id: str, request_id: str, *, card: bool = False) -> str:
+    def auto_draft_root(self, chat_id: str, request_id: str) -> str:
         """Where a draft of an automatic reply goes when it quotes a request in a group's main stream: into a thread
         opened on the request (its id) when the run that may draft it was asked with auto_reply_in_thread on
-        (auto_thread), else "" (quoting it in the main stream, as before). A card (card) that opens one is
-        remembered AUTO_THREAD_KEEP: its approval goes where it said even when the run was pruned meanwhile."""
+        (auto_thread), else "" (quoting it in the main stream, as before). Its run pruned meanwhile: as the card shown
+        for it said (auto_draft_shown), only while the @'s one answer is that draft's (its card's hold, or its approval)."""
         if not request_id:
             return ""
         runs = [r for r in self.store.runs_for_request(chat_id, request_id) if self._can_have_draft(r)]
-        thread = any(r.get("auto_thread") and not r.get("root_id") for r in runs)
-        if runs and not (card and thread):
-            return request_id if thread else ""
-        key = hashlib.sha256(("%s\x00%s" % (chat_id, request_id)).encode("utf-8")).hexdigest()
-        now = time.time()
-        with _AUTO_THREAD_LOCK:  # one record, read and written by one card at a time
-            try:
-                table = json.loads(self.store.meta_get(AUTO_THREAD_META) or "{}")
-                table = {str(k): float(at) for k, at in table.items() if float(at) >= now - AUTO_THREAD_KEEP}
-            except (ValueError, AttributeError, TypeError):
-                table = {}
-            if thread:  # (a card, its run still here)
-                table[key] = now
+        if runs:
+            return request_id if any(r.get("auto_thread") and not r.get("root_id") for r in runs) else ""
+        held = self.store.answer_holder(chat_id, request_id) or ""
+        if held != "draft" and not held.startswith("sent:"):
+            return ""
+        return request_id if _card_key(chat_id, request_id) in self._thread_cards() else ""
+
+    def auto_draft_shown(self, chat_id: str, request_id: str, root: str, epoch: Optional[int]) -> None:
+        """A confirmation card passed every check and is shown, sending into root: when that is the thread an
+        automatic reply's draft opens on its request (auto_draft_root), remembered AUTO_THREAD_KEEP for its approval,
+        as the account it was shown for (written under owned: an account switch's wipe forgets it)."""
+        if not root or root != request_id or self.auto_draft_root(chat_id, request_id) != root:
+            return
+        with self.app.owned(epoch) as ok:
+            if not ok:
+                return
+            with _AUTO_THREAD_LOCK:  # one record, read and written by one card at a time
+                table = self._thread_cards()
+                table[_card_key(chat_id, request_id)] = time.time()
                 self.store.meta_set(AUTO_THREAD_META, json.dumps(table, sort_keys=True))
-                return request_id
-        return request_id if key in table else ""  # no run of it kept: as its card said
+
+    def _thread_cards(self) -> Dict[str, float]:
+        """The cards shown that open a thread on an automatic reply's request (auto_draft_shown), the last
+        AUTO_THREAD_KEEP's."""
+        now = time.time()
+        try:
+            table = json.loads(self.store.meta_get(AUTO_THREAD_META) or "{}")
+            return {str(k): float(at) for k, at in table.items() if float(at) >= now - AUTO_THREAD_KEEP}
+        except (ValueError, AttributeError, TypeError):
+            return {}
 
     def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> Tuple[bool, Optional[str]]:
         """A send about to answer an automatic reply's request as the user (an approved card, "sent:<its journal
@@ -6598,6 +6612,10 @@ class AgentRunner:
         self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]), text,
                         **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
                                  in_thread=self.in_thread))
+
+
+def _card_key(chat_id: str, request_id: str) -> str:
+    return hashlib.sha256(("%s\x00%s" % (chat_id, request_id)).encode("utf-8")).hexdigest()
 
 
 def _auto_where_words(run: dict) -> str:
