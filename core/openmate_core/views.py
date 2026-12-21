@@ -327,6 +327,9 @@ def _place(r: dict) -> tuple:
     return (int(r.get("position") or 0), float(r.get("at") or 0), int(r.get("seq") or 0))
 
 
+place = _place  # (Store.inbox_rows_many's order)
+
+
 def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: float = 0.0, until: float = 0.0,
                  topic_times: Optional[Dict[str, float]] = None, **kw) -> List[dict]:
     """The chat's things from its recent rows (oldest first): one for the chat (inbox_thing), or, with topics, in a

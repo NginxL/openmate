@@ -26,7 +26,7 @@ import time
 import unittest
 
 from harness import ROOT, HubSideError, wait_until
-from openmate_core.backend import Chat, Media
+from openmate_core.backend import Chat, Media, Message
 from test_agent import agent
 
 TEAM, CHATTER, DM_A, DM_B = "chat_example_team", "chat_example_chatter", "chat_example_dm_a", "chat_example_dm_b"
@@ -269,6 +269,63 @@ class UnreadScopesTest(unittest.TestCase):
         note(h, **{TEAM: base})
         self.assertEqual(things(h)[TEAM]["done"], "replied")
         self.assertNotIn("示例项目群", self.snap(h))
+
+
+    def test_the_lines_past_the_window_go_in_their_places(self):
+        h = agent(self, agent=False)
+        base = h.world.history[DM_A][-1].position
+        first = [h.world.make(DM_A, "user_example_a", "前 %d" % i) for i in range(20)]
+        mine = h.world.make(DM_A, "me", "这个我看了", root_id=first[-1].id)  # (a reply in a topic of the direct chat)
+        after = [h.world.make(DM_A, "user_example_a", "后 %d" % i) for i in range(50)]
+        h.app.ingest(first + [mine] + after, live=False)
+        note(h, **{DM_A: base + 5})
+        self.assertEqual(self.snap(h)["示例同事甲"]["unread"], 50, "after my reply, not the older ones put after it")
+
+    def test_my_own_line_past_the_window_still_ends_the_older_ones(self):
+        h = agent(self, agent=False)
+        base = h.world.history[DM_A][-1].position
+        first = [h.world.make(DM_A, "user_example_a", "前 %d" % i) for i in range(69)]
+        mine = h.world.make(DM_A, "me", "收到")
+        after = [h.world.make(DM_A, "user_example_a", "后 %d" % i) for i in range(80)]
+        h.app.ingest(first + [mine] + after, live=False)
+        # (my line moves the kept read position to it; a read state said apart from the store's, as the method takes)
+        self.assertEqual(len(h.app.unread_lines(DM_A, {"read_position": base})), 80)
+
+    def test_lines_with_nothing_to_show_do_not_use_up_the_count(self):
+        h = agent(self, agent=False)
+        base = h.world.history[DM_A][-1].position
+        ask = h.world.make(DM_A, "user_example_a", "在吗，有个事")
+        blank = [h.world.make(DM_A, "user_example_a", "", type="CARD") for _ in range(250)]  # (two pages)
+        h.app.ingest([ask] + blank, live=False)
+        note(h, **{DM_A: base})
+        entry = self.snap(h).get("示例同事甲")
+        self.assertIsNotNone(entry, "the line before the blank ones is unread")
+        self.assertEqual(entry["unread"], 1)
+        self.assertIn("在吗", entry["preview"])
+
+    def test_a_direct_message_whose_body_could_not_be_read_counts_as_inbox_collect_has_it(self):
+        h = agent(self, agent=False)
+        now = time.time()
+        late = Message("msg_example_blank_dm", DM_B, h.world.history[DM_B][-1].position + 1,
+                       sender_id="user_example_b", sender_name="示例同事乙", type="TEXT", text="", at=now - 900)
+        h.app.store.add_messages([late], from_history=True, now=now - 900)
+        note(h, **{DM_B: late.position - 1})
+        self.assertNotIn("done", things(h)[DM_B], "a placeholder item, open")
+        entry = self.snap(h).get("示例同事乙")
+        self.assertIsNotNone(entry, "and unread in the snapshot")
+        self.assertEqual(entry["unread"], 1)
+        self.assertIn("正文读不到", entry["preview"])
+
+    def test_a_direct_chat_read_there_is_read_whatever_of_it_is_in_a_topic(self):
+        h = agent(self, agent=False)
+        root = h.world.make(DM_A, "user_example_a", "看下这个")
+        reply = h.world.make(DM_A, "user_example_a", "补充一句", root_id=root.id)
+        last = h.world.make(DM_A, "user_example_a", "好了")
+        h.app.ingest([root, reply, last], live=False)
+        note(h, **{DM_A: last.position})
+        self.assertEqual(things(h)[DM_A].get("done"), "read")
+        self.assertEqual(settle(h, DM_A), {DM_A: "read"})
+        self.assertNotIn("示例同事甲", self.snap(h), "read in Feishu, as inbox.collect and inbox.settle have it")
 
 
 class SearchMessagesTest(unittest.TestCase):
