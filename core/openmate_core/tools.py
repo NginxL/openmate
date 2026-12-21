@@ -268,6 +268,14 @@ def _unread(app, chats: List[dict]) -> Dict[str, int]:
 
 def _chats(app, a: dict) -> str:
     _require_store(app)
+    epoch = app.account_epoch()  # one account's store and read states: another's sign-in while it reads ends it
+    out = _chats_read(app, a)
+    if epoch != app.account_epoch():
+        raise RPCError("刚换了%s账号，请重新列会话" % app.platform.name)
+    return out
+
+
+def _chats_read(app, a: dict) -> str:
     query = str(a.get("query") or "").strip()
     read_states = bool(getattr(app.platform, "read_states", False))
     only = read_states and a.get("unread_only") is True

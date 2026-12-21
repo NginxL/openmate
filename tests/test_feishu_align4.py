@@ -373,6 +373,30 @@ class UnreadScopesTest(unittest.TestCase):
         self.assertIn("一的第二句", self.snap(h)["示例项目群"]["preview"], "the newest @ kept, of the same place")
 
 
+class SnapshotPrivacyTest(unittest.TestCase):
+    def test_a_direct_chat_kept_from_the_inbox_ai_has_no_words_in_the_snapshot(self):
+        for listed in (DM_A, "user_example_a"):  # (by the chat, or by the other person)
+            with self.subTest(listed=listed):
+                h = agent(self, agent=False, inbox_private_dms=[listed])
+                at_me = {e["name"]: e for e in h.c("snapshot.get")["chats"]["at_me"]}
+                self.assertIn("示例同事甲", at_me, "still unread")
+                self.assertNotIn("preview", at_me["示例同事甲"], "no words of it leave")
+                self.assertIn("preview", at_me["示例项目群"], "the others' as before")
+
+    def test_the_chat_list_read_across_an_account_switch_says_so(self):
+        h = agent(self, agent=False)
+        unread_lines = h.app.unread_lines
+
+        def switched(*a, **kw):  # (another account's sign-in while the list is read)
+            h.app._account_epoch += 1
+            return unread_lines(*a, **kw)
+
+        h.app.unread_lines = switched
+        with self.assertRaises(HubSideError) as e:
+            h.tool("chats", unread_only=True)
+        self.assertIn("刚换了", str(e.exception))
+
+
 class SearchMessagesTest(unittest.TestCase):
     def search(self, h, **a):
         return json.loads(h.tool("search_messages", **a))

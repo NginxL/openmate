@@ -4288,6 +4288,15 @@ class ConnectorApp:
             return set()
         return {cid for cid, peer in peers.items() if peer in bots}
 
+    def _private_dm(self, chat: dict, private: Optional[frozenset] = None) -> bool:
+        """The user listed the chat (by its id or, a direct chat, by the other person) as one not handed to the Inbox's
+        AI (setting inbox_private_dms; private: the setting read already): no words of it go to the hub."""
+        if private is None:
+            private = frozenset(_id_list(self._declared("inbox_private_dms")))
+        cid = chat["id"]
+        return cid in private or (bool(private) and views.chat_kind(chat) == "dm"
+                                  and (chat.get("peer_id") or self.store.dm_peer(cid)) in private)
+
     def _settle_things(self, chat: dict, mute: str, triage: bool, read_state: Optional[dict]) -> Dict[str, dict]:
         """The chat's Inbox things now as inbox.collect makes them ({thread: thing}): _inbox_view's."""
         return self._inbox_view(chat, mute, triage, read_state)[2]
@@ -4306,9 +4315,7 @@ class ConnectorApp:
                 topics_from = float(store.meta_get("inbox_topics_at") or 0)
             except ValueError:
                 pass
-        private = frozenset(_id_list(self._declared("inbox_private_dms")))
-        hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
-                                    and (chat.get("peer_id") or store.dm_peer(cid)) in private)
+        hidden = self._private_dm(chat)
         rows = store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60).get(cid) or []
         things = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                     platform=self.platform.name, tz=self.tz, me=self.me_name(), rules="",
@@ -4446,6 +4453,7 @@ class ConnectorApp:
         reads = store.read_states([c["id"] for c in chats], owner) if self.platform.read_states else {}
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = store.mutes(groups, owner) if groups else {}
+        private = frozenset(_id_list(self._declared("inbox_private_dms")))
         at_me: List[dict] = []
         other: List[dict] = []
         for chat in chats:
@@ -4463,7 +4471,7 @@ class ConnectorApp:
                 if len(at_me) >= SNAPSHOT_CHATS_MOST:
                     continue
                 text = one_line(views.text_of((ats or unread)[-1]), SNAPSHOT_PREVIEW_MOST)
-                if text:
+                if text and not self._private_dm(chat, private):  # (inbox_private_dms: no words of it to the hub)
                     entry["preview"] = text
                 at_me.append(entry)
             elif mutes.get(cid, ("", 0.0))[0] != "muted" and len(other) < SNAPSHOT_CHATS_MOST:
