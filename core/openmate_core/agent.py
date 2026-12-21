@@ -6587,18 +6587,7 @@ def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thre
     return {"reply_to": request_id, "root": root_id or old_root, "to_chat": False}
 
 
-def _known_kind(chat: Optional[dict], chat_id: str) -> str:
-    """"dm" or "group" when the store surely knows the chat's kind, else "": a chat a message was stored in before its
-    details could be read is a "group" with no name (as ConnectorApp.ingest asks again: no name, or the id as one)."""
-    if not chat:
-        return ""
-    if chat.get("kind") == "dm":
-        return "dm"
-    name = str(chat.get("name") or "")
-    if chat.get("kind") == "group" and ((name and name != chat_id) or int(chat.get("members") or 0) > 0
-                                        or chat.get("topic")):
-        return "group"
-    return ""
+_known_kind = views.known_kind  # "dm" or "group" when the store surely knows, else ""
 
 
 def _other_id(row: dict, mid) -> str:

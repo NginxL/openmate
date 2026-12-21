@@ -4213,8 +4213,13 @@ class ConnectorApp:
         ids = frozenset(list(dict.fromkeys(_id_list(self._declared("inbox_exclude_chats"))))[:EXCLUDE_MOST])
         return ids, self._declared("inbox_exclude_direct_chats") is True
 
-    def _excluded(self, chat_id: str, chat: Optional[dict] = None, ex: Optional[tuple] = None) -> bool:
-        """Whether the user keeps this chat out (_exclusions). A direct chat by its kind as the store has it."""
+    def _excluded(self, chat_id: str, chat: Optional[dict] = None, ex: Optional[tuple] = None, *,
+                  unknown: bool = True) -> bool:
+        """Whether the user keeps this chat out (_exclusions). With every direct chat kept out, a chat whose kind the
+        store does not surely know yet (views.known_kind: never stored, or stored before its details could be read,
+        which the store keeps as a nameless group) counts as kept out too (unknown), until its details say: it may be a
+        direct chat, and what goes out to the hub cannot be taken back. inbox.settle passes unknown=False: an item is
+        not ended on a guess."""
         ids, dms = ex if ex is not None else self._exclusions()
         if chat_id in ids:
             return True
@@ -4222,7 +4227,8 @@ class ConnectorApp:
             return False
         if chat is None and self.store is not None:
             chat = self.store.get_chat(chat_id)
-        return chat is not None and views.chat_kind(chat) == "dm"
+        kind = views.known_kind(chat, chat_id)
+        return kind == "dm" or (not kind and unknown)
 
     def _note_feed_reads(self, chats: Iterable[Chat], epoch: Optional[int]) -> None:
         """The read positions a page of the recent-chat feed said (Chat.read_position), kept (read_states)."""
@@ -4289,8 +4295,10 @@ class ConnectorApp:
         if root:
             rows = self.store.thread_messages(cid, root, 60)
         else:
-            rows = self.store.messages_before(cid, None, 60)
-            if self.platform.inbox_topics and views.chat_kind(chat) == "group":
+            topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
+            # as inbox.collect reads them: an older @ of the user the newest lines leave out is brought back
+            rows = self.store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60).get(cid) or []
+            if topics:
                 rows = [r for r in rows if not r.get("root_id") or r.get("root_id") == r.get("id")]
         return [r for r in rows if not views.is_system(r) and views.has_content(r)]
 
@@ -4319,7 +4327,7 @@ class ConnectorApp:
         settled: Dict[str, str] = {}
         ask: List[str] = []
         for raw, cid, root in parsed:
-            if self._excluded(cid, chats.get(cid), ex):
+            if self._excluded(cid, chats.get(cid), ex, unknown=False):
                 settled[raw] = "excluded"
             elif chats.get(cid) is not None:
                 ask.append(cid)
@@ -4434,9 +4442,10 @@ class ConnectorApp:
         """history.anchors: the user's own lines (mine) and the lines that @ the user (mention) in one chat or all,
         between since and until, so the knowledge base imports the windows around them. The service's own search
         first (all its history), the store's lines when it cannot be asked; fill "local" (history_local_anchors) pages
-        the store alone, with no request, and says fill "local" on every answer. Cursors: "mine:<search cursor>",
-        "mention:<…>", "local:mine:<n>", "local:mention:<n>". Excluded chats and chats the archive does not hand over
-        are left out."""
+        the store alone, with no request, and says fill "local" on every answer. A cursor (_anchor_cursor) carries the
+        phase ("mine", "mention", "local:mine", "local:mention"), where in it, and the first request's chat, since and
+        until, which the pages after it keep. Only lines the store has (archive.history pages from the store alone), and
+        none of an excluded chat or of a chat the archive does not hand over."""
         local = str(params.get("fill") or "") == "local"
         out: Dict[str, Any] = {"anchors": [], "more": False}
         if local:
@@ -4446,19 +4455,23 @@ class ConnectorApp:
             if local:
                 return out
             return {"pace": {"stop": True, "reason": "扩展的本地存储没有打开（没有登录或设置有误），请先在连接器设置里处理"}}
-        chat = str(params.get("chat") or "").strip()
+        cursor = str(params.get("cursor") or "")
+        if cursor:
+            phase, sub, chat, since, until = _anchor_cursor_read(cursor)
+        else:
+            phase, sub = "mine", ""
+            chat = str(params.get("chat") or "").strip()
+            since = _rfc3339_seconds(params.get("since"))
+            until = _rfc3339_seconds(params.get("until"))
         ex = self._exclusions()
         if chat and (self._excluded(chat, None, ex) or not self._history_open(chat, store.get_chat(chat))):
             return out
-        since = _rfc3339_seconds(params.get("since"))
-        until = _rfc3339_seconds(params.get("until"))
-        cursor = str(params.get("cursor") or "")
         limit = _int(params.get("limit"), 20, 1, ANCHORS_MOST)
         epoch = self.account_epoch()
         me_id = store.meta_get("account_id")
         me = self.me_name()
         backend = self.backend
-        remote = (not local and not cursor.startswith("local:") and backend is not None and self.signed_in
+        remote = (not local and not phase.startswith("local:") and backend is not None and self.signed_in
                   and me_id and type(backend).search_messages is not Backend.search_messages)
         kept: Dict[str, bool] = {}
 
@@ -4468,9 +4481,6 @@ class ConnectorApp:
             return kept[cid]
 
         if remote:
-            phase, _, sub = cursor.partition(":") if cursor else ("mine", "", "")
-            if phase not in ("mine", "mention"):
-                phase, sub = "mine", ""
             try:
                 res = backend.search_messages("", chat=chat, sender=me_id if phase == "mine" else "",
                                               at_user=me_id if phase == "mention" else "", since=since or 0,
@@ -4485,22 +4495,16 @@ class ConnectorApp:
             if res is not None:
                 anchors = []
                 for h in res.get("hits") or []:
-                    cid, mid, pos = str(h.get("chat") or ""), str(h.get("id") or ""), int(h.get("position") or 0)
-                    if not cid or not mid or pos <= 0 or not open_chat(cid):
+                    cid, mid, pos = str(h.get("chat") or ""), str(h.get("id") or ""), _int(h.get("position"), 0, 0, _SEQ_MOST)
+                    if not cid or not mid or pos <= 0 or (h.get("dm") and ex[1]) or not open_chat(cid):
                         continue
+                    # only a line the store has: archive.history pages from the store, and a line it keeps out
+                    # (blocked, or nothing to hand over) is no anchor either
                     row = store.message(cid, mid)
-                    if row is not None:
-                        msg = views.archive_message(row, me, self.platform.handle_kind)
-                    else:
-                        msg = {"id": mid, "position": str(pos), "type": "TEXT", "text": str(h.get("text") or "")}
-                        if h.get("at"):
-                            msg["at"] = rfc3339(float(h["at"]))
-                        sender = str(h.get("sender") or (me_id if phase == "mine" else ""))
-                        if sender:
-                            msg["sender_id"] = sender
-                        name = str(h.get("sender_name") or (me if phase == "mine" else ""))
-                        if name:
-                            msg["sender_name"] = name
+                    if row is None or row.get("blocked") or not views.has_content(row):
+                        continue
+                    pos = _int(row.get("position"), pos, 0, _SEQ_MOST)
+                    msg = views.archive_message(dict(row, at=float(row.get("at") or 0)), me, self.platform.handle_kind)
                     if phase == "mine":
                         msg["mine"] = True
                     else:
@@ -4512,19 +4516,17 @@ class ConnectorApp:
                     anchors.append(anchor)
                 page: Dict[str, Any] = {"anchors": anchors}
                 if res.get("more") and res.get("next"):
-                    page.update(more=True, next="%s:%s" % (phase, res["next"]))
+                    page.update(more=True, next=_anchor_cursor(phase, str(res["next"]), chat, since, until))
                 elif phase == "mine":
-                    page.update(more=True, next="mention:")
+                    page.update(more=True, next=_anchor_cursor("mention", "", chat, since, until))
                 else:
                     page["more"] = False
                 if epoch != self.account_epoch():
                     return {"pace": {"retry_after_ms": 2000}}
                 return page
-        phase, offset = "mine", 0
-        if cursor.startswith("local:"):
-            bits = cursor.split(":")
-            if len(bits) == 3 and bits[1] in ("mine", "mention") and bits[2].isdigit():
-                phase, offset = bits[1], int(bits[2])
+        # the store's lines: from where a local cursor left off, else (the search could not be asked) from the start
+        # of the phase the search was in
+        phase, offset = (phase[len("local:"):], int(sub or 0)) if phase.startswith("local:") else (phase, 0)
         rows = store.anchor_rows(mine=phase == "mine", chat=chat, since=since or 0, until=until or 0, offset=offset,
                                  limit=limit + 1)
         more = len(rows) > limit
@@ -4539,9 +4541,9 @@ class ConnectorApp:
             anchors.append(anchor)
         out["anchors"] = anchors
         if more:
-            out.update(more=True, next="local:%s:%d" % (phase, offset + limit))
+            out.update(more=True, next=_anchor_cursor("local:" + phase, str(offset + limit), chat, since, until))
         elif phase == "mine":
-            out.update(more=True, next="local:mention:0")
+            out.update(more=True, next=_anchor_cursor("local:mention", "0", chat, since, until))
         else:
             out["more"] = False
         if epoch != self.account_epoch():
@@ -4609,21 +4611,6 @@ class ConnectorApp:
             raise RPCError("这个会话里没有位置 %s 的消息" % raw[:40])
         return shown[0]["_key"] if mark == "before" else shown[-1]["_key"]
 
-    def _fill_anchor_place(self, chat_id: str, raw: str, want: int, epoch: int) -> bool:
-        """A position history.anchors found with the service's own search can be one this store never read (said
-        before the sign-in, or cleared since): the lines at and around it are read from the service once (fill_older),
-        so archive.history can page from it. False when there is nothing to read it with, or the read failed."""
-        if "history.anchors" not in self._methods or self.backend is None or not self.owns(epoch):
-            return False
-        try:
-            p = int(raw)
-        except ValueError:
-            return False
-        if not 0 < p < _SEQ_MOST - HISTORY_MOST:
-            return False
-        half = (want + 1) // 2
-        return self.fill_older(chat_id, p + half + 1, want + 1, epoch) is not None
-
     def m_archive_history(self, params: dict) -> dict:
         """One page of a chat's stored messages, the lines archive.changes hands over only, walked by when they were
         said (a Feishu topic reply can share its group's position, and Persona's import stops at the first line past
@@ -4650,12 +4637,7 @@ class ConnectorApp:
                 return {"pace": {"retry_after_ms": 2000}}  # another account signing in: not a verdict on the chat
             return {"unreadable": True}  # never seen here, left, or kept out of the archive: skip it for good
         if mark and key is None:
-            try:
-                key = self._position_bound(chat_id, raw, mark)
-            except RPCError:
-                if not self._fill_anchor_place(chat_id, raw, want, epoch):
-                    raise
-                key = self._position_bound(chat_id, raw, mark)
+            key = self._position_bound(chat_id, raw, mark)
         back: List[dict] = []
         fwd: List[dict] = []
         if mark == "after":
@@ -4707,6 +4689,34 @@ def _archive_cursor(raw: str, compound: bool) -> tuple:
 
 def _cursor(key: tuple) -> str:
     return "%r:%d" % (float(key[0]), int(key[1]))  # repr: the time reads back exactly
+
+
+_ANCHOR_PHASES = ("mine", "mention", "local:mine", "local:mention")
+
+
+def _anchor_cursor(phase: str, sub: str, chat: str, since: Optional[float], until: Optional[float]) -> str:
+    """history.anchors' next: "a1." and the phase, where in it (the search's cursor, or the store's offset), and the
+    first request's chat, since and until, so the pages after it stay in that scope."""
+    state = [phase, sub, chat, since or 0, until or 0]
+    raw = json.dumps(state, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "a1." + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _anchor_cursor_read(cursor: str) -> Tuple[str, str, str, Optional[float], Optional[float]]:
+    """(phase, sub, chat, since, until) of a cursor _anchor_cursor made; RPCError for any other."""
+    state = None
+    if cursor.startswith("a1.") and len(cursor) <= 8192:
+        body = cursor[3:]
+        try:
+            state = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            state = None
+    if (isinstance(state, list) and len(state) == 5 and state[0] in _ANCHOR_PHASES
+            and all(isinstance(v, str) for v in state[1:3])
+            and all(type(v) in (int, float) and v >= 0 for v in state[3:])
+            and (not state[0].startswith("local:") or state[1].isdigit())):
+        return state[0], state[1], state[2], float(state[3]) or None, float(state[4]) or None
+    raise RPCError("cursor 不是这个连接器给出的")
 
 
 def _rfc3339_seconds(v: Any) -> Optional[float]:

@@ -97,7 +97,7 @@ def tools(app) -> Dict:
     }
     context = {
         "name": CONTEXT_TOOL,
-        "description": "看飞书某个会话里一条消息前后的消息（按 message_id 或在会话里的 position 定位），本地缺的位置会先去飞书补读。"
+        "description": "看飞书某个会话里一条消息前后的消息（按 message_id 或在会话里的 position 定位），本地缺的从飞书读来显示（不存进本机）。"
                        "话题里的回复给出这个话题的消息。只读。",
         "input_schema": {"type": "object", "properties": {
             "chat": {"type": "string", "description": "会话 id"},
@@ -215,6 +215,31 @@ def search_messages(app, a: Dict) -> Dict:
 
 # ---------------------------------------------------------------- matefeishu_context
 
+def _shown_row(m) -> Dict:
+    """A message read from Feishu as the store's row would be, to show it only (never stored: a run of old lines put
+    into the store apart from the rest would let a page that walks back from the newer ones skip what lies between)."""
+    return {"id": m.id, "chat_id": m.chat_id, "position": int(m.position or 0), "sender_id": m.sender_id,
+            "sender_name": m.sender_name, "mine": bool(m.mine), "type": m.type or "TEXT", "text": m.text or "",
+            "at": float(m.at or 0), "root_id": m.root_id or "", "thread_id": m.thread_id or "",
+            "parent_id": m.parent_id or "", "at_me": bool(m.at_me), "at_all": bool(m.at_all), "media": [],
+            "blocked": bool(m.blocked)}
+
+
+def _read_by_id(app, chat_id: str, mid: str, epoch: int):
+    """One message of this chat this store does not have, read from Feishu by its id (app.read_quoted_message: never
+    stored); None when Feishu has none such in this chat."""
+    from openmate_core.backend import BackendError, CredentialsExpired
+
+    if not app.signed_in or app.backend is None:
+        return None
+    try:
+        return app.read_quoted_message(chat_id, mid, epoch)
+    except CredentialsExpired:
+        raise _error("飞书登录已失效，需要重新扫码登录")
+    except BackendError as e:
+        raise _error("没能从飞书读到这条消息：%s" % e.message)
+
+
 def context_lines(app, a: Dict) -> str:
     from openmate_core import tools as core_tools
     from openmate_core import views
@@ -238,10 +263,15 @@ def context_lines(app, a: Dict) -> str:
     me = app.me_name()
     target = app.store.message(chat_id, mid) if mid else None
     if mid and target is None and pos_arg is None:
-        raise _error("这个会话里没有这条消息（本地不知道它的位置，可以给 position）")
+        found = _read_by_id(app, chat_id, mid, epoch)
+        if found is None:
+            raise _error("这个会话里没有这条消息（本地和飞书都没找到，可以给 position）")
+        target = _shown_row(found)
     head = "%s（%s，chat=%s）" % (views.chat_name(chat, chat_id), "私聊" if chat.get("kind") == "dm" else "群", chat_id)
     if target is not None and target.get("root_id") and target["root_id"] != target["id"]:
         rows = app.store.thread_messages(chat_id, target["root_id"], 200)
+        if not any(r["id"] == target["id"] for r in rows):  # read from Feishu: shown in its place by time
+            rows = sorted(rows + [target], key=lambda r: (float(r.get("at") or 0), str(r["id"])))
         at = next((i for i, r in enumerate(rows) if r["id"] == target["id"]), len(rows) - 1)
         rows = rows[max(0, at - before):at + after + 1]
         app.mark_senders(rows)
@@ -260,10 +290,12 @@ def context_lines(app, a: Dict) -> str:
         top = max(missing)
         try:
             got = app.backend.history(chat_id, top + 1, top - min(missing) + 1)
-            app.ingest([m for m in got if m.chat_id == chat_id], live=False, epoch=epoch)
         except BackendError as e:
-            filled = "（缺的位置没能从飞书补读：%s）" % e.message
-        rows = app.store.position_window(chat_id, lo, hi)
+            filled = "（缺的位置没能从飞书读到：%s）" % e.message
+        else:  # shown, not stored (_shown_row)
+            extra = [_shown_row(m) for m in got if m.chat_id == chat_id and int(m.position or 0) in missing
+                     and not (m.root_id and m.root_id != m.id) and not m.blocked]
+            rows = sorted(rows + extra, key=lambda r: (int(r["position"]), float(r.get("at") or 0), str(r["id"])))
     if epoch != app.account_epoch():
         raise _error("刚换了飞书账号，请重新读这个会话")
     if not rows:
@@ -285,9 +317,9 @@ def message_read_state(app, a: Dict) -> Dict:
     chat_id, mid = _text(a, "chat"), _text(a, "message_id")
     if not chat_id or not mid:
         raise _error("缺少会话 id 或消息 id")
-    row = app.store.message(chat_id, mid)  # this chat's own: a message of another chat is not known here
-    if row is None:
-        raise _error("这个会话里没有这条消息（只能查本地已知的消息）")
+    # this chat's own: a message of another chat is not asked about (one the store does not have: Feishu says)
+    if app.store.message(chat_id, mid) is None and _read_by_id(app, chat_id, mid, app.account_epoch()) is None:
+        raise _error("这个会话里没有这条消息")
     try:
         st = app.backend.message_read_state(chat_id, mid)
     except CredentialsExpired:

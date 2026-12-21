@@ -95,6 +95,7 @@ class FixtureWorld:
         self.docs_fail = False
         self.receipts: Dict[str, dict] = {}  # message id → message_read_state's answer
         self.receipts_fail = False
+        self.by_id_reads = False  # quoted_message answers from the chat's history (off: None, as the Backend default)
         self.recalls: List[Tuple[str, str]] = []  # (chat, message) taken back by recall
         self.recall_ok = True  # the service can take a message back (can_recall)
         self.recall_fail = False  # recall raises
@@ -526,6 +527,13 @@ class FixtureBackend(Backend):
             more = len(hits) > start + limit
             return {"hits": [dict(d) for d in hits[start:start + limit]], "next": str(start + limit) if more else "",
                     "more": more}
+
+    def quoted_message(self, chat_id: str, message_id: str) -> Optional[Message]:
+        w = self.world
+        with w.lock:
+            if not w.by_id_reads:
+                return None
+            return next((replace(m) for m in w.history.get(chat_id, []) if m.id == message_id), None)
 
     def message_read_state(self, chat_id: str, message_id: str) -> Optional[dict]:
         w = self.world

@@ -61,6 +61,20 @@ def chat_kind(chat: Optional[dict]) -> str:
     return "dm" if chat and chat.get("kind") == "dm" else "group"
 
 
+def known_kind(chat: Optional[dict], chat_id: str) -> str:
+    """"dm" or "group" when the store surely knows the chat's kind, else "": a chat a message was stored in before its
+    details could be read is a "group" with no name (as ConnectorApp.ingest asks again: no name, or the id as one)."""
+    if not chat:
+        return ""
+    if chat.get("kind") == "dm":
+        return "dm"
+    name = str(chat.get("name") or "")
+    if chat.get("kind") == "group" and ((name and name != chat_id) or int(chat.get("members") or 0) > 0
+                                        or chat.get("topic")):
+        return "group"
+    return ""
+
+
 def log_line(row: dict, tz, me: str = "我", mark: str = "", media_tool: str = "") -> str:
     """"MM-DD HH:MM name: text" (mine as me), for triage context and /agent context. With media_tool, a message with
     a picture or file that can be fetched says how to see it ("[图片]（看图：matefeishu_media message=…）": the tool's

@@ -96,6 +96,15 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(got, {TEAM: "read", DM_A: "gone", CHATTER: "muted"})
         self.assertIn("标了完成", things(h)[TEAM]["why"])
 
+    def test_a_muted_group_s_older_mention_is_not_ended_as_muted(self):
+        h = agent(self, agent=False)
+        h.app.store.set_mute(CHATTER, "muted", owner(h))
+        at = h.world.make(CHATTER, "user_example_a", "@我 这个要你拍板", at_me=True)
+        rest = [h.world.make(CHATTER, "user_example_b", "闲聊 %d" % i) for i in range(70)]
+        h.app.ingest([at] + rest, live=False)
+        self.assertEqual(things(h)[CHATTER]["kind"], "mention", "inbox.collect brings the older @ back")
+        self.assertEqual(settle(h, CHATTER), {}, "so inbox.settle does not end it as muted chatter")
+
     def test_the_service_away_the_kept_read_positions_count(self):
         h = agent(self, agent=False)
         note(h, **{DM_A: 4})
@@ -191,7 +200,21 @@ class ContextTest(unittest.TestCase):
         out = h.tool("context", chat=TEAM, position=late.position, before=1, after=0)
         self.assertIn("不在本地的那条", out)
         self.assertGreater(len(h.world.history_calls), calls)
-        self.assertTrue(h.app.store.message(TEAM, late.id), "kept")
+        self.assertIsNone(h.app.store.message(TEAM, late.id), "shown, never stored: no run of lines apart from the rest")
+
+    def test_a_message_the_store_does_not_have_by_its_id_alone(self):
+        h = agent(self, agent=False)
+        late = h.world.make(TEAM, "user_example_a", "搜索找到的那条")  # Feishu has it, the store does not
+        with self.assertRaises(HubSideError):  # Feishu not asked by id (the fixture's default): as before
+            h.tool("context", chat=TEAM, message_id=late.id)
+        h.world.by_id_reads = True
+        out = h.tool("context", chat=TEAM, message_id=late.id, before=1, after=0)
+        self.assertIn(">>> [%d]" % late.position, out)
+        self.assertIn("搜索找到的那条", out)
+        self.assertIsNone(h.app.store.message(TEAM, late.id), "never stored")
+        h.world.receipts[late.id] = {"read_count": 0, "unread_count": 1, "read_user_ids": [],
+                                     "unread_user_ids": ["user_example_a"]}
+        self.assertEqual(json.loads(h.tool("read_state", chat=TEAM, message_id=late.id))["unread_count"], 1)
 
     def test_a_message_or_a_position(self):
         h = agent(self, agent=False)
@@ -273,7 +296,8 @@ class ExcludeTest(unittest.TestCase):
         self.assertIn(DM_A, self.archived(h))
         self.assertNotIn(TEAM, [c["id"] for c in h.c("history.chats")["chats"]])
         self.assertEqual(h.c("archive.history", chat=TEAM), {"unreadable": True})
-        anchors = h.c("history.anchors")["anchors"] + h.c("history.anchors", cursor="mention:")["anchors"]
+        first = h.c("history.anchors")
+        anchors = first["anchors"] + h.c("history.anchors", cursor=first["next"])["anchors"]
         self.assertNotIn(TEAM, [a["chat"] for a in anchors])
         self.assertEqual(h.c("history.anchors", chat=TEAM)["anchors"], [])
 
@@ -283,6 +307,19 @@ class ExcludeTest(unittest.TestCase):
         self.assertEqual(settle(h, DM_A, DM_B), {DM_A: "excluded", DM_B: "excluded"})
         self.assertEqual(self.archived(h) & {DM_A, DM_B}, set())
         self.assertIn(TEAM, self.archived(h))
+
+    def test_every_direct_chat_and_a_chat_whose_kind_is_not_known_yet(self):
+        unseen = "chat_example_unseen"  # the service says nothing of it: the store keeps a nameless "group"
+        for dms in (False, True):
+            with self.subTest(exclude_direct_chats=dms):
+                h = agent(self, agent=False, inbox_exclude_direct_chats=dms)
+                m = h.world.push(unseen, "user_example_a", "在吗")
+                stored(h, unseen, m.id)
+                self.assertEqual(h.app.store.get_chat(unseen)["kind"], "group")
+                self.assertEqual(unseen not in things(h), dms)
+                self.assertEqual(unseen not in self.archived(h), dms)
+                self.assertEqual(unseen not in [c["id"] for c in h.c("history.chats")["chats"]], dms)
+                self.assertNotIn(unseen, settle(h, unseen), "an item is not ended on a guess")
 
 
 class BotKindTest(unittest.TestCase):
@@ -312,7 +349,7 @@ class AnchorsTest(unittest.TestCase):
         h = agent(self, agent=False)
         first = h.c("history.anchors", since="2020-01-01T00:00:00Z")
         self.assertTrue(first["more"])
-        self.assertEqual(first["next"], "mention:")
+        self.assertTrue(first["next"].startswith("a1."))
         self.assertEqual({a["chat"] for a in first["anchors"]}, {DM_A, DM_B})
         self.assertTrue(all(a["mine"] and a["message"]["mine"] for a in first["anchors"]))
         self.assertEqual(h.world.msg_searches[-1]["sender"], owner(h))
@@ -323,29 +360,53 @@ class AnchorsTest(unittest.TestCase):
         page = h.c("archive.history", chat=TEAM, around=second["anchors"][0]["position"])
         self.assertIn("3", [m["position"] for m in page["messages"]])
 
-    def test_an_anchor_this_store_never_read_is_read_from_feishu_for_its_page(self):
+    def test_only_lines_the_store_has_and_hands_over(self):
         h = agent(self, agent=False)
-        old = h.world.make(TEAM, "me", "登录前说过的话")  # in Feishu's history, never handed to the store
-        self.assertIsNone(stored_or_none(h, TEAM, old.id))
-        got = h.c("history.anchors", chat=TEAM)
-        self.assertIn(str(old.position), [a["position"] for a in got["anchors"]])
-        page = h.c("archive.history", chat=TEAM, around=str(old.position), limit=4)
-        self.assertIn("登录前说过的话", [m.get("text") for m in page["messages"]])
-        self.assertIsNotNone(stored_or_none(h, TEAM, old.id), "read in from Feishu, then paged from the store")
-        with self.assertRaises(HubSideError):  # a place Feishu does not have either: an error, as before
-            h.c("archive.history", chat=TEAM, around=str(old.position + 50))
+        old = h.world.make(TEAM, "me", "登录前说过的话")  # Feishu's search finds it, the store never read it
+        hidden = h.world.push(TEAM, "me", "被屏蔽的那条")
+        stored(h, TEAM, hidden.id)
+        h.app.store._tx(lambda c: c.execute("UPDATE messages SET blocked = 1 WHERE id = ?", (hidden.id,)))
+        anchors, page = [], {"next": None}
+        while True:
+            page = h.c("history.anchors", **({"cursor": page["next"]} if page["next"] else {"chat": TEAM}))
+            anchors += page["anchors"]
+            if not page.get("next"):
+                break
+        self.assertTrue(h.world.msg_searches[-1]["all_history"])
+        positions = [a["position"] for a in anchors]
+        self.assertTrue(positions, "the @ of the user the store has")
+        self.assertNotIn(str(old.position), positions, "archive.history could not page from it")
+        self.assertNotIn(str(hidden.position), positions, "kept out of the archive: no anchor either")
+        for a in anchors:
+            self.assertIn("messages", h.c("archive.history", chat=TEAM, around=a["position"]))
+
+    def test_the_pages_after_the_first_keep_its_chat_and_times(self):
+        h = agent(self, agent=False)
+        first = h.c("history.anchors", chat=DM_A, since="2020-01-01T00:00:00Z")
+        self.assertEqual({a["chat"] for a in first["anchors"]}, {DM_A})
+        nxt, seen = first.get("next"), []
+        while nxt:
+            page = h.c("history.anchors", cursor=nxt)  # the cursor alone
+            seen += [a["chat"] for a in page["anchors"]]
+            self.assertEqual((h.world.msg_searches[-1]["chat"], h.world.msg_searches[-1]["since"] > 0), (DM_A, True))
+            nxt = page.get("next")
+        self.assertEqual(set(seen) - {DM_A}, set(), "never another chat's: TEAM's @ stays out")
+        with self.assertRaises(HubSideError):
+            h.c("history.anchors", cursor="mention:")
 
     def test_the_store_when_feishu_cannot_be_asked_and_fill_local_asks_nothing(self):
         h = agent(self, agent=False)
         h.world.msg_search_fail = True
         got = h.c("history.anchors", limit=1)
-        self.assertEqual(got["next"], "local:mine:1")
+        self.assertEqual(len(got["anchors"]), 1)
+        self.assertTrue(got["more"])
         h.world.msg_search_fail = False
+        again = h.c("history.anchors", cursor=got["next"])  # a local cursor stays local
+        self.assertNotIn(got["anchors"][0]["message"]["id"], [a["message"]["id"] for a in again["anchors"]])
         asked = len(h.world.msg_searches)
         local = h.c("history.anchors", fill="local", limit=50)
         self.assertEqual(local["fill"], "local")
         self.assertEqual({a["chat"] for a in local["anchors"]}, {DM_A, DM_B})
-        self.assertEqual(local["next"], "local:mention:0")
         mentions = h.c("history.anchors", fill="local", cursor=local["next"])
         self.assertEqual((mentions["fill"], [a["chat"] for a in mentions["anchors"]], mentions["more"]),
                          ("local", [TEAM], False))
