@@ -43,8 +43,9 @@ class EndsWithoutDoneTest(unittest.TestCase):
         h.http.end_turn(run["session_id"])
         wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="done")
         wait_until(lambda: h.app.store.run_get(run["id"]).get("ack_end"), what="ended")
-        self.assertEqual(marks(h, msg), [], "the 🤔 goes, no ✅")
-        self.assertEqual(h.app.store.run_get(run["id"])["ack_end"], "stopped")
+        # (the end is written before the 🤔 is taken back: wait for that, not only for the end)
+        wait_until(lambda: marks(h, msg) == [], what="the 🤔 taken back")
+        self.assertEqual(h.app.store.run_get(run["id"])["ack_end"], "stopped", "stopped: no ✅ is put")
 
     def test_an_answer_still_puts_done(self):
         h = make(self)
