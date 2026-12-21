@@ -57,6 +57,9 @@ def chat_name(chat: Optional[dict], chat_id: str) -> str:
     return chat_id
 
 
+MUTED_WHY = "规则：这个群在飞书里设了消息免打扰，没有 @我"  # a muted group's chatter, handed done "read"
+
+
 def chat_kind(chat: Optional[dict]) -> str:
     return "dm" if chat and chat.get("kind") == "dm" else "group"
 
@@ -259,7 +262,7 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
             latest.get("position") or 0) else "在%s里标了完成" % platform
     elif done == "read":
         thing["done"] = "read"
-        thing["why"] = "规则：这个群在飞书里设了消息免打扰，没有 @我"
+        thing["why"] = MUTED_WHY
     elif done:
         thing["done"] = done
         thing["why"] = "我已经回复"

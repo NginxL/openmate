@@ -260,16 +260,10 @@ def _status(app, a: dict) -> str:
 
 def _unread(app, chats: List[dict]) -> Dict[str, int]:
     """{chat id: lines not read in the service's own client} by the read positions it said (Platform.read_states;
-    a chat it said nothing of is left out): the others' main-stream lines past the read position, 完成 counting as
-    read up to when it went there."""
+    a chat it said nothing of is left out): ConnectorApp.unread_lines."""
     store = app.store
     reads = store.read_states([c["id"] for c in chats], store.meta_get("account_id"))
-    out = {}
-    for cid, st in reads.items():
-        rows = [r for r in store.unread_main(cid, int(st.get("read_position") or 0), 100)
-                if views.has_content(r) and not views.read_covers(st, r)]
-        out[cid] = len(rows)
-    return out
+    return {cid: len(app.unread_lines(cid, st)) for cid, st in reads.items()}
 
 
 def _chats(app, a: dict) -> str:

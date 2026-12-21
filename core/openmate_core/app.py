@@ -4288,19 +4288,27 @@ class ConnectorApp:
             return set()
         return {cid for cid, peer in peers.items() if peer in bots}
 
-    def _settle_rows(self, chat: dict, root: str) -> List[dict]:
-        """The lines an Inbox item of this chat (root: one of its topics) is made of, oldest first: as inbox.collect
-        reads them (a group whose topics are items of their own: its main stream alone)."""
+    def _settle_things(self, chat: dict, mute: str, triage: bool, read_state: Optional[dict]) -> Dict[str, dict]:
+        """The chat's Inbox things now as inbox.collect makes them ({thread: thing}): the same rows (inbox_rows_many,
+        an older @ of the user brought back; a group's topics as items of their own) through the same views.inbox_things,
+        so a thing's done (and why) here is the one inbox.collect hands over."""
+        store = self.store
         cid = chat["id"]
-        if root:
-            rows = self.store.thread_messages(cid, root, 60)
-        else:
-            topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
-            # as inbox.collect reads them: an older @ of the user the newest lines leave out is brought back
-            rows = self.store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60).get(cid) or []
-            if topics:
-                rows = [r for r in rows if not r.get("root_id") or r.get("root_id") == r.get("id")]
-        return [r for r in rows if not views.is_system(r) and views.has_content(r)]
+        topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
+        topics_from = 0.0
+        if topics:
+            try:
+                topics_from = float(store.meta_get("inbox_topics_at") or 0)
+            except ValueError:
+                pass
+        private = frozenset(_id_list(self._declared("inbox_private_dms")))
+        hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
+                                    and (chat.get("peer_id") or store.dm_peer(cid)) in private)
+        rows = store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60).get(cid) or []
+        things = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
+                                    platform=self.platform.name, tz=self.tz, me=self.me_name(), rules="",
+                                    can_reply=False, mute=mute, triage=triage, private=hidden, read_state=read_state)
+        return {t["thread"]: t for t in things}
 
     def m_inbox_settle(self, params: dict) -> dict:
         """inbox.settle: of the hub's still-open items, those already settled under the rules now, with why:
@@ -4360,8 +4368,10 @@ class ConnectorApp:
                 self._note_done_states(dones, epoch)
         reads = store.read_states(list(chats), owner) if self.platform.read_states else {}
         groups = [c for c, chat in chats.items() if chat is not None and views.chat_kind(chat) == "group"]
-        mutes = store.mutes(groups, owner) if groups else {}
+        # as inbox.collect reads them
+        mutes = self._inbox_mutes(store, groups) if getattr(backend, "has_mute", False) and groups else {}
         triage = frozenset(_id_list(self._declared("inbox_triage_chats")))
+        things: Dict[str, Dict[str, dict]] = {}
         for raw, cid, root in parsed:
             chat = chats.get(cid)
             if raw in settled or chat is None:
@@ -4370,23 +4380,38 @@ class ConnectorApp:
             if st.get("unreadable") or store.is_gone(cid):
                 settled[raw] = "gone"
                 continue
-            msgs = self._settle_rows(chat, root)
-            if not msgs:
-                continue
-            latest = msgs[-1]
-            if latest.get("mine"):
+            if cid not in things:
+                things[cid] = self._settle_things(chat, mutes.get(cid, ("", 0.0))[0], cid in triage, reads.get(cid))
+            thing = things[cid].get(raw)
+            if thing is None or not thing.get("done"):
+                continue  # open as inbox.collect has it, or not one of its things now: not decided here
+            if thing["done"] == "replied":
                 settled[raw] = "replied"
-                continue
-            if not root and self.platform.read_states and views.read_covers(reads.get(cid), latest):
-                settled[raw] = "read"
-                continue
-            run = views.unanswered_run(msgs)
-            if (views.chat_kind(chat) == "group" and not any(r.get("at_me") for r in run)
-                    and mutes.get(cid, ("", 0.0))[0] == "muted" and cid not in triage):
+            elif thing.get("why") == views.MUTED_WHY:
                 settled[raw] = "muted"
+            else:
+                settled[raw] = "read"
         if epoch != self.account_epoch():
             return {"settled": {}}  # another account signed in meanwhile: none of it is this one's
         return {"settled": settled}
+
+    def unread_lines(self, chat_id: str, read_state: dict) -> List[dict]:
+        """A chat's lines not read in the service's own client (Platform.read_states), oldest first: the others'
+        main-stream lines past its read position, and in each topic the others' replies after the user's own last one
+        there (a topic's reads are its own: the chat's read position says nothing of them); 完成 counts as read up to
+        when it went there."""
+        store = self.store
+        done_at = float(read_state.get("done_at") or 0)
+        main = [r for r in store.unread_main(chat_id, int(read_state.get("read_position") or 0), 100)
+                if not views.is_system(r) and views.has_content(r) and not views.read_covers(read_state, r)]
+        topics: Dict[str, List[dict]] = {}
+        for r in store.messages_before(chat_id, None, 60):
+            root = str(r.get("root_id") or "")
+            if root and root != str(r.get("id") or "") and not views.is_system(r) and views.has_content(r):
+                topics.setdefault(root, []).append(r)
+        replies = [r for part in topics.values() for r in views.unanswered_run(part)
+                   if not r.get("mine") and not (done_at > 0 and float(r.get("at") or 0) <= done_at)]
+        return sorted(main + replies, key=lambda r: (int(r.get("position") or 0), float(r.get("at") or 0)))
 
     def m_snapshot_get(self, params: dict) -> dict:
         """snapshot.get: the chats with unread lines now, from the store alone (the hub waits 3 seconds): at_me the
@@ -4414,10 +4439,7 @@ class ConnectorApp:
                 continue
             rs = reads.get(cid)
             if rs is not None:
-                rows = [r for r in store.unread_main(cid, int(rs.get("read_position") or 0), 100)
-                        if not r.get("mine") and not views.is_system(r) and views.has_content(r)
-                        and not views.read_covers(rs, r)]
-                unread = rows
+                unread = self.unread_lines(cid, rs)
             else:
                 rows = [r for r in store.messages_before(cid, None, 60) if not views.is_system(r) and views.has_content(r)]
                 unread = views.unanswered_run(rows)

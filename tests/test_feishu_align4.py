@@ -26,7 +26,7 @@ import time
 import unittest
 
 from harness import ROOT, HubSideError, wait_until
-from openmate_core.backend import Chat
+from openmate_core.backend import Chat, Media
 from test_agent import agent
 
 TEAM, CHATTER, DM_A, DM_B = "chat_example_team", "chat_example_chatter", "chat_example_dm_a", "chat_example_dm_b"
@@ -91,19 +91,43 @@ class SettleTest(unittest.TestCase):
         h = agent(self, agent=False)
         h.world.mark_done(TEAM, push=False)
         h.world.unreadable.add(DM_A)
+        h.world.mute_ok = True  # (a backend that says which groups are muted, as Feishu's does)
         h.app.store.set_mute(CHATTER, "muted", owner(h))
+        self.assertEqual(things(h)[CHATTER]["done"], "read", "inbox.collect: muted chatter handed done")
         got = settle(h, TEAM, DM_A, CHATTER)
         self.assertEqual(got, {TEAM: "read", DM_A: "gone", CHATTER: "muted"})
         self.assertIn("标了完成", things(h)[TEAM]["why"])
 
     def test_a_muted_group_s_older_mention_is_not_ended_as_muted(self):
         h = agent(self, agent=False)
+        h.world.mute_ok = True
         h.app.store.set_mute(CHATTER, "muted", owner(h))
         at = h.world.make(CHATTER, "user_example_a", "@我 这个要你拍板", at_me=True)
         rest = [h.world.make(CHATTER, "user_example_b", "闲聊 %d" % i) for i in range(70)]
         h.app.ingest([at] + rest, live=False)
         self.assertEqual(things(h)[CHATTER]["kind"], "mention", "inbox.collect brings the older @ back")
         self.assertEqual(settle(h, CHATTER), {}, "so inbox.settle does not end it as muted chatter")
+
+    def test_a_muted_topic_s_mention_under_many_replies_stays_open(self):
+        h = agent(self, agent=False)
+        h.world.mute_ok = True
+        h.app.store.set_mute(CHATTER, "muted", owner(h))
+        root = h.world.make(CHATTER, "user_example_b", "这周的安排")
+        at = h.world.make(CHATTER, "user_example_a", "@我 你那天在吗", at_me=True, root_id=root.id)
+        rest = [h.world.make(CHATTER, "user_example_b", "接龙 %d" % i, root_id=root.id) for i in range(70)]
+        h.app.ingest([root, at] + rest, live=False)
+        thread = "%s:%s" % (CHATTER, root.id)
+        self.assertEqual(things(h)[thread]["kind"], "mention")
+        self.assertNotIn("done", things(h)[thread])
+        self.assertEqual(settle(h, thread), {}, "the @ the topic's newest 60 replies leave out still counts")
+
+    def test_own_reply_in_a_topic_ends_the_group_s_item_as_inbox_collect_does(self):
+        h = agent(self, agent=False)
+        ask = h.world.make(TEAM, "user_example_a", "谁来看一下这个问题")
+        mine = h.world.make(TEAM, "me", "我来看", root_id=ask.id)
+        h.app.ingest([ask, mine], live=False)
+        self.assertEqual(things(h)[TEAM]["done"], "replied")
+        self.assertEqual(settle(h, TEAM), {TEAM: "replied"})
 
     def test_the_service_away_the_kept_read_positions_count(self):
         h = agent(self, agent=False)
@@ -155,6 +179,26 @@ class SnapshotTest(unittest.TestCase):
             wechat(self).c("snapshot.get")
 
 
+class TopicUnreadTest(unittest.TestCase):
+    def test_a_topic_s_mention_counts_though_the_main_stream_is_read(self):
+        h = agent(self, agent=False)
+        root = h.world.make(TEAM, "user_example_b", "上线方案")
+        h.app.ingest([root], live=False)
+        note(h, **{TEAM: root.position})  # the main stream read to its newest line
+        reply = h.world.make(TEAM, "user_example_a", "@我 这个你确认下", at_me=True, root_id=root.id)
+        h.app.ingest([reply], live=False)
+        at_me = {e["name"]: e for e in h.c("snapshot.get")["chats"]["at_me"]}
+        self.assertIn("示例项目群", at_me)
+        self.assertEqual(at_me["示例项目群"]["unread"], 1)
+        self.assertIn("这个你确认下", at_me["示例项目群"]["preview"])
+        out = h.tool("chats", unread_only=True)
+        self.assertIn(TEAM, out)
+        self.assertIn("飞书里未读 1 条", out)
+        h.world.make(TEAM, "me", "确认了", root_id=root.id)
+        h.app.ingest([h.world.history[TEAM][-1]], live=False)
+        self.assertNotIn("示例项目群", {e["name"] for e in h.c("snapshot.get")["chats"]["at_me"]}, "answered there")
+
+
 class SearchMessagesTest(unittest.TestCase):
     def search(self, h, **a):
         return json.loads(h.tool("search_messages", **a))
@@ -187,6 +231,24 @@ class SearchMessagesTest(unittest.TestCase):
             self.search(h)
         self.assertIn("至少给一个", e.exception.message)
 
+    def test_the_next_page_by_its_cursor_alone(self):
+        h = agent(self, agent=False)
+        for fail in (False, True):  # Feishu's search, then the store's lines
+            with self.subTest(store=fail):
+                h.world.msg_search_fail = fail
+                first = self.search(h, query="周", chat=TEAM, limit=1)
+                self.assertTrue(first["more"])
+                again = self.search(h, cursor=first["next"])  # the cursor alone: the same search goes on
+                self.assertEqual(again["source"], first["source"])
+                self.assertTrue(again["hits"])
+                self.assertNotEqual(again["hits"][0]["id"], first["hits"][0]["id"])
+                self.assertEqual({x["chat"] for x in first["hits"] + again["hits"]}, {TEAM})
+                if not fail:
+                    self.assertEqual((h.world.msg_searches[-1]["query"], h.world.msg_searches[-1]["chat"]),
+                                     ("周", TEAM))
+        with self.assertRaises(HubSideError):
+            self.search(h, cursor="local:1")
+
 
 class ContextTest(unittest.TestCase):
     def test_around_a_message_and_the_missing_positions_read_first(self):
@@ -201,6 +263,11 @@ class ContextTest(unittest.TestCase):
         self.assertIn("不在本地的那条", out)
         self.assertGreater(len(h.world.history_calls), calls)
         self.assertIsNone(h.app.store.message(TEAM, late.id), "shown, never stored: no run of lines apart from the rest")
+        doc = h.world.make(TEAM, "user_example_a", "", type="FILE",
+                           media=[Media(kind="file", ref="file_example_ref", name="周报.pdf", size=1234)])
+        out = h.tool("context", chat=TEAM, position=doc.position, before=0, after=0)
+        self.assertIn("周报.pdf", out, "its file named")
+        self.assertNotIn("matefeishu_media", out, "matefeishu_media fetches stored messages only")
 
     def test_a_message_the_store_does_not_have_by_its_id_alone(self):
         h = agent(self, agent=False)
@@ -254,6 +321,11 @@ class SearchDocsTest(unittest.TestCase):
                                         "owner": "示例同事甲", "snippet": "每周五",
                                         "updated_at": "2026-12-01T00:00:00Z"}])
         self.assertFalse(got["more"])
+        h.world.docs.append({"token": "doxExample3", "kind": "doc", "doc_type": "docx", "title": "周报汇总",
+                             "url": "https://example.feishu.cn/docx/doxExample3"})
+        first = json.loads(h.tool("search_docs", query="周报", limit=1))
+        again = json.loads(h.tool("search_docs", cursor=first["next"]))  # the cursor alone
+        self.assertEqual([x["token"] for x in first["hits"] + again["hits"]], ["doxExample1", "doxExample3"])
 
 
 class ChatsUnreadTest(unittest.TestCase):

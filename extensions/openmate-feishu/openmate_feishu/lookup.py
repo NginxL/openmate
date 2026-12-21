@@ -13,6 +13,7 @@ program's store and backend):
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from typing import Any, Dict, List
@@ -93,7 +94,7 @@ def tools(app) -> Dict:
             "at_me": {"type": "boolean", "description": "true：只看 @我 的消息"},
             "all_history": {"type": "boolean", "description": "true：搜全部历史（含很早的）"},
             "limit": {"type": "integer", "minimum": 1, "maximum": PAGE_MOST, "description": "每页条数，默认 20"},
-            "cursor": {"type": "string", "description": "上一页返回的 next"}}},
+            "cursor": {"type": "string", "description": "上一页返回的 next：只给它就接着同一个搜索往下翻"}}},
     }
     context = {
         "name": CONTEXT_TOOL,
@@ -122,7 +123,7 @@ def tools(app) -> Dict:
         "input_schema": {"type": "object", "properties": {
             "query": {"type": "string", "description": "关键词"},
             "limit": {"type": "integer", "minimum": 1, "maximum": PAGE_MOST, "description": "每页条数，默认 20"},
-            "cursor": {"type": "string", "description": "上一页返回的 next"}},
+            "cursor": {"type": "string", "description": "上一页返回的 next：只给它就接着同一个搜索往下翻"}},
             "required": ["query"]},
     }
     return {
@@ -135,27 +136,60 @@ def tools(app) -> Dict:
 
 # ---------------------------------------------------------------- matefeishu_search_messages
 
+def _search_cursor(source: str, sub: str, scope: Dict[str, Any]) -> str:
+    """next: "s1." and where the search is (Feishu's own cursor, or the store's offset) with the first call's query and
+    filters, so the cursor alone goes on with the same search."""
+    raw = json.dumps([source, sub, scope], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "s1." + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _search_cursor_read(cursor: str):
+    state = None
+    if cursor.startswith("s1.") and len(cursor) <= 8192:
+        body = cursor[3:]
+        try:
+            state = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            state = None
+    if (isinstance(state, list) and len(state) == 3 and state[0] in ("feishu", "local", "docs")
+            and isinstance(state[1], str)
+            and (state[0] != "local" or state[1].isdigit()) and isinstance(state[2], dict)):
+        scope = state[2]
+        if (all(isinstance(scope.get(k, ""), str) for k in ("query", "chat", "sender"))
+                and all(isinstance(scope.get(k, False), bool) for k in ("at_me", "all_history"))):
+            return state[0], state[1], scope
+    raise _error("cursor 不是上一页给出的 next")
+
+
 def search_messages(app, a: Dict) -> Dict:
     from openmate_core import views
     from openmate_core.backend import Backend, BackendError, CredentialsExpired
 
     _store(app)
-    query, chat, sender, cursor = _text(a, "query"), _text(a, "chat"), _text(a, "sender"), _text(a, "cursor")
-    for key in ("at_me", "all_history"):
-        if a.get(key) is not None and type(a.get(key)) is not bool:
-            raise _error("%s 要写 true 或 false" % key)
-    at_me, all_history = a.get("at_me") is True, a.get("all_history") is True
+    cursor = _text(a, "cursor")
     limit = _limit(a, 20, PAGE_MOST)
+    if cursor:  # the next page of the same search: its query and filters are the cursor's
+        source, sub, scope = _search_cursor_read(cursor)
+        query, chat, sender = scope.get("query", ""), scope.get("chat", ""), scope.get("sender", "")
+        at_me, all_history = scope.get("at_me", False), scope.get("all_history", False)
+    else:
+        source, sub = "", ""
+        query, chat, sender = _text(a, "query"), _text(a, "chat"), _text(a, "sender")
+        for key in ("at_me", "all_history"):
+            if a.get(key) is not None and type(a.get(key)) is not bool:
+                raise _error("%s 要写 true 或 false" % key)
+        at_me, all_history = a.get("at_me") is True, a.get("all_history") is True
+    scope = {"query": query, "chat": chat, "sender": sender, "at_me": at_me, "all_history": all_history}
     if not (query or chat or sender or at_me):
         raise _error("query、chat、sender、at_me 至少给一个")
     epoch = app.account_epoch()
     me_id = app.store.meta_get("account_id")
     backend = app.backend
-    if (not cursor.startswith("local:") and app.signed_in and backend is not None
+    if (source != "local" and app.signed_in and backend is not None
             and type(backend).search_messages is not Backend.search_messages and (me_id or not at_me)):
         try:
             res = backend.search_messages(query, chat=chat, sender=sender, at_user=me_id if at_me else "",
-                                          cursor=cursor, limit=limit, all_history=all_history)
+                                          cursor=sub, limit=limit, all_history=all_history)
         except CredentialsExpired:
             raise _error("飞书登录已失效，需要重新扫码登录")
         except BackendError as e:
@@ -181,13 +215,11 @@ def search_messages(app, a: Dict) -> Dict:
                 hits.append(item)
             out: Dict[str, Any] = {"source": "feishu", "hits": hits, "more": bool(res.get("more"))}
             if res.get("more") and res.get("next"):
-                out["next"] = str(res["next"])
+                out["next"] = _search_cursor("feishu", str(res["next"]), scope)
             if epoch != app.account_epoch():
                 raise _error("刚换了飞书账号，请重新搜")
             return out
-    offset = 0
-    if cursor.startswith("local:") and cursor[6:].isdigit():
-        offset = int(cursor[6:])
+    offset = int(sub) if source == "local" else 0  # (Feishu's search could not go on: the store's, from the start)
     rows = app.store.search_rows(query.split(), chat=chat, sender=sender, at_me=at_me, offset=offset, limit=limit + 1)
     more = len(rows) > limit
     me = app.me_name()
@@ -207,7 +239,7 @@ def search_messages(app, a: Dict) -> Dict:
         hits.append(item)
     out = {"source": "local", "hits": hits, "more": more}
     if more:
-        out["next"] = "local:%d" % (offset + limit)
+        out["next"] = _search_cursor("local", str(offset + limit), scope)
     if epoch != app.account_epoch():
         raise _error("刚换了飞书账号，请重新搜")
     return out
@@ -221,7 +253,10 @@ def _shown_row(m) -> Dict:
     return {"id": m.id, "chat_id": m.chat_id, "position": int(m.position or 0), "sender_id": m.sender_id,
             "sender_name": m.sender_name, "mine": bool(m.mine), "type": m.type or "TEXT", "text": m.text or "",
             "at": float(m.at or 0), "root_id": m.root_id or "", "thread_id": m.thread_id or "",
-            "parent_id": m.parent_id or "", "at_me": bool(m.at_me), "at_all": bool(m.at_all), "media": [],
+            "parent_id": m.parent_id or "", "at_me": bool(m.at_me), "at_all": bool(m.at_all),
+            # the pictures' and files' names, without the ref: matefeishu_media fetches a stored message's only, so a
+            # line shown here names no way to fetch them
+            "media": [{k: v for k, v in x.to_dict().items() if k != "ref"} for x in (m.media or [])],
             "blocked": bool(m.blocked)}
 
 
@@ -349,12 +384,19 @@ def search_docs(app, a: Dict) -> Dict:
     from openmate_core.backend import BackendError, CredentialsExpired
 
     _signed_in(app)
-    query, cursor = _text(a, "query"), _text(a, "cursor")
+    cursor, sub = _text(a, "cursor"), ""
+    if cursor:  # the next page of the same search: its query is the cursor's
+        source, sub, scope = _search_cursor_read(cursor)
+        if source != "docs":
+            raise _error("cursor 不是上一页给出的 next")
+        query = scope.get("query", "")
+    else:
+        query = _text(a, "query")
     if not query:
         raise _error("缺少关键词（query）")
     limit = _limit(a, 20, PAGE_MOST)
     try:
-        res = app.backend.search_docs(query, cursor=cursor, limit=limit)
+        res = app.backend.search_docs(query, cursor=sub, limit=limit)
     except CredentialsExpired:
         raise _error("飞书登录已失效，需要重新扫码登录")
     except BackendError as e:
@@ -375,5 +417,5 @@ def search_docs(app, a: Dict) -> Dict:
         hits.append(entry)
     out: Dict[str, Any] = {"hits": hits, "more": bool(res.get("more"))}
     if res.get("more") and res.get("next"):
-        out["next"] = str(res["next"])
+        out["next"] = _search_cursor("docs", str(res["next"]), {"query": query})
     return out
