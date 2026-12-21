@@ -83,6 +83,18 @@ class FixtureWorld:
         self.mark_read_unconfirmed = False  # mark_read answers, and the read-back does not say read
         self.edits: List[Tuple[str, str, str]] = []  # (chat, message, new text) by edit
         self.edit_fail = False
+        self.edit_unapplied = False  # edit answers and changes nothing (a gateway that did not apply it)
+        self.read_upto: Dict[str, int] = {}  # chat → the account's read position there (Backend.read_states)
+        self.read_states_fail = False  # chat_read_states raises
+        self.read_state_asks: List[List[str]] = []  # chat_read_states calls
+        self.unreadable: set = set()  # chats chat_read_states says the account can no longer read
+        self.msg_search_fail = False  # search_messages raises
+        self.msg_search_kind = "unreachable"  # …with this kind
+        self.msg_searches: List[dict] = []  # search_messages calls
+        self.docs: List[dict] = []  # search_docs answers these (each as parse_doc_search_response gives one)
+        self.docs_fail = False
+        self.receipts: Dict[str, dict] = {}  # message id → message_read_state's answer
+        self.receipts_fail = False
         self.recalls: List[Tuple[str, str]] = []  # (chat, message) taken back by recall
         self.recall_ok = True  # the service can take a message back (can_recall)
         self.recall_fail = False  # recall raises
@@ -384,7 +396,8 @@ class FixtureBackend(Backend):
                 messages = w.history.get(chat.id) or []
                 rows.append(replace(chat, last_active_at=(messages[-1].at if messages else 0) if w.recent_times else None,
                                     at_me=any(m.at_me and not m.mine for m in messages),
-                                    last_position=messages[-1].position if messages else None))
+                                    last_position=messages[-1].position if messages else None,
+                                    read_position=w.read_upto.get(chat.id)))
             next_cursor = str(start + limit) if len(chats) > start + limit else None
             return RecentChatsPage(rows, next_cursor, {"chat": len(rows)} if rows else {})
 
@@ -446,6 +459,81 @@ class FixtureBackend(Backend):
         if hook is not None:
             hook()  # what happens while the answer is on its way back
         return answer
+
+    read_states = True
+
+    def chat_read_states(self, chat_ids: List[str]) -> Dict[str, dict]:
+        w = self.world
+        with w.lock:
+            w.read_state_asks.append(list(chat_ids))
+            if w.read_states_fail:
+                raise BackendError("连不上（读取会话的已读位置时）", "unreachable")
+            out: Dict[str, dict] = {}
+            for c in chat_ids:
+                if c in w.unreadable:
+                    out[c] = {"unreadable": True}
+                elif c in w.chats:
+                    hist = w.history.get(c) or []
+                    st: dict = {"unreadable": False, "last_position": hist[-1].position if hist else 0,
+                                "done": c in w.done}
+                    if c in w.read_upto:
+                        st["read_position"] = w.read_upto[c]
+                    if c in w.done:
+                        st["done_at"] = w.done[c]
+                    out[c] = st
+            return out
+
+    def search_messages(self, query: str = "", *, chat: str = "", sender: str = "", at_user: str = "",
+                        since: float = 0, until: float = 0, cursor: str = "", limit: int = 20,
+                        all_history: bool = False) -> Optional[dict]:
+        w = self.world
+        with w.lock:
+            w.msg_searches.append(dict(query=query, chat=chat, sender=sender, at_user=at_user, since=since,
+                                       until=until, cursor=cursor, limit=limit, all_history=all_history))
+            if w.msg_search_fail:
+                raise BackendError("连不上（搜索消息时）", w.msg_search_kind)
+            hits = []
+            for cid, hist in w.history.items():
+                if chat and cid != chat:
+                    continue
+                for m in hist:
+                    if (m.type or "") == "SYSTEM" or (query and query not in (m.text or "")):
+                        continue
+                    if sender and m.sender_id != sender:
+                        continue
+                    if at_user and not (m.at_me and not m.mine):
+                        continue
+                    if (since and m.at < since) or (until and m.at >= until):
+                        continue
+                    hits.append(m)
+            hits.sort(key=lambda m: m.at, reverse=True)
+            start = int(cursor or 0)
+            page = hits[start:start + limit]
+            names = {c: w.chats[c].name for c in w.chats}
+            return {"hits": [{"id": m.id, "chat": m.chat_id, "chat_name": "" if chat else names.get(m.chat_id, ""),
+                              "sender": m.sender_id, "sender_name": m.sender_name if chat else "",
+                              "position": m.position, "at": m.at, "text": m.text} for m in page],
+                    "next": str(start + limit) if len(hits) > start + limit else "",
+                    "more": len(hits) > start + limit}
+
+    def search_docs(self, query: str = "", *, cursor: str = "", limit: int = 20) -> Optional[dict]:
+        w = self.world
+        with w.lock:
+            if w.docs_fail:
+                raise BackendError("连不上（搜索云文档时）", "unreachable")
+            hits = [d for d in w.docs if not query or query in d.get("title", "")]
+            start = int(cursor or 0)
+            more = len(hits) > start + limit
+            return {"hits": [dict(d) for d in hits[start:start + limit]], "next": str(start + limit) if more else "",
+                    "more": more}
+
+    def message_read_state(self, chat_id: str, message_id: str) -> Optional[dict]:
+        w = self.world
+        with w.lock:
+            if w.receipts_fail:
+                raise BackendError("连不上（读取消息的已读情况时）", "unreachable")
+            got = w.receipts.get(message_id)
+            return dict(got) if got is not None else None
 
     def my_reactions(self, message_ids: List[str], ignore: Tuple[str, ...] = ()) -> Dict[str, float]:
         w = self.world
@@ -538,10 +626,16 @@ class FixtureBackend(Backend):
             if w.edit_fail:
                 raise BackendError("这条消息改不了", "unavailable")
             mine = [s for s in w.sent if s["chat"] == chat_id and s["id"] == message_id]
-            if not mine:
+            said = [m for m in w.history.get(chat_id, []) if m.id == message_id and m.mine]
+            if not mine and not said:
                 raise BackendError("不是自己发的消息", "not_found")
-            mine[-1]["text"] = text
             w.edits.append((chat_id, message_id, text))
+            if w.edit_unapplied:
+                return
+            if mine:
+                mine[-1]["text"] = text
+            for m in said:
+                m.text = text
 
     @property
     def can_recall(self) -> bool:

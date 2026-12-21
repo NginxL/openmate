@@ -5046,3 +5046,162 @@ class TopicCardsTest(Base):
             "messages.PullMessagesByIdsRequest", "thread.PullThreadsByIDsRequest",
             "thread.PullThreadMessagesByPositionsRequest", "entities.BatchPullUniversalCardsByBizRequest"},
             "reads only: no card's action")
+
+
+class ReadStatesAndSearchTest(Base):
+    """The fourth alignment round's reads: read positions (chats.PullChatsByIdsRequest plus the 完成 cards), Feishu's
+    own search over messages and documents (usearch.UniversalSearchRequest), one message's read receipts."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.signed_in()
+
+    def test_chat_read_states_reads_positions_gone_chats_and_done(self):
+        self.assertTrue(self.b.read_states)
+        S.api_answers["chats.PullChatsByIdsRequest"] = {
+            "chats": {"500": {"id": "500", "readPosition": 8, "lastMessagePosition": 10},
+                      "501": {"id": "501", "isDissolved": True},
+                      "503": {"id": "999", "readPosition": 1},  # a chat not asked about: left out
+                      "504": {"readPosition": "4"}},  # keyed by its id, without it inside
+            "unauthorizedChatIds": ["502"]}
+        S.api_answers["feed.PullFeedCardsByIdsRequest"] = {"cards": {
+            "500": {"id": "500", "type": 1, "feedType": 2, "updateTimeMs": 1763000000500},
+            "504": {"id": "504", "type": 1, "feedType": 1}}}
+        self.assertEqual(self.b.chat_read_states(["500", "501", "502", "503", "504", "500", ""]), {
+            "500": {"unreadable": False, "read_position": 8, "last_position": 10, "done": True,
+                    "done_at": 1763000000.5},
+            "501": {"unreadable": True}, "502": {"unreadable": True},
+            "504": {"unreadable": False, "read_position": 4, "done": False}})
+        self.assertEqual(S.api_calls[-2], ("chats.PullChatsByIdsRequest", {"chatIds": ["500", "501", "502", "503", "504"]}))
+        self.assertEqual(S.api_calls[-1], ("feed.PullFeedCardsByIdsRequest", {"feedCardIdentities": [
+            {"id": "500", "type": 1}, {"id": "504", "type": 1}]}), "完成 asked only of the chats still readable")
+
+    def test_chat_read_states_a_failed_part_leaves_its_chats_out(self):
+        calls = []
+
+        def answer(kind, data=None, raw=None):
+            calls.append((kind, data))
+            if kind == "feed.PullFeedCardsByIdsRequest":
+                raise R.ConnectionError("down")  # 完成 unknown now: the positions still count
+            if len([c for c in calls if c[0] == kind]) == 2:
+                raise R.ConnectionError("down")
+            return {"chats": {c: {"id": c, "readPosition": 3} for c in data["chatIds"]}}
+
+        client, _ = self.b._signed_in()
+        orig = client.api
+        client.api = answer
+        self.addCleanup(setattr, client, "api", orig)
+        out = self.b.chat_read_states([str(i) for i in range(1, 111)])
+        self.assertEqual(sorted(out, key=int), [str(i) for i in range(1, 51)] + [str(i) for i in range(101, 111)])
+        self.assertEqual(out["1"], {"unreadable": False, "read_position": 3})
+        self.assertEqual([len(d["chatIds"]) for k, d in calls if k == "chats.PullChatsByIdsRequest"], [50, 50, 10])
+        client.api = lambda *a, **k: (_ for _ in ()).throw(R.ConnectionError("down"))
+        with self.assertRaises(BackendError) as e:
+            self.b.chat_read_states(["500"])
+        self.assertEqual(e.exception.kind, "unreachable", "none answered: an error")
+        with self.assertRaises(BackendError) as e:
+            self.backend().chat_read_states(["500"])
+        self.assertEqual(e.exception.kind, "expired", "not signed in")
+
+    def test_search_messages_asks_feishu_and_pages_with_its_cursor(self):
+        name = "usearch.UniversalSearchRequest"
+        S.api_answers[name] = {
+            "header": {"hasMore": True, "paginationToken": "tok-2", "storageInfo": {"isNeedColdData": True}},
+            "results": [
+                {"type": 5, "id": "x", "titleHighlighted": "<em>张三</em>", "summaryHighlighted": "明天<em>上线</em>",
+                 "resultMeta": {"messageMeta": {"id": "301", "chatId": "500", "fromId": "7002", "position": "9",
+                                                "createTime": "1763000000000"}}},
+                {"type": 5, "resultMeta": {"messageMeta": {"id": "302", "chatId": "501"}}},  # another chat
+                {"type": 7, "id": "doc"}]}
+        got = self.b.search_messages("上线", chat="500", sender="7002", at_user="7001", since=1762000000,
+                                     until=1763000001, limit=80)
+        self.assertEqual(got["hits"], [{"id": "301", "chat": "500", "chat_name": "", "sender": "7002",
+                                        "sender_name": "张三", "position": 9, "at": 1763000000.0,
+                                        "text": "明天上线", "dm": False}])
+        self.assertTrue(got["more"] and got["next"].startswith("us1."))
+        kind, req = S.api_calls[-1]
+        self.assertEqual(kind, name)
+        h = req["header"]
+        self.assertEqual((h["query"], h["pageSize"], h["sessionSeqId"], h["locale"]), ("上线", 50, 10, "zh_CN"))
+        item = h["searchContext"]["entityItems"][0]
+        self.assertEqual(h["searchContext"]["tagName"], "SEARCH_MESSAGES")
+        self.assertEqual(h["searchContext"]["commonFilter"]["chatId"], "500")
+        self.assertEqual(item["type"], 5)
+        self.assertEqual(item["filter"]["messageFilter"], {
+            "timeRange": {"startTime": 1762000000, "endTime": 1763000001}, "chatIds": ["500"],
+            "creatorIds": ["7002"], "includeAtUserIds": ["7001"]})
+        self.assertNotIn("paginationToken", h)
+        session = h["searchSession"]
+
+        S.api_answers[name] = {"header": {"hasMore": False}, "results": []}
+        got = self.b.search_messages("上线", chat="500", cursor=got["next"])
+        self.assertEqual(got, {"hits": [], "next": "", "more": False})
+        h = S.api_calls[-1][1]["header"]
+        self.assertEqual((h["searchSession"], h["sessionSeqId"], h["paginationToken"], h["storageInfo"]),
+                         (session, 11, "tok-2", {"isNeedColdData": True}), "the next page of the same search")
+
+        self.b.search_messages("", sender="7001", all_history=True)
+        flt = S.api_calls[-1][1]["header"]["searchContext"]["entityItems"][0]["filter"]["messageFilter"]
+        self.assertEqual(flt, {"timeRange": {"startTime": 1}, "creatorIds": ["7001"]}, "from the very start")
+
+    def test_search_failures_say_why(self):
+        name = "usearch.UniversalSearchRequest"
+        for answer, kind in ((R.HTTPError("429", response=R.Response(429)), "rate_limited"),
+                             (R.HTTPError("502", response=R.Response(502)), "unreachable"),
+                             (R.ConnectionError("down"), "unreachable"), ({"status": 503}, "unreachable")):
+            with self.subTest(kind=kind, answer=type(answer).__name__):
+                S.api_answers[name] = answer
+                with self.assertRaises(BackendError) as e:
+                    self.b.search_messages("x")
+                self.assertEqual(e.exception.kind, kind)
+                with self.assertRaises(BackendError) as e:
+                    self.b.search_docs("x")
+                self.assertEqual(e.exception.kind, kind)
+
+    def test_search_docs_reads_documents_and_wiki_pages_once_each(self):
+        S.api_answers["usearch.UniversalSearchRequest"] = {"header": {}, "results": [
+            {"type": 7, "titleHighlighted": "<em>周报</em>模板", "summaryHighlighted": "本周",
+             "resultMeta": {"docMeta": {"token": "doxA1", "type": 22, "url": "https://example.feishu.cn/docx/doxA1",
+                                        "ownerName": "张三", "updateTime": "1763000000"}}},
+            {"type": "WIKI", "titleHighlighted": "周报汇总",
+             "resultMeta": {"wikiMeta": {"wikiToken": "wikB2", "url": "https://example.feishu.cn/wiki/wikB2",
+                                         "spaceName": "团队空间"}}},
+            {"type": 7, "resultMeta": {"docMeta": {"token": "doxA1"}}},  # the same document again
+            {"type": 5, "resultMeta": {"messageMeta": {"id": "301", "chatId": "500"}}}]}
+        got = self.b.search_docs("周报", limit=5)
+        self.assertEqual([(d["token"], d["kind"], d["doc_type"], d["title"]) for d in got["hits"]],
+                         [("doxA1", "doc", "docx", "周报模板"), ("wikB2", "wiki", "wiki", "周报汇总")])
+        self.assertEqual((got["hits"][0]["owner_name"], got["hits"][0]["update_at"], got["hits"][1]["space_name"]),
+                         ("张三", 1763000000.0, "团队空间"))
+        self.assertFalse(got["more"])
+        h = S.api_calls[-1][1]["header"]
+        self.assertEqual((h["query"], h["pageSize"], h["searchContext"]["tagName"]), ("周报", 5, "SEARCH_DOC"))
+        self.assertEqual([i["type"] for i in h["searchContext"]["entityItems"]], [7, 8])
+
+    def test_message_read_state_asks_for_one_message(self):
+        name = "messages.PullMessageReadStateRequest"
+        S.api_answers[name] = {"readStates": {"301": {"readCount": 2, "unreadCount": "1",
+                                                      "readUserIds": ["7002", "7003"], "unreadUserIds": ["7004", ""]}}}
+        self.assertEqual(self.b.message_read_state("500", "301"), {
+            "read_count": 2, "unread_count": 1, "read_user_ids": ["7002", "7003"], "unread_user_ids": ["7004"]})
+        self.assertEqual(S.api_calls[-1], (name, {"pairs": [{"chatId": "500", "messageId": "301"}], "needUsers": True}))
+        S.api_answers[name] = {"readStates": {}}
+        self.assertIsNone(self.b.message_read_state("500", "301"), "not said: none")
+        for answer, kind in ((R.ConnectionError("down"), "unreachable"), ({"status": 503}, "unreachable")):
+            S.api_answers[name] = answer
+            with self.assertRaises(BackendError) as e:
+                self.b.message_read_state("500", "301")
+            self.assertEqual(e.exception.kind, kind)
+        n = len(S.api_calls)
+        with self.assertRaises(BackendError) as e:
+            self.b.message_read_state("500", "")
+        self.assertEqual((e.exception.kind, len(S.api_calls)), ("not_found", n), "nothing asked")
+
+    def test_recent_chat_pages_say_each_chats_read_position(self):
+        S.chats["500"] = {"id": "500", "type": 2, "name": "示例项目群", "memberCount": 5, "lastMessagePosition": 10}
+        S.api_answers["feed.PullFeedCardsRequest"] = {
+            "cards": [{"id": "500", "type": 1}, {"id": "501", "type": 1}],
+            "chats": {"500": dict(S.chats["500"], readPosition=8), "501": dict(S.chats["500"], id="501")}}
+        page = self.b.recent_chats_page(20)
+        self.assertEqual([(c.id, c.last_position, c.read_position) for c in page.chats],
+                         [("500", 10, 8), ("501", 10, None)])

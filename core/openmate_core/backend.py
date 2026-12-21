@@ -128,6 +128,9 @@ class Chat:
     #: whether the chat stays inside the account's organisation, as the service marks it: "internal", "external" (an
     #: external contact's chat, an external or cross-organisation group), "" when the record did not say
     reach: str = ""
+    #: the account's read position in the chat (Feishu's readPosition: the main stream read up to this position), as
+    #: the recent-chat feed says it (Backend.read_states); None when it does not
+    read_position: Optional[int] = None
 
 
 @dataclass
@@ -456,6 +459,37 @@ class Backend(abc.ABC):
         `types` ({message_id: the type of the account's newest reaction there}): handed to the Inbox as the owner's
         response (owner_response)."""
         return {}
+
+    #: chat_read_states answers, and the recent-chat feed says each chat's read position (Chat.read_position): the
+    #: Inbox settles what was read in the service's own client (inbox.settle) and the snapshot says what is unread
+    read_states: bool = False
+
+    def chat_read_states(self, chat_ids: List[str]) -> Dict[str, dict]:
+        """Where the account stands in these chats now, read-only: {chat id: {"read_position": int, "last_position":
+        int, "done": bool, "unreadable": bool}} for those the service answered about (a key it could not tell left
+        out; "unreadable": the account can no longer read the chat: left, dissolved). BackendError when it could ask
+        about none. A backend with read_states."""
+        return {}
+
+    def search_messages(self, query: str = "", *, chat: str = "", sender: str = "", at_user: str = "",
+                        since: float = 0, until: float = 0, cursor: str = "", limit: int = 20,
+                        all_history: bool = False) -> Optional[dict]:
+        """The service's own search over every chat's messages, read-only: {"hits": [{"id", "chat", "chat_name",
+        "sender", "sender_name", "position", "at", "text"}], "next": cursor for the next page or "", "more": bool}.
+        None when this service has no such search; BackendError when it did not answer."""
+        return None
+
+    def search_docs(self, query: str = "", *, cursor: str = "", limit: int = 20) -> Optional[dict]:
+        """The service's own search over the account's cloud documents and wiki pages, read-only: {"hits": [{"token",
+        "kind", "doc_type", "title", "url", "owner_id", "owner_name", "edit_user_name", "space_name", "update_at",
+        "last_open_at", "snippet"}], "next", "more"}. None when this service has none; BackendError when it did not
+        answer."""
+        return None
+
+    def message_read_state(self, chat_id: str, message_id: str) -> Optional[dict]:
+        """Who has read one message, read-only: {"read_count", "unread_count", "read_user_ids", "unread_user_ids"}.
+        None when this service cannot tell; BackendError when it did not answer."""
+        return None
 
     def my_reads(self, message_ids: List[str]) -> Dict[str, bool]:
         """Whether the account has read each of these messages, as the service says now: {message_id: True | False},

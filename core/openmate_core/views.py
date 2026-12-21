@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .textutil import display_text, local_stamp, one_line, rfc3339
 
 SYSTEM = "SYSTEM"
-LABELS = {"dm": "私聊", "mention": "@我", "group": "群消息"}
+LABELS = {"dm": "私聊", "mention": "@我", "group": "群消息", "bot": "机器人消息"}
 
 
 def is_system(row: dict) -> bool:
@@ -126,8 +126,14 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
                 reactions: Optional[Dict[str, str]] = None, evidence: bool = False,
                 reads: Optional[set] = None, mine_in_chat: Sequence[dict] = (),
                 wants: Optional[List[Tuple[str, str]]] = None, now: Optional[float] = None,
-                ripening: Optional[List[float]] = None, last_text: bool = False) -> Optional[dict]:
+                ripening: Optional[List[float]] = None, last_text: bool = False,
+                read_state: Optional[dict] = None, bot: bool = False) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
+
+    read_state (Platform.read_states; larkx 0.5.0): where the account stands in the chat in the service's own client
+    (Store.read_states): a thing of the chat's main stream whose newest line it read there, or put in 完成 after, is
+    handed done "read" (read, the hub does not open it again). bot (inbox_bot_kind, off by default; larkx 0.6.0): a
+    direct chat with a program (a bot, an app): its thing is kind "bot", tier fyi (for reference, no model).
 
     last_text (Platform.inbox_last_text; larkx #1774): a thing not answered yet whose newest message has words carries
     them in full as last_text (at most LAST_TEXT_MOST), for the hub's watch rules: the preview is 200 characters. Only
@@ -175,7 +181,7 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         latest = msgs[-1]
         done = "replied"
     if kind_dm:
-        kind = "dm"
+        kind = "bot" if bot and not private else "dm"
     elif any(r.get("at_me") for r in considered):
         kind = "mention"
     else:
@@ -186,6 +192,9 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     elif muted and kind == "mention" and not done:
         # muted: the @ of the user is the thing, not the chatter after it
         latest = [r for r in considered if r.get("at_me")][-1]
+    read_there = ""
+    if not done and not root and read_covers(read_state, latest):
+        done = read_there = "read"
     name = chat_name(chat, chat_id)
     head = where(platform, chat, chat_id)
     if root:
@@ -220,6 +229,9 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     if hidden:
         thing["tier"] = "action"
         thing["why"] = "规则：这个私聊设置为不交给收件箱 AI（不调用模型）"
+    elif kind == "bot":
+        thing["tier"] = "fyi"
+        thing["why"] = "规则：机器人或应用的会话，归为仅供参考（不调用模型）"
     elif kind == "group":
         if triage:
             # sorted by the model with the user's rules; the rule's tier only where the model cannot be asked
@@ -227,7 +239,11 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         else:
             thing["tier"] = "noise"
             thing["why"] = "规则：群消息没有 @我，直接归为噪音（不调用模型）"
-    if done == "read":
+    if read_there:
+        thing["done"] = "read"
+        thing["why"] = "在%s里已读" % platform if int(read_state.get("read_position") or 0) >= int(
+            latest.get("position") or 0) else "在%s里标了完成" % platform
+    elif done == "read":
         thing["done"] = "read"
         thing["why"] = "规则：这个群在飞书里设了消息免打扰，没有 @我"
     elif done:
@@ -273,6 +289,19 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     if rules:
         thing["rules"] = rules[:4000]
     return thing
+
+
+def read_covers(state: Optional[dict], latest: dict) -> bool:
+    """The account read this main-stream line in the service's own client (its chat's read position past the line's
+    position), or put the chat in 完成 after the line came (Store.read_states' done_at). A line in a topic, or one
+    without a position, never: the read position is the main stream's."""
+    pos = int(latest.get("position") or 0)
+    if not state or latest.get("root_id") or pos <= 0:
+        return False
+    if int(state.get("read_position") or 0) >= pos:
+        return True
+    done = float(state.get("done_at") or 0)
+    return done > 0 and done >= float(latest.get("at") or 0)
 
 
 def _place(r: dict) -> tuple:

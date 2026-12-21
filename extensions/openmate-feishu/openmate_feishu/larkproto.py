@@ -58,6 +58,8 @@ API_REQUESTS = (
     "feed.PullFeedCardsByIdsRequest",
     "feed.PullShortcutsRequest",
     "entities.BatchPullUniversalCardsByBizRequest",
+    "usearch.UniversalSearchRequest",
+    "messages.PullMessageReadStateRequest",
 )
 PRUNER_VERSION = b"1"
 

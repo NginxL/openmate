@@ -84,6 +84,7 @@ def platform(manifest_path: str = "") -> Platform:
         agent_busy_notice=True,  # a follow-up sent while the turn is under way says so once
         inline_emotion_keys=True,  # "[表情:KEY]" (larkx #2003): no 「！」 request of placeholders alone
         archive_reactions=True,  # archived messages carry their reactions; the user's later ones update them
+        read_states=True,  # read or 完成 in Feishu settles the Inbox's items; the snapshot's unread chats (larkx 0.5.0)
     )
 
 
@@ -104,16 +105,19 @@ def _read_tools(app):
     from .media import media_tools
     from .meetings import tools as meeting_tools
     from .members import members_tools
+    from .lookup import tools as lookup_tools
     from .reactions import emotion_tools
 
-    return {**media_tools(app), **members_tools(app), **emotion_tools(app), **meeting_tools(app), **mail_tools(app)}
+    return {**media_tools(app), **members_tools(app), **emotion_tools(app), **lookup_tools(app), **meeting_tools(app),
+            **mail_tools(app)}
 
 
 def _write_tools(app):
+    from .edit import write_tools as edit_writes
     from .mail import write_tools
     from .reactions import write_tools as reaction_writes
 
-    return {**write_tools(app), **reaction_writes(app)}
+    return {**write_tools(app), **reaction_writes(app), **edit_writes(app)}
 
 
 def _start_services(app):

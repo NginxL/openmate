@@ -1,0 +1,439 @@
+"""Feishu, larkx 0.5.0 and 0.6.0 (nwverse/persona-extensions PR #2126 and #2129), the fourth batch:
+
+1. inbox.settle: an item read or put in 完成 in Feishu ends ("read"), one answered ("replied"), one in a chat gone
+   ("gone"), a muted group's chatter ("muted"), an excluded chat's ("excluded"); inbox.collect hands what was read
+   there done "read" too, so the hub does not open it again;
+2. snapshot.get: the unread chats from the store alone;
+3. matefeishu_search_messages (Feishu's own search, the store's lines when it cannot be asked), matefeishu_context
+   (the lines around one, the positions the store lacks read first), matefeishu_chats' unread_only;
+4. matefeishu_read_state: who read one message;
+5. matefeishu_search_docs: cloud documents and wiki pages through Feishu's own search;
+6. inbox_exclude_chats / inbox_exclude_direct_chats: out of the Inbox, settle, snapshot, archive, history and anchors;
+   none set: as before;
+7. inbox_bot_kind (off by default): a direct chat with a program is kind "bot", for reference;
+8. history.anchors: the user's own lines and the @s (Feishu's search, the store's lines; fill "local": the store alone);
+and matefeishu_edit: the user's own text message changed, every time after a card with the chat, the text before and
+the whole text after; once per request id; an outcome not known is never tried again. WeChat: none of it."""
+
+try:  # first: every temporary directory of this run in one, removed at its end
+    import _runtmp  # noqa: F401
+except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
+    pass
+import fnmatch
+import json
+import os
+import time
+import unittest
+
+from harness import ROOT, HubSideError, wait_until
+from openmate_core.backend import Chat
+from test_agent import agent
+
+TEAM, CHATTER, DM_A, DM_B = "chat_example_team", "chat_example_chatter", "chat_example_dm_a", "chat_example_dm_b"
+BOT = "chat_example_bot_dm"
+CID = "matefeishu"
+
+
+def things(h):
+    return {t["thread"]: t for t in h.c("inbox.collect")["things"]}
+
+
+def owner(h):
+    return h.app.store.meta_get("account_id")
+
+
+def note(h, **reads):
+    h.app.store.note_read_states({c: {"read_position": p} for c, p in reads.items()}, owner(h))
+
+
+def settle(h, *threads):
+    return h.c("inbox.settle", threads=list(threads))["settled"]
+
+
+def stored(h, chat, mid):
+    return wait_until(lambda: h.app.store.message(chat, mid), what="stored")
+
+
+def stored_or_none(h, chat, mid):
+    return h.app.store.message(chat, mid)
+
+
+def wechat(test, **cfg):
+    from test_wechat_platform import wechat as make
+
+    return make(test, **cfg)
+
+
+class SettleTest(unittest.TestCase):
+    def test_read_in_feishu_settles_and_collect_hands_it_done(self):
+        h = agent(self, agent=False)
+        self.assertNotIn("done", things(h)[DM_A])
+        self.assertEqual(settle(h, DM_A, TEAM, DM_B, "mail:thread_example"), {DM_B: "replied"})
+        h.world.read_upto[DM_A] = 4  # read the newest line in Feishu
+        self.assertEqual(settle(h, DM_A, TEAM, DM_B, "mail:thread_example"), {DM_A: "read", DM_B: "replied"})
+        self.assertIn([DM_A, TEAM, DM_B], h.world.read_state_asks, "the chats asked about, a mail item never")
+        t = things(h)[DM_A]
+        self.assertEqual(t["done"], "read")
+        self.assertIn("飞书里已读", t["why"])
+        self.assertNotIn("done", things(h)[TEAM], "read up to an older line only: still open")
+
+    def test_a_new_line_after_the_read_position_is_open_again(self):
+        h = agent(self, agent=False)
+        h.world.read_upto[DM_A] = 4
+        settle(h, DM_A)
+        self.assertEqual(things(h)[DM_A]["done"], "read")
+        m = h.world.push(DM_A, "user_example_a", "还有一件事")
+        stored(h, DM_A, m.id)
+        self.assertNotIn("done", things(h)[DM_A])
+        self.assertEqual(settle(h, DM_A), {})
+
+    def test_done_in_feishu_gone_and_muted(self):
+        h = agent(self, agent=False)
+        h.world.mark_done(TEAM, push=False)
+        h.world.unreadable.add(DM_A)
+        h.app.store.set_mute(CHATTER, "muted", owner(h))
+        got = settle(h, TEAM, DM_A, CHATTER)
+        self.assertEqual(got, {TEAM: "read", DM_A: "gone", CHATTER: "muted"})
+        self.assertIn("标了完成", things(h)[TEAM]["why"])
+
+    def test_the_service_away_the_kept_read_positions_count(self):
+        h = agent(self, agent=False)
+        note(h, **{DM_A: 4})
+        h.world.read_states_fail = True
+        self.assertEqual(settle(h, DM_A, TEAM), {DM_A: "read"})
+
+    def test_a_topic_s_item_is_never_settled_by_the_chat_s_read_position(self):
+        h = agent(self, agent=False)
+        root = h.world.push(TEAM, "user_example_a", "话题：发布计划")
+        reply = h.world.push(TEAM, "user_example_b", "@示例用户 你看下", root_id=root.id, thread_id="t1", at_me=True)
+        stored(h, TEAM, reply.id)
+        h.world.read_upto[TEAM] = 100
+        got = settle(h, TEAM, "%s:%s" % (TEAM, root.id))
+        self.assertEqual(got, {TEAM: "read"})
+
+    def test_own_line_moves_the_read_position(self):
+        h = agent(self, agent=False)
+        m = h.world.push(TEAM, "me", "我来更新")
+        stored(h, TEAM, m.id)
+        self.assertEqual(h.app.store.read_states([TEAM], owner(h))[TEAM]["read_position"], m.position)
+
+    def test_wechat_has_no_settle(self):
+        h = wechat(self)
+        with self.assertRaises(HubSideError):
+            h.c("inbox.settle", threads=["x"])
+
+
+class SnapshotTest(unittest.TestCase):
+    def test_unread_chats_from_the_store(self):
+        h = agent(self, agent=False)
+        note(h, **{DM_A: 2, TEAM: 1})
+        h.world.msg_searches.clear()
+        asks = len(h.world.read_state_asks)
+        started = time.monotonic()
+        got = h.c("snapshot.get", tz="Asia/Shanghai")
+        self.assertLess(time.monotonic() - started, 3.0)
+        at_me = {e["name"]: e for e in got["chats"]["at_me"]}
+        other = {e["name"]: e for e in got["chats"]["other"]}
+        self.assertEqual(at_me["示例同事甲"]["unread"], 2)
+        self.assertEqual(at_me["示例项目群"]["unread"], 2)
+        self.assertIn("接口文档", at_me["示例项目群"]["preview"], "the @ line's words")
+        self.assertEqual(other, {"示例闲聊群": {"name": "示例闲聊群", "unread": 2}}, "no read state: after my last line")
+        self.assertNotIn("示例同事乙", at_me, "I answered last")
+        self.assertEqual(len(h.world.read_state_asks), asks, "the store alone")
+
+    def test_wechat_has_no_snapshot(self):
+        with self.assertRaises(HubSideError):
+            wechat(self).c("snapshot.get")
+
+
+class SearchMessagesTest(unittest.TestCase):
+    def search(self, h, **a):
+        return json.loads(h.tool("search_messages", **a))
+
+    def test_feishu_s_own_search(self):
+        h = agent(self, agent=False)
+        got = self.search(h, query="周会")
+        self.assertEqual(got["source"], "feishu")
+        self.assertEqual([(x["chat"], x["text"], x["chat_name"]) for x in got["hits"]],
+                         [(TEAM, "下午三点开周会", "示例项目群")])
+        mine = self.search(h, at_me=True, all_history=True)
+        self.assertEqual([x["chat"] for x in mine["hits"]], [TEAM])
+        last = h.world.msg_searches[-1]
+        self.assertEqual((last["at_user"], last["all_history"]), (owner(h), True))
+
+    def test_the_store_when_feishu_cannot_be_asked(self):
+        h = agent(self, agent=False)
+        h.world.msg_search_fail = True
+        got = self.search(h, query="周会", limit=1)
+        self.assertEqual(got["source"], "local")
+        self.assertEqual([x["text"] for x in got["hits"]], ["下午三点开周会"])
+        h.world.msg_search_kind = "rate_limited"
+        with self.assertRaises(HubSideError) as e:
+            self.search(h, query="周会")
+        self.assertIn("限流", e.exception.message)
+
+    def test_something_to_look_for(self):
+        h = agent(self, agent=False)
+        with self.assertRaises(HubSideError) as e:
+            self.search(h)
+        self.assertIn("至少给一个", e.exception.message)
+
+
+class ContextTest(unittest.TestCase):
+    def test_around_a_message_and_the_missing_positions_read_first(self):
+        h = agent(self, agent=False)
+        at = next(m for m in h.world.history[TEAM] if m.at_me)
+        out = h.tool("context", chat=TEAM, message_id=at.id, before=1, after=0)
+        self.assertIn(">>> [3]", out)
+        self.assertIn("下午三点开周会", out)
+        late = h.world.make(TEAM, "user_example_a", "不在本地的那条")  # Feishu has it, the store not yet
+        calls = len(h.world.history_calls)
+        out = h.tool("context", chat=TEAM, position=late.position, before=1, after=0)
+        self.assertIn("不在本地的那条", out)
+        self.assertGreater(len(h.world.history_calls), calls)
+        self.assertTrue(h.app.store.message(TEAM, late.id), "kept")
+
+    def test_a_message_or_a_position(self):
+        h = agent(self, agent=False)
+        for a, words in (({"chat": TEAM}, "至少给一个"), ({"chat": TEAM, "position": 0}, "正整数"),
+                         ({"chat": TEAM, "message_id": "nope"}, "没有这条消息")):
+            with self.subTest(a=a), self.assertRaises(HubSideError) as e:
+                h.tool("context", **a)
+            self.assertIn(words, e.exception.message)
+
+
+class ReadStateTest(unittest.TestCase):
+    def test_who_read_it(self):
+        h = agent(self, agent=False)
+        m = h.world.push(TEAM, "me", "周会改到三点")
+        stored(h, TEAM, m.id)
+        h.world.receipts[m.id] = {"read_count": 1, "unread_count": 1, "read_user_ids": ["user_example_a"],
+                                  "unread_user_ids": ["user_example_b"]}
+        got = json.loads(h.tool("read_state", chat=TEAM, message_id=m.id))
+        self.assertEqual((got["read_count"], got["unread_count"]), (1, 1))
+        self.assertEqual(got["read_users"], [{"id": "user_example_a", "name": "示例同事甲"}])
+        self.assertEqual(got["unread_users"], [{"id": "user_example_b", "name": "示例同事乙"}])
+        with self.assertRaises(HubSideError):
+            h.tool("read_state", chat=DM_A, message_id=m.id)  # another chat's: not known there
+
+
+class SearchDocsTest(unittest.TestCase):
+    def test_docs_and_wiki_through_feishu(self):
+        h = agent(self, agent=False)
+        h.world.docs = [{"token": "doxExample1", "kind": "doc", "doc_type": "docx", "title": "周报模板",
+                         "url": "https://example.feishu.cn/docx/doxExample1", "owner_name": "示例同事甲",
+                         "update_at": 1796083200.0, "snippet": "每周五"},
+                        {"token": "wikExample2", "kind": "wiki", "doc_type": "wiki", "title": "发布流程",
+                         "url": "https://example.feishu.cn/wiki/wikExample2"}]
+        got = json.loads(h.tool("search_docs", query="周报"))
+        self.assertEqual(got["hits"], [{"title": "周报模板", "url": "https://example.feishu.cn/docx/doxExample1",
+                                        "kind": "doc", "doc_type": "docx", "token": "doxExample1",
+                                        "owner": "示例同事甲", "snippet": "每周五",
+                                        "updated_at": "2026-12-01T00:00:00Z"}])
+        self.assertFalse(got["more"])
+
+
+class ChatsUnreadTest(unittest.TestCase):
+    def test_unread_only(self):
+        h = agent(self, agent=False)
+        note(h, **{DM_A: 4, TEAM: 1, CHATTER: 2, DM_B: 2})
+        out = h.tool("chats", unread_only=True)
+        self.assertIn("示例项目群", out)
+        self.assertIn("飞书里未读 2 条", out)
+        for name in ("示例同事甲", "示例闲聊群", "示例同事乙"):
+            self.assertNotIn(name, out)
+        self.assertIn("示例同事甲", h.tool("chats"))
+
+    def test_wechat_lists_as_before(self):
+        h = wechat(self)
+        tool = next(t for t in h.c("tools.list")["tools"] if t["name"] == "matewechat_chats")
+        self.assertNotIn("unread_only", tool["input_schema"]["properties"])
+
+
+class ExcludeTest(unittest.TestCase):
+    def archived(self, h):
+        return {b["chat"]["id"] for b in h.c("archive.changes", cursor="", limit=100)["batches"]}
+
+    def test_none_set_everything_as_before(self):
+        h = agent(self, agent=False)
+        self.assertIn(TEAM, things(h))
+        self.assertIn(TEAM, self.archived(h))
+        self.assertIn(TEAM, [c["id"] for c in h.c("history.chats")["chats"]])
+        self.assertNotIn(TEAM, settle(h, TEAM))
+
+    def test_an_excluded_chat_is_out_of_everything(self):
+        h = agent(self, agent=False, inbox_exclude_chats=[TEAM])
+        note(h, **{TEAM: 1})
+        self.assertNotIn(TEAM, things(h))
+        self.assertIn(DM_A, things(h))
+        self.assertEqual(settle(h, TEAM, DM_A), {TEAM: "excluded"})
+        names = [e["name"] for part in h.c("snapshot.get")["chats"].values() for e in part]
+        self.assertNotIn("示例项目群", names)
+        self.assertNotIn(TEAM, self.archived(h))
+        self.assertIn(DM_A, self.archived(h))
+        self.assertNotIn(TEAM, [c["id"] for c in h.c("history.chats")["chats"]])
+        self.assertEqual(h.c("archive.history", chat=TEAM), {"unreadable": True})
+        anchors = h.c("history.anchors")["anchors"] + h.c("history.anchors", cursor="mention:")["anchors"]
+        self.assertNotIn(TEAM, [a["chat"] for a in anchors])
+        self.assertEqual(h.c("history.anchors", chat=TEAM)["anchors"], [])
+
+    def test_every_direct_chat(self):
+        h = agent(self, agent=False, inbox_exclude_direct_chats=True)
+        self.assertEqual({t for t in things(h)} & {DM_A, DM_B}, set())
+        self.assertEqual(settle(h, DM_A, DM_B), {DM_A: "excluded", DM_B: "excluded"})
+        self.assertEqual(self.archived(h) & {DM_A, DM_B}, set())
+        self.assertIn(TEAM, self.archived(h))
+
+
+class BotKindTest(unittest.TestCase):
+    def with_bot(self, **cfg):
+        h = agent(self, agent=False, **cfg)
+        h.world.add_chat(Chat(BOT, "dm", "示例通知机器人", peer_id="bot_example_notice"))
+        m = h.world.push(BOT, "bot_example_notice", "你的报销单已审批通过")
+        stored(h, BOT, m.id)
+        return h
+
+    def test_off_by_default_a_direct_chat_as_before(self):
+        h = self.with_bot()
+        wait_until(lambda: h.app.store.people_kinds(["bot_example_notice"]), what="asked") if h.app.people else None
+        t = things(h)[BOT]
+        self.assertEqual(t["kind"], "dm")
+        self.assertNotIn("tier", t)
+
+    def test_on_a_bot_s_chat_is_for_reference(self):
+        h = self.with_bot(inbox_bot_kind=True)
+        t = wait_until(lambda: (lambda t: t if t["kind"] == "bot" else None)(things(h)[BOT]), what="bot kind")
+        self.assertEqual((t["tier"], t["label"]), ("fyi", "机器人消息"))
+        self.assertEqual(things(h)[DM_A]["kind"], "dm", "a person's chat stays a direct chat")
+
+
+class AnchorsTest(unittest.TestCase):
+    def test_mine_then_mentions_through_feishu(self):
+        h = agent(self, agent=False)
+        first = h.c("history.anchors", since="2020-01-01T00:00:00Z")
+        self.assertTrue(first["more"])
+        self.assertEqual(first["next"], "mention:")
+        self.assertEqual({a["chat"] for a in first["anchors"]}, {DM_A, DM_B})
+        self.assertTrue(all(a["mine"] and a["message"]["mine"] for a in first["anchors"]))
+        self.assertEqual(h.world.msg_searches[-1]["sender"], owner(h))
+        self.assertTrue(h.world.msg_searches[-1]["all_history"])
+        second = h.c("history.anchors", cursor=first["next"])
+        self.assertEqual([(a["chat"], a["position"], a.get("mention")) for a in second["anchors"]], [(TEAM, "3", True)])
+        self.assertFalse(second["more"])
+        page = h.c("archive.history", chat=TEAM, around=second["anchors"][0]["position"])
+        self.assertIn("3", [m["position"] for m in page["messages"]])
+
+    def test_an_anchor_this_store_never_read_is_read_from_feishu_for_its_page(self):
+        h = agent(self, agent=False)
+        old = h.world.make(TEAM, "me", "登录前说过的话")  # in Feishu's history, never handed to the store
+        self.assertIsNone(stored_or_none(h, TEAM, old.id))
+        got = h.c("history.anchors", chat=TEAM)
+        self.assertIn(str(old.position), [a["position"] for a in got["anchors"]])
+        page = h.c("archive.history", chat=TEAM, around=str(old.position), limit=4)
+        self.assertIn("登录前说过的话", [m.get("text") for m in page["messages"]])
+        self.assertIsNotNone(stored_or_none(h, TEAM, old.id), "read in from Feishu, then paged from the store")
+        with self.assertRaises(HubSideError):  # a place Feishu does not have either: an error, as before
+            h.c("archive.history", chat=TEAM, around=str(old.position + 50))
+
+    def test_the_store_when_feishu_cannot_be_asked_and_fill_local_asks_nothing(self):
+        h = agent(self, agent=False)
+        h.world.msg_search_fail = True
+        got = h.c("history.anchors", limit=1)
+        self.assertEqual(got["next"], "local:mine:1")
+        h.world.msg_search_fail = False
+        asked = len(h.world.msg_searches)
+        local = h.c("history.anchors", fill="local", limit=50)
+        self.assertEqual(local["fill"], "local")
+        self.assertEqual({a["chat"] for a in local["anchors"]}, {DM_A, DM_B})
+        self.assertEqual(local["next"], "local:mention:0")
+        mentions = h.c("history.anchors", fill="local", cursor=local["next"])
+        self.assertEqual((mentions["fill"], [a["chat"] for a in mentions["anchors"]], mentions["more"]),
+                         ("local", [TEAM], False))
+        self.assertEqual(len(h.world.msg_searches), asked, "fill local: no request")
+
+    def test_wechat_has_no_anchors(self):
+        with self.assertRaises(HubSideError):
+            wechat(self).c("history.anchors")
+
+
+class EditTest(unittest.TestCase):
+    def setUp(self):
+        self.h = agent(self, agent=False)
+        self.m = self.h.world.push(TEAM, "me", "周会改到三点")
+        stored(self.h, TEAM, self.m.id)
+
+    def args(self, **kw):
+        return dict({"chat": TEAM, "message_id": self.m.id, "text": "周会改到四点，地点不变"}, **kw)
+
+    def test_listed_as_a_write_and_always_confirmed(self):
+        names = [a["name"] for a in self.h.c("actions.list")["tools"]]
+        self.assertIn(CID + "_edit", names)
+        self.assertNotIn(CID + "_edit", [t["name"] for t in self.h.c("tools.list")["tools"]])
+        with open(os.path.join(ROOT, "extensions", "openmate-feishu", "persona-extension.json"), encoding="utf-8") as f:
+            conn = json.load(f)["contributes"]["connectors"][0]
+        self.assertTrue(any(fnmatch.fnmatch(CID + "_edit", g) for g in conn["confirm_always"]))
+        d = self.h.c("actions.describe", name=CID + "_edit", args=self.args())
+        self.assertEqual(d["action"], {"name": CID + "_edit", "visible": "示例项目群"})
+        self.assertIn("『示例项目群』", d["summary"])
+        self.assertIn("原文（全文）：\n周会改到三点", d["summary"])
+        self.assertIn("改后（全文）：\n周会改到四点，地点不变", d["summary"])
+        self.assertEqual(self.h.world.edits, [], "a card changes nothing")
+
+    def test_edited_read_back_once_per_request(self):
+        h = self.h
+        res = h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1")
+        self.assertEqual(res["text"], "已修改这条消息")
+        self.assertEqual(h.world.edits, [(TEAM, self.m.id, "周会改到四点，地点不变")])
+        self.assertEqual(h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1"), res)
+        self.assertEqual(len(h.world.edits), 1, "the same request id: once")
+
+    def test_not_read_back_is_uncertain_and_never_tried_again(self):
+        h = self.h
+        h.world.edit_unapplied = True
+        with self.assertRaises(HubSideError) as e:
+            h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1")
+        self.assertIn("不确定", e.exception.message)
+        h.world.edit_unapplied = False
+        with self.assertRaises(HubSideError) as e:
+            h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1")
+        self.assertIn("不会再发", e.exception.message)
+        self.assertEqual(len(h.world.edits), 1, "not tried again")
+
+    def test_only_the_user_s_own_recent_text(self):
+        h = self.h
+        theirs = h.world.push(TEAM, "user_example_a", "收到")
+        old = h.world.push(TEAM, "me", "上周的安排", ago=2 * 86400)
+        stored(h, TEAM, theirs.id)
+        stored(h, TEAM, old.id)
+        for args, words in ((self.args(message_id=theirs.id), "不是你自己发的"), (self.args(chat=DM_A), "没有这条消息"),
+                            (self.args(message_id=old.id), "24 小时"), (self.args(text="周会改到三点"), "一样"),
+                            (self.args(text="  "), "空"), (self.args(text="长" * 4001), "太长")):
+            for method in ("actions.describe", "actions.do"):
+                with self.subTest(args=args, method=method), self.assertRaises(HubSideError) as e:
+                    h.c(method, name=CID + "_edit", args=args, request_id="x-%s" % method)
+                self.assertIn(words, e.exception.message)
+        self.assertEqual(h.world.edits, [])
+
+
+class ManifestTest(unittest.TestCase):
+    def test_capabilities_and_settings(self):
+        with open(os.path.join(ROOT, "extensions", "openmate-feishu", "persona-extension.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        conn = m["contributes"]["connectors"][0]
+        for cap in ("settle", "snapshot", "history_anchors", "history_local_anchors"):
+            self.assertIn(cap, conn["capabilities"])
+        self.assertIn("bot", conn["kinds"])
+        props = m["configuration"]["properties"]
+        self.assertEqual(props["inbox_exclude_chats"]["default"], [])
+        self.assertEqual(props["inbox_exclude_chats"]["maxItems"], 100)
+        self.assertIs(props["inbox_exclude_direct_chats"]["default"], False)
+        self.assertIs(props["inbox_bot_kind"]["default"], False)
+        with open(os.path.join(ROOT, "extensions", "openmate-wechat", "persona-extension.json"), encoding="utf-8") as f:
+            w = json.load(f)
+        wconn = w["contributes"]["connectors"][0]
+        for cap in ("settle", "snapshot", "history_anchors", "history_local_anchors"):
+            self.assertNotIn(cap, wconn["capabilities"])
+
+
+if __name__ == "__main__":
+    unittest.main()

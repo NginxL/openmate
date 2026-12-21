@@ -16,17 +16,18 @@
       {
         "id": "matefeishu",
         "name": "飞书（OpenMate）",
-        "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "history", "login", "threads", "outbound_send", "items"],
-        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_message_emotions", "matefeishu_meetings", "matefeishu_mail", "matefeishu_mail_reply"],
+        "capabilities": ["status", "tools", "actions", "events", "inbox", "settle", "snapshot", "archive", "history", "history_anchors", "history_local_anchors", "login", "threads", "outbound_send", "items"],
+        "agent_tools": ["matefeishu_status", "matefeishu_chats", "matefeishu_messages", "matefeishu_search", "matefeishu_docs", "matefeishu_agent_reply", "matefeishu_starkmesh", "matefeishu_media", "matefeishu_members", "matefeishu_message_emotions", "matefeishu_search_messages", "matefeishu_context", "matefeishu_read_state", "matefeishu_search_docs", "matefeishu_meetings", "matefeishu_mail", "matefeishu_mail_reply"],
         "confirm_always": ["matefeishu_*"],
         "sends_as_user": true,
         "poll_seconds": 60,
-        "kinds": ["dm", "mention", "group", "mail"],
+        "kinds": ["dm", "mention", "group", "mail", "bot"],
         "kind_descriptions": {
           "dm": "类型：飞书私聊里别人发给我、我还没回的消息",
           "mention": "类型：飞书群里有人 @我、我还没回的消息",
           "group": "类型：飞书群里的新消息，没有 @我",
-          "mail": "类型：飞书邮箱里发给我、标为重要、还没读的邮件"
+          "mail": "类型：飞书邮箱里发给我、标为重要、还没读的邮件",
+          "bot": "类型：飞书里机器人或应用发来的私聊消息（打开“机器人和应用的私聊归为仅供参考”后才有）"
         }
       }
     ],
@@ -475,6 +476,26 @@
         "type": "boolean",
         "title": "读过再在会话里发言也算回复",
         "description": "默认关。打开后，私聊和 @你 的消息：飞书显示你已读过最新那条，之后你又在同一个会话里发过言（不一定是回复那条，比如在群主界面或另一个话题里），就把你这次发言作为“你已回复”的证据交给收件箱，由收件箱判断要不要收起。只交证据，不会替你标成已处理。",
+        "default": false
+      },
+      "inbox_exclude_chats": {
+        "type": "array",
+        "title": "收件箱和知识库排除的会话",
+        "description": "这些会话不进收件箱、实时快照、知识库归档和历史导入，收件箱里已有的条目按“已排除”收掉。填会话 id（matefeishu_chats 给出），一行一个，最多 100 个。默认不填：照旧。不影响「！」请求和自动代答。",
+        "items": {"type": "string", "maxLength": 64},
+        "maxItems": 100,
+        "default": []
+      },
+      "inbox_exclude_direct_chats": {
+        "type": "boolean",
+        "title": "全部私聊不进收件箱和知识库",
+        "description": "默认关。打开后，所有私聊都不进收件箱、实时快照、知识库归档和历史导入，收件箱里已有的私聊条目按“已排除”收掉。不影响「！」请求和自动代答。",
+        "default": false
+      },
+      "inbox_bot_kind": {
+        "type": "boolean",
+        "title": "机器人和应用的私聊归为仅供参考",
+        "description": "默认关。打开后，和机器人、应用、AI 助手的私聊在收件箱里归为“机器人消息”，按“仅供参考”放，不交给 AI 分拣（是不是机器人按飞书说的类型认，还没认出来的先算人）。默认关：照旧按私聊处理。",
         "default": false
       },
       "sender_kinds": {

@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .backend import Chat, Message
 
@@ -141,6 +141,12 @@ _SCHEMA = [
     "id TEXT NOT NULL, reactions TEXT NOT NULL, at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS reaction_updates_message ON reaction_updates (chat_id, id, seq)",
     "CREATE TABLE IF NOT EXISTS mutes (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked REAL NOT NULL, "
+    "owner TEXT NOT NULL DEFAULT '')",
+    # where the account stands in a chat in the service's own client (Backend.read_states): the main stream read up
+    # to read_position, the newest position the service said (last_position), 完成 since done_at (0: not), when it
+    # was last told; per account like mutes (a version before this one's account switch does not empty it)
+    "CREATE TABLE IF NOT EXISTS read_states (chat_id TEXT PRIMARY KEY, read_position INTEGER NOT NULL DEFAULT 0, "
+    "last_position INTEGER NOT NULL DEFAULT 0, done_at REAL NOT NULL DEFAULT 0, checked REAL NOT NULL, "
     "owner TEXT NOT NULL DEFAULT '')",
     # one row per automatic reply started (自动代答, 文档代答): the hourly and daily most count these, not the pruned runs
     "CREATE TABLE IF NOT EXISTS guest_quota (chat_id TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL)",
@@ -707,6 +713,120 @@ class Store:
                              % ",".join("?" * len(part)), [owner or ""] + part)
             out.update({r["chat_id"]: (r["state"], float(r["checked"])) for r in rows})
         return out
+
+    def note_read_states(self, states: Dict[str, dict], owner: str = "", now: Optional[float] = None) -> List[str]:
+        """What the service said of chats' read positions ({chat id: {"read_position"?, "last_position"?,
+        "done_at"?}}), for the account owner: a read position never goes back (a read is not undone; an older answer
+        that crossed a newer one must not reopen what was read), the newest position neither; done_at, when said, is
+        when the chat was in 完成 with nothing newer (0: not in 完成), the latest such time kept. The chats whose row
+        changed (their cached reads are drawn again; an unchanged answer changes nothing)."""
+        now = time.time() if now is None else now
+        rows = []
+        for cid, st in (states or {}).items():
+            if not cid or not isinstance(st, dict):
+                continue
+            read = st.get("read_position")
+            last = st.get("last_position")
+            done = st.get("done_at") if "done_at" in st else None
+            if done is not None and not isinstance(done, (int, float)) or isinstance(done, bool):
+                done = None
+            rows.append((str(cid), int(read) if type(read) is int and read > 0 else None,
+                         int(last) if type(last) is int and last > 0 else None,
+                         None if done is None else float(done or 0)))
+        if not rows:
+            return []
+        changed: List[str] = []
+
+        def run(db):
+            for cid, read, last, done in rows:
+                old = db.execute("SELECT read_position, last_position, done_at, owner FROM read_states "
+                                 "WHERE chat_id = ?", (cid,)).fetchone()
+                if old is not None and old["owner"] != (owner or ""):
+                    old = None  # another account's row: replaced
+                r0, l0, d0 = (int(old["read_position"]), int(old["last_position"]), float(old["done_at"])) \
+                    if old is not None else (0, 0, 0.0)
+                r1 = max(r0, read or 0)
+                l1 = max(l0, last or 0, r1)
+                d1 = d0 if done is None else (max(d0, done) if done > 0 else 0.0)
+                if old is not None and (r1, l1, d1) == (r0, l0, d0):
+                    continue
+                db.execute("INSERT INTO read_states (chat_id, read_position, last_position, done_at, checked, owner) "
+                           "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
+                           "read_position = excluded.read_position, last_position = excluded.last_position, "
+                           "done_at = excluded.done_at, checked = excluded.checked, owner = excluded.owner",
+                           (cid, r1, l1, d1, now, owner or ""))
+                changed.append(cid)
+
+        self._tx(run, chat_ids=changed)
+        return changed
+
+    def read_states(self, ids: Iterable[str], owner: str = "") -> Dict[str, dict]:
+        """{chat id: {"read_position", "last_position", "done_at", "checked"}} of those of ids the service told about
+        for the account owner."""
+        ids = sorted({str(i) for i in ids if i})
+        out: Dict[str, dict] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            rows = self._all("SELECT chat_id, read_position, last_position, done_at, checked FROM read_states "
+                             "WHERE owner = ? AND chat_id IN (%s)" % ",".join("?" * len(part)), [owner or ""] + part)
+            out.update({r["chat_id"]: {"read_position": int(r["read_position"]), "last_position": int(r["last_position"]),
+                                       "done_at": float(r["done_at"]), "checked": float(r["checked"])} for r in rows})
+        return out
+
+    def unread_main(self, chat_id: str, after_position: int, limit: int = 100) -> List[dict]:
+        """The chat's main-stream lines from others after this position (not system lines), oldest first, at most
+        limit: what the account has not read of the chat by its read position."""
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND root_id = '' AND "
+                         "position > ? AND mine = 0 AND type != 'SYSTEM' ORDER BY position DESC, seq DESC LIMIT ?",
+                         (chat_id, int(after_position), int(limit)))
+        return [_message_row(r) for r in reversed(rows)]
+
+    def anchor_rows(self, *, mine: bool, chat: str = "", since: float = 0.0, until: float = 0.0, offset: int = 0,
+                    limit: int = 20) -> List[dict]:
+        """The account's own lines (mine) or the lines that @ it (else), newest first, with a position, not system
+        lines: history.anchors' local seed, offset rows on."""
+        cond = ["position > 0", "type != 'SYSTEM'", "mine = 1" if mine else "at_me = 1 AND mine = 0"]
+        args: List[Any] = []
+        if chat:
+            cond.append("chat_id = ?")
+            args.append(chat)
+        if since:
+            cond.append(_WHEN + " >= ?")
+            args.append(float(since))
+        if until:
+            cond.append(_WHEN + " < ?")
+            args.append(float(until))
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + ", " + _WHEN + " AS _when FROM messages WHERE " +
+                         " AND ".join(cond) + " ORDER BY _when DESC, seq DESC LIMIT ? OFFSET ?",
+                         args + [int(limit), max(0, int(offset))])
+        return [_message_row(r) for r in rows]
+
+    def search_rows(self, words: List[str], *, chat: str = "", sender: str = "", at_me: bool = False,
+                    offset: int = 0, limit: int = 20) -> List[dict]:
+        """Stored lines (not system lines) whose text or sender name holds every word, newest first, offset rows on:
+        the message search when the service's own cannot be asked."""
+        cond, args = ["type != 'SYSTEM'"], []  # type: List[str], List[Any]
+        for w in words:
+            cond.append("(instr(lower(text), ?) > 0 OR instr(lower(sender_name), ?) > 0)")
+            args += [w.lower(), w.lower()]
+        if chat:
+            cond.append("chat_id = ?")
+            args.append(chat)
+        if sender:
+            cond.append("sender_id = ?")
+            args.append(sender)
+        if at_me:
+            cond.append("at_me = 1 AND mine = 0")
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + ", " + _WHEN + " AS _when FROM messages WHERE " +
+                         " AND ".join(cond) + " ORDER BY _when DESC, seq DESC LIMIT ? OFFSET ?",
+                         args + [int(limit), max(0, int(offset))])
+        return [_message_row(r) for r in rows]
+
+    def position_window(self, chat_id: str, lo: int, hi: int) -> List[dict]:
+        """The chat's main-stream lines with positions lo to hi (both included), oldest first."""
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND position BETWEEN ? AND ? "
+                         "AND root_id = '' ORDER BY position, seq", (chat_id, int(lo), int(hi)))
+        return [_message_row(r) for r in rows]
 
     def people_kinds(self, ids: Iterable[str]) -> Dict[str, str]:
         """{id: "bot" | "user"} of those of ids the service told about."""
@@ -1901,7 +2021,8 @@ class Store:
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
                           "channel_msgs", "channel_asks", "avatars", "mutes", "markdown", "open_ids", "snapshots",
-                          "owner_reactions", "owner_reads", "reaction_updates", "catchup_progress", "auto_answers"):
+                          "owner_reactions", "owner_reads", "reaction_updates", "catchup_progress", "auto_answers",
+                          "read_states"):
                 db.execute("DELETE FROM " + table)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)

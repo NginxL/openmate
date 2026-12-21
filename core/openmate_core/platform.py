@@ -167,6 +167,10 @@ class Platform:
     #: its messages write an inline emoji with its key ("[表情:THUMBSUP]", larkx #2003): a 「！」 followed by only such
     #: placeholders asks nothing, as "！[捂脸]" does not. Feishu: yes. WeChat: no (as before)
     inline_emotion_keys: bool = False
+    #: the service's read positions (Backend.read_states, larkx 0.5.0): an Inbox item read or marked 完成 in the
+    #: service's own client is settled (inbox.settle) and handed done "read" by inbox.collect, the snapshot's unread
+    #: chats come from them, and the chats tool can list only the unread ones. Feishu: yes. WeChat: no (as before)
+    read_states: bool = False
 
 
 @dataclass

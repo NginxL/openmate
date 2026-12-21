@@ -128,6 +128,52 @@ out["reaction_counts"] = larkagentx.reaction_tally(gateway.response_to_dict(resp
 cmd, req_cls, resp_cls = gateway.resolve_cmd("messages.PutReadMessagesRequest")
 req = gateway.request_from_dict(req_cls, {"chatId": "910", "maxPosition": 40, "messageIds": ["71"]})
 out["mark_read"] = [own, cmd, req.chatId, req.maxPosition, list(req.messageIds)]
+# the fourth alignment round's reads, through the real request and answer types: a field a request does not have
+# fails the strict parse here (LarkAgentX's own request_from_dict would drop it without a word)
+from google.protobuf import json_format as jf
+
+
+class Gateway:
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def api(self, name, data=None, raw=None):
+        _, req_cls, resp_cls = gateway.resolve_cmd(name)
+        req = jf.ParseDict(data, req_cls())
+        self.asked.append(name)
+        return gateway.response_to_dict(resp_cls, self.answers[name].SerializeToString())
+
+
+_, _, resp_cls = gateway.resolve_cmd("usearch.UniversalSearchRequest")
+found = resp_cls(); found.header.hasMore = True; found.header.paginationToken = "tok-2"
+found.header.storageInfo.isNeedColdData = True
+it = found.results.add(); it.type = 5; it.titleHighlighted = "<em>张三</em>"; it.summaryHighlighted = "明天<em>上线</em>"
+mm = it.resultMeta.messageMeta; mm.id = "71"; mm.chatId = "910"; mm.fromId = "7002"; mm.position = 9; mm.createTime = 1763000000
+it = found.results.add(); it.type = 7; dm = it.resultMeta.docMeta; dm.token = "doxA1"; dm.type = 22
+dm.url = "https://example.feishu.cn/docx/doxA1"; it.titleHighlighted = "<em>周报</em>模板"
+it = found.results.add(); it.type = 8; wm = it.resultMeta.wikiMeta; wm.token = "wikB2"; wm.spaceName = "团队空间"
+wm.url = "https://example.feishu.cn/wiki/wikB2"; it.titleHighlighted = "周报汇总"
+_, _, resp_cls = gateway.resolve_cmd("messages.PullMessageReadStateRequest")
+receipts = resp_cls(); st = receipts.readStates["71"]; st.readCount = 2; st.unreadCount = 1
+st.readUserIds.extend(["7002", "7003"]); st.unreadUserIds.append("7004")
+_, _, resp_cls = gateway.resolve_cmd("chats.PullChatsByIdsRequest")
+positions = resp_cls(); g = positions.chats["910"]; g.id = "910"; g.type = 2; g.readPosition = 38; g.lastMessagePosition = 40
+positions.unauthorizedChatIds.append("911")
+_, _, resp_cls = gateway.resolve_cmd("feed.PullFeedCardsByIdsRequest")
+cards = resp_cls(); fc = cards.cards["910"]; fc.id = "910"; fc.type = 1; fc.feedType = 2; fc.updateTimeMs = 1763000000500
+gw = Gateway({"usearch.UniversalSearchRequest": found, "messages.PullMessageReadStateRequest": receipts,
+              "chats.PullChatsByIdsRequest": positions, "feed.PullFeedCardsByIdsRequest": cards})
+b._signed_in = lambda: (gw, me)
+first = b.search_messages("上线", chat="910", sender="7002", at_user="7001", since=1762000000, until=1763000001)
+again = b.search_messages("上线", chat="910", cursor=first["next"])
+everything = b.search_messages("", sender="7001", all_history=True)
+docs = b.search_docs("周报", limit=5)
+out["usearch"] = [first["hits"], first["more"], len(again["hits"]), len(everything["hits"]),
+                  [(d["token"], d["kind"], d["doc_type"], d["title"]) for d in docs["hits"]]]
+out["read_receipts"] = b.message_read_state("910", "71")
+out["read_states"] = b.chat_read_states(["910", "911"])
+out["read_asked"] = gw.asked
+del b._signed_in
 pm = LA.messages.PushMessagesRequest()
 x = pm.messages["81"]; x.id = "81"; x.rootId = "80"; x.threadId = "80"; x.threadMessageType = 2
 x.syncToChatMessageType = 2; x.syncToChatRelatedMessageId = 82; x.syncToChatThreadRootId = 80
@@ -660,6 +706,18 @@ class RealLarkAgentXTest(unittest.TestCase):
                          "counts and the account's own part, decoded by the real classes")
         self.assertEqual(out["mark_read"][0], [["71"]], "the account's own reaction reaches the archive's listener")
         self.assertEqual(out["mark_read"][2:], ["910", 40, ["71"]], "what LarkAgentX's own mark_read sends")
+        self.assertEqual(out["usearch"], [
+            [{"id": "71", "chat": "910", "chat_name": "", "sender": "7002", "sender_name": "张三", "position": 9,
+              "at": 1763000000.0, "text": "明天上线", "dm": False}], True, 1, 1,
+            [["doxA1", "doc", "docx", "周报模板"], ["wikB2", "wiki", "wiki", "周报汇总"]]],
+            "Feishu's own search over messages and documents, its requests parsed strictly by the real types")
+        self.assertEqual(out["read_receipts"], {"read_count": 2, "unread_count": 1, "read_user_ids": ["7002", "7003"],
+                                                "unread_user_ids": ["7004"]})
+        self.assertEqual(out["read_states"], {"910": {"unreadable": False, "read_position": 38, "last_position": 40,
+                                                      "done": True, "done_at": 1763000000.5},
+                                              "911": {"unreadable": True}})
+        self.assertEqual(out["read_asked"], ["usearch.UniversalSearchRequest"] * 4 + [
+            "messages.PullMessageReadStateRequest", "chats.PullChatsByIdsRequest", "feed.PullFeedCardsByIdsRequest"])
         self.assertIsInstance(out["mark_read"][1], int)
         self.assertEqual(out["reactions"], [[["71"]], 24, ["71", "73"], {"73": 1763000000.0}],
                          "a real push names the message with the account's reaction; a real answer's own status")
@@ -764,7 +822,7 @@ class RealLarkAgentXTest(unittest.TestCase):
                                           1234, {"1": 99}, [1, 99], "u1", 0, ["count", "position", "version"], True],
                          "a file message of its own (send_file) and the upload's and the pinned chats' messages, in"
                          " the slim definitions")
-        self.assertEqual(out["protocol_types"], [642, 220, 56])
+        self.assertEqual(out["protocol_types"], [893, 301, 60])
         invite = "[日程已更新] 示例周会\n2024-01-01 08:00–09:00 Asia/Shanghai\n示例会议室"
         self.assertEqual(out["calendar"], [invite, "GENERAL_CALENDAR", invite, ""],
                          "a calendar invitation read from its own bytes with the pruned classes; bytes that do not read:"

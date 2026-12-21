@@ -38,7 +38,7 @@ import threading
 import time
 import types
 import zlib
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 from openmate_core.backend import (Account, Backend, BackendError, Chat, CredentialsExpired, DocMention, LoginDone, LoginQR,
@@ -2791,6 +2791,113 @@ class LarkXBackend(Backend):
             raise failed
         return out
 
+    # ------------------------------------------------------------ read states and Feishu's own search (larkx 0.5.0
+    # and 0.6.0: nwverse/persona-extensions PR #2126 and #2129; the request shapes are usearch.py's)
+
+    read_states = True  # chat_read_states answers, and recent_chats_page says each chat's readPosition
+
+    def chat_read_states(self, chat_ids: List[str]) -> Dict[str, dict]:
+        """Backend.chat_read_states: each chat's readPosition and lastMessagePosition (chats.PullChatsByIdsRequest,
+        GROUPS_INFO_MOST a request; one the answer names in unauthorizedChatIds, or a group whose membership is over,
+        is unreadable), and whether it is in 完成 (chat_done_states, the feed's own cards). A chat the answers leave out
+        is left out; a batch that failed leaves its chats out (BackendError only when none was answered)."""
+        client, _ = self._signed_in()
+        ids = list(dict.fromkeys(_id(c) for c in chat_ids if _id(c)))
+        out: Dict[str, dict] = {}
+        failed: Optional[BackendError] = None
+        what = "读取会话的已读位置"
+        for i in range(0, len(ids), GROUPS_INFO_MOST):
+            part = ids[i:i + GROUPS_INFO_MOST]
+            try:
+                resp = self._answer(client.api("chats.PullChatsByIdsRequest", {"chatIds": part}) or {}, what)
+            except CredentialsExpired:
+                raise
+            except Exception as e:
+                failed = failed or self._net(e, what)
+                continue
+            chats = resp.get("chats") if isinstance(resp.get("chats"), dict) else {}
+            gone = {_id(c) for c in resp.get("unauthorizedChatIds") or []}
+            for key, info in chats.items():
+                cid = (_id(info.get("id")) if isinstance(info, dict) else "") or _id(key)
+                if cid not in part or not isinstance(info, dict):
+                    continue
+                if group_over(info):
+                    out[cid] = {"unreadable": True}
+                    continue
+                st: Dict[str, Any] = {"unreadable": False}
+                if "readPosition" in info:
+                    st["read_position"] = max(0, _int(info.get("readPosition")))
+                if "lastMessagePosition" in info:
+                    st["last_position"] = max(0, _int(info.get("lastMessagePosition")))
+                out[cid] = st
+            for cid in part:
+                if cid in gone:
+                    out[cid] = {"unreadable": True}
+        try:
+            done = self.chat_done_states([c for c in ids if c in out and not out[c].get("unreadable")])
+        except CredentialsExpired:
+            raise
+        except BackendError:
+            done = {}  # the read positions still count; whether in 完成 is not known now
+        for cid, when in done.items():
+            if cid in out:
+                out[cid]["done"] = when is not None
+                if when is not None:
+                    out[cid]["done_at"] = float(when or 0)
+        if failed is not None and not out:
+            raise failed
+        return out
+
+    def _usearch(self, req: dict, what: str) -> dict:
+        client, _ = self._signed_in()
+        try:
+            resp = client.api("usearch.UniversalSearchRequest", req)
+        except CredentialsExpired:
+            raise
+        except Exception as e:
+            R = self.lx.requests.exceptions
+            if isinstance(e, R.HTTPError) and _int(getattr(getattr(e, "response", None), "status_code", 0)) == 429:
+                raise BackendError("%s搜索接口限流中，请稍后再试" % self.region.label, "rate_limited")
+            raise self._net(e, what)
+        return self._answer(resp if isinstance(resp, dict) else {}, what)
+
+    def search_messages(self, query: str = "", *, chat: str = "", sender: str = "", at_user: str = "",
+                        since: float = 0, until: float = 0, cursor: str = "", limit: int = 20,
+                        all_history: bool = False) -> Optional[dict]:
+        """Backend.search_messages: Feishu's own message search (SEARCH_MESSAGES)."""
+        from .usearch import build_message_search_request, parse_message_search_response
+
+        req = build_message_search_request(query, limit=limit, chat=_id(chat), sender=_id(sender), at_user=_id(at_user),
+                                           since=since, until=until, cursor=cursor, all_history=all_history)
+        return parse_message_search_response(self._usearch(req, "搜索消息"), req["header"], chat=_id(chat))
+
+    def search_docs(self, query: str = "", *, cursor: str = "", limit: int = 20) -> Optional[dict]:
+        """Backend.search_docs: Feishu's own search over cloud documents and wiki pages (SEARCH_DOC)."""
+        from .usearch import build_doc_search_request, parse_doc_search_response
+
+        req = build_doc_search_request(query, limit=limit, cursor=cursor)
+        return parse_doc_search_response(self._usearch(req, "搜索云文档"), req["header"])
+
+    def message_read_state(self, chat_id: str, message_id: str) -> Optional[dict]:
+        """Backend.message_read_state: who has read one message (messages.PullMessageReadStateRequest)."""
+        from .usearch import parse_read_state_response
+
+        client, _ = self._signed_in()
+        chat, mid = _id(chat_id), _id(message_id)
+        if not chat or not mid:
+            raise BackendError("没有要查的消息", "not_found")
+        what = "读取消息的已读情况"
+        try:
+            resp = self._answer(client.api("messages.PullMessageReadStateRequest",
+                                           {"pairs": [{"chatId": chat, "messageId": mid}], "needUsers": True}) or {}, what)
+        except CredentialsExpired:
+            raise
+        except BackendError:
+            raise
+        except Exception as e:
+            raise self._net(e, what)
+        return parse_read_state_response(resp, mid)
+
     # ------------------------------------------------------------ documents
 
     def _doc_feed(self, payload: bytes, me: Account, client) -> None:
@@ -4049,8 +4156,10 @@ class LarkXBackend(Backend):
                 marks = priority.get("priorityMsgType2SinglePriorityMsg") or {}
                 at_me = cid in mentioned or any(k in marks for k in FEED_UNREAD_AT)
                 last = _int((info or {}).get("lastMessagePosition"))  # (a chat read on its own here says none)
+                read = _int((info or {}).get("readPosition"), -1) if "readPosition" in (info or {}) else -1
                 out.append(dataclasses.replace(chat, last_active_at=at if at > 0 else None, at_me=at_me,
-                                               last_position=last if last > 0 else None))
+                                               last_position=last if last > 0 else None,
+                                               read_position=read if read >= 0 else None))
             now = time.monotonic()
             with self._lock:
                 if self._still(me) and not getattr(_READS_ONLY, "on", False):

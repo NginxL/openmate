@@ -37,7 +37,7 @@ from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
 from .store import SENDS_KEEP, Store
-from .textutil import rfc3339, zone
+from .textutil import one_line, rfc3339, zone
 from .wire import Peer, RPCError
 
 log = logging.getLogger("openmate")
@@ -175,6 +175,12 @@ ARCHIVE_MUTE_MOST = 8  # groups whose mute state an archive read asks the servic
 ARCHIVE_MUTE_SECONDS = 8.0  # …and for this long at most (the hub waits for the answer)
 STARTUP_WAIT = 20.0  # a call that arrives while the program starts (store, backend, saved sign-in) waits this long
 PREPARE_STARTUP_WAIT = 1.0  # …and outbound.prepare this long (the hub gives every sender 4 seconds in all)
+SNAPSHOT_STARTUP_WAIT = 1.0  # …and snapshot.get this long (the hub waits 3 seconds for it, then leaves it out)
+SNAPSHOT_CHATS_MOST = 10  # snapshot.get: unread chats of each kind (at_me, other) at most
+SNAPSHOT_PREVIEW_MOST = 120  # …and an at_me chat's newest unread line, this many characters at most
+SETTLE_ASK_MOST = 200  # inbox.settle: chats whose read state the service is asked about per call, at most
+EXCLUDE_MOST = 100  # inbox_exclude_chats: chat ids taken at most (larkx 0.6.0)
+ANCHORS_MOST = 50  # history.anchors: anchors per page at most
 SENT_TEXT_MOST = 4000  # sent.record keeps this many characters of what was said
 # History (capability "history": history.chats, archive.history), read from the store: what the program has stored of
 # a chat since it signed in (live messages, catch-ups, history reads). Pages are hints of HISTORY_PAGE messages, at most
@@ -355,6 +361,13 @@ class ConnectorApp:
             # only for a connector whose manifest declares it (the hub asks no other, and the method stays off then)
             self._methods["history.chats"] = self.m_history_chats
             self._methods["archive.history"] = self.m_archive_history
+        caps = self._capabilities()
+        if "settle" in caps:  # the Inbox's items read, done, answered or kept out in the service: the hub ends them
+            self._methods["inbox.settle"] = self.m_inbox_settle
+        if "snapshot" in caps:  # the assistant's live snapshot: the unread chats, from the store alone
+            self._methods["snapshot.get"] = self.m_snapshot_get
+        if "history_anchors" in caps and "history" in caps:  # the owner's own and @ lines, to import around them
+            self._methods["history.anchors"] = self.m_history_anchors
         if "items" in self._capabilities():
             if platform.items_list is not None:
                 self._methods["items.list"] = lambda p: platform.items_list(self, p)
@@ -416,7 +429,8 @@ class ConnectorApp:
             fn = self._methods.get(rest)
             if fn is not None:
                 # (outbound.prepare: the hub gives all senders 4 seconds; one still starting is degraded, not waited for)
-                wait = PREPARE_STARTUP_WAIT if rest == "outbound.prepare" else STARTUP_WAIT
+                wait = PREPARE_STARTUP_WAIT if rest == "outbound.prepare" else \
+                    SNAPSHOT_STARTUP_WAIT if rest == "snapshot.get" else STARTUP_WAIT
                 if rest != "status" and not self.ready.wait(wait):
                     raise RPCError("扩展还在启动，请稍后再试", "busy")
                 return fn(params)
@@ -1004,6 +1018,11 @@ class ConnectorApp:
             raise
         except BackendError as e:
             failed = e
+        if states and self.platform.read_states:  # the Inbox's items in those chats see the 完成 marks too
+            try:
+                self._note_done_states(dict(states), epoch)
+            except Exception:
+                log.exception("the 完成 marks were not kept beside the read positions")
         agent = self.agent
         ignore = tuple(r for r in (getattr(agent, "ack", ""), getattr(agent, "fail_reaction", "")) if r)
         try:  # a reaction of the account's on the message that made the need: answered without words
@@ -1963,6 +1982,7 @@ class ConnectorApp:
                     cycle.local_listed = True
                 for chat in listed:
                     self.store.upsert_chat(chat)
+        self._note_feed_reads(listed, cycle.epoch)  # (after owned: it takes it itself)
         for chat in listed:
             if chat.kind == "dm" or chat.at_me:
                 cycle.priority.add(chat.id)
@@ -2631,6 +2651,7 @@ class ConnectorApp:
         page = self.backend.recent_chats_page(max(1, t.catchup_chats), None)
         if page is None or not going(epoch):
             return
+        self._note_feed_reads(page.chats, epoch)
         with self.lock:
             if self._tail_epoch != epoch:
                 self._tail_seen, self._tail_epoch, self._tail_wait = {}, epoch, {}
@@ -2794,6 +2815,16 @@ class ConnectorApp:
                                           thread_history=thread_history and self.platform.message_retention)
             if live_receipt is not None:
                 self._record_live_receipt(*live_receipt)
+            if new and self.platform.read_states:
+                # the account's own line in the main stream: the service has the chat read up to it
+                own: Dict[str, int] = {}
+                for row in new:
+                    pos = int(row.get("position") or 0)
+                    if row.get("mine") and not row.get("root_id") and pos > 0 and not views.is_system(row):
+                        own[row["chat_id"]] = max(own.get(row["chat_id"], 0), pos)
+                if own:
+                    self.store.note_read_states({c: {"read_position": p} for c, p in own.items()},
+                                                self.store.meta_get("account_id"))
         if new:
             self.mark_changed("inbox", "chats")
             if live and self.agent is not None:
@@ -3298,8 +3329,10 @@ class ConnectorApp:
             # (no backend yet, or none could be made: the Inbox still reads what is kept, without it)
             read_reply = bool(self._declared("inbox_read_reply")) and bool(self.platform.owner_response) and \
                 self.backend is not None and type(self.backend).my_reads is not Backend.my_reads
+            # privacy exclusions (inbox_exclude_chats / _direct_chats), the service's read positions, programs' chats
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
-                        self.platform.name, self.platform.inbox_topics, read_reply)
+                        self.platform.name, self.platform.inbox_topics, read_reply, self._exclusions(),
+                        bool(self.platform.read_states), self._declared("inbox_bot_kind") is True)
             key = (store, store.snapshot_scope, epoch, store.changes, settings,
                    t.inbox_most, t.inbox_window, int(now // 60))
             cached = self._inbox_cache
@@ -3331,8 +3364,11 @@ class ConnectorApp:
 
     def _collect_chat_inbox(self, store: Store, key: tuple, now: float, since: float,
                             settings: tuple) -> _InboxCollection:
-        rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics, read_reply = settings
-        chats = store.chats_since(since, self.timing.inbox_most)
+        (rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics, read_reply, ex,
+         read_states, _) = settings
+        chats = [c for c in store.chats_since(since, self.timing.inbox_most) if not self._excluded(c["id"], c, ex)]
+        positions = store.read_states([c["id"] for c in chats], store.meta_get("account_id")) if read_states else {}
+        bots = self._bot_chats(chats, key[2])
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = self._inbox_mutes(store, groups) if has_mute else {}
         topics_from = 0.0
@@ -3355,7 +3391,9 @@ class ConnectorApp:
             cid = chat["id"]
             topics = inbox_topics and views.chat_kind(chat) == "group"
             mute, _ = mutes.get(cid, ("", 0.0))
-            chat_key = (scope, versions[cid], chat, topics, topics_from, mute, cid in triage, private)
+            read = positions.get(cid)
+            chat_key = (scope, versions[cid], chat, topics, topics_from, mute, cid in triage, private,
+                        (read["read_position"], read["done_at"]) if read else None, cid in bots)
             hit = self._inbox_chats.get(cid)
             # (its fourth: when an unreadable @ or direct message in it becomes a placeholder line: drawn again then)
             if hit is not None and hit[0] == chat_key and (len(hit) < 4 or now < hit[3]):
@@ -3371,7 +3409,7 @@ class ConnectorApp:
             for cid, rows in store.inbox_rows_many(pending, limit).items():
                 chat_key = pending[cid]
                 self.mark_senders(rows)  # sender_kinds: the context's lines and the item's tags say who wrote
-                _, _, chat, topics, _, mute, sort_by_model, _ = chat_key
+                _, _, chat, topics, _, mute, sort_by_model, _, _, bot = chat_key
                 # A setting may name a chat by id or, in a DM, by the other person.
                 hidden = cid in private or (bool(private) and views.chat_kind(chat) == "dm"
                                             and (chat.get("peer_id") or store.dm_peer(cid)) in private)
@@ -3383,7 +3421,8 @@ class ConnectorApp:
                                            reactions=reacted.get(cid) or {}, evidence=self.platform.owner_response,
                                            reads=reads.get(cid, set()) if read_reply else None, wants=wants,
                                            now=now, ripening=ripening,
-                                           last_text=self.platform.inbox_last_text)
+                                           last_text=self.platform.inbox_last_text,
+                                           read_state=positions.get(cid), bot=bot)
                 entries[cid] = (chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items],
                                 tuple(wants), min(ripening, default=float("inf")))
                 wants.clear()
@@ -3993,6 +4032,8 @@ class ConnectorApp:
         scanned = after
         more = len(rows) == ARCHIVE_ROWS_MOST
         keep = getattr(self.platform, "archive_chat", None)
+        ex = self._exclusions()  # chats the user keeps out of the knowledge base: passed over (the cursor goes on)
+        excluded: Dict[str, bool] = {}
         kept: Dict[str, Optional[bool]] = {}
         tried: set = set()  # undecided chats this read tried to ask about (ARCHIVE_ASK_MOST)
         asked: set = set()  # of those, the ones the service was really asked about
@@ -4017,6 +4058,12 @@ class ConnectorApp:
             if r["chat_id"] not in batches and len(batches) >= most_chats:
                 more = True
                 break
+            if ex[0] or ex[1]:
+                if r["chat_id"] not in excluded:
+                    excluded[r["chat_id"]] = self._excluded(r["chat_id"], None, ex)
+                if excluded[r["chat_id"]]:
+                    scanned = r["seq"]
+                    continue
             if not views.is_system(r) and views.has_content(r) and keep is not None:
                 # the platform's rule (WeChat: no groups unless turned on, no official accounts)
                 decided = rule(r["chat_id"])
@@ -4142,7 +4189,10 @@ class ConnectorApp:
         return []
 
     def _history_open(self, chat_id: str, chat: Optional[dict]) -> bool:
-        """The archive would hand this chat over: no platform rule, or the rule says yes (undecided is no)."""
+        """The archive would hand this chat over: not one the user keeps out (_excluded), and no platform rule, or the
+        rule says yes (undecided is no)."""
+        if self._excluded(chat_id, chat):
+            return False
         keep = getattr(self.platform, "archive_chat", None)
         if keep is None:
             return True
@@ -4151,6 +4201,352 @@ class ConnectorApp:
         except Exception:
             log.exception("the archive rule failed: the chat is left out of the history")
             return False
+
+    # ------------------------------------------------------------------ privacy, read states, settle, snapshot and
+    # anchors (larkx 0.5.0 and 0.6.0: nwverse/persona-extensions PR #2126 at 6e6fcc725e, PR #2129 at e28576d41a; the
+    # rules follow its connector.py inbox_settle / snapshot_get / history_anchors / _is_excluded, written here anew)
+
+    def _exclusions(self) -> Tuple[frozenset, bool]:
+        """(chat ids, every direct chat) the user keeps out of the Inbox, the snapshot and the knowledge base
+        (inbox_exclude_chats, at most EXCLUDE_MOST of them, and inbox_exclude_direct_chats): the manifest's
+        settings; a platform without them excludes nothing."""
+        ids = frozenset(list(dict.fromkeys(_id_list(self._declared("inbox_exclude_chats"))))[:EXCLUDE_MOST])
+        return ids, self._declared("inbox_exclude_direct_chats") is True
+
+    def _excluded(self, chat_id: str, chat: Optional[dict] = None, ex: Optional[tuple] = None) -> bool:
+        """Whether the user keeps this chat out (_exclusions). A direct chat by its kind as the store has it."""
+        ids, dms = ex if ex is not None else self._exclusions()
+        if chat_id in ids:
+            return True
+        if not dms:
+            return False
+        if chat is None and self.store is not None:
+            chat = self.store.get_chat(chat_id)
+        return chat is not None and views.chat_kind(chat) == "dm"
+
+    def _note_feed_reads(self, chats: Iterable[Chat], epoch: Optional[int]) -> None:
+        """The read positions a page of the recent-chat feed said (Chat.read_position), kept (read_states)."""
+        if not self.platform.read_states or not getattr(self.backend, "read_states", False) or self.store is None:
+            return
+        states = {c.id: {"read_position": c.read_position, "last_position": c.last_position}
+                  for c in chats if type(getattr(c, "read_position", None)) is int}
+        if not states:
+            return
+        changed: List[str] = []
+        try:
+            with self.owned(epoch) as ok:
+                if ok:
+                    changed = self.store.note_read_states(states, self.store.meta_get("account_id"))
+        except Exception:
+            log.exception("the read positions of the feed were not kept")
+        if changed:
+            self.mark_changed("inbox")
+
+    def _note_done_states(self, states: Dict[str, Optional[float]], epoch: Optional[int]) -> None:
+        """What chat_done_states said, kept beside the read positions: a chat in 完成 covers its lines up to when
+        it went there (a time the service did not say: its newest line the store has)."""
+        if not self.platform.read_states or self.store is None or not states:
+            return
+        notes = {}
+        for cid, when in states.items():
+            if when is None:
+                notes[cid] = {"done_at": 0.0}
+            else:
+                chat = self.store.get_chat(cid)
+                notes[cid] = {"done_at": float(when or (chat or {}).get("last_at") or time.time())}
+        changed: List[str] = []
+        with self.owned(epoch) as ok:
+            if ok:
+                changed = self.store.note_read_states(notes, self.store.meta_get("account_id"))
+        if changed:
+            self.mark_changed("inbox")
+
+    def _bot_chats(self, chats: Iterable[dict], epoch: Optional[int] = None) -> set:
+        """inbox_bot_kind (Feishu, off by default; larkx 0.6.0): the direct chats whose other side is a program (a
+        bot, an app, an AI assistant) as the service told it (People; one not known yet is asked about behind, and
+        is a person till then): their Inbox items are kind "bot", for reference."""
+        if self._declared("inbox_bot_kind") is not True or self.people is None or self.store is None:
+            return set()
+        peers: Dict[str, str] = {}
+        for c in chats:
+            if views.chat_kind(c) == "dm":
+                peer = c.get("peer_id") or self.store.dm_peer(c["id"])
+                if peer:
+                    peers[c["id"]] = str(peer)
+        if not peers:
+            return set()
+        try:
+            bots = self.people.bots(set(peers.values()), epoch)
+        except Exception:
+            log.exception("who is a program was not read for the Inbox")
+            return set()
+        return {cid for cid, peer in peers.items() if peer in bots}
+
+    def _settle_rows(self, chat: dict, root: str) -> List[dict]:
+        """The lines an Inbox item of this chat (root: one of its topics) is made of, oldest first: as inbox.collect
+        reads them (a group whose topics are items of their own: its main stream alone)."""
+        cid = chat["id"]
+        if root:
+            rows = self.store.thread_messages(cid, root, 60)
+        else:
+            rows = self.store.messages_before(cid, None, 60)
+            if self.platform.inbox_topics and views.chat_kind(chat) == "group":
+                rows = [r for r in rows if not r.get("root_id") or r.get("root_id") == r.get("id")]
+        return [r for r in rows if not views.is_system(r) and views.has_content(r)]
+
+    def m_inbox_settle(self, params: dict) -> dict:
+        """inbox.settle: of the hub's still-open items, those already settled under the rules now, with why:
+        "excluded" (the user keeps the chat out now), "gone" (left, dissolved, unreadable), "replied" (the newest line
+        is the user's), "read" (read or put in 完成 in the service's own client: its read position past the newest
+        line), "muted" (a muted group's item that does not @ the user, not listed for triage). The read positions of
+        the chats asked about are read from the service first, when it can be asked. A mail item, or a chat this
+        store does not know, is not decided here."""
+        threads = params.get("threads")
+        store = self.store
+        if not isinstance(threads, list) or store is None:
+            return {"settled": {}}
+        epoch = self.account_epoch()
+        owner = store.meta_get("account_id")
+        ex = self._exclusions()
+        parsed: List[Tuple[str, str, str]] = []
+        for raw in threads:
+            if not isinstance(raw, str) or not raw.strip() or raw.startswith("mail:"):
+                continue
+            cid, _, root = raw.partition(":")
+            if cid:
+                parsed.append((raw, cid, root))
+        chats = {cid: store.get_chat(cid) for cid in dict.fromkeys(c for _, c, _ in parsed)}
+        settled: Dict[str, str] = {}
+        ask: List[str] = []
+        for raw, cid, root in parsed:
+            if self._excluded(cid, chats.get(cid), ex):
+                settled[raw] = "excluded"
+            elif chats.get(cid) is not None:
+                ask.append(cid)
+        states: Dict[str, dict] = {}
+        backend = self.backend
+        if (self.platform.read_states and ask and backend is not None and getattr(backend, "read_states", False)
+                and self.signed_in and self.link == "up"):
+            ask = list(dict.fromkeys(ask))[:SETTLE_ASK_MOST]
+            try:
+                states = {str(c): st for c, st in (backend.chat_read_states(ask) or {}).items() if isinstance(st, dict)}
+            except CredentialsExpired:
+                log.info("inbox.settle: the sign-in is gone, the read states kept are used")
+            except BackendError as e:
+                log.info("inbox.settle: the read states were not read (%s), the ones kept are used", e.kind)
+            except Exception:
+                log.exception("inbox.settle: reading the read states failed")
+            notes = {c: {k: st[k] for k in ("read_position", "last_position") if k in st}
+                     for c, st in states.items() if not st.get("unreadable")}
+            if notes:
+                changed: List[str] = []
+                with self.owned(epoch) as ok:
+                    if not ok:
+                        return {"settled": {}}
+                    changed = store.note_read_states(notes, owner)
+                if changed:
+                    self.mark_changed("inbox")
+            dones = {c: (float(st.get("done_at") or 0) if st.get("done") else None) for c, st in states.items()
+                     if "done" in st and not st.get("unreadable")}
+            if dones:
+                self._note_done_states(dones, epoch)
+        reads = store.read_states(list(chats), owner) if self.platform.read_states else {}
+        groups = [c for c, chat in chats.items() if chat is not None and views.chat_kind(chat) == "group"]
+        mutes = store.mutes(groups, owner) if groups else {}
+        triage = frozenset(_id_list(self._declared("inbox_triage_chats")))
+        for raw, cid, root in parsed:
+            chat = chats.get(cid)
+            if raw in settled or chat is None:
+                continue
+            st = states.get(cid) or {}
+            if st.get("unreadable") or store.is_gone(cid):
+                settled[raw] = "gone"
+                continue
+            msgs = self._settle_rows(chat, root)
+            if not msgs:
+                continue
+            latest = msgs[-1]
+            if latest.get("mine"):
+                settled[raw] = "replied"
+                continue
+            if not root and self.platform.read_states and views.read_covers(reads.get(cid), latest):
+                settled[raw] = "read"
+                continue
+            run = views.unanswered_run(msgs)
+            if (views.chat_kind(chat) == "group" and not any(r.get("at_me") for r in run)
+                    and mutes.get(cid, ("", 0.0))[0] == "muted" and cid not in triage):
+                settled[raw] = "muted"
+        if epoch != self.account_epoch():
+            return {"settled": {}}  # another account signed in meanwhile: none of it is this one's
+        return {"settled": settled}
+
+    def m_snapshot_get(self, params: dict) -> dict:
+        """snapshot.get: the chats with unread lines now, from the store alone (the hub waits 3 seconds): at_me the
+        direct chats and the chats that @ the user among their unread lines (with the newest such line's first
+        words), other the rest but muted groups. Unread by the read position the service said (read_states); a chat
+        it said nothing of yet counts the lines after the user's own last one. Excluded chats are never in it."""
+        store = self.store
+        if store is None:
+            return {}
+        epoch = self.account_epoch()
+        owner = store.meta_get("account_id")
+        ex = self._exclusions()
+        now = time.time()
+        chats = store.chats_since(now - self.timing.inbox_window, self.timing.inbox_most)
+        reads = store.read_states([c["id"] for c in chats], owner) if self.platform.read_states else {}
+        groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
+        mutes = store.mutes(groups, owner) if groups else {}
+        at_me: List[dict] = []
+        other: List[dict] = []
+        for chat in chats:
+            if len(at_me) >= SNAPSHOT_CHATS_MOST and len(other) >= SNAPSHOT_CHATS_MOST:
+                break
+            cid = chat["id"]
+            if self._excluded(cid, chat, ex) or store.is_gone(cid):
+                continue
+            rs = reads.get(cid)
+            if rs is not None:
+                rows = [r for r in store.unread_main(cid, int(rs.get("read_position") or 0), 100)
+                        if not r.get("mine") and not views.is_system(r) and views.has_content(r)
+                        and not views.read_covers(rs, r)]
+                unread = rows
+            else:
+                rows = [r for r in store.messages_before(cid, None, 60) if not views.is_system(r) and views.has_content(r)]
+                unread = views.unanswered_run(rows)
+            if not unread:
+                continue
+            entry: Dict[str, Any] = {"name": views.chat_name(chat, cid), "unread": len(unread)}
+            ats = [r for r in unread if r.get("at_me")]
+            if views.chat_kind(chat) == "dm" or ats:
+                if len(at_me) >= SNAPSHOT_CHATS_MOST:
+                    continue
+                text = one_line(views.text_of((ats or unread)[-1]), SNAPSHOT_PREVIEW_MOST)
+                if text:
+                    entry["preview"] = text
+                at_me.append(entry)
+            elif mutes.get(cid, ("", 0.0))[0] != "muted" and len(other) < SNAPSHOT_CHATS_MOST:
+                other.append(entry)
+        if epoch != self.account_epoch():
+            return {}
+        return {"chats": {"at_me": at_me, "other": other}}
+
+    def m_history_anchors(self, params: dict) -> dict:
+        """history.anchors: the user's own lines (mine) and the lines that @ the user (mention) in one chat or all,
+        between since and until, so the knowledge base imports the windows around them. The service's own search
+        first (all its history), the store's lines when it cannot be asked; fill "local" (history_local_anchors) pages
+        the store alone, with no request, and says fill "local" on every answer. Cursors: "mine:<search cursor>",
+        "mention:<…>", "local:mine:<n>", "local:mention:<n>". Excluded chats and chats the archive does not hand over
+        are left out."""
+        local = str(params.get("fill") or "") == "local"
+        out: Dict[str, Any] = {"anchors": [], "more": False}
+        if local:
+            out["fill"] = "local"
+        store = self.store
+        if store is None:
+            if local:
+                return out
+            return {"pace": {"stop": True, "reason": "扩展的本地存储没有打开（没有登录或设置有误），请先在连接器设置里处理"}}
+        chat = str(params.get("chat") or "").strip()
+        ex = self._exclusions()
+        if chat and (self._excluded(chat, None, ex) or not self._history_open(chat, store.get_chat(chat))):
+            return out
+        since = _rfc3339_seconds(params.get("since"))
+        until = _rfc3339_seconds(params.get("until"))
+        cursor = str(params.get("cursor") or "")
+        limit = _int(params.get("limit"), 20, 1, ANCHORS_MOST)
+        epoch = self.account_epoch()
+        me_id = store.meta_get("account_id")
+        me = self.me_name()
+        backend = self.backend
+        remote = (not local and not cursor.startswith("local:") and backend is not None and self.signed_in
+                  and me_id and type(backend).search_messages is not Backend.search_messages)
+        kept: Dict[str, bool] = {}
+
+        def open_chat(cid: str) -> bool:
+            if cid not in kept:
+                kept[cid] = not self._excluded(cid, None, ex) and self._history_open(cid, store.get_chat(cid))
+            return kept[cid]
+
+        if remote:
+            phase, _, sub = cursor.partition(":") if cursor else ("mine", "", "")
+            if phase not in ("mine", "mention"):
+                phase, sub = "mine", ""
+            try:
+                res = backend.search_messages("", chat=chat, sender=me_id if phase == "mine" else "",
+                                              at_user=me_id if phase == "mention" else "", since=since or 0,
+                                              until=until or 0, cursor=sub, limit=limit, all_history=True)
+            except CredentialsExpired:
+                return {"pace": {"stop": True, "reason": "%s登录已失效，请重新扫码登录" % self.platform.name}}
+            except BackendError as e:
+                if e.kind == "rate_limited":
+                    return {"pace": {"retry_after_ms": 30000, "reason": "%s搜索接口限流，稍后继续" % self.platform.name}}
+                log.info("history.anchors: the service's search failed (%s): the store's lines instead", e.kind)
+                res = None
+            if res is not None:
+                anchors = []
+                for h in res.get("hits") or []:
+                    cid, mid, pos = str(h.get("chat") or ""), str(h.get("id") or ""), int(h.get("position") or 0)
+                    if not cid or not mid or pos <= 0 or not open_chat(cid):
+                        continue
+                    row = store.message(cid, mid)
+                    if row is not None:
+                        msg = views.archive_message(row, me, self.platform.handle_kind)
+                    else:
+                        msg = {"id": mid, "position": str(pos), "type": "TEXT", "text": str(h.get("text") or "")}
+                        if h.get("at"):
+                            msg["at"] = rfc3339(float(h["at"]))
+                        sender = str(h.get("sender") or (me_id if phase == "mine" else ""))
+                        if sender:
+                            msg["sender_id"] = sender
+                        name = str(h.get("sender_name") or (me if phase == "mine" else ""))
+                        if name:
+                            msg["sender_name"] = name
+                    if phase == "mine":
+                        msg["mine"] = True
+                    else:
+                        msg["mentioned"] = True
+                    anchor: Dict[str, Any] = {"chat": cid, "position": str(pos), "message": msg}
+                    if msg.get("at"):
+                        anchor["at"] = msg["at"]
+                    anchor["mine" if phase == "mine" else "mention"] = True
+                    anchors.append(anchor)
+                page: Dict[str, Any] = {"anchors": anchors}
+                if res.get("more") and res.get("next"):
+                    page.update(more=True, next="%s:%s" % (phase, res["next"]))
+                elif phase == "mine":
+                    page.update(more=True, next="mention:")
+                else:
+                    page["more"] = False
+                if epoch != self.account_epoch():
+                    return {"pace": {"retry_after_ms": 2000}}
+                return page
+        phase, offset = "mine", 0
+        if cursor.startswith("local:"):
+            bits = cursor.split(":")
+            if len(bits) == 3 and bits[1] in ("mine", "mention") and bits[2].isdigit():
+                phase, offset = bits[1], int(bits[2])
+        rows = store.anchor_rows(mine=phase == "mine", chat=chat, since=since or 0, until=until or 0, offset=offset,
+                                 limit=limit + 1)
+        more = len(rows) > limit
+        anchors = []
+        for r in rows[:limit]:
+            if not open_chat(r["chat_id"]) or r.get("blocked") or not views.has_content(r):
+                continue
+            r = dict(r, at=float(r.get("_when") or r.get("at") or 0))
+            msg = views.archive_message(r, me, self.platform.handle_kind)
+            anchor = {"chat": r["chat_id"], "position": str(r["position"]), "at": msg["at"], "message": msg}
+            anchor["mine" if phase == "mine" else "mention"] = True
+            anchors.append(anchor)
+        out["anchors"] = anchors
+        if more:
+            out.update(more=True, next="local:%s:%d" % (phase, offset + limit))
+        elif phase == "mine":
+            out.update(more=True, next="local:mention:0")
+        else:
+            out["more"] = False
+        if epoch != self.account_epoch():
+            return {"pace": {"retry_after_ms": 2000}} if not local else dict(out, anchors=[], more=False)
+        return out
 
     def m_history_chats(self, params: dict) -> dict:
         if self.store is None:
@@ -4213,6 +4609,21 @@ class ConnectorApp:
             raise RPCError("这个会话里没有位置 %s 的消息" % raw[:40])
         return shown[0]["_key"] if mark == "before" else shown[-1]["_key"]
 
+    def _fill_anchor_place(self, chat_id: str, raw: str, want: int, epoch: int) -> bool:
+        """A position history.anchors found with the service's own search can be one this store never read (said
+        before the sign-in, or cleared since): the lines at and around it are read from the service once (fill_older),
+        so archive.history can page from it. False when there is nothing to read it with, or the read failed."""
+        if "history.anchors" not in self._methods or self.backend is None or not self.owns(epoch):
+            return False
+        try:
+            p = int(raw)
+        except ValueError:
+            return False
+        if not 0 < p < _SEQ_MOST - HISTORY_MOST:
+            return False
+        half = (want + 1) // 2
+        return self.fill_older(chat_id, p + half + 1, want + 1, epoch) is not None
+
     def m_archive_history(self, params: dict) -> dict:
         """One page of a chat's stored messages, the lines archive.changes hands over only, walked by when they were
         said (a Feishu topic reply can share its group's position, and Persona's import stops at the first line past
@@ -4239,7 +4650,12 @@ class ConnectorApp:
                 return {"pace": {"retry_after_ms": 2000}}  # another account signing in: not a verdict on the chat
             return {"unreadable": True}  # never seen here, left, or kept out of the archive: skip it for good
         if mark and key is None:
-            key = self._position_bound(chat_id, raw, mark)
+            try:
+                key = self._position_bound(chat_id, raw, mark)
+            except RPCError:
+                if not self._fill_anchor_place(chat_id, raw, want, epoch):
+                    raise
+                key = self._position_bound(chat_id, raw, mark)
         back: List[dict] = []
         fwd: List[dict] = []
         if mark == "after":
@@ -4291,6 +4707,29 @@ def _archive_cursor(raw: str, compound: bool) -> tuple:
 
 def _cursor(key: tuple) -> str:
     return "%r:%d" % (float(key[0]), int(key[1]))  # repr: the time reads back exactly
+
+
+def _rfc3339_seconds(v: Any) -> Optional[float]:
+    """An RFC 3339 time the hub sent (history.anchors' since / until) as Unix seconds; None when absent or unreadable."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    import datetime
+    raw = v.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        at = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        m = re.fullmatch(r"(.*T\d\d:\d\d:\d\d)\.(\d+)([+-]\d\d:\d\d)", raw)  # (3.9's fromisoformat: 3 or 6 digits)
+        if not m:
+            return None
+        try:
+            at = datetime.datetime.fromisoformat("%s.%s%s" % (m.group(1), (m.group(2) + "000000")[:6], m.group(3)))
+        except ValueError:
+            return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=datetime.timezone.utc)
+    return at.timestamp()
 
 
 def _history_key(raw: str) -> tuple:

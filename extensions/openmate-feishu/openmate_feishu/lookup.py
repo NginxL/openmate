@@ -1,0 +1,347 @@
+"""Read-only lookups in Feishu for the assistant (larkx 0.5.0 and 0.6.0: nwverse/persona-extensions PR #2126 and
+#2129, its larkx_search_messages / larkx_context / larkx_read_state / larkx_search_docs, written here anew on this
+program's store and backend):
+
+- matefeishu_search_messages: Feishu's own search over every chat's messages (keyword, one chat, one sender, only the
+  lines that @ the user, all of history, page by page); the store's lines when the service cannot be asked;
+- matefeishu_context: the lines before and after one message (by id or position) of a chat, the positions the store
+  does not have read from Feishu first;
+- matefeishu_read_state: how many have read one message and who (and who not);
+- matefeishu_search_docs: Feishu's own search over cloud documents and wiki pages, as the user, without lark-cli
+  (matefeishu_docs, through the hub's lark-cli, stays as it was).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List
+
+log = logging.getLogger("openmate.feishu.lookup")
+
+SEARCH_TOOL = "matefeishu_search_messages"
+CONTEXT_TOOL = "matefeishu_context"
+READ_STATE_TOOL = "matefeishu_read_state"
+DOCS_TOOL = "matefeishu_search_docs"
+PAGE_MOST = 50
+AROUND_MOST = 25
+USERS_MOST = 200  # people a read state lists by name at most, each way
+
+
+def _error(words: str):
+    from openmate_core.wire import RPCError
+
+    return RPCError(words)
+
+
+def _store(app) -> None:
+    if app.store is None:
+        raise _error("扩展还在启动，请稍后再试")
+
+
+def _signed_in(app) -> None:
+    _store(app)
+    if not app.signed_in:
+        raise _error("还没有登录飞书")
+
+
+def _limit(a: Dict, default: int, most: int) -> int:
+    v = a.get("limit")
+    if v is None:
+        return default
+    if type(v) is not int or v < 1:
+        raise _error("limit 要是 1 到 %d 的整数" % most)
+    return min(v, most)
+
+
+def _count(a: Dict, key: str, default: int, most: int) -> int:
+    v = a.get(key)
+    if v is None:
+        return default
+    if type(v) is not int or not 0 <= v <= most:
+        raise _error("%s 要是 0 到 %d 的整数" % (key, most))
+    return v
+
+
+def _text(a: Dict, key: str) -> str:
+    v = a.get(key)
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise _error("%s 要是字符串" % key)
+    return v.strip()
+
+
+def _stamp(app, at: Any) -> str:
+    from openmate_core.textutil import rfc3339
+
+    try:
+        return rfc3339(float(at)) if at and float(at) > 0 else ""
+    except (TypeError, ValueError):
+        return ""
+
+
+def tools(app) -> Dict:
+    search = {
+        "name": SEARCH_TOOL,
+        "description": "在飞书服务端按关键词搜我的全部聊天记录（不限于本地已存的），可只看一个会话、一个发送人、只看 @我 的消息，"
+                       "all_history=true 时连很早的历史也搜。翻页用返回的 next。飞书搜不了时退回本地已存的消息（source=local）。只读。",
+        "input_schema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "关键词，可选"},
+            "chat": {"type": "string", "description": "只搜这个会话（会话 id），可选"},
+            "sender": {"type": "string", "description": "只搜这个人发的（用户 id），可选"},
+            "at_me": {"type": "boolean", "description": "true：只看 @我 的消息"},
+            "all_history": {"type": "boolean", "description": "true：搜全部历史（含很早的）"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": PAGE_MOST, "description": "每页条数，默认 20"},
+            "cursor": {"type": "string", "description": "上一页返回的 next"}}},
+    }
+    context = {
+        "name": CONTEXT_TOOL,
+        "description": "看飞书某个会话里一条消息前后的消息（按 message_id 或在会话里的 position 定位），本地缺的位置会先去飞书补读。"
+                       "话题里的回复给出这个话题的消息。只读。",
+        "input_schema": {"type": "object", "properties": {
+            "chat": {"type": "string", "description": "会话 id"},
+            "message_id": {"type": "string", "description": "消息 id（matefeishu_messages、matefeishu_search_messages 给出）"},
+            "position": {"type": "integer", "minimum": 1, "description": "消息在会话里的位置，没有 message_id 时用"},
+            "before": {"type": "integer", "minimum": 0, "maximum": AROUND_MOST, "description": "往前几条，默认 10"},
+            "after": {"type": "integer", "minimum": 0, "maximum": AROUND_MOST, "description": "往后几条，默认 10"}},
+            "required": ["chat"]},
+    }
+    read_state = {
+        "name": READ_STATE_TOOL,
+        "description": "查飞书里一条消息的已读回执：几个人已读、几个人未读，分别是谁。只读，不会把消息标成已读。",
+        "input_schema": {"type": "object", "properties": {
+            "chat": {"type": "string", "description": "会话 id"},
+            "message_id": {"type": "string", "description": "这个会话里的消息 id"}},
+            "required": ["chat", "message_id"]},
+    }
+    docs = {
+        "name": DOCS_TOOL,
+        "description": "以我的身份在飞书服务端搜云文档和知识库（Wiki）页面：标题、链接、所有者、最近更新时间和摘要。不需要管理端开 lark-cli。"
+                       "翻页用返回的 next。只读。",
+        "input_schema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "关键词"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": PAGE_MOST, "description": "每页条数，默认 20"},
+            "cursor": {"type": "string", "description": "上一页返回的 next"}},
+            "required": ["query"]},
+    }
+    return {
+        SEARCH_TOOL: (search, lambda a: json.dumps(search_messages(app, a), ensure_ascii=False)),
+        CONTEXT_TOOL: (context, lambda a: context_lines(app, a)),
+        READ_STATE_TOOL: (read_state, lambda a: json.dumps(message_read_state(app, a), ensure_ascii=False)),
+        DOCS_TOOL: (docs, lambda a: json.dumps(search_docs(app, a), ensure_ascii=False)),
+    }
+
+
+# ---------------------------------------------------------------- matefeishu_search_messages
+
+def search_messages(app, a: Dict) -> Dict:
+    from openmate_core import views
+    from openmate_core.backend import Backend, BackendError, CredentialsExpired
+
+    _store(app)
+    query, chat, sender, cursor = _text(a, "query"), _text(a, "chat"), _text(a, "sender"), _text(a, "cursor")
+    for key in ("at_me", "all_history"):
+        if a.get(key) is not None and type(a.get(key)) is not bool:
+            raise _error("%s 要写 true 或 false" % key)
+    at_me, all_history = a.get("at_me") is True, a.get("all_history") is True
+    limit = _limit(a, 20, PAGE_MOST)
+    if not (query or chat or sender or at_me):
+        raise _error("query、chat、sender、at_me 至少给一个")
+    epoch = app.account_epoch()
+    me_id = app.store.meta_get("account_id")
+    backend = app.backend
+    if (not cursor.startswith("local:") and app.signed_in and backend is not None
+            and type(backend).search_messages is not Backend.search_messages and (me_id or not at_me)):
+        try:
+            res = backend.search_messages(query, chat=chat, sender=sender, at_user=me_id if at_me else "",
+                                          cursor=cursor, limit=limit, all_history=all_history)
+        except CredentialsExpired:
+            raise _error("飞书登录已失效，需要重新扫码登录")
+        except BackendError as e:
+            if e.kind == "rate_limited":
+                raise _error("飞书搜索接口限流中，请稍后再试")
+            log.info("the message search was not answered (%s): the stored lines instead", e.kind)
+            res = None
+        if res is not None:
+            hits = []
+            for h in res.get("hits") or []:
+                item = {"id": str(h.get("id") or ""), "chat": str(h.get("chat") or ""),
+                        "position": int(h.get("position") or 0), "sender": str(h.get("sender") or ""),
+                        "text": str(h.get("text") or "")}
+                name = h.get("chat_name") or views.chat_name(app.store.get_chat(item["chat"]), item["chat"])
+                if name and name != item["chat"]:
+                    item["chat_name"] = name
+                who = h.get("sender_name") or (app.store.name(item["sender"], item["chat"]) if item["sender"] else "")
+                if who:
+                    item["sender_name"] = who
+                when = _stamp(app, h.get("at"))
+                if when:
+                    item["at"] = when
+                hits.append(item)
+            out: Dict[str, Any] = {"source": "feishu", "hits": hits, "more": bool(res.get("more"))}
+            if res.get("more") and res.get("next"):
+                out["next"] = str(res["next"])
+            if epoch != app.account_epoch():
+                raise _error("刚换了飞书账号，请重新搜")
+            return out
+    offset = 0
+    if cursor.startswith("local:") and cursor[6:].isdigit():
+        offset = int(cursor[6:])
+    rows = app.store.search_rows(query.split(), chat=chat, sender=sender, at_me=at_me, offset=offset, limit=limit + 1)
+    more = len(rows) > limit
+    me = app.me_name()
+    hits = []
+    for r in rows[:limit]:
+        item = {"id": r["id"], "chat": r["chat_id"], "position": int(r["position"] or 0),
+                "sender": r.get("sender_id") or "", "text": views.text_of(r)}
+        name = views.chat_name(app.store.get_chat(r["chat_id"]), r["chat_id"])
+        if name and name != r["chat_id"]:
+            item["chat_name"] = name
+        who = views.sender_of(r, me)
+        if who:
+            item["sender_name"] = who
+        when = _stamp(app, r.get("_when") or r.get("at"))
+        if when:
+            item["at"] = when
+        hits.append(item)
+    out = {"source": "local", "hits": hits, "more": more}
+    if more:
+        out["next"] = "local:%d" % (offset + limit)
+    if epoch != app.account_epoch():
+        raise _error("刚换了飞书账号，请重新搜")
+    return out
+
+
+# ---------------------------------------------------------------- matefeishu_context
+
+def context_lines(app, a: Dict) -> str:
+    from openmate_core import tools as core_tools
+    from openmate_core import views
+    from openmate_core.backend import BackendError
+
+    _store(app)
+    chat_id = _text(a, "chat")
+    mid = _text(a, "message_id")
+    pos_arg = a.get("position")
+    if not chat_id:
+        raise _error("缺少会话 id（chat）")
+    if not mid and pos_arg is None:
+        raise _error("message_id 和 position 至少给一个")
+    if pos_arg is not None and (type(pos_arg) is not int or pos_arg < 1):
+        raise _error("position 要是正整数")
+    before, after = _count(a, "before", 10, AROUND_MOST), _count(a, "after", 10, AROUND_MOST)
+    epoch = app.account_epoch()
+    chat = app.store.get_chat(chat_id)
+    if chat is None:
+        raise _error("没有这个飞书会话：%s" % chat_id)
+    me = app.me_name()
+    target = app.store.message(chat_id, mid) if mid else None
+    if mid and target is None and pos_arg is None:
+        raise _error("这个会话里没有这条消息（本地不知道它的位置，可以给 position）")
+    head = "%s（%s，chat=%s）" % (views.chat_name(chat, chat_id), "私聊" if chat.get("kind") == "dm" else "群", chat_id)
+    if target is not None and target.get("root_id") and target["root_id"] != target["id"]:
+        rows = app.store.thread_messages(chat_id, target["root_id"], 200)
+        at = next((i for i, r in enumerate(rows) if r["id"] == target["id"]), len(rows) - 1)
+        rows = rows[max(0, at - before):at + after + 1]
+        app.mark_senders(rows)
+        lines = [head + " 话题（根消息 id=%s）里这条前后的消息，从旧到新：" % target["root_id"]]
+        lines += [(">>> " if r["id"] == target["id"] else "    ") + core_tools._row_line(app, r, me) for r in rows]
+        return "\n".join(lines)
+    pos = int(target["position"]) if target is not None and int(target.get("position") or 0) > 0 else (pos_arg or 0)
+    if pos <= 0:
+        raise _error("这条消息没有在会话里的位置，看不了前后")
+    lo, hi = max(1, pos - before), pos + after
+    rows = app.store.position_window(chat_id, lo, hi)
+    have = {int(r["position"]) for r in rows}
+    missing = [p for p in range(lo, hi + 1) if p not in have]
+    filled = ""
+    if missing and app.signed_in and app.backend is not None:
+        top = max(missing)
+        try:
+            got = app.backend.history(chat_id, top + 1, top - min(missing) + 1)
+            app.ingest([m for m in got if m.chat_id == chat_id], live=False, epoch=epoch)
+        except BackendError as e:
+            filled = "（缺的位置没能从飞书补读：%s）" % e.message
+        rows = app.store.position_window(chat_id, lo, hi)
+    if epoch != app.account_epoch():
+        raise _error("刚换了飞书账号，请重新读这个会话")
+    if not rows:
+        return head + "：位置 %d 附近没有能读的消息%s" % (pos, filled)
+    app.mark_senders(rows)
+    lines = [head + "：位置 %d 前后的消息，从旧到新%s：" % (pos, filled)]
+    for r in rows:
+        mark = (target is not None and r["id"] == target["id"]) or (target is None and int(r["position"]) == pos)
+        lines.append((">>> " if mark else "    ") + core_tools._row_line(app, r, me))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- matefeishu_read_state
+
+def message_read_state(app, a: Dict) -> Dict:
+    from openmate_core.backend import BackendError, CredentialsExpired
+
+    _signed_in(app)
+    chat_id, mid = _text(a, "chat"), _text(a, "message_id")
+    if not chat_id or not mid:
+        raise _error("缺少会话 id 或消息 id")
+    row = app.store.message(chat_id, mid)  # this chat's own: a message of another chat is not known here
+    if row is None:
+        raise _error("这个会话里没有这条消息（只能查本地已知的消息）")
+    try:
+        st = app.backend.message_read_state(chat_id, mid)
+    except CredentialsExpired:
+        raise _error("飞书登录已失效，需要重新扫码登录")
+    except BackendError as e:
+        raise _error("没能读到已读情况：%s" % e.message)
+    if st is None:
+        raise _error("飞书没有给出这条消息的已读情况")
+
+    def named(ids: List[str]) -> List[Dict[str, str]]:
+        out = []
+        for u in list(dict.fromkeys(ids))[:USERS_MOST]:
+            name = app.store.name(u, chat_id) or ""
+            out.append({"id": u, "name": name} if name else {"id": u})
+        return out
+
+    read_ids, unread_ids = list(st.get("read_user_ids") or []), list(st.get("unread_user_ids") or [])
+    return {"chat": chat_id, "message_id": mid,
+            "read_count": int(st.get("read_count") or len(read_ids)),
+            "unread_count": int(st.get("unread_count") or len(unread_ids)),
+            "read_users": named(read_ids), "unread_users": named(unread_ids)}
+
+
+# ---------------------------------------------------------------- matefeishu_search_docs
+
+def search_docs(app, a: Dict) -> Dict:
+    from openmate_core.backend import BackendError, CredentialsExpired
+
+    _signed_in(app)
+    query, cursor = _text(a, "query"), _text(a, "cursor")
+    if not query:
+        raise _error("缺少关键词（query）")
+    limit = _limit(a, 20, PAGE_MOST)
+    try:
+        res = app.backend.search_docs(query, cursor=cursor, limit=limit)
+    except CredentialsExpired:
+        raise _error("飞书登录已失效，需要重新扫码登录")
+    except BackendError as e:
+        raise _error("没能搜云文档：%s" % e.message)
+    if res is None:
+        raise _error("这个飞书连接搜不了云文档")
+    hits = []
+    for h in res.get("hits") or []:
+        entry = {"title": str(h.get("title") or ""), "url": str(h.get("url") or ""), "kind": str(h.get("kind") or "doc"),
+                 "doc_type": str(h.get("doc_type") or "doc"), "token": str(h.get("token") or "")}
+        for src, dst in (("owner_name", "owner"), ("edit_user_name", "last_editor"), ("space_name", "space"),
+                         ("snippet", "snippet")):
+            if h.get(src):
+                entry[dst] = str(h[src])
+        when = _stamp(app, h.get("update_at"))
+        if when:
+            entry["updated_at"] = when
+        hits.append(entry)
+    out: Dict[str, Any] = {"hits": hits, "more": bool(res.get("more"))}
+    if res.get("more") and res.get("next"):
+        out["next"] = str(res["next"])
+    return out

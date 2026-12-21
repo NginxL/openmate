@@ -40,9 +40,7 @@ def read_tools(app) -> List[dict]:
     tools = [
         {"name": c + "_status", "description": "%s连接器的状态：是否登录、实时连接是否正常、最近收到消息的时间、本地记录了多少会话。" % p,
          "input_schema": _obj({})},
-        {"name": c + "_chats", "description": "最近活跃的%s会话（私聊和群），按最近消息排序，带会话 id、类型和还没回的消息数。可以按名字过滤。" % p,
-         "input_schema": _obj({"query": {"type": "string", "description": "按会话名过滤，可选"},
-                               "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "最多几个，默认 30"}})},
+        _chats_tool(app, c, p),
         {"name": c + "_messages", "description": "读一个%s会话的消息，从旧到新，每页最多 50 条；用返回的 before 往前翻。给 thread 只看一个话题。"
                                          "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。" % (p, p),
          "input_schema": _obj({"chat": {"type": "string", "description": "会话 id（%s_chats 或 %s_search 给出）" % (c, c)},
@@ -60,6 +58,16 @@ def read_tools(app) -> List[dict]:
     if _has_docs(app):  # Feishu's place for it: before the /agent reply
         tools.insert(4, _DOCS_TOOL(c, p))
     return tools + [schema for schema, _ in _page_tools(app).values()]
+
+
+def _chats_tool(app, c: str, p: str) -> dict:
+    props = {"query": {"type": "string", "description": "按会话名过滤，可选"},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "最多几个，默认 30"}}
+    what = "最近活跃的%s会话（私聊和群），按最近消息排序，带会话 id、类型和还没回的消息数。可以按名字过滤。" % p
+    if getattr(app.platform, "read_states", False):  # Feishu: its read positions say what is unread (larkx 0.5.0)
+        props["unread_only"] = {"type": "boolean", "description": "true：只列%s里还有未读消息的会话" % p}
+        what = what[:-len("可以按名字过滤。")] + "以及%s里的未读数。可以按名字过滤，或只看有未读的。" % p
+    return {"name": c + "_chats", "description": what, "input_schema": _obj(props)}
 
 
 def _agent_reply_tool(app, c: str, p: str) -> dict:
@@ -250,12 +258,34 @@ def _status(app, a: dict) -> str:
     return "\n".join(lines)
 
 
+def _unread(app, chats: List[dict]) -> Dict[str, int]:
+    """{chat id: lines not read in the service's own client} by the read positions it said (Platform.read_states;
+    a chat it said nothing of is left out): the others' main-stream lines past the read position, 完成 counting as
+    read up to when it went there."""
+    store = app.store
+    reads = store.read_states([c["id"] for c in chats], store.meta_get("account_id"))
+    out = {}
+    for cid, st in reads.items():
+        rows = [r for r in store.unread_main(cid, int(st.get("read_position") or 0), 100)
+                if views.has_content(r) and not views.read_covers(st, r)]
+        out[cid] = len(rows)
+    return out
+
+
 def _chats(app, a: dict) -> str:
     _require_store(app)
     query = str(a.get("query") or "").strip()
-    chats = app.store.chats_recent(_limit(a, 30, 100), query)
+    read_states = bool(getattr(app.platform, "read_states", False))
+    only = read_states and a.get("unread_only") is True
+    if a.get("unread_only") is not None and read_states and type(a.get("unread_only")) is not bool:
+        raise RPCError("unread_only 要写 true 或 false")
+    limit = _limit(a, 30, 100)
+    chats = app.store.chats_recent(max(limit, 300) if only else limit, query)
+    unread = _unread(app, chats) if read_states else {}
+    if only:
+        chats = [ch for ch in chats if unread.get(ch["id"])][:limit]
     if not chats:
-        return "没有找到会话" + ("（过滤：%s）" % query if query else "")
+        return ("没有找到%s会话" % ("有未读消息的" if only else "")) + ("（过滤：%s）" % query if query else "")
     me = app.me_name()
     lines = ["最近的%s会话（按最近消息排序）：" % app.platform.name]
     for ch in chats:
@@ -268,6 +298,8 @@ def _chats(app, a: dict) -> str:
             bits.append("有 %d 条没回%s" % (len(run), "（@我）" if any(r.get("at_me") for r in run) else ""))
         elif rows:
             bits.append("最后一条是我发的")
+        if unread.get(ch["id"]):
+            bits.append("%s里未读 %d 条" % (app.platform.name, unread[ch["id"]]))
         lines.append("- " + " · ".join(bits))
     return "\n".join(lines)
 
