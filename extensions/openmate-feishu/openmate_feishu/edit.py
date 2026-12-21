@@ -80,17 +80,17 @@ def _card(app, a: Dict) -> Tuple[str, str]:
     return title, summary
 
 
-def _read_back(app, chat_id: str, row: dict) -> Optional[str]:
-    """The message's text as Feishu has it now (by its id, else its position), None when it could not be read."""
+def _read_back(app, chat_id: str, row: dict):
+    """The message as Feishu has it now (by its id, else its position), None when it could not be read."""
     backend = app.backend
     again = backend.quoted_message(chat_id, row["id"])
-    if again is not None and again.id == row["id"]:
-        return again.text or ""
+    if again is not None and again.id == row["id"] and again.chat_id == chat_id:
+        return again
     pos = int(row.get("position") or 0)
     if pos > 0 and not row.get("root_id"):
         for m in backend.history(chat_id, pos + 1, 3) or []:
-            if m.id == row["id"]:
-                return m.text or ""
+            if m.id == row["id"] and m.chat_id == chat_id:
+                return m
     return None
 
 
@@ -104,6 +104,7 @@ def _do(app, a: Dict, key: str, as_asked) -> dict:
         as_asked()
         if not app.signed_in:
             raise _error("还没有登录飞书，没有修改")
+        epoch = app.account_epoch()
         failed: Optional[BackendError] = None
         try:
             app.backend.edit(chat_id, mid, text)
@@ -113,9 +114,13 @@ def _do(app, a: Dict, key: str, as_asked) -> dict:
             now = _read_back(app, chat_id, row)
         except BackendError as e:
             raise BackendError("改完没能读回这条消息（%s），结果不确定" % e.message, "uncertain")
-        if now is None or now.strip() != text.strip():
+        if now is None or (now.text or "").strip() != text.strip():
             why = "飞书没有接受这次修改：%s" % failed.message if failed is not None else "读回的内容不是改后的"
             raise BackendError("%s，结果不确定" % why, "uncertain")
+        try:  # the stored line says what Feishu holds now (the edit's push may come late, or never)
+            app.ingest([now], live=False, epoch=epoch)
+        except Exception as e:
+            log.info("the edited message was not stored again (%s)", type(e).__name__)
         return {"text": "已修改这条消息", "message_ref": mid}
 
     return app.send_once(key, EDIT_TOOL, run)

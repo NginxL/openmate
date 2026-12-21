@@ -121,10 +121,9 @@ def tools(app) -> Dict:
         "description": "以我的身份在飞书服务端搜云文档和知识库（Wiki）页面：标题、链接、所有者、最近更新时间和摘要。不需要管理端开 lark-cli。"
                        "翻页用返回的 next。只读。",
         "input_schema": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "关键词"},
+            "query": {"type": "string", "description": "关键词（第一页必填；翻页时只给 cursor）"},
             "limit": {"type": "integer", "minimum": 1, "maximum": PAGE_MOST, "description": "每页条数，默认 20"},
-            "cursor": {"type": "string", "description": "上一页返回的 next：只给它就接着同一个搜索往下翻"}},
-            "required": ["query"]},
+            "cursor": {"type": "string", "description": "上一页返回的 next：只给它就接着同一个搜索往下翻"}}},
     }
     return {
         SEARCH_TOOL: (search, lambda a: json.dumps(search_messages(app, a), ensure_ascii=False)),
@@ -331,6 +330,8 @@ def context_lines(app, a: Dict) -> str:
             extra = [_shown_row(m) for m in got if m.chat_id == chat_id and int(m.position or 0) in missing
                      and not (m.root_id and m.root_id != m.id) and not m.blocked]
             rows = sorted(rows + extra, key=lambda r: (int(r["position"]), float(r.get("at") or 0), str(r["id"])))
+    if target is not None and not any(r["id"] == target["id"] for r in rows):  # (read by its id, the rest not)
+        rows = sorted(rows + [target], key=lambda r: (int(r["position"]), float(r.get("at") or 0), str(r["id"])))
     if epoch != app.account_epoch():
         raise _error("刚换了飞书账号，请重新读这个会话")
     if not rows:

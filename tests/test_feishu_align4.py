@@ -199,6 +199,31 @@ class TopicUnreadTest(unittest.TestCase):
         self.assertNotIn("示例项目群", {e["name"] for e in h.c("snapshot.get")["chats"]["at_me"]}, "answered there")
 
 
+class TopicUnreadMoreTest(unittest.TestCase):
+    def test_an_older_topic_mention_under_newer_read_lines_still_counts(self):
+        h = agent(self, agent=False)
+        root = h.world.make(TEAM, "user_example_b", "上线方案")
+        reply = h.world.make(TEAM, "user_example_a", "@我 这个你确认下", at_me=True, root_id=root.id)
+        rest = [h.world.make(TEAM, "user_example_b", "进度 %d" % i) for i in range(70)]
+        h.app.ingest([root, reply] + rest, live=False)
+        note(h, **{TEAM: rest[-1].position})  # the main stream read to its newest line
+        at_me = {e["name"]: e for e in h.c("snapshot.get")["chats"]["at_me"]}
+        self.assertIn("示例项目群", at_me, "the topic's @ the newest 60 lines leave out")
+        self.assertEqual(at_me["示例项目群"]["unread"], 1)
+
+    def test_a_line_answered_in_its_topic_is_not_unread(self):
+        h = agent(self, agent=False)
+        base = h.world.history[TEAM][-1].position
+        ask = h.world.make(TEAM, "user_example_a", "@我 这个谁来跟", at_me=True)
+        mine = h.world.make(TEAM, "me", "我来", root_id=ask.id)
+        h.app.ingest([ask, mine], live=False)
+        note(h, **{TEAM: base})  # read up to before the @ in Feishu
+        self.assertEqual(things(h)[TEAM]["done"], "replied")
+        names = {e["name"] for part in h.c("snapshot.get")["chats"].values() for e in part}
+        self.assertNotIn("示例项目群", names, "answered in its topic, as inbox.collect has it")
+        self.assertNotIn(TEAM, h.tool("chats", unread_only=True))
+
+
 class SearchMessagesTest(unittest.TestCase):
     def search(self, h, **a):
         return json.loads(h.tool("search_messages", **a))
@@ -279,6 +304,11 @@ class ContextTest(unittest.TestCase):
         self.assertIn(">>> [%d]" % late.position, out)
         self.assertIn("搜索找到的那条", out)
         self.assertIsNone(h.app.store.message(TEAM, late.id), "never stored")
+        h.world.history_fail = True  # the lines around cannot be read: the one read by its id is still shown
+        out = h.tool("context", chat=TEAM, message_id=late.id, before=2, after=2)
+        self.assertIn(">>> [%d]" % late.position, out)
+        self.assertIn("没能从飞书读到", out)
+        h.world.history_fail = False
         h.world.receipts[late.id] = {"read_count": 0, "unread_count": 1, "read_user_ids": [],
                                      "unread_user_ids": ["user_example_a"]}
         self.assertEqual(json.loads(h.tool("read_state", chat=TEAM, message_id=late.id))["unread_count"], 1)
@@ -324,6 +354,8 @@ class SearchDocsTest(unittest.TestCase):
         h.world.docs.append({"token": "doxExample3", "kind": "doc", "doc_type": "docx", "title": "周报汇总",
                              "url": "https://example.feishu.cn/docx/doxExample3"})
         first = json.loads(h.tool("search_docs", query="周报", limit=1))
+        schema = next(t for t in h.c("tools.list")["tools"] if t["name"] == CID + "_search_docs")["input_schema"]
+        self.assertNotIn("query", schema.get("required", []), "a next page is asked with its cursor alone")
         again = json.loads(h.tool("search_docs", cursor=first["next"]))  # the cursor alone
         self.assertEqual([x["token"] for x in first["hits"] + again["hits"]], ["doxExample1", "doxExample3"])
 
@@ -519,6 +551,10 @@ class EditTest(unittest.TestCase):
         self.assertEqual(h.world.edits, [(TEAM, self.m.id, "周会改到四点，地点不变")])
         self.assertEqual(h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1"), res)
         self.assertEqual(len(h.world.edits), 1, "the same request id: once")
+        self.assertEqual(h.app.store.message(TEAM, self.m.id)["text"], "周会改到四点，地点不变",
+                         "the stored line says what Feishu holds now (no edit push came)")
+        d = h.c("actions.describe", name=CID + "_edit", args=self.args(text="周会改到五点"))
+        self.assertIn("原文（全文）：\n周会改到四点，地点不变", d["summary"], "the next card starts from the edit")
 
     def test_not_read_back_is_uncertain_and_never_tried_again(self):
         h = self.h

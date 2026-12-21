@@ -4396,22 +4396,30 @@ class ConnectorApp:
         return {"settled": settled}
 
     def unread_lines(self, chat_id: str, read_state: dict) -> List[dict]:
-        """A chat's lines not read in the service's own client (Platform.read_states), oldest first: the others'
-        main-stream lines past its read position, and in each topic the others' replies after the user's own last one
-        there (a topic's reads are its own: the chat's read position says nothing of them); 完成 counts as read up to
-        when it went there."""
+        """A chat's lines not read in the service's own client (Platform.read_states), oldest first: in each of its
+        Inbox things as inbox.collect makes them (the same rows, views.inbox_scopes), the others' lines after the
+        user's own last one there; of those, a main-stream line by the chat's read position (views.read_covers), a
+        topic's reply (whose reads are the topic's own, which the chat's read position does not say) by 完成 alone,
+        read up to when the chat went there."""
         store = self.store
+        chat = store.get_chat(chat_id) or {"id": chat_id}
+        topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
+        rows = [r for r in store.inbox_rows_many([chat_id], TOPIC_ROWS if topics else 60).get(chat_id) or []
+                if not views.is_system(r) and views.has_content(r)]
         done_at = float(read_state.get("done_at") or 0)
-        main = [r for r in store.unread_main(chat_id, int(read_state.get("read_position") or 0), 100)
-                if not views.is_system(r) and views.has_content(r) and not views.read_covers(read_state, r)]
-        topics: Dict[str, List[dict]] = {}
-        for r in store.messages_before(chat_id, None, 60):
-            root = str(r.get("root_id") or "")
-            if root and root != str(r.get("id") or "") and not views.is_system(r) and views.has_content(r):
-                topics.setdefault(root, []).append(r)
-        replies = [r for part in topics.values() for r in views.unanswered_run(part)
-                   if not r.get("mine") and not (done_at > 0 and float(r.get("at") or 0) <= done_at)]
-        return sorted(main + replies, key=lambda r: (int(r.get("position") or 0), float(r.get("at") or 0)))
+        out: List[dict] = []
+        for _, part, _, _ in views.inbox_scopes(chat, rows, topics=topics):
+            for r in views.unanswered_run(part):
+                if r.get("mine"):
+                    continue
+                root = str(r.get("root_id") or "")
+                if not root or root == str(r.get("id") or ""):  # (a topic's root, kept with its own id: the main's)
+                    if views.read_covers(read_state, dict(r, root_id="")):
+                        continue
+                elif done_at > 0 and float(r.get("at") or 0) <= done_at:
+                    continue
+                out.append(r)
+        return sorted(out, key=lambda r: (int(r.get("position") or 0), float(r.get("at") or 0)))
 
     def m_snapshot_get(self, params: dict) -> dict:
         """snapshot.get: the chats with unread lines now, from the store alone (the hub waits 3 seconds): at_me the

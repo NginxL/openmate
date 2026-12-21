@@ -344,23 +344,16 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
     if not topics or chat_kind(chat) == "dm":
         thing = inbox_thing(chat, rows, **kw)
         return [thing] if thing is not None else []
-    rows = sorted(rows, key=_place)
     topic_mode = bool(chat.get("topic"))
-    scopes: Dict[str, List[dict]] = {}
-    for r in rows:
-        key = str(r.get("root_id") or "") or (str(r.get("id") or "") if topic_mode else "")
-        scopes.setdefault(key, []).append(r)
+    scopes = inbox_scopes(chat, rows, topics=True)
+    _, main, _, _ = scopes[0]
     out = []
-    main = scopes.pop("", [])
     if not topic_mode:
-        ids = {str(r.get("id") or "") for r in main}
-        answered = [r for key, part in scopes.items() if key in ids for r in part if r.get("mine")]
-        mine_too = sorted(main + answered, key=_place)
-        thing = inbox_thing(chat, mine_too, **kw)
+        thing = inbox_thing(chat, main, **kw)  # (with the user's own replies in its topics)
         if thing is not None:
             out.append(thing)
     else:
-        before = [r for r in rows if float(r.get("at") or 0) <= until] if until else []
+        before = [r for r in sorted(rows, key=_place) if float(r.get("at") or 0) <= until] if until else []
         old = inbox_thing(chat, before, **kw) if before and not main else None
         if old is not None:  # the one item a version before this one kept for the whole group: ended
             if not old.get("done"):
@@ -370,22 +363,49 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
             thing = inbox_thing(chat, main, **kw)
             if thing is not None:
                 out.append(thing)
-    by_id = {str(r.get("id") or ""): r for r in rows}
-    for root, part in scopes.items():
-        latest_at = max(float(r.get("at") or 0) for r in part)
+    for root, part, lead, latest_at in scopes[1:]:
         if latest_at < since:
             continue
+        thing = inbox_thing(chat, part, root=root, lead=lead, **kw)
+        if thing is not None:
+            out.append(thing)
+            if topic_times is not None:
+                topic_times[thing["thread"]] = latest_at
+    return out
+
+
+def inbox_scopes(chat: dict, rows: List[dict], *, topics: bool = False) -> List[Tuple[str, List[dict], Optional[dict],
+                                                                                      float]]:
+    """The lines each of a chat's Inbox things is made of, as inbox_things splits them: [(root, rows, lead,
+    latest_at)], the chat's own first (root ""), rows oldest first. Without topics, or in a direct chat, the chat's
+    own alone, all its rows. In an ordinary group the chat's own also takes the user's own replies in the topics of its
+    lines, and a topic's are its replies (lead: its root, above them for context; a topic with no reply is none); in a
+    group in topic mode every line outside a topic opens one."""
+    if not topics or chat_kind(chat) == "dm":
+        return [("", list(rows), None, max((float(r.get("at") or 0) for r in rows), default=0.0))]
+    rows = sorted(rows, key=_place)
+    topic_mode = bool(chat.get("topic"))
+    split: Dict[str, List[dict]] = {}
+    for r in rows:
+        key = str(r.get("root_id") or "") or (str(r.get("id") or "") if topic_mode else "")
+        split.setdefault(key, []).append(r)
+    main = split.pop("", [])
+    if not topic_mode:
+        ids = {str(r.get("id") or "") for r in main}
+        answered = [r for key, part in split.items() if key in ids for r in part if r.get("mine")]
+        main = sorted(main + answered, key=_place)
+    out: List[Tuple[str, List[dict], Optional[dict], float]] = [
+        ("", main, None, max((float(r.get("at") or 0) for r in main), default=0.0))]
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    for root, part in split.items():
+        latest_at = max(float(r.get("at") or 0) for r in part)  # (a root kept with its own id as its root: counted)
         lead = None
         if not topic_mode:
             part = [r for r in part if str(r.get("id") or "") != root]
             lead = by_id.get(root)
             if not part:
                 continue
-        thing = inbox_thing(chat, part, root=root, lead=lead, **kw)
-        if thing is not None:
-            out.append(thing)
-            if topic_times is not None:
-                topic_times[thing["thread"]] = latest_at
+        out.append((root, part, lead, latest_at))
     return out
 
 
