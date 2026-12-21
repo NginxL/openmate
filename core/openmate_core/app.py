@@ -177,7 +177,6 @@ STARTUP_WAIT = 20.0  # a call that arrives while the program starts (store, back
 PREPARE_STARTUP_WAIT = 1.0  # …and outbound.prepare this long (the hub gives every sender 4 seconds in all)
 SNAPSHOT_STARTUP_WAIT = 1.0  # …and snapshot.get this long (the hub waits 3 seconds for it, then leaves it out)
 SNAPSHOT_CHATS_MOST = 10  # snapshot.get: unread chats of each kind (at_me, other) at most
-UNREAD_MAIN_MOST = 100  # unread_lines: the main stream's lines past the Inbox's window it counts at most
 SNAPSHOT_PREVIEW_MOST = 120  # …and an at_me chat's newest unread line, this many characters at most
 SETTLE_ASK_MOST = 200  # inbox.settle: chats whose read state the service is asked about per call, at most
 EXCLUDE_MOST = 100  # inbox_exclude_chats: chat ids taken at most (larkx 0.6.0)
@@ -4290,9 +4289,14 @@ class ConnectorApp:
         return {cid for cid, peer in peers.items() if peer in bots}
 
     def _settle_things(self, chat: dict, mute: str, triage: bool, read_state: Optional[dict]) -> Dict[str, dict]:
-        """The chat's Inbox things now as inbox.collect makes them ({thread: thing}): the same rows (inbox_rows_many,
-        an older @ of the user brought back; a group's topics as items of their own) through the same views.inbox_things,
-        so a thing's done (and why) here is the one inbox.collect hands over."""
+        """The chat's Inbox things now as inbox.collect makes them ({thread: thing}): _inbox_view's."""
+        return self._inbox_view(chat, mute, triage, read_state)[2]
+
+    def _inbox_view(self, chat: dict, mute: str, triage: bool,
+                    read_state: Optional[dict]) -> Tuple[List[dict], bool, Dict[str, dict]]:
+        """The chat's Inbox now as inbox.collect makes it: (its rows, whether a group's topics are items of their own,
+        its things {thread: thing}): the same rows (inbox_rows_many, an older @ of the user brought back) through the
+        same views.inbox_things, so a thing's done (and why) here is the one inbox.collect hands over."""
         store = self.store
         cid = chat["id"]
         topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
@@ -4309,7 +4313,7 @@ class ConnectorApp:
         things = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                     platform=self.platform.name, tz=self.tz, me=self.me_name(), rules="",
                                     can_reply=False, mute=mute, triage=triage, private=hidden, read_state=read_state)
-        return {t["thread"]: t for t in things}
+        return rows, topics, {t["thread"]: t for t in things}
 
     def m_inbox_settle(self, params: dict) -> dict:
         """inbox.settle: of the hub's still-open items, those already settled under the rules now, with why:
@@ -4397,46 +4401,33 @@ class ConnectorApp:
         return {"settled": settled}
 
     def unread_lines(self, chat_id: str, read_state: Optional[dict]) -> List[dict]:
-        """A chat's lines not read yet, oldest first: in each of its Inbox things as inbox.collect makes them (the same
-        rows, views.inbox_scopes, the same lines: an @ or a direct message whose body could not be read counts once
-        old enough, views.unreadable, with UNREADABLE as its text), the others' lines after the user's own last one
-        there. With the service's read state (Platform.read_states), the main stream's back to the user's own last one
-        there too (at most UNREAD_MAIN_MOST more: the window inbox.collect reads may hold only the newest of a long
-        run), and of those lines: none of the chat's own thing that inbox.collect hands as read in the service (its
-        newest line read there, views.read_covers), else its main-stream lines by the chat's read position; a topic's
-        (whose reads are the topic's own) by 完成 alone, read up to when the chat went there. Without one: all."""
+        """A chat's lines not read yet, oldest first: of each Inbox thing inbox.collect hands open now (_inbox_view: the
+        same rows, things and done: muted, triage, topics, read in the service as there; read_state, Platform.read_states,
+        the service's), the lines it is about: the others' after the user's own last one there (with an @ or a direct
+        message whose body could not be read once old enough, views.unreadable, its text UNREADABLE), of the chat's
+        own thing less the main-stream lines the chat's read position covers (views.read_covers). Only in the rows
+        inbox.collect reads: a chat's newest 60, a group's TOPIC_ROWS when its topics are items."""
         store = self.store
-        state = read_state or {}
         chat = store.get_chat(chat_id) or {"id": chat_id}
+        mute = ""
+        if views.chat_kind(chat) == "group" and getattr(self.backend, "has_mute", False):
+            mute = self._inbox_mutes(store, [chat_id]).get(chat_id, ("", 0.0))[0]
+        triage = chat_id in frozenset(_id_list(self._declared("inbox_triage_chats")))
+        rows, topics, things = self._inbox_view(chat, mute, triage, read_state)
         dm = views.chat_kind(chat) == "dm"
-        topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
         now = time.time()
-
-        def shown(r: dict) -> bool:  # (as views.inbox_thing takes its rows)
-            return not views.is_system(r) and (views.has_content(r) or views.unreadable(r, dm, now))
-
-        rows = store.inbox_rows_many([chat_id], TOPIC_ROWS if topics else 60).get(chat_id) or []
-        if state:
-            seen = {str(r.get("id") or "") for r in rows}
-            more = [r for r in store.unread_main(chat_id, int(state.get("read_position") or 0), UNREAD_MAIN_MOST,
-                                                 keep=shown) if str(r.get("id") or "") not in seen]
-            if more:  # (inbox_rows_many's order: the window's, then these, in their places)
-                rows = sorted(rows + more, key=views.place)
-        done_at = float(state.get("done_at") or 0)
         out: List[dict] = []
         for root, part, _, _ in views.inbox_scopes(chat, rows, topics=topics):
-            # (scoped first, as inbox_things: a line with nothing to show still ties the user's topic replies to it)
-            run = [r for r in views.unanswered_run([r for r in part if shown(r)]) if not r.get("mine")]
-            if not root and run and views.read_covers(state, run[-1]):
-                continue  # (inbox.collect: the thing is read there, whatever of it is in a topic)
-            for r in run:
-                if not root and not r.get("root_id"):
-                    if views.read_covers(state, r):  # (the chat's own thing: as inbox.collect reads it)
-                        continue
-                elif done_at > 0 and float(r.get("at") or 0) <= done_at:
+            thing = things.get("%s:%s" % (chat_id, root) if root else chat_id)
+            if thing is None or thing.get("done"):
+                continue  # (none of it, or handed as done: replied, read there, a muted group's chatter)
+            # (as views.inbox_thing takes its rows)
+            shown = [r for r in part if not views.is_system(r) and (views.has_content(r) or views.unreadable(r, dm, now))]
+            for r in views.unanswered_run(shown):
+                if r.get("mine") or (not root and views.read_covers(read_state, r)):
                     continue
                 out.append(r if views.has_content(r) else dict(r, text=views.UNREADABLE % self.platform.name))
-        return sorted(out, key=lambda r: (int(r.get("position") or 0), float(r.get("at") or 0)))
+        return sorted(out, key=views.place)
 
     def m_snapshot_get(self, params: dict) -> dict:
         """snapshot.get: the chats with unread lines now, from the store alone (the hub waits 3 seconds): at_me the

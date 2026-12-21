@@ -251,13 +251,13 @@ class UnreadScopesTest(unittest.TestCase):
         self.assertNotIn("done", things(h)[thread], "a topic's item is never read by the chat's position")
         self.assertIn("示例话题群", self.snap(h), "nor is its line in the snapshot")
 
-    def test_a_long_unread_run_in_a_direct_chat_is_counted_whole(self):
+    def test_a_long_unread_run_is_counted_in_the_rows_inbox_collect_reads(self):
         h = agent(self, agent=False)
         base = h.world.history[DM_A][-1].position
         said = [h.world.make(DM_A, "user_example_a", "第 %d 条" % i) for i in range(80)]
         h.app.ingest(said, live=False)
         note(h, **{DM_A: base})
-        self.assertEqual(self.snap(h)["示例同事甲"]["unread"], 80)
+        self.assertEqual(self.snap(h)["示例同事甲"]["unread"], 60, "a direct chat's newest 60")
 
     def test_a_line_with_nothing_to_show_still_ties_my_topic_reply_to_the_main_stream(self):
         h = agent(self, agent=False)
@@ -281,21 +281,23 @@ class UnreadScopesTest(unittest.TestCase):
         note(h, **{DM_A: base + 5})
         self.assertEqual(self.snap(h)["示例同事甲"]["unread"], 50, "after my reply, not the older ones put after it")
 
-    def test_my_own_line_past_the_window_still_ends_the_older_ones(self):
+    def test_no_line_before_my_topic_reply_past_the_window(self):
         h = agent(self, agent=False)
         base = h.world.history[DM_A][-1].position
-        first = [h.world.make(DM_A, "user_example_a", "前 %d" % i) for i in range(69)]
-        mine = h.world.make(DM_A, "me", "收到")
-        after = [h.world.make(DM_A, "user_example_a", "后 %d" % i) for i in range(80)]
+        first = [h.world.make(DM_A, "user_example_a", "前 %d" % i, at_me=(i == 69)) for i in range(70)]
+        mine = h.world.make(DM_A, "me", "收到", root_id=first[-1].id)  # (moves no read position)
+        after = [h.world.make(DM_A, "user_example_a", "后 %d" % i) for i in range(70)]
         h.app.ingest(first + [mine] + after, live=False)
-        # (my line moves the kept read position to it; a read state said apart from the store's, as the method takes)
-        self.assertEqual(len(h.app.unread_lines(DM_A, {"read_position": base})), 80)
+        note(h, **{DM_A: base})
+        lines = h.app.unread_lines(DM_A, h.app.store.read_states([DM_A], owner(h))[DM_A])
+        self.assertEqual(len(lines), 60)
+        self.assertEqual([r for r in lines if not r["text"].startswith("后")], [], "none from before my reply")
 
     def test_lines_with_nothing_to_show_do_not_use_up_the_count(self):
         h = agent(self, agent=False)
         base = h.world.history[DM_A][-1].position
         ask = h.world.make(DM_A, "user_example_a", "在吗，有个事")
-        blank = [h.world.make(DM_A, "user_example_a", "", type="CARD") for _ in range(250)]  # (two pages)
+        blank = [h.world.make(DM_A, "user_example_a", "", type="CARD") for _ in range(30)]
         h.app.ingest([ask] + blank, live=False)
         note(h, **{DM_A: base})
         entry = self.snap(h).get("示例同事甲")
@@ -326,6 +328,49 @@ class UnreadScopesTest(unittest.TestCase):
         self.assertEqual(things(h)[DM_A].get("done"), "read")
         self.assertEqual(settle(h, DM_A), {DM_A: "read"})
         self.assertNotIn("示例同事甲", self.snap(h), "read in Feishu, as inbox.collect and inbox.settle have it")
+
+
+    def test_a_topic_reply_stays_unread_while_inbox_collect_has_it_open(self):
+        h = agent(self, agent=False)
+        root = h.world.make(DM_A, "user_example_a", "看下这个")
+        reply = h.world.make(DM_A, "user_example_a", "@我 补充一句", root_id=root.id)
+        h.app.ingest([root, reply], live=False)
+        with h.world.lock:
+            h.world.done[DM_A] = reply.at + 1  # (in 完成 after both)
+        h.app.store.note_read_states({DM_A: {"done_at": reply.at + 1}}, owner(h))
+        self.assertNotIn("done", things(h)[DM_A], "inbox.collect: open (a topic's reply is not read by 完成)")
+        self.assertEqual(settle(h, DM_A), {})
+        entry = self.snap(h).get("示例同事甲")
+        self.assertIsNotNone(entry, "nor is it read in the snapshot")
+        self.assertEqual(entry["unread"], 1)
+        self.assertIn("补充一句", entry["preview"])
+
+    def test_a_muted_group_s_mention_read_there_takes_its_chatter_along(self):
+        h = agent(self, agent=False)
+        h.world.mute_ok = True
+        h.app.store.set_mute(TEAM, "muted", owner(h))
+        at = h.world.make(TEAM, "user_example_a", "@我 这个你看下", at_me=True)
+        chatter = h.world.make(TEAM, "user_example_b", "随便聊聊")
+        h.app.ingest([at, chatter], live=False)
+        note(h, **{TEAM: at.position})  # the @ read, the chatter after it not
+        self.assertEqual(things(h)[TEAM].get("done"), "read")
+        self.assertEqual(settle(h, TEAM), {TEAM: "read"})
+        self.assertNotIn("示例项目群", self.snap(h), "read there, as inbox.collect and inbox.settle have it")
+        self.assertNotIn(TEAM, h.tool("chats", unread_only=True))
+
+    def test_lines_in_the_order_they_were_kept(self):
+        h = agent(self, agent=False)
+        pos = h.world.history[TEAM][-1].position
+        r1, r2 = h.world.make(TEAM, "user_example_b", "方案一"), h.world.make(TEAM, "user_example_b", "方案二")
+        h.app.ingest([r1, r2], live=False)
+        when = time.time()
+        said = [Message("msg_example_same_%d" % i, TEAM, pos + 3, sender_id="user_example_a", sender_name="示例同事甲",
+                        text="@我 %s" % t, at=when, at_me=True, root_id=root.id)
+                for i, (t, root) in enumerate([("一的第一句", r1), ("二的那句", r2), ("一的第二句", r1)])]
+        for m in said:  # (one by one: kept in this order)
+            h.app.ingest([m], live=False)
+        note(h, **{TEAM: r2.position})
+        self.assertIn("一的第二句", self.snap(h)["示例项目群"]["preview"], "the newest @ kept, of the same place")
 
 
 class SearchMessagesTest(unittest.TestCase):

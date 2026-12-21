@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .backend import Chat, Message
 
@@ -772,32 +772,6 @@ class Store:
             out.update({r["chat_id"]: {"read_position": int(r["read_position"]), "last_position": int(r["last_position"]),
                                        "done_at": float(r["done_at"]), "checked": float(r["checked"])} for r in rows})
         return out
-
-    def unread_main(self, chat_id: str, after_position: int, limit: int = 100,
-                    keep: Optional[Callable[[dict], bool]] = None) -> List[dict]:
-        """The chat's main-stream lines after this position (not system lines), oldest first: back from the newest to
-        the account's own newest there, which is in it (the unread run starts after it), at most limit lines from
-        others that keep takes (all when None; the ones it does not are left out)."""
-        out: List[dict] = []
-        cond, args = "", []  # (the page before: older than its oldest)
-        while True:
-            rows = self._all("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND root_id = '' AND "
-                             "position > ? AND type != 'SYSTEM'" + cond + " ORDER BY position DESC, at DESC, seq DESC "
-                             "LIMIT 200", [chat_id, int(after_position)] + args)
-            for r in rows:
-                row = _message_row(r)
-                if row["mine"]:
-                    out.append(row)
-                    return out[::-1]
-                if keep is None or keep(row):
-                    out.append(row)
-                    if len(out) >= limit:
-                        return out[::-1]
-            if len(rows) < 200:
-                return out[::-1]
-            last = rows[-1]
-            cond = (" AND (position < ? OR (position = ? AND (at < ? OR (at = ? AND seq < ?))))")
-            args = [last["position"], last["position"], last["at"], last["at"], last["seq"]]
 
     def anchor_rows(self, *, mine: bool, chat: str = "", since: float = 0.0, until: float = 0.0, offset: int = 0,
                     limit: int = 20) -> List[dict]:
