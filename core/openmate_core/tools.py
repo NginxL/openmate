@@ -683,7 +683,10 @@ def _topic_of(app, a: dict) -> Tuple[str, str]:
     return chat_id, ""
 
 
-def _send_card(app, a: dict) -> tuple:
+def _send_card(app, a: dict, confirmed: bool = False) -> tuple:
+    """(chat id, text, reply_to, root, visible, the card's words, @ spans, rich) of a send to a chat: root is the thread
+    it goes into (None: none), an Inbox topic's, the quoted message's, or one opened on an automatic reply's request its
+    draft opens (auto_draft_root: the card says so; confirmed, the approval goes where that card said)."""
     chat_id, topic = _topic_of(app, a)
     text = _check_text(_need(a, "text", "消息内容"))
     reply_to = str(a.get("reply_to") or "").strip() or topic
@@ -718,10 +721,20 @@ def _send_card(app, a: dict) -> tuple:
         target = "%s群「%s」（%s%s）" % (p, name, "%d 人，" % members if members else "", ref)
         visible = "%s群「%s」的所有成员" % (p, name)
     lines = ["以你的身份发到" + target]
+    send_root = topic
     if reply_to:
         quoted = app.store.message(chat_id, reply_to) if app.store is not None else None
         root = str((quoted or {}).get("root_id") or "")
-        if (quoted is not None and root and root != reply_to and (chat or {}).get("kind") != "dm"
+        send_root = send_root or root
+        agent = getattr(app, "agent", None)
+        opened = ""  # an automatic reply's draft (auto_reply_in_thread): in a thread opened on its main-stream request
+        if not send_root and agent is not None and app.store is not None and (chat or {}).get("kind") != "dm":
+            opened = send_root = agent.auto_draft_root(chat_id, reply_to, card=not confirmed)
+        if opened:
+            lines.append(("在这条消息下开话题回复 %s：“%s”" % (views.sender_of(quoted, app.me_name()),
+                                                       one_line(views.text_of(quoted), 80)))
+                         if quoted is not None else "在消息 %s 下开话题回复" % reply_to)
+        elif (quoted is not None and root and root != reply_to and (chat or {}).get("kind") != "dm"
                 and getattr(app.backend, "thread_reply_quotes_root", False)):
             # what the message will really quote: the thread's first message, not the one picked
             head = app.store.message(chat_id, root)
@@ -740,7 +753,7 @@ def _send_card(app, a: dict) -> tuple:
     if rich:
         lines.append(_rich_line(app, text, [at for _, _, at in spans], names))
     lines += ["——", text]
-    return chat_id, text, reply_to, visible, "\n".join(lines), spans, rich
+    return chat_id, text, reply_to, send_root or None, visible, "\n".join(lines), spans, rich
 
 
 def shaped(app, text: str, mentions: List[tuple]) -> tuple:
@@ -865,7 +878,7 @@ def describe(app, params: dict) -> dict:
     c = app.cid
     if name == c + "_send":
         epoch = app.account_epoch()
-        chat_id, _, reply_to, visible, summary, _, _ = _send_card(app, a)
+        chat_id, _, reply_to, _, visible, summary, _, _ = _send_card(app, a)
         pic = _card_image(app, name, a, confirmed=False)
         if pic is not None:
             summary += "\n——\n" + _image_line(pic)
@@ -911,12 +924,9 @@ def do(app, params: dict) -> dict:
 
     if name == c + "_send":
         try:
-            chat_id, text, reply_to, visible, _, mentions, rich = _send_card(app, a)
-            root = _topic_of(app, a)[1] or None  # an Inbox topic's page: into that topic
-            if reply_to and root is None:
-                quoted = app.store.message(chat_id, reply_to)
-                if quoted is not None and quoted.get("root_id"):
-                    root = quoted["root_id"]
+            # root: an Inbox topic's page into that topic, a reply into the quoted message's thread, an automatic
+            # reply's draft into the thread its card said it opens on the request
+            chat_id, text, reply_to, root, visible, _, mentions, rich = _send_card(app, a, confirmed=True)
         except Exception as e:
             known = app.send_known(key)  # a request seen before: the journal answers, never taken (RPCError: going
             if known is not None:  # or may have gone), whatever the card reads now (its names may be gone)

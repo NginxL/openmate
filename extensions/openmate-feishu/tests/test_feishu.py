@@ -104,7 +104,7 @@ class ManifestTest(unittest.TestCase):
                                        "agent_done_reaction", "agent_fail_reaction",
                                        "auto_reply", "auto_reply_docs", "auto_reply_daily_most", "auto_reply_hourly_most",
                                        "auto_reply_header", "auto_reply_at_asker", "auto_reply_full",
-                                       "agent_reply_suffix",
+                                       "auto_reply_in_thread", "agent_reply_suffix",
                                        "message_retention_days", "history_chats", "triage_rules", "inbox_triage_chats", "inbox_private_dms",
                                        "inbox_reply_text_ats", "inbox_read_reply", "inbox_exclude_chats",
                                        "inbox_exclude_direct_chats", "inbox_bot_kind", "sender_kinds",
@@ -130,6 +130,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(props["auto_reply_full"]["type"], "boolean")
         self.assertIs(d["auto_reply_full"], True)
         self.assertIs(openmate_feishu.platform().auto_reply_full, True)
+        self.assertEqual(props["auto_reply_in_thread"]["type"], "boolean")
+        self.assertIs(d["auto_reply_in_thread"], False, "group 代答 placed as before unless turned on")
         self.assertEqual(d["larkx_commit"], "97ad48e69e34bd8c78ee30f795b7c3759dd81659")
         self.assertTrue(re.match(props["larkx_commit"]["pattern"], d["larkx_commit"]))
         self.assertEqual([c["const"] for c in props["region"]["oneOf"]], ["feishu", "lark"])

@@ -64,6 +64,11 @@ POLL_BACKOFF_MOST = 60.0  # a polling round that keeps failing as a whole is tri
 CARD_SKEW = 30.0  # a card raised this long before its request (the hub's clock against this one's) is still the request's
 # What the chat is told, in the user's own words, when a request held for a card stops waiting (_timeout)
 CARD_TIMEOUT_WORDS = "这个请求在等我本人确认一步操作，超过一天没有处理，先不等了。"
+# a confirmation card that opens a thread on an automatic reply's request (auto_draft_root) is remembered this long (a
+# card is answered within a day), in one record of the store's meta
+AUTO_THREAD_KEEP = 25 * 3600.0
+AUTO_THREAD_META = "auto_thread_cards"
+_AUTO_THREAD_LOCK = threading.Lock()
 CHECK = "请先在 Persona 里看看有没有新开的会话；没有的话再重新发送。"
 
 log = logging.getLogger("openmate.agent")
@@ -863,6 +868,10 @@ class AgentRunner:
         self.auto_docs = bool(cfg.get("auto_reply_docs", False))  # its own switch: /agent alone never answers documents
         self.auto_header = parse_header(cfg.get("auto_reply_header") if cfg.get("auto_reply_header") is not None else AUTO_HEADER)
         self.auto_at = bool(cfg.get("auto_reply_at_asker", True))  # 自动代答 @s the one it answers (_asker_at)
+        # auto_reply_in_thread (Feishu, off by default: as before): 自动代答 in a group answers in a thread, recorded
+        # with each run as it starts (auto_thread): an @ in the main stream in a thread opened on it, its approved draft
+        # too (auto_draft_root); an @ in a thread back in that thread alone, never also in the main stream (_where)
+        self.auto_in_thread = bool(declared("auto_reply_in_thread"))
         self.auto_full = bool(cfg.get("auto_reply_full", getattr(app.platform, "auto_reply_full", False)))
         try:
             self.auto_most = max(1, int(cfg.get("auto_reply_daily_most") or 20))
@@ -1978,6 +1987,11 @@ class AgentRunner:
                     asked = view(text) if view is not None else strip_leading_mentions(text)
                 run = self._new_run(row, asked.strip(), now)
                 run["kind"] = "auto"
+                if self.auto_in_thread and row.get("placement") in ("chat", "thread", "thread_chat"):
+                    # a group's @ read where it shows (a direct chat and a thread-first group's topic itself read no
+                    # placement: as before): its replies and its draft go in a thread, as the setting said when it
+                    # was asked (_where, auto_draft_root); one already in a thread (a topic's too) goes back there
+                    run["auto_thread"] = True
                 run["guest"] = self._guest(run)
                 run["asker"] = row.get("sender_name") or ""
                 run["asker_id"] = sender  # a person, as the service said just now: the one the answer @s (_asker_at)
@@ -4425,8 +4439,8 @@ class AgentRunner:
                 "或者没有需要我回答的问题时，不要回复：不调用 %s_agent_reply，也不起草，这一轮最后写一句「不需要回复」和原因就结束。" % c,
                 "- 确实要回复时，只回答它问的，不要反问它，也不要请它再 @ 我；回复会自动 @ 它并带上 AI 代答标记，它能认出这是代答。",
             ] if bot else []) + [
-                "- 这次的 id 是 %s。%s调用工具 %s_agent_reply 回复：request 填 \"%s\"，text 填回复内容。回复会以我的身份发到群里，引用对方那条消息，%s" % (
-                    self._ref(run), "能直接回答时，" if not guest else "", c, self._ref(run),
+                "- 这次的 id 是 %s。%s调用工具 %s_agent_reply 回复：request 填 \"%s\"，text 填回复内容。回复会以我的身份%s，%s" % (
+                    self._ref(run), "能直接回答时，" if not guest else "", c, self._ref(run), _auto_where_words(run),
                     "开头自动 @ 对方，并自动加上“AI 代答”抬头，这两样你都不用自己加。"
                     if self._asker_at(run) else "并自动加上“AI 代答”抬头，你不用自己加。"),
                 "- 对方问你是不是 AI、是不是我本人在回时，可以直接回复「这是 AI 代答，我本人还没看到」。"
@@ -4506,7 +4520,9 @@ class AgentRunner:
                 "- 需要我拍板、承诺、给个人意见，或查完仍然没有把握时，先在这一轮的话里用一两句写清谁问了什么、你查到了什么、为什么需要我决定。这段只给我看。",
                 '- 然后只调用一次 %s_send 起草回复：chat 填 "%s"，reply_to 填 "%s"，%stext 写成我本人会发的样子。'
                 '不要写「AI」或「代答」字样，也不要说「稍后回复」。' % (c, draft["chat_id"], draft["request_id"], at),
-                "- 草稿先弹确认卡片，我批准才以我的身份发出，拒绝就不发。同一个请求只起草一次；被拒绝或失败后不要重试，起草后不要再调用 %s_agent_reply。" % c,
+                "- 草稿先弹确认卡片，我批准才以我的身份发出%s，拒绝就不发。同一个请求只起草一次；被拒绝或失败后不要重试，起草后不要再调用 %s_agent_reply。" % (
+                    ("（发到对方所在的话题里）" if draft.get("root_id") else "（在对方那条消息下开话题回复）")
+                    if draft.get("auto_thread") else "", c),
                 "- 起草后只在给我的说明里按工具结果写：已发送就是我已在确认卡片上批准。拒绝就是我在确认卡片上拒了。",
             ]
         return self._lookup_instructions(remote, draft=draft is not None) + [
@@ -5651,7 +5667,11 @@ class AgentRunner:
 
     def _where(self, run: dict) -> dict:
         """Where a message about the run goes: back where its request was asked (_where); a run whose placement is
-        unknown, as before: its request's thread, else a thread opened on the request."""
+        unknown, as before: its request's thread, else a thread opened on the request. An automatic reply asked with
+        auto_reply_in_thread on (auto_thread): in its request's thread, else one opened on it, never also in the main
+        stream."""
+        if run.get("kind") == "auto" and run.get("auto_thread"):
+            return {"reply_to": run["request_id"], "root": run.get("root_id") or run["request_id"], "to_chat": False}
         return _where(run["request_id"], run.get("root_id") or "", run.get("placement") or "", run["request_id"],
                       in_thread=self.in_thread, quoted=self._quoted_target(run))
 
@@ -6019,6 +6039,31 @@ class AgentRunner:
         held = self.store.answer_take(chat_id, request_id, "draft")
         if held is not None:
             raise RPCError(self._answered_words(held) + "，这张确认卡片不再发")
+
+    def auto_draft_root(self, chat_id: str, request_id: str, *, card: bool = False) -> str:
+        """Where a draft of an automatic reply goes when it quotes a request in a group's main stream: into a thread
+        opened on the request (its id) when the run that may draft it was asked with auto_reply_in_thread on
+        (auto_thread), else "" (quoting it in the main stream, as before). A card (card) that opens one is
+        remembered AUTO_THREAD_KEEP: its approval goes where it said even when the run was pruned meanwhile."""
+        if not request_id:
+            return ""
+        runs = [r for r in self.store.runs_for_request(chat_id, request_id) if self._can_have_draft(r)]
+        thread = any(r.get("auto_thread") and not r.get("root_id") for r in runs)
+        if runs and not (card and thread):
+            return request_id if thread else ""
+        key = hashlib.sha256(("%s\x00%s" % (chat_id, request_id)).encode("utf-8")).hexdigest()
+        now = time.time()
+        with _AUTO_THREAD_LOCK:  # one record, read and written by one card at a time
+            try:
+                table = json.loads(self.store.meta_get(AUTO_THREAD_META) or "{}")
+                table = {str(k): float(at) for k, at in table.items() if float(at) >= now - AUTO_THREAD_KEEP}
+            except (ValueError, AttributeError, TypeError):
+                table = {}
+            if thread:  # (a card, its run still here)
+                table[key] = now
+                self.store.meta_set(AUTO_THREAD_META, json.dumps(table, sort_keys=True))
+                return request_id
+        return request_id if key in table else ""  # no run of it kept: as its card said
 
     def auto_answer_send(self, chat_id: str, request_id: str, holder: str) -> Tuple[bool, Optional[str]]:
         """A send about to answer an automatic reply's request as the user (an approved card, "sent:<its journal
@@ -6553,6 +6598,14 @@ class AgentRunner:
         self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]), text,
                         **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
                                  in_thread=self.in_thread))
+
+
+def _auto_where_words(run: dict) -> str:
+    """Where an automatic reply's answer goes, as its instructions say it: with auto_reply_in_thread (auto_thread) in
+    a thread (_where), else as they always said."""
+    if not run.get("auto_thread"):
+        return "发到群里，引用对方那条消息"
+    return "发到对方所在的这个话题里，只发在话题里" if run.get("root_id") else "在对方那条消息下开一个话题发出，不发到群主界面"
 
 
 #: where the /agent instructions say the reply goes, by the request's placement (any other: as before)
