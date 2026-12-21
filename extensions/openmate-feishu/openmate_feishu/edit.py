@@ -65,7 +65,7 @@ def _target(app, a: Dict) -> Tuple[dict, str]:
         raise _error("只能改文字消息（这条是 %s）" % (row.get("type") or "").upper())
     if float(row.get("at") or 0) < time.time() - WINDOW:
         raise _error("这条消息发出已超过 24 小时，飞书不让再改")
-    if text == (row.get("text") or ""):
+    if text.strip() == (row.get("text") or "").strip():  # (the read-back compares without the ends' blanks too)
         raise _error("改后的内容和原文一样，不用改")
     return row, text
 

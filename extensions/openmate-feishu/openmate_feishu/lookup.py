@@ -169,6 +169,8 @@ def search_messages(app, a: Dict) -> Dict:
     limit = _limit(a, 20, PAGE_MOST)
     if cursor:  # the next page of the same search: its query and filters are the cursor's
         source, sub, scope = _search_cursor_read(cursor)
+        if source not in ("feishu", "local"):
+            raise _error("cursor 不是上一页给出的 next")
         query, chat, sender = scope.get("query", ""), scope.get("chat", ""), scope.get("sender", "")
         at_me, all_history = scope.get("at_me", False), scope.get("all_history", False)
     else:

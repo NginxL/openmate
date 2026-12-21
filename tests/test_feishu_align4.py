@@ -224,6 +224,53 @@ class TopicUnreadMoreTest(unittest.TestCase):
         self.assertNotIn(TEAM, h.tool("chats", unread_only=True))
 
 
+class UnreadScopesTest(unittest.TestCase):
+    def snap(self, h):
+        return {e["name"]: e for part in h.c("snapshot.get")["chats"].values() for e in part}
+
+    def test_without_a_read_state_each_topic_on_its_own(self):
+        h = agent(self, agent=False)
+        h.world.read_states_fail = h.world.done_fail = True  # (the feed says no read position: none is noted)
+        a, b = h.world.make(TEAM, "user_example_b", "话题 A"), h.world.make(TEAM, "user_example_b", "话题 B")
+        at = h.world.make(TEAM, "user_example_a", "@我 A 这边要你看", at_me=True, root_id=a.id)
+        mine = h.world.make(TEAM, "me", "B 这边我回了", root_id=b.id)
+        h.app.ingest([a, b, at, mine], live=False)
+        wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
+        self.assertIsNone(h.app.store.read_states([TEAM], owner(h)).get(TEAM))
+        snap = self.snap(h)
+        self.assertIn("示例项目群", snap, "my reply in B answers not A")
+        self.assertIn("A 这边要你看", snap["示例项目群"].get("preview", ""))
+
+    def test_a_topic_group_s_lone_root_is_the_topic_s_as_inbox_collect_has_it(self):
+        h = agent(self, agent=False)
+        h.world.add_chat(Chat("chat_example_topics", "group", "示例话题群", members=6, topic=True))
+        root = h.world.push("chat_example_topics", "user_example_a", "@我 新话题：要你拍板", at_me=True)
+        stored(h, "chat_example_topics", root.id)
+        note(h, chat_example_topics=root.position)  # the chat's read position past the root
+        thread = "chat_example_topics:%s" % root.id
+        self.assertNotIn("done", things(h)[thread], "a topic's item is never read by the chat's position")
+        self.assertIn("示例话题群", self.snap(h), "nor is its line in the snapshot")
+
+    def test_a_long_unread_run_in_a_direct_chat_is_counted_whole(self):
+        h = agent(self, agent=False)
+        base = h.world.history[DM_A][-1].position
+        said = [h.world.make(DM_A, "user_example_a", "第 %d 条" % i) for i in range(80)]
+        h.app.ingest(said, live=False)
+        note(h, **{DM_A: base})
+        self.assertEqual(self.snap(h)["示例同事甲"]["unread"], 80)
+
+    def test_a_line_with_nothing_to_show_still_ties_my_topic_reply_to_the_main_stream(self):
+        h = agent(self, agent=False)
+        base = h.world.history[TEAM][-1].position
+        at = h.world.make(TEAM, "user_example_a", "@我 这个谁来跟", at_me=True)
+        blank = h.world.make(TEAM, "user_example_b", "")  # (nothing to show: no text, no media)
+        mine = h.world.make(TEAM, "me", "我来跟", root_id=blank.id)
+        h.app.ingest([at, blank, mine], live=False)
+        note(h, **{TEAM: base})
+        self.assertEqual(things(h)[TEAM]["done"], "replied")
+        self.assertNotIn("示例项目群", self.snap(h))
+
+
 class SearchMessagesTest(unittest.TestCase):
     def search(self, h, **a):
         return json.loads(h.tool("search_messages", **a))
@@ -273,6 +320,13 @@ class SearchMessagesTest(unittest.TestCase):
                                      ("周", TEAM))
         with self.assertRaises(HubSideError):
             self.search(h, cursor="local:1")
+        h.world.docs = [{"token": "doxExample%d" % i, "kind": "doc", "doc_type": "docx", "title": "周报 %d" % i}
+                        for i in range(3)]
+        docs_next = json.loads(h.tool("search_docs", query="周报", limit=1))["next"]
+        asked = len(h.world.msg_searches)
+        with self.assertRaises(HubSideError):  # another tool's cursor: refused, nothing asked
+            self.search(h, cursor=docs_next)
+        self.assertEqual(len(h.world.msg_searches), asked)
 
 
 class ContextTest(unittest.TestCase):
@@ -484,6 +538,20 @@ class AnchorsTest(unittest.TestCase):
         for a in anchors:
             self.assertIn("messages", h.c("archive.history", chat=TEAM, around=a["position"]))
 
+    def test_a_hit_without_a_place_is_taken_at_the_stored_one(self):
+        h = agent(self, agent=False)
+        search = h.app.backend.search_messages
+
+        def placeless(*a, **kw):  # Feishu's search may say no place (or a topic's own) for a topic's reply
+            res = search(*a, **kw)
+            return dict(res, hits=[dict(x, position=-3) for x in res["hits"]])
+
+        h.app.backend.search_messages = placeless
+        first = h.c("history.anchors", chat=TEAM)
+        page = h.c("history.anchors", cursor=first["next"])
+        at = next(m for m in h.world.history[TEAM] if m.at_me)
+        self.assertEqual([a["position"] for a in page["anchors"]], [str(at.position)])
+
     def test_the_pages_after_the_first_keep_its_chat_and_times(self):
         h = agent(self, agent=False)
         first = h.c("history.anchors", chat=DM_A, since="2020-01-01T00:00:00Z")
@@ -567,6 +635,12 @@ class EditTest(unittest.TestCase):
             h.c("actions.do", name=CID + "_edit", args=self.args(), request_id="e1")
         self.assertIn("不会再发", e.exception.message)
         self.assertEqual(len(h.world.edits), 1, "not tried again")
+
+    def test_blanks_at_the_ends_alone_are_no_change(self):
+        with self.assertRaises(HubSideError) as e:
+            self.h.c("actions.describe", name=CID + "_edit", args=self.args(text="  周会改到三点 \n"))
+        self.assertIn("一样", e.exception.message)
+        self.assertEqual(self.h.world.edits, [])
 
     def test_only_the_user_s_own_recent_text(self):
         h = self.h

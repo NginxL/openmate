@@ -4395,26 +4395,31 @@ class ConnectorApp:
             return {"settled": {}}  # another account signed in meanwhile: none of it is this one's
         return {"settled": settled}
 
-    def unread_lines(self, chat_id: str, read_state: dict) -> List[dict]:
-        """A chat's lines not read in the service's own client (Platform.read_states), oldest first: in each of its
-        Inbox things as inbox.collect makes them (the same rows, views.inbox_scopes), the others' lines after the
-        user's own last one there; of those, a main-stream line by the chat's read position (views.read_covers), a
-        topic's reply (whose reads are the topic's own, which the chat's read position does not say) by 完成 alone,
-        read up to when the chat went there."""
+    def unread_lines(self, chat_id: str, read_state: Optional[dict]) -> List[dict]:
+        """A chat's lines not read yet, oldest first: in each of its Inbox things as inbox.collect makes them (the same
+        rows, views.inbox_scopes; and the main stream's past the read position), the others' lines after the user's
+        own last one there. With the service's read state (Platform.read_states): of those, the chat's own thing's
+        main-stream lines by the chat's read position (views.read_covers, as inbox.collect's), a topic's (whose reads
+        are the topic's own) by 完成 alone, read up to when the chat went there. Without one: all of them."""
         store = self.store
+        state = read_state or {}
         chat = store.get_chat(chat_id) or {"id": chat_id}
         topics = bool(self.platform.inbox_topics) and views.chat_kind(chat) == "group"
-        rows = [r for r in store.inbox_rows_many([chat_id], TOPIC_ROWS if topics else 60).get(chat_id) or []
-                if not views.is_system(r) and views.has_content(r)]
-        done_at = float(read_state.get("done_at") or 0)
+        rows = store.inbox_rows_many([chat_id], TOPIC_ROWS if topics else 60).get(chat_id) or []
+        if state:  # (a long unread run of the main stream: the window above may hold only its newest)
+            seen = {(str(r.get("id") or "")) for r in rows}
+            rows += [r for r in store.unread_main(chat_id, int(state.get("read_position") or 0), 100)
+                     if str(r.get("id") or "") not in seen]
+        done_at = float(state.get("done_at") or 0)
         out: List[dict] = []
-        for _, part, _, _ in views.inbox_scopes(chat, rows, topics=topics):
+        for root, part, _, _ in views.inbox_scopes(chat, rows, topics=topics):
+            # (scoped first, as inbox_things: a line with nothing to show still ties the user's topic replies to it)
+            part = [r for r in part if not views.is_system(r) and views.has_content(r)]
             for r in views.unanswered_run(part):
                 if r.get("mine"):
                     continue
-                root = str(r.get("root_id") or "")
-                if not root or root == str(r.get("id") or ""):  # (a topic's root, kept with its own id: the main's)
-                    if views.read_covers(read_state, dict(r, root_id="")):
+                if not root and not r.get("root_id"):
+                    if views.read_covers(state, r):  # (the chat's own thing: as inbox.collect reads it)
                         continue
                 elif done_at > 0 and float(r.get("at") or 0) <= done_at:
                     continue
@@ -4445,12 +4450,7 @@ class ConnectorApp:
             cid = chat["id"]
             if self._excluded(cid, chat, ex) or store.is_gone(cid):
                 continue
-            rs = reads.get(cid)
-            if rs is not None:
-                unread = self.unread_lines(cid, rs)
-            else:
-                rows = [r for r in store.messages_before(cid, None, 60) if not views.is_system(r) and views.has_content(r)]
-                unread = views.unanswered_run(rows)
+            unread = self.unread_lines(cid, reads.get(cid))
             if not unread:
                 continue
             entry: Dict[str, Any] = {"name": views.chat_name(chat, cid), "unread": len(unread)}
@@ -4525,15 +4525,18 @@ class ConnectorApp:
             if res is not None:
                 anchors = []
                 for h in res.get("hits") or []:
-                    cid, mid, pos = str(h.get("chat") or ""), str(h.get("id") or ""), _int(h.get("position"), 0, 0, _SEQ_MOST)
-                    if not cid or not mid or pos <= 0 or (h.get("dm") and ex[1]) or not open_chat(cid):
+                    cid, mid = str(h.get("chat") or ""), str(h.get("id") or "")
+                    if not cid or not mid or (h.get("dm") and ex[1]) or not open_chat(cid):
                         continue
-                    # only a line the store has: archive.history pages from the store, and a line it keeps out
-                    # (blocked, or nothing to hand over) is no anchor either
+                    # only a line the store has, at its stored place (the search may say none for a topic's reply):
+                    # archive.history pages from the store, and a line it keeps out (blocked, or nothing to hand
+                    # over) is no anchor either; with a position, as the store's own anchors
                     row = store.message(cid, mid)
                     if row is None or row.get("blocked") or not views.has_content(row):
                         continue
-                    pos = _int(row.get("position"), pos, 0, _SEQ_MOST)
+                    pos = _int(row.get("position"), 0, 0, _SEQ_MOST)
+                    if pos <= 0:
+                        continue
                     msg = views.archive_message(dict(row, at=float(row.get("at") or 0)), me, self.platform.handle_kind)
                     if phase == "mine":
                         msg["mine"] = True
