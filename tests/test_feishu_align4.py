@@ -25,7 +25,7 @@ import os
 import time
 import unittest
 
-from harness import ROOT, HubSideError, wait_until
+from harness import ROOT, Harness, HubSideError, wait_until
 from openmate_core.backend import Chat, Media, Message
 from test_agent import agent
 
@@ -229,8 +229,11 @@ class UnreadScopesTest(unittest.TestCase):
         return {e["name"]: e for part in h.c("snapshot.get")["chats"].values() for e in part}
 
     def test_without_a_read_state_each_topic_on_its_own(self):
-        h = agent(self, agent=False)
-        h.world.read_states_fail = h.world.done_fail = True  # (the feed says no read position: none is noted)
+        h = Harness(self, config={"agent": False})
+        # (the feed says no read position: none is noted. Before the sign-in: a done round follows its catch-up)
+        h.world.read_states_fail = h.world.done_fail = True
+        h.sign_in()
+        wait_until(lambda: h.app._catchup_done.is_set(), what="catch-up")
         a, b = h.world.make(TEAM, "user_example_b", "话题 A"), h.world.make(TEAM, "user_example_b", "话题 B")
         at = h.world.make(TEAM, "user_example_a", "@我 A 这边要你看", at_me=True, root_id=a.id)
         mine = h.world.make(TEAM, "me", "B 这边我回了", root_id=b.id)

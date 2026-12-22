@@ -11,6 +11,7 @@ import json
 import os
 import time
 import unittest
+from datetime import datetime
 
 from harness import ROOT, Harness, HubSideError, wait_until
 from openmate_core import tone
@@ -308,21 +309,25 @@ class OwnerDaysTest(unittest.TestCase):
         return resolution(setting="large_group", card={"id": "card_formal", "version": 1}, block="<tone-card>正式</tone-card>")
 
     def write(self, h, chat=NEW_DM):
-        """A chat of its own with the owner's lines of the last days: three days by hand, and others that are not."""
+        """A chat of its own with the owner's lines of the last days: three days by hand, and others that are not. All at
+        noon there (when: n days ago): counted back from now, the two lines a minute apart were on two days just after
+        midnight."""
         day = 86400
         w = h.world
+        noon = datetime.fromtimestamp(time.time(), h.app.tz).replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.when = lambda ago: noon - ago
         if chat == NEW_DM:
             w.add_chat(Chat(chat, "dm", "示例同事甲", peer_id="user_example_a", reach="internal"))
         else:
             w.add_chat(Chat(chat, "group", "新建的小群", members=4, reach="internal"))
         for ago, text in ((2 * day, "周报我晚点发"), (2 * day + 60, "好的"), (5 * day, "这个我来跟"), (9 * day, "收到，周三前给你")):
-            w.push(chat, "me", text, ago=ago)
-        w.push(chat, "me", "/agent 帮我查一下", ago=12 * day)
-        w.push(chat, "me", "/stop", ago=13 * day)
-        w.push(chat, "me", "代答的话\n\n" + SUFFIX, ago=14 * day)
-        w.push(chat, "me", "进群通知", ago=15 * day, type="SYSTEM")
-        w.push(chat, "user_example_a", "对方说的", ago=16 * day)
-        w.push(chat, "me", "太久以前", ago=40 * day)
+            w.push(chat, "me", text, at=self.when(ago))
+        w.push(chat, "me", "/agent 帮我查一下", at=self.when(12 * day))
+        w.push(chat, "me", "/stop", at=self.when(13 * day))
+        w.push(chat, "me", "代答的话\n\n" + SUFFIX, at=self.when(14 * day))
+        w.push(chat, "me", "进群通知", at=self.when(15 * day), type="SYSTEM")
+        w.push(chat, "user_example_a", "对方说的", at=self.when(16 * day))
+        w.push(chat, "me", "太久以前", at=self.when(40 * day))
         wait_until(lambda: len(h.app.store.messages_before(chat, None, 50)) >= 10, what="the lines stored")
 
     def test_counted_only_where_it_could_matter_and_asked_again(self):
@@ -339,9 +344,9 @@ class OwnerDaysTest(unittest.TestCase):
     def test_what_this_program_sent_does_not_count(self):
         h = toned(self, self.answer)
         self.write(h)
-        mine = h.world.push(NEW_DM, "me", "扩展替我发的提示", ago=20 * 86400)
+        mine = h.world.push(NEW_DM, "me", "扩展替我发的提示", at=self.when(20 * 86400))
         wait_until(lambda: h.app.store.message(NEW_DM, mine.id), what="stored")
-        gone = h.world.push(NEW_DM, "me", "撤回了的一句", ago=21 * 86400)
+        gone = h.world.push(NEW_DM, "me", "撤回了的一句", at=self.when(21 * 86400))
         wait_until(lambda: h.app.store.message(NEW_DM, gone.id), what="stored")
         self.assertEqual(h.app.agent._owner_days(NEW_DM), 5, "both still count: nothing says they were not by hand")
         h.app.send_once("note:1", "agent", lambda: {"text": "已回复", "message_ref": mine.id})
