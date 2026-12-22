@@ -6,17 +6,20 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import sqlite3
 import threading
 import time
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from harness import HubSideError, fast, wait_until
 from openmate_core import agent as agent_module
-from openmate_core.backend import BackendError, CredentialsExpired, SendRejected
+from openmate_core.backend import BackendError, CredentialsExpired, SendRejected, SignInRefused
 from openmate_core.fixture import FixtureBackend
 from openmate_core.store import Store
 from test_agent import agent, ask, run_of, running
+from test_agent_bindings import MID, SID, bound
 from test_agent_forward import FORWARDED, dispatched, forwarded
 from test_wechat_platform import wechat
 
@@ -30,12 +33,14 @@ class Slow(FixtureBackend):
     def __init__(self, world, test):
         super().__init__(world)
         self.go, self.error, self.tried, self.recalled = threading.Event(), None, 0, False
+        self.once_error = None  # raised by the first restore only
         test.addCleanup(self.go.set)
 
     def restore(self, credentials):
         self.go.wait(10)
-        if self.error is not None:
-            raise self.error
+        error, self.once_error = self.once_error or self.error, None
+        if error is not None:
+            raise error
         return super().restore(credentials)
 
     def send(self, *a, **kw):
@@ -70,6 +75,17 @@ class Cases:
         store = Store(h.app.store.path)
         store.run_put(run)
         store.close()
+
+    def asked_at(self, h, asked, at):
+        with closing(sqlite3.connect(h.app.store.path)) as db, db:
+            db.execute("UPDATE runs SET created = ? WHERE request_id = ?", (at, asked.id))
+
+    def stored(self, h, asked):
+        store = Store(h.app.store.path)
+        try:
+            return store.runs_for_request(asked.chat_id, asked.id)[0]
+        finally:
+            store.close()
 
     def said(self, h, text):
         return [s for s in h.sent() if text in s["text"]]
@@ -146,6 +162,23 @@ class Cases:
         wait_until(lambda: run_of(h2, asked)["state"] == "done", what="ended, as before")
         self.assertEqual(h2.sent(), [])
 
+    def test_a_sign_in_refused_at_first_and_taken_at_the_check(self):
+        h = self.make()
+        asked = self.answered_meanwhile(h)
+        h2, b = self.restarted(h, lambda b: setattr(b, "once_error", SignInRefused("登录被拒绝")),
+                               timing=fast(signin_rechecks=(0.2,)))
+        set_link = h2.app._set_link
+
+        def slow(gen, state, reason=""):
+            if state == "connecting":
+                time.sleep(0.3)  # taken, and still shown as expired: sends are refused
+            set_link(gen, state, reason)
+
+        h2.app._set_link = slow
+        b.go.set()
+        self.once(h2, "周四上午")
+        self.assertEqual(b.tried, 1)
+
     def test_a_service_away_for_long_is_waited_for_at_most_as_long_as_an_answer(self):
         h = self.make()
         asked = self.answered_meanwhile(h)
@@ -154,7 +187,44 @@ class Cases:
         b.go.set()
         time.sleep(0.4)
         self.assertEqual(run_of(h2, asked)["state"], "running")
-        wait_until(lambda: run_of(h2, asked)["state"] == "timeout", what="ended, as before")
+        wait_until(lambda: run_of(h2, asked)["state"] == "done", what="ended, as before")
+        self.assertEqual(h2.sent(), [])
+
+    def test_the_wait_is_not_the_requests_time(self):
+        h = self.make()
+        asked = self.answered_meanwhile(h)
+        self.asked_at(h, asked, time.time() - 1.0)
+        h2, b = self.restarted(h, timing=fast(agent_timeout=3.0))
+        time.sleep(2.3)
+        b.go.set()
+        self.once(h2, "周四上午")
+
+    def test_nor_that_of_one_held_for_a_card(self):
+        h = self.make()
+        asked = self.answered_meanwhile(h)
+        self.put(h, dict(self.stored(h, asked), card_hold=time.time() - 1.0))
+        h2, b = self.restarted(h, timing=fast(agent_approval_wait=3.0))
+        time.sleep(2.3)
+        b.go.set()
+        self.once(h2, "周四上午")
+
+    def test_nor_a_follow_ups_nobody_confirmed_yet(self):
+        h = self.make()
+        asked = self.answered_meanwhile(h)
+        self.put(h, dict(self.stored(h, asked), last_seq=0, ours_seen=False, send_wait_until=time.time() + 2.0))
+        h2, b = self.restarted(h, timing=fast(agent_send_wait=2.0))
+        route = h2.http.route
+
+        def slow(method, parts, *a, **kw):
+            if parts[-1] == "items":
+                time.sleep(0.3)  # an answer of the hub's that takes longer than no time at all
+            return route(method, parts, *a, **kw)
+
+        with patch.object(h2.http, "route", side_effect=slow):
+            time.sleep(2.2)
+            b.go.set()
+            self.once(h2, "周四上午")
+        self.assertEqual(self.said(h2, "没看到"), [])
 
     def test_out_of_time_while_it_was_away(self):
         h = self.make()
@@ -222,7 +292,7 @@ class Cases:
         def call():
             try:
                 out.append(h.tool("agent_reply", request=run["id"], text="周四上午", **kw))
-            except HubSideError as e:
+            except (HubSideError, AssertionError) as e:  # (AssertionError: stopped, no answer)
                 out.append(e)
 
         th = threading.Thread(target=call, daemon=True)
@@ -255,6 +325,27 @@ class Cases:
         h2.wait_ok()
         self.assertIn("已回复", h2.tool("agent_reply", request=run["id"], text="周四上午"))  # it may be asked again
         self.once(h2, "周四上午")
+
+    def test_a_reply_that_waits_as_the_program_stops_is_not_counted_as_sent(self):
+        h = self.make()
+        asked = ask(h, "/agent 查一下发布时间")
+        run = running(h, asked)
+        h2, b = self.restarted(h)
+        out, th = self.reply(h2, run)
+        time.sleep(0.3)
+        gone, close, claim = threading.Event(), h2.app._ui().close, h2.app.store.send_claim
+        self.addCleanup(gone.set)
+        h2.app.ui.close = lambda: (time.sleep(0.3), close())  # the stop takes a moment…
+        h2.app.store.send_claim = lambda *a, **kw: (claim(*a, **kw), gone.wait(10))[0]  # …and cuts a send off here
+        h2.close()
+        gone.set()
+        th.join(5)
+        h2.http.add(run["session_id"], "assistant", "text", "周四上午")
+        h2.http.end_turn(run["session_id"])
+        h3, b3 = self.restarted(h2)
+        b3.go.set()
+        self.once(h3, "周四上午")
+        self.assertEqual((b.tried, b3.tried, run_of(h3, asked)["replies"]), (0, 1, 0))
 
     def test_an_automatic_reply_too(self):
         """It has no other way out than the tool."""
@@ -291,6 +382,41 @@ class FeishuTest(Cases, unittest.TestCase):
         wait_until(lambda: len(self.said(h2, FORWARDED)) == said + 1, what="told")
         time.sleep(0.3)
         self.assertEqual((len(self.said(h2, FORWARDED)), b.tried), (said + 1, 1))
+
+
+    def test_a_request_queued_for_its_own_session_keeps_its_place(self):
+        h = bound(self)
+        h.http.sessions[SID]["working"] = True
+        asked = ask(h, "/agent 等会话空下来")
+        wait_until(lambda: run_of(h, asked)["state"] == "starting", what="queued")
+        h.close()
+        h.http.finish(SID)
+        with patch.object(agent_module, "BOUND_QUEUE_MAX_AGE", 3.0):
+            self.asked_at(h, asked, time.time() - 1.0)
+            h2, b = self.restarted(h)
+            time.sleep(2.3)
+            self.assertEqual(h2.http.messages_to(MID, SID), [])
+            b.go.set()
+            running(h2, asked)
+        self.assertEqual(len(h2.http.messages_to(MID, SID)), 1)
+        self.assertEqual(self.said(h2, "排队"), [])
+
+    def test_and_so_does_one_whose_send_was_to_be_tried_again(self):
+        h = bound(self)
+        h.http.sessions[SID]["working"] = True
+        asked = ask(h, "/agent 等会话空下来")
+        wait_until(lambda: run_of(h, asked)["state"] == "starting", what="queued")
+        h.close()
+        h.http.finish(SID)
+        self.put(h, dict(self.stored(h, asked), bound_send_retry_since=time.time() - 1.0,
+                         bound_send_retry_error="暂时连不上"))
+        h.http.send_refused[SID] = (503, "manager_offline", "none")
+        h2, b = self.restarted(h, timing=fast(agent_hub_wait=3.0))
+        time.sleep(2.3)
+        b.go.set()
+        wait_until(lambda: len(h2.http.messages_to(MID, SID)) > 1, what="tried, and once more")
+        h2.http.send_refused.clear()
+        running(h2, asked)
 
 
 class WeChatTest(Cases, unittest.TestCase):

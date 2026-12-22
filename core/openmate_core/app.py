@@ -1180,7 +1180,6 @@ class ConnectorApp:
                             acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
                             self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
                             self._remember_account(acct)
-                        self.restored.set()
                         if recheck is not None:
                             log.info("a refused sign-in was taken again after %d check(s)", rechecks)
                         restore, recheck = False, None
@@ -1210,6 +1209,7 @@ class ConnectorApp:
                         backoff = min(backoff * 2, t.backoff_max)
                         continue
                 self._set_link(gen, "connecting")
+                self.restored.set()  # not before: a send is refused while the link still says expired
                 self._recheck_over(marker)  # the restore it waited for was taken
                 marker = None
                 up_at = [0.0]

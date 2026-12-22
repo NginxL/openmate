@@ -958,6 +958,7 @@ class AgentRunner:
         self._placing_mu = threading.Lock()
         self._stop = threading.Event()
         self._sign_in_by = time.monotonic() + app.timing.agent_timeout  # (_sign_in_back)
+        self._waited = (0.0, 0.0)  # from when to when the first round waited for the sign-in (_waited_since)
         self._wake = threading.Event()
         self._swept = 0.0  # when the requests waiting for their answers were last looked at (_tasks_sweep)
         self._thread: Optional[threading.Thread] = None
@@ -1067,6 +1068,10 @@ class AgentRunner:
         when the program stops meanwhile: the request stays as it is, for the next start."""
         self.app.restored.wait(max(0.0, self._sign_in_by - time.monotonic()))
         return not (self._stop.is_set() or self.app.closing.is_set())
+
+    def _waited_since(self, at: float) -> float:
+        """The seconds after `at` that the first round waited for the sign-in: not counted in a request's limits."""
+        return max(0.0, self._waited[1] - max(self._waited[0], at))
 
     def _tell_cut_off(self, lost: List[dict]) -> None:
         if not self._sign_in_back():
@@ -2547,7 +2552,8 @@ class AgentRunner:
             self._post_once(cur, "agent:%s:busy" % rid, BUSY_NOTE, **self._where(cur))
 
     def _bound_queue_deadline(self, run: dict) -> float:
-        return run["created"] + min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
+        most = min(BOUND_QUEUE_MAX_AGE, self.app.timing.agent_timeout)
+        return run["created"] + most + self._waited_since(run["created"])
 
     def _bound_worker(self, run: dict, target: tuple) -> None:
         try:
@@ -2581,7 +2587,9 @@ class AgentRunner:
         hub_wait = self.app.timing.agent_hub_wait
         read_since = run.get("bound_retry_since")
         send_since = run.get("bound_send_retry_since")
-        send_until = min(queue_until, send_since + hub_wait) if send_since is not None else queue_until
+        send_until = queue_until
+        if send_since is not None:
+            send_until = min(queue_until, send_since + hub_wait + self._waited_since(send_since))
         if not self.hub.available:
             self._fail(run["id"], "连不上 Persona，暂时无法转交这条请求。")
             return
@@ -2703,7 +2711,7 @@ class AgentRunner:
                 cur[retry + "_error"] = message
                 if now >= self._bound_queue_deadline(cur):
                     message = BOUND_QUEUE_TIMEOUT
-                elif now - since < self.app.timing.agent_hub_wait:
+                elif now - since - self._waited_since(since) < self.app.timing.agent_hub_wait:
                     self.store.run_put(cur)
                     return
         self._fail(run["id"], message)
@@ -4803,6 +4811,7 @@ class AgentRunner:
         (POLL_BACKOFF_MOST at most), then the polling goes on as before, its timeouts with it."""
         failed = 0
         wait = 0.0
+        first = True
         while not self._stop.is_set():
             self._wake.wait(self.app.timing.agent_poll)
             self._wake.clear()
@@ -4810,8 +4819,11 @@ class AgentRunner:
                 return
             if not self.enabled:
                 continue  # off here (the connector, or a member hub): runs left running are not answered from here
+            since = time.time()
             if not self._sign_in_back():
                 return
+            if first:
+                first, self._waited = False, (since, time.time())
             try:
                 self._round()
             except Exception as e:
@@ -4888,9 +4900,11 @@ class AgentRunner:
         now = time.time()
         bound = self._is_bound(run)
         send_until = run.get("send_wait_until") or 0
+        if send_until:
+            send_until += self._waited_since(send_until - t.agent_send_wait)
         held = float(run.get("card_hold") or 0)  # its turn ended on a card that waits for the owner (_turn_ended)
         if held:
-            if now - held > t.agent_approval_wait:
+            if now - held - self._waited_since(held) > t.agent_approval_wait:
                 self._timeout(run["id"])
                 return
             with self._mu:
@@ -4922,7 +4936,7 @@ class AgentRunner:
                     if not self.store.run_put(cur):
                         return
                     run = cur
-            if now - started > t.agent_timeout:
+            if now - started - self._waited_since(started) > t.agent_timeout:
                 self._timeout(run["id"])
                 return
         mid, sid = run["machine_id"], run["session_id"]
@@ -5840,6 +5854,8 @@ class AgentRunner:
         the run's progress message, edited in place (_progress), not the answer. image: a picture sent right after the
         answer's text, part of the same one reply (checked before anything goes out)."""
         self.app.restored.wait(REPLY_SIGN_IN_WAIT)  # (not back by then: refused below, and the Agent is told so)
+        if self._stop.is_set() or self.app.closing.is_set():  # nothing written: the next start would count it as sent
+            raise RPCError("扩展正在关闭，这条没有发出去，请稍后再回复一次")
         run = self.store.run_get(request.split(".", 1)[0])
         sid = (run or {}).get("session_id") or ""
         if run is not None and self._is_bound(run):
