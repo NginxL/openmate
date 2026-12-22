@@ -494,7 +494,7 @@ class ChannelBridge:
                 return False
             if not store.seen_add("stop:%s:%s" % (chat, row["id"])):
                 return True
-        threading.Thread(target=app.agent._on_stop, args=(row, epoch), name="openmate-agent-stop", daemon=True).start()
+        app.gate.spawn(app.agent._on_stop, (row, epoch), name="openmate-agent-stop")
         return True
 
     def _quote(self, chat: str, row: dict) -> str:
@@ -514,10 +514,11 @@ class ChannelBridge:
             self._queued.clear()
             while not self._stop.is_set() and not self.app.closing.is_set():
                 try:
-                    rows = self.app.store.channel_in_pending()
-                    if not rows:
-                        break
-                    self._hand_over(rows[0])
+                    with self.app.gate.unit("channel") as ok:  # (held here while the program drains: they are kept)
+                        rows = self.app.store.channel_in_pending() if ok else []
+                        if not rows:
+                            break
+                        self._hand_over(rows[0])
                 except _Later:
                     break  # tried again soon
                 except Exception:
@@ -607,7 +608,9 @@ class ChannelBridge:
             if why:
                 break
             wait = waits.pop(0) if len(waits) > 1 else (waits[0] if waits else 5.0)
-            if self._stop.wait(wait) or app.closing.is_set():
+            with app.gate.park():
+                self._stop.wait(wait)
+            if self._stop.is_set() or app.closing.is_set():
                 return  # left pending: handed over after the restart
         if why == "handed":
             with self._mu:
@@ -650,7 +653,9 @@ class ChannelBridge:
             if self._stop.is_set() or self.app.closing.is_set():
                 return
             try:
-                self._round()
+                with self.app.gate.unit("channel") as ok:
+                    if ok:
+                        self._round()
             except Exception:
                 if not self.app.closing.is_set():
                     log.exception("following the channel's questions failed")

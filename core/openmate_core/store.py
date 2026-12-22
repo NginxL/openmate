@@ -196,6 +196,11 @@ _SCHEMA = [
     # only a backend whose chats say one writes it
     "CREATE TABLE IF NOT EXISTS open_ids (open_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS open_ids_chat ON open_ids (chat_id)",
+    # what waits for the end of a drain or, when the program was stopped after it, for the next start (drain.py): kind
+    # "message", "recalled", "doc" (heard on the live link, in this order, for the account owner; ConnectorApp._heard),
+    # "sent" (a send the hub's ledger could not take yet; ConnectorApp._record_sent). A table of its own (a rollback)
+    "CREATE TABLE IF NOT EXISTS held (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
+    "owner TEXT NOT NULL DEFAULT '', at REAL NOT NULL, body TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS agent_bindings (
         chat_id TEXT PRIMARY KEY, owner TEXT NOT NULL, id TEXT NOT NULL,
         machine_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -1933,6 +1938,23 @@ class Store:
         r = self._one("SELECT COUNT(*) AS n FROM runs")
         return int(r["n"]) if r else 0
 
+    # ---- held over a drain ----
+
+    def held_put(self, kind: str, body: dict, owner: str = "", now: Optional[float] = None) -> int:
+        text = json.dumps(body, ensure_ascii=False)
+        return self._tx(lambda db: db.execute("INSERT INTO held (kind, owner, at, body) VALUES (?, ?, ?, ?)",
+                                              (kind, owner, now or time.time(), text)).lastrowid, count=False)
+
+    def held(self, kinds: Iterable[str], limit: int = -1) -> List[dict]:
+        """The oldest first."""
+        kinds = list(kinds)
+        rows = self._all("SELECT * FROM held WHERE kind IN (%s) ORDER BY seq LIMIT ?" % ",".join("?" * len(kinds)),
+                         (*kinds, limit))
+        return [dict(r, body=json.loads(r["body"])) for r in rows]
+
+    def held_drop(self, seq: int) -> None:
+        self._tx(lambda db: db.execute("DELETE FROM held WHERE seq = ?", (seq,)), count=False)
+
     # ---- handled-once keys ----
 
     def seen_has(self, key: str) -> bool:
@@ -2016,6 +2038,7 @@ class Store:
                           "owner_reactions", "owner_reads", "reaction_updates", "catchup_progress", "auto_answers",
                           "read_states"):
                 db.execute("DELETE FROM " + table)
+            db.execute("DELETE FROM held WHERE kind != 'sent'")  # (what went out as that account is the ledger's still)
             db.execute("DELETE FROM dismissed WHERE key LIKE 'chat:%'")  # its chats' 处理完 (and 恢复) marks
             # its history marks, and its name (the next one's is written next, when it has one)
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "

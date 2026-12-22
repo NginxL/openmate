@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any, Dict, Optional, Tuple
 
 from . import views
+from .drain import PAUSED, gate_of
 from .textutil import one_line
 from .ui import ChatsToday, account_epoch, day_start, owned
 
@@ -248,6 +249,17 @@ class TodayAPI:
         if app.store is None or getattr(app, "closing", threading.Event()).is_set():
             raise Refused(503, "not_ready", "扩展还在启动")
         q = urllib.parse.parse_qs(query)
+        if method == "POST" and route == "/done":
+            body = self._body(h)
+            with gate_of(app).unit("ui", wait=False) as ok:
+                if not ok:
+                    raise Refused(503, "busy", PAUSED)
+                return done(app, body)
+        with gate_of(app).free():
+            return self._read(app, method, route, q)
+
+    @staticmethod
+    def _read(app, method: str, route: str, q: Dict[str, list]) -> dict:
         if method == "GET" and route == "/today":
             return today(app)
         if method == "GET" and route == "/chat":
@@ -256,8 +268,6 @@ class TodayAPI:
             except ValueError:
                 most = 20
             return chat(app, (q.get("id") or [""])[0], (q.get("account") or [""])[0], most)
-        if method == "POST" and route == "/done":
-            return done(app, self._body(h))
         raise Refused(404, "not_found", "没有这个接口")
 
     @staticmethod

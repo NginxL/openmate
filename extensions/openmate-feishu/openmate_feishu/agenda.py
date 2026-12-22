@@ -12,6 +12,7 @@ import datetime as _dt
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from openmate_core.drain import gate_of
 from openmate_core.ui import Fresh, NotYet, Page, day_start, empty, row, snapshot_notice, snapshot_source, stat
 
 from .larkcli import CalendarError, LarkCLI
@@ -102,7 +103,7 @@ class Agenda:
                  spawn: Optional[Callable] = None):
         self.app = app
         self.clock = clock
-        self.cli = cli or LarkCLI(app.config)
+        self.cli = cli or LarkCLI(app.config, gate=gate_of(app))
         source = snapshot_source(str(app.tz), self.cli.setting, self.cli.profile)
         self._fresh = Fresh(self._read, AHEAD, STALE, clock=clock,
                             key=lambda: (source, day_start(self.app.tz, self.clock())), spawn=spawn, name="calendar",

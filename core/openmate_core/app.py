@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
@@ -28,8 +29,9 @@ from . import views
 from .agent import AgentRunner, settle_cut_off
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
-from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected,
-                      SignInRefused)
+from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, DocMention, Media, Message,
+                      RecentChatsPage, SendRejected, SignInRefused)
+from .drain import FINISH, MUST, NEW, PAUSED, Gate
 from .events import Changed
 from .hub import HubAPI, HubError
 from .linkwatch import NOTIFY_WAIT, LinkWatch
@@ -156,6 +158,12 @@ def _owed_merge(cur: list, new: list) -> None:
 
 
 PROTOCOL = 1
+HEARD = ("message", "recalled", "doc")  # what the live link hears and is kept during a drain (_heard)
+# the hub's calls that begin something (a send, a sign-in, a setting, a card's hold on an answer): none while the
+# program is to stop (drain.py). Every other call reads, and is never held up
+BEGINS = {"ui.action": "ui", "channel.send": "send", "connector.actions.do": "send",
+          "connector.actions.describe": "send", "connector.inbox.reply": "send", "connector.outbound.send": "send",
+          "connector.login.step": "sign-in", "connector.logout": "sign-in"}
 THREAD_MOST = 50
 THREAD_FILL_MOST = 50  # a thread's newest messages read back from the service at once (fill_thread)
 THREAD_FILL_AGAIN = 120.0  # …at most this often a thread
@@ -226,6 +234,8 @@ class ConnectorApp:
         self.cid = platform.connector_id
         self.timing = timing or Timing()
         self.env = env if env is not None else os.environ
+        self.gate = Gate(self.timing.pause_most)  # who is at work, and whether anything new may begin (drain.py)
+        self.gate.on_resume(self._replay_soon)
         self._make_backend = backend_factory or platform.make_backend
         self.manifest = load_manifest(platform.manifest_path)
         self.peer: Optional[Peer] = None
@@ -384,6 +394,9 @@ class ConnectorApp:
         self.today_api = None  # todayapi.TodayAPI, for a platform with today_api_callers and a socket from the host
         self.connector_on = True  # initialize's active.connectors names this connector (off: no link, no /agent)
         self.hub_role = "center"  # "member": another hub is primary, the chat-driven work (/agent, 代答) is its own
+        self._held_mu = threading.Lock()  # what the live link heard goes in at once, or behind what was kept (_heard)
+        self._held = False  # some of it is kept in the store, not handled yet
+        self._held_by: Optional[threading.Thread] = None
         self.hub_capabilities: frozenset = frozenset()  # initialize's hub.capabilities
         self.hub_scopes: Optional[frozenset] = None  # initialize's hub.scopes (None: a hub that does not say)
         self.link_watch = LinkWatch(self)  # tells the user when the live link stays down (linkwatch.py)
@@ -392,6 +405,7 @@ class ConnectorApp:
 
     def attach(self, peer: Peer) -> None:
         self.peer = peer
+        peer.around = self.gate.answering
 
     def handle(self, method: str, params: Any) -> Any:
         params = params if isinstance(params, dict) else {}
@@ -403,6 +417,22 @@ class ConnectorApp:
             raise RPCError("还没有 initialize", "not_initialized")
         if method == "ping":
             return {}
+        if method == "drain":  # the hub is about to stop this program (drain.py)
+            return self.gate.request(params)
+        kind, level = BEGINS.get(method), NEW
+        if method == "connector.tools.call" and params.get("name") == self.cid + "_agent_reply":
+            kind, level = "send", FINISH  # the answer of a request already taken: until "drained" was said
+        if kind is None:
+            with self.gate.free():
+                return self._call(method, params)
+        with self.gate.unit(kind, level, wait=False, answered=True) as ok:
+            if ok:
+                return self._call(method, params)
+        if method == "connector.outbound.send":
+            return {"outcome": "unavailable", "reason": PAUSED}
+        raise RPCError(PAUSED, "busy")
+
+    def _call(self, method: str, params: dict) -> Any:
         if method in ("ui.render", "ui.action"):  # the extension's pages and cards (ui.py), not the connector's
             if not self.ready.wait(STARTUP_WAIT):
                 raise RPCError("扩展还在启动，请稍后再试")
@@ -444,7 +474,7 @@ class ConnectorApp:
     def after(self, method: str, result: Any) -> None:
         if method == "initialize" and not self._started:
             self._started = True
-            threading.Thread(target=self._startup, name="openmate-startup", daemon=True).start()
+            self.gate.spawn(self._startup, name="openmate-startup", kind="start")
 
     def _initialize(self, params: dict) -> dict:
         if params.get("protocol") != PROTOCOL:
@@ -505,6 +535,8 @@ class ConnectorApp:
             try:
                 self.backend = self._make_backend(self.config, self.data_dir)
                 self.backend.secrets = dict(self.secrets)  # the manifest's secrets the user set, for the adapter
+                self.backend.gate = self.gate
+                self.gate.watch("inbound", self.backend.undelivered)
                 self.backend.on_credentials = self._credentials_rotated
                 self.backend.on_credentials_sync = self._credentials_rotated_now
                 self.backend.on_history = self._history_from_backend
@@ -534,6 +566,10 @@ class ConnectorApp:
             self.channel = ChannelBridge(self)
             self.people = People(self)
             self._owner = self.store.meta_get("account_id") or ""  # whose this store is
+            for row in self.store.held(("sent",)):  # not in the hub's ledger yet when the run before this one stopped
+                self.store.held_drop(row["seq"])
+                self.gate.spawn(self._record_sent, (row["body"],), name="openmate-sent", kind="ledger")
+            self._held = bool(self.store.held(HEARD, 1))  # heard and not handled then: once the link is up
             if self.backend is not None:
                 self.backend.core_account = self._owner
             creds = self._load_credentials()
@@ -576,7 +612,9 @@ class ConnectorApp:
             if not told and time.monotonic() - began >= self.timing.cut_off_alert_after:
                 told = True
                 self._cut_off_alert(time.monotonic() - began)
-            if self.closing.wait(wait):
+            with self.gate.park():  # (nothing was taken in yet: what is held stays held for the next start)
+                self.closing.wait(wait)
+            if self.closing.is_set():
                 return False
             wait = min(wait * 2, 5.0)
             left = settle_cut_off(self.store, left)
@@ -604,6 +642,9 @@ class ConnectorApp:
 
     def shutdown(self) -> None:
         self.closing.set()
+        if self.agent is not None:
+            self.agent._stop.set()  # before the gate lets go the starts a drain holds: they are the next start's
+        self.gate.close()  # whoever a drain held goes on, and finds the program closing
         self._done_wake.set()
         with self.lock:  # no hand-over begins after this (_take_in checks closing under this lock)
             self._handed.set()  # nothing waits on a sign-in's hand-over any more (closing says no to all of it)
@@ -678,10 +719,8 @@ class ConnectorApp:
         with self._creds_cv:  # numbered and queued at once: an older one can never take the place of a newer
             self._creds_seq += 1
             self._creds_next = (self._creds_gen, self._creds_seq, dict(creds))
-            if self._creds_writer is None:
-                self._creds_writer = threading.Thread(target=self._creds_write_loop, name="openmate-creds",
-                                                      daemon=True)
-                self._creds_writer.start()
+            if self._creds_writer is None:  # (counted till it is written: a renewed sign-in lost is a sign-in lost)
+                self._creds_writer = self.gate.spawn(self._creds_write_loop, name="openmate-creds", kind="sign-in")
 
     def _creds_write_loop(self) -> None:
         tries, last = 0, 0
@@ -730,7 +769,8 @@ class ConnectorApp:
     def _history_from_backend(self, msgs: list) -> None:
         """Messages the adapter hands over as history: kept like a catch-up read, never acted on."""
         try:
-            self.ingest(list(msgs), live=False)
+            with self.gate.unit("inbound", MUST):
+                self.ingest(list(msgs), live=False)
         except Exception:
             if not self.closing.is_set():
                 log.exception("the adapter's history could not be kept")
@@ -738,7 +778,8 @@ class ConnectorApp:
     def _history_for_account(self, msgs: list, account: str) -> None:
         """History the adapter says is this account's: kept only while it is the one signed in here."""
         try:
-            self.ingest(list(msgs), live=False, account=account)
+            with self.gate.unit("inbound", MUST):
+                self.ingest(list(msgs), live=False, account=account)
         except Exception:
             if not self.closing.is_set():
                 log.exception("the adapter's history could not be kept")
@@ -746,7 +787,8 @@ class ConnectorApp:
     def _credentials_rotated_now(self, creds: dict) -> bool:
         """Seal rotated credentials before the adapter uses them: in the caller's thread, in order with every other
         write. False when they were not written (a failure, or a logout or sign-in came first)."""
-        return self._seal_rotation(*self._rotation(creds))
+        with self.gate.unit("sign-in", MUST):
+            return self._seal_rotation(*self._rotation(creds))
 
     # ------------------------------------------------------------------ the sent-as-user ledger
 
@@ -776,7 +818,7 @@ class ConnectorApp:
             params["tone_card"] = tone_card
             if tone_card_version:
                 params["tone_card_version"] = int(tone_card_version)
-        threading.Thread(target=self._record_sent, args=(params,), name="openmate-sent", daemon=True).start()
+        self.gate.spawn(self._record_sent, (params,), name="openmate-sent", kind="ledger")
 
     def _record_sent(self, params: dict) -> None:
         waits = list(self.timing.sent_retry)
@@ -798,8 +840,17 @@ class ConnectorApp:
                     log.warning("sent.record failed (%s): the send is not in the hub's ledger", code or "error")
                     return
                 waits.pop(0)
-                if self.closing.wait(wait):
+                try:  # written down while it waits: a stop then leaves it to the next start (_startup)
+                    held = self.store.held_put("sent", params)
+                except Exception as e:
+                    log.warning("a send not in the hub's ledger yet could not be written down (%s)", type(e).__name__)
+                    held = 0
+                with self.gate.park() if held else contextlib.nullcontext():
+                    self.closing.wait(wait)
+                if self.closing.is_set():
                     return
+                if held:
+                    self.store.held_drop(held)
 
     def _emit_changed(self, scope: str) -> None:
         if self.peer is not None:
@@ -817,7 +868,7 @@ class ConnectorApp:
                     return
                 epoch = self._account_epoch  # that account's store: claimed for it only (AgentRunner)
             try:
-                self.agent.on_doc_mention(mention, epoch)
+                self._heard("doc", mention, epoch, lambda: self.agent.on_doc_mention(mention, epoch))
             except Exception:
                 log.exception("a document mention was not taken")
 
@@ -859,7 +910,7 @@ class ConnectorApp:
         if self.store is None or self.closing.is_set() or not chat_id:
             return
         try:
-            with self.owned(None, owner=account) as ok:
+            with self.gate.unit("inbound", MUST), self.owned(None, owner=account) as ok:
                 if not ok:
                     return
                 self.store.chat_gone(str(chat_id))
@@ -920,7 +971,9 @@ class ConnectorApp:
         while not self.closing.wait(wait):
             wait = self.timing.prune_every
             try:
-                self.prune_messages()
+                with self.gate.unit("prune") as ok:
+                    if ok:
+                        self.prune_messages()
             except Exception:
                 if not self.closing.is_set():
                     log.exception("pruning the local messages failed")
@@ -933,7 +986,7 @@ class ConnectorApp:
         with self._done_mu:  # finish before the account's store is wiped or closed
             if self.closing.is_set():
                 return 0
-            gone = self.store.prune_messages(days, now=now, stopping=self.closing.is_set)
+            gone = self.store.prune_messages(days, now=now, stopping=lambda: self.closing.is_set() or self.gate.paused)
         if gone:
             log.info("%d local message(s) older than %d day(s) deleted", gone, days)
         return gone
@@ -958,7 +1011,8 @@ class ConnectorApp:
             if self.closing.is_set():
                 return
             try:  # before the skip below: a link that is not up is just what it looks at
-                self.link_watch.tick()
+                with self.gate.unit("notice"):  # (what it tells the user is written down as it goes)
+                    self.link_watch.tick()
             except Exception:
                 self.link_watch.rest()  # its next look after a check period, never at once again
                 if not self.closing.is_set():
@@ -984,7 +1038,8 @@ class ConnectorApp:
                 if not self._catchup_running and (work is None or work.complete):
                     self._missed_flush()  # @s kept for later (the hour not over, a send to try again)
             try:
-                n = self._done_round(None if ask else heard)
+                with self.gate.unit("marks"):
+                    n = self._done_round(None if ask else heard)
                 if n:
                     log.info("%d need(s) marked done in the service's client: 处理完", n)
             except CredentialsExpired:
@@ -1106,7 +1161,7 @@ class ConnectorApp:
 
     def _set_link(self, gen: int, state: str, reason: str = "") -> None:
         at = time.time()
-        with self._wipe_mu:
+        with self.gate.unit("store", MUST), self._wipe_mu:
             with self.lock:
                 if gen != self._gen or self.closing.is_set():
                     return
@@ -1147,26 +1202,30 @@ class ConnectorApp:
                 kind, reason = "down", "连接断开了"
                 if restore:
                     try:
-                        # asked of the service, nothing taken yet: the adapter's session and any renewed credentials
-                        # wait for the checks below (a refused sign-in's check must find the same account)
-                        ready = self.backend.prepare_restore(dict(self._credentials or {}))
-                        # checked and kept at once, never between a sign-in's (or a logout's) steps: one that came
-                        # while this restore asked the service starts its own link (gen), and this one leaves the
-                        # store alone
-                        with self._login_lock:
-                            if stop.is_set() or gen != self._gen:
-                                self._drop_restore(ready)
-                                return  # signed out or in again meanwhile: this restore is not the account's any more
-                            if recheck is not None and (ready.account.id != recheck[0]
-                                                        or self._account_epoch != recheck[1]):
-                                # the saved sign-in tried again is not the account the link was for: never taken
-                                self._drop_restore(ready)
-                                log.warning("a refused sign-in tried again came back as another account: left expired")
-                                self._set_link(gen, "expired", CredentialsExpired().message)
-                                return
-                            acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
-                            self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
-                            self._remember_account(acct)
+                        # (one piece of work for a drain: a sign-in the service renewed is never left untaken)
+                        with self.gate.unit("sign-in", MUST):
+                            # asked of the service, nothing taken yet: the adapter's session and any renewed credentials
+                            # wait for the checks below (a refused sign-in's check must find the same account)
+                            ready = self.backend.prepare_restore(dict(self._credentials or {}))
+                            # checked and kept at once, never between a sign-in's (or a logout's) steps: one that came
+                            # while this restore asked the service starts its own link (gen), and this one leaves the
+                            # store alone
+                            with self._login_lock:
+                                if stop.is_set() or gen != self._gen:
+                                    self._drop_restore(ready)
+                                    return  # signed out or in again meanwhile: this restore is not the account's now
+                                if recheck is not None and (ready.account.id != recheck[0]
+                                                            or self._account_epoch != recheck[1]):
+                                    # the saved sign-in tried again is not the account the link was for: never taken
+                                    self._drop_restore(ready)
+                                    log.warning("a refused sign-in tried again came back as another account: left "
+                                                "expired")
+                                    self._set_link(gen, "expired", CredentialsExpired().message)
+                                    return
+                                acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
+                                # a sign-in stopped half-way may have left another account's store
+                                self._bind_account(acct)
+                                self._remember_account(acct)
                         if recheck is not None:
                             log.info("a refused sign-in was taken again after %d check(s)", rechecks)
                         restore, recheck = False, None
@@ -1209,6 +1268,7 @@ class ConnectorApp:
                         up_at[0] = time.monotonic()
                         rechecks = 0
                         self._set_link(gen, "up")
+                        self._replay_soon()  # what a drain left unhandled, a stop after it too
                         self._request_catch_up(gen)
                     elif state == "expired":
                         self._set_link(gen, "expired", why or CredentialsExpired().message)
@@ -1330,12 +1390,14 @@ class ConnectorApp:
     def owned(self, epoch: Optional[int], account: str = "", owner: str = ""):
         """Hold off an account switch's wipe (and the store's close) while writing down what a read or a live line of
         one account brought: yields owns(epoch, account, owner). Only store work under it, nothing that waits on the
-        network. A sign-in's hand-over is waited for first (settle)."""
-        if not self.settle():
-            yield False  # closing: no write, and no wait for the lock either
-            return
-        with self._wipe_mu:
-            yield self.owns(epoch, account, owner, settle=False)
+        network. A sign-in's hand-over is waited for first (settle), and, once a drain said the program is safe to
+        stop, the end of that pause (drain.py: a background read's next write)."""
+        with self.gate.unit("store", FINISH) as ok:
+            if not ok or not self.settle():
+                yield False  # closing: no write, and no wait for the lock either
+                return
+            with self._wipe_mu:
+                yield self.owns(epoch, account, owner, settle=False)
 
     def _bind_account(self, acct: Account) -> None:
         """The store belongs to this account from now on: another account's chats and marks are forgotten first, in
@@ -1380,18 +1442,98 @@ class ConnectorApp:
         if gen != self._gen:
             return
         try:
-            now = time.time()
-            sent = float(msg.at or 0)
-            sent_at = min(now, sent) if sent > 0 else 0.0
-            new_chat = self._new_in_store(msg, epoch)
-            self.ingest([msg], live=True, epoch=epoch, live_receipt=(gen, now, sent_at))
-            if new_chat:
-                self._read_page_before(msg, epoch)
+            self._heard("message", msg, epoch, lambda: self._take_live(gen, msg, epoch, time.time()))
         except Exception:
             if not self.closing.is_set():
                 log.exception("a live message could not be stored")
                 self._owe(msg, epoch)
             raise  # not taken: the backend must not count it delivered (it is delivered again, or read as history)
+
+    def _take_live(self, gen: int, msg: Message, epoch: Optional[int], now: float) -> None:
+        """now: when it was heard."""
+        sent = float(msg.at or 0)
+        sent_at = min(now, sent) if sent > 0 else 0.0
+        new_chat = self._new_in_store(msg, epoch)
+        self.ingest([msg], live=True, epoch=epoch, live_receipt=(gen, now, sent_at))
+        if new_chat:
+            self._read_page_before(msg, epoch)
+
+    # ------------------------------------------------------------------ what the live link hears during a drain
+
+    def _heard(self, kind: str, item, epoch: Optional[int], handle) -> None:
+        """Something the live link heard and the service will not say again (HEARD): handled now, or, while a drain lets
+        nothing new begin and behind what was kept so before, written down, to be handled in its turn (_replay_held)
+        once the drain is called off, by the next process when it is not. Raises when it was neither (closing, or the
+        store failed)."""
+        with self.gate.unit("inbound", MUST):
+            with self._held_mu:
+                keep = self._held or self.gate.paused
+                if keep:
+                    with self.owned(epoch) as ok:
+                        if ok:
+                            self.store.held_put(kind, item if isinstance(item, dict) else dataclasses.asdict(item),
+                                                self._owner)
+                            self._held = True
+                    if not ok and self.closing.is_set():
+                        raise RuntimeError("the program is closing")
+            if not keep:
+                handle()
+        if keep and not self.gate.paused:
+            self._replay_soon()
+
+    def _replay_soon(self) -> None:
+        with self._held_mu:
+            if self._held and self._held_by is None and not self.closing.is_set():
+                self._held_by = threading.Thread(target=self._replay_held, name="openmate-held", daemon=True)
+                self._held_by.start()
+
+    def _replay_held(self) -> None:
+        """What was kept (_heard), handled one by one in the order it was heard, each as if heard now; a row goes only
+        after it was handled. Cut off in between, it is handled again and nothing comes of it twice: a message stored as
+        live is not new any more (Store.add_messages), a request, a stop and a recall are claimed once
+        (Store.seen_add)."""
+        try:
+            while True:
+                with self.gate.unit("inbound") as ok:
+                    if not ok:
+                        return
+                    with self._held_mu:
+                        rows = self.store.held(HEARD, 1)
+                        if not rows:
+                            self._held, self._held_by = False, None  # what comes now is handled at once again
+                            return
+                    self._take_held(rows[0])
+                    self.store.held_drop(rows[0]["seq"])
+        except Exception:
+            if not self.closing.is_set():
+                log.exception("what was heard during a drain could not all be handled: tried again with the next one")
+        finally:
+            with self._held_mu:
+                if self._held_by is threading.current_thread():
+                    self._held_by = None
+
+    def _take_held(self, row: dict) -> None:
+        kind, body, epoch = row["kind"], row["body"], self.account_epoch()
+        if row["owner"] != self._owner:
+            return  # another account's by now
+        msg = None
+        for wait in (0.2, 1.0, 0.0):  # (a store busy for a moment; never for ever: all later ones wait behind it)
+            try:
+                if kind == "recalled":
+                    self.agent.on_recalled(body["chat_id"], body["message_id"], epoch)
+                elif kind == "doc":
+                    self.agent.on_doc_mention(_made(DocMention, body), epoch)
+                else:
+                    msg = _made(Message, dict(body, media=[_made(Media, m) for m in body.get("media") or []]))
+                    self._take_live(self._gen, msg, epoch, float(row["at"]))
+                return
+            except Exception:
+                if self.closing.is_set():
+                    raise
+                log.exception("something heard during a drain could not be handled")
+            self.closing.wait(wait)
+        if msg is not None:
+            self._owe(msg, epoch)
 
     # ------------------------------------------------------------------ live messages not stored, read again
 
@@ -1742,7 +1884,8 @@ class ConnectorApp:
 
     def _on_live_recalled(self, gen: int, chat_id: str, message_id: str, epoch: int) -> None:
         if gen == self._gen and self.agent is not None:
-            self.agent.on_recalled(chat_id, message_id, epoch)
+            self._heard("recalled", {"chat_id": chat_id, "message_id": message_id}, epoch,
+                        lambda: self.agent.on_recalled(chat_id, message_id, epoch))
 
     def _next_link(self) -> int:
         """A new generation of the link (call with self.lock held): signed in again, signed out, given up or closing.
@@ -2498,7 +2641,8 @@ class ConnectorApp:
         if self.store is None:
             return
         try:
-            self._missed_flush_now()
+            with self.gate.unit("notice"):
+                self._missed_flush_now()
         except Exception as e:  # noqa: BLE001 (what is noted stays for the next time)
             if not self.closing.is_set():
                 log.info("the @s that 自动代答 never saw could not be weighed (%s)", type(e).__name__)
@@ -4801,6 +4945,11 @@ def _history_key(raw: str) -> tuple:
 
 TOPIC_ROWS = 300  # a group's newest lines an Inbox read looks at when its topics are items of their own
 TOPIC_PAGE_MOST = 20000  # a topic's lines its page reads at most (all a store keeps of one, in practice)
+
+
+def _made(cls, d: dict):
+    """A dataclass from its asdict (one written by another version may have other fields)."""
+    return cls(**{f.name: d[f.name] for f in dataclasses.fields(cls) if f.name in d})
 
 
 def _id_list(v: Any) -> List[str]:

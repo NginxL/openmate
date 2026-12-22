@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from openmate_core.drain import gate_of
 from openmate_core.hub import HubError
 
 from . import starkmesh
@@ -67,7 +68,9 @@ class StarkMeshAlerts:
         while self._running():
             next_check = time.monotonic() + CHECK_EVERY
             try:
-                self.check()
+                with gate_of(self.app).unit("starkmesh_alerts") as ok:  # (an alert sent is written down before the end)
+                    if ok:
+                        self.check()
             except Exception as e:
                 self._log_error("check", type(e).__name__)
             else:

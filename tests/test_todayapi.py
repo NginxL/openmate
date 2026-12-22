@@ -104,6 +104,11 @@ class TodayAPITest(unittest.TestCase):
         d = self.signed_in()
         acct = d["account"]
         v = {n["chat"]: n["version"] for n in d["needs"]}["chat_example_dm_a"]
+        self.h.hub.request("drain", {"action": "drain"})  # (drain.py: reads go on, nothing new is marked)
+        self.assertEqual(self.call("GET", "/today")[0], 200)
+        body = {"chat": "chat_example_dm_a", "version": v, "account": acct}
+        self.assertEqual(self.call("POST", "/done", body)[0], 503)
+        self.h.hub.request("drain", {"action": "resume"})
         self.assertEqual(self.call("POST", "/done", {"chat": "chat_example_dm_a", "version": v, "account": acct}), (200, {"ok": True}))
         self.assertNotIn("chat_example_dm_a", [n["chat"] for n in self.call("GET", "/today")[1]["needs"]])
         self.assertEqual(self.call("POST", "/done", {"chat": "chat_example_dm_a", "version": v, "account": acct}), (200, {"ok": True}),

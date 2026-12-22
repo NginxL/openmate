@@ -381,6 +381,16 @@ class ReadTest(Base):
 
 
 class WriteTest(Base):
+    def test_nothing_goes_out_while_the_program_is_to_stop(self):
+        cid = "0f8e2a1c-1111-4222-8333-444455557777"
+        self.h.hub.request("drain", {"action": "drain"})
+        status, out = self.send("chat_example_dm_a", "下午三点见", cid)
+        self.assertEqual((status, self.world.sent), (503, []))
+        self.assertIn("什么都没有做", out["error"])
+        self.get("conversations")  # reads go on
+        self.h.hub.request("drain", {"action": "resume"})
+        self.assertEqual(self.send("chat_example_dm_a", "下午三点见", cid)[0], 200)
+
     def test_a_text_goes_once_per_client_id_as_the_users_own(self):
         cid = "0f8e2a1c-1111-4222-8333-444455556666"
         status, out = self.send("chat_example_dm_a", "下午三点见", cid)

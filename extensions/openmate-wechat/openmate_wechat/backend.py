@@ -371,6 +371,7 @@ class WeChatBackend(Backend):
         self._closed = False
         self._groups_full_at = 0.0  # the last time the contacts' group list was read (this run)
         self._ready_for: Optional[Native] = None  # the program that has the sign-in (restored or just signed in)
+        self._events: Any = None  # the queue of the listen under way (undelivered)
         # pictures, voice notes, videos and files, fetched into data/media (see media.py)
         self.fetcher = wm.Fetcher(media_dir, self.store.db, self._media_call, self._media_fetched,
                                   voice_cmd=voice_cmd)
@@ -731,8 +732,12 @@ class WeChatBackend(Backend):
             raise
         held = False  # a live message the core did not take: the cursor stays where it was, so it comes again
         self._media_upkeep()
+        self._events, taken = events, False
         try:
             while not stop.is_set():
+                if taken:
+                    events.task_done()  # the one before is handled whole, its cursor kept (undelivered)
+                    taken = False
                 if time.time() >= self._groups_check_at:  # while online too, quiet or not: every 6 hours
                     self._groups_check_at = time.time() + GROUPS_CHECK_EVERY
                     if self.me and self._groups_stale():
@@ -742,6 +747,7 @@ class WeChatBackend(Backend):
                     ev = events.get(timeout=1.0)
                 except Exception:
                     continue
+                taken = True
                 if ev is None:
                     raise BackendError("微信组件退出了，正在重新连接", "unreachable")
                 if ev.get("gen") != gen:
@@ -789,12 +795,19 @@ class WeChatBackend(Backend):
                 elif kind == "auth_lost":
                     raise CredentialsExpired(EXPIRED)
         finally:
+            if self._events is events:
+                self._events = None  # what is left in it is read again from the kept cursor
             n.unsubscribe(gen)
             if n.alive():
                 try:
                     n.call("stop", timeout=5, gen=gen)
                 except NativeError:
                     pass
+
+    def undelivered(self) -> int:
+        events, link = self._events, self._native
+        return (events.unfinished_tasks if events is not None else 0) + getattr(link, "handling", 0) \
+            + int(time.monotonic() - getattr(link, "event_at", float("-inf")) < self.BURST)
 
     def _on_event(self, ev: dict, on_message: OnMessage, me: str = "") -> bool:
         """Keep the message; give a live one to the core first (so a history read can't take it before /agent and

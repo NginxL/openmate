@@ -641,11 +641,11 @@ class ConnectorRetentionTest(unittest.TestCase):
         request = Message("502", CHAT, 2, text="@我 进度怎样？", sender_id="user_example_b", at_me=True,
                           parent_id="501", at=self.now)
         with patch.object(self.app.backend, "quoted_message") as lookup, \
-                patch("openmate_core.agent.threading.Thread") as worker:
+                patch.object(self.app.gate, "spawn") as worker:
             self.app.ingest([request], live=True)
             lookup.assert_not_called()
-            self.assertEqual(worker.call_args.kwargs["target"], agent._auto_start)
-            worker.return_value.start.assert_called_once()
+            worker.assert_called_once()
+            self.assertEqual(worker.call_args.args[0], agent._auto_start)
 
     def test_wechat_missing_quote_is_not_ours_and_never_asks_the_service(self):
         self.app.platform = openmate_wechat.platform()

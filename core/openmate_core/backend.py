@@ -15,6 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .drain import OPEN, Gate
+
 
 # ---- data ----
 
@@ -276,6 +278,8 @@ class Backend(abc.ABC):
     saved_credentials: Optional[Dict] = None
     #: Set by the core too: the account its own store belongs to ("" before any sign-in), the same check's other half
     core_account: str = ""
+    #: Set by the core: the drain's gate (drain.py), for an adapter with background work of its own a stop must not cut.
+    gate: Gate = OPEN
     #: This adapter can identify recalled request messages.
     reports_recalls: bool = False
     #: Set by the core before anything else is called: the manifest's secrets the user set (name → value), such as a
@@ -392,6 +396,15 @@ class Backend(abc.ABC):
                            on_recalled: OnRecalled) -> None:
         """Like listen, with an optional recall callback bound to this connection's account generation."""
         self.listen(on_message, on_link, stop)
+
+    #: What comes in a burst comes this close together: so soon after one thing the next may be in the connection's
+    #: buffer, read by nobody yet (undelivered counts it as one more)
+    BURST = 0.05
+
+    def undelivered(self) -> int:
+        """How many things the live link took from the service (acked, or past its cursor) are not handed to the core
+        yet: held in memory only, they would be lost with the program (drain.py). Must not wait."""
+        return 0
 
     # reads
 

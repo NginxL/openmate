@@ -4,6 +4,8 @@ import logging
 import threading
 import time
 
+from openmate_core.drain import gate_of
+
 from . import cli_watch
 from .larkcli import CalendarError, LarkCLI, look_awake
 
@@ -20,7 +22,7 @@ class Stopped(Exception):
 class SyncWorker:
     def __init__(self, app, cli=None, clock=time.time, on_change=None):
         self.app = app
-        self.cli = cli or LarkCLI(app.config, store=app.store)
+        self.cli = cli or LarkCLI(app.config, store=app.store, gate=gate_of(app))
         self.clock = clock
         self.on_change = on_change or (lambda: None)
         self.looked = float("-inf")
@@ -78,7 +80,9 @@ class SyncWorker:
             return
         self._round_errors = set()
         try:
-            work()
+            with gate_of(self.app).unit(self.setting) as ok:  # (held here while the program drains)
+                if ok:
+                    work()
         except Stopped:
             pass
         except CalendarError as error:
@@ -94,6 +98,7 @@ class SyncWorker:
             self._round.release()
 
     def read(self, args):
+        gate_of(self.app).breathe()  # (a round cut off between two reads is read again from its start)
         if not self.running():
             raise Stopped()
         return self.cli.read(args)

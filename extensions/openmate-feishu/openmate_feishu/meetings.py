@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from openmate_core.drain import gate_of
 from openmate_core.ui import empty, row
 from openmate_core.views import rfc3339
 
@@ -114,7 +115,7 @@ class SyncStopped(Exception):
 class Meetings:
     def __init__(self, app, cli=None, clock=time.time, on_change=None):
         self.app = app
-        self.cli = cli or LarkCLI(app.config, store=app.store)
+        self.cli = cli or LarkCLI(app.config, store=app.store, gate=gate_of(app))
         self.db = MeetingStore(app.store)
         self.clock = clock
         self.on_change = on_change or (lambda: None)
@@ -178,6 +179,7 @@ class Meetings:
         return self.enabled and not self.app.closing.is_set()
 
     def _read(self, args, timeout=25):
+        gate_of(self.app).breathe()  # (what a round read is kept meeting by meeting: _save)
         if not self._running():
             raise SyncStopped()
         return _data(self.cli.read(args, timeout))
@@ -219,7 +221,9 @@ class Meetings:
         # missing for one of them is "auth" too): it keeps it
         paused = self._paused if probe else None
         try:
-            work()
+            with gate_of(self.app).unit("meetings") as ok:  # (held here while the program drains)
+                if ok:
+                    work()
         except SyncStopped:
             paused = self._paused  # stopped midway: says nothing either way
         except CalendarError as e:

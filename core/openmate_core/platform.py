@@ -227,6 +227,7 @@ class Timing:
     agent_doubt_lookup: float = 20.0  # minimum interval between fresh snapshots used as negative evidence
     agent_doubt_cleanup: float = 300.0  # keep looking for the replaced or stopped start
     agent_send_wait: float = 120.0  # time to see an uncertain or queued follow-up in the transcript
+    pause_most: float = 300.0  # a drain neither resumed nor followed by a stop ends by itself after this (drain.py)
     warm_pages: bool = True  # the pages read what they show in the background right after the start
     agent_model_wait: float = 4.0  # a reply waits this long at most for the hub to list its session's model
     agent_settle: float = 8.0  # a session quiet this long after it answered: its status says whether the turn ended

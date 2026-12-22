@@ -1472,6 +1472,12 @@ class LarkXBackend(Backend):
         self.deliver_failed = 0
         self.deliver_untaken = 0
         self.deliver_backlog_peak = 0
+        # what the service was told we have and the core has not (undelivered): frames being decoded, the queues of the
+        # connections whose deliveries go on, thread notices waiting for their message (when each came)
+        self._decoding = 0
+        self._frame_at = float("-inf")  # when the last one came (BURST)
+        self._inboxes: List["queue.Queue"] = []
+        self._noticed: Dict[object, float] = {}
 
     # ------------------------------------------------------------ the session
 
@@ -1760,6 +1766,7 @@ class LarkXBackend(Backend):
         except Exception as e:
             raise self._net(e, "准备实时连接")
         inbox: "queue.Queue" = queue.Queue()
+        self._inboxes.append(inbox)
         worker = threading.Thread(target=self._deliver, args=(inbox, client, me, on_message, on_recalled),
                                   name="openmate-larkx-deliver", daemon=True)
         worker.start()
@@ -1819,7 +1826,12 @@ class LarkXBackend(Backend):
             try:
                 async for raw in ws:
                     mark_up()
-                    await self._frame(client, ws, raw, inbox)
+                    self._decoding += 1  # (acked in there, queued at its end)
+                    self._frame_at = time.monotonic()
+                    try:
+                        await self._frame(client, ws, raw, inbox)
+                    finally:
+                        self._decoding -= 1
             except exc.ConnectionClosed:
                 pass
         finally:
@@ -1854,6 +1866,12 @@ class LarkXBackend(Backend):
             await ws.close()
         except Exception:
             pass
+
+    def undelivered(self) -> int:
+        since = self.gate.since  # a notice after the drain began is none of its (busy groups give them all the time)
+        return self._decoding + sum(q.unfinished_tasks for q in list(self._inboxes)) \
+            + sum(1 for at in list(self._noticed.values()) if at <= since) \
+            + int(time.monotonic() - self._frame_at < self.BURST)
 
     async def _frame(self, client, ws, raw, inbox: "queue.Queue") -> None:
         d = self.lx.decoders
@@ -1935,16 +1953,20 @@ class LarkXBackend(Backend):
         goes on; the connection checks that this thread lives (_watch_stop)."""
         noted: Dict[str, float] = {}
         what = [""]  # the kind of item being handed over (a message, a doc mention, a group change…)
-        while True:
-            what[0] = ""
-            try:
-                if not self._deliver_one(inbox, client, me, on_message, on_recalled, noted, what):
-                    return
-            except Exception as e:  # one item's failure never ends the deliveries after it
-                self.deliver_failed += 1
-                kind = what[0] or "turn"
-                self._deliver_note(noted, "item:%s:%s" % (kind, type(e).__name__), "a pushed %s could not be handed "
-                                   "over (%s; %d items in this run)", kind, type(e).__name__, self.deliver_failed)
+        try:
+            while True:
+                what[0] = ""
+                try:
+                    if not self._deliver_one(inbox, client, me, on_message, on_recalled, noted, what):
+                        return
+                except Exception as e:  # one item's failure never ends the deliveries after it
+                    self.deliver_failed += 1
+                    kind = what[0] or "turn"
+                    self._deliver_note(noted, "item:%s:%s" % (kind, type(e).__name__), "a pushed %s could not be handed "
+                                       "over (%s; %d items in this run)", kind, type(e).__name__, self.deliver_failed)
+        finally:
+            if inbox in self._inboxes:
+                self._inboxes.remove(inbox)  # (what is left in it is nobody's any more: the catch-up reads it)
 
     @staticmethod
     def _deliver_note(noted: Dict[str, float], key: str, fmt: str, *args) -> None:
@@ -1972,6 +1994,13 @@ class LarkXBackend(Backend):
             item = inbox.get(timeout=CARD_DUE_EVERY if self._card_due else GROUPS_SPACING)
         except queue.Empty:
             return True
+        try:
+            return self._hand_over(item, inbox, client, me, on_message, on_recalled, noted, what)
+        finally:
+            inbox.task_done()  # (undelivered)
+
+    def _hand_over(self, item: Optional[dict], inbox: "queue.Queue", client, me: Account, on_message, on_recalled,
+                   noted: Dict[str, float], what: Optional[list]) -> bool:
         if item is None:
             return False
         if what is not None:
@@ -2110,7 +2139,15 @@ class LarkXBackend(Backend):
         if not mid or mid in self._pushed:
             return
 
+        waiting = object()
+
         def later() -> None:
+            try:
+                fetch()
+            finally:
+                self._noticed.pop(waiting, None)
+
+        def fetch() -> None:
             if mid in self._pushed:
                 return
             now = time.monotonic()
@@ -2139,7 +2176,12 @@ class LarkXBackend(Backend):
 
         t = threading.Timer(THREAD_FETCH_WAIT, later)
         t.daemon = True
-        t.start()
+        self._noticed[waiting] = time.monotonic()
+        try:
+            t.start()
+        except BaseException:
+            self._noticed.pop(waiting, None)
+            raise
 
     # ------------------------------------------------------------ every group (自动代答's list)
 

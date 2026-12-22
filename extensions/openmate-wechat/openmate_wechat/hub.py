@@ -482,6 +482,8 @@ class HubLink:
         self._subs: Dict[int, "queue.Queue[Optional[dict]]"] = {}
         self._listens: Dict[int, _Listen] = {}
         self._alive = False
+        self.handling = 0  # events read off the log and not queued yet (the backend's undelivered)…
+        self.event_at = float("-inf")  # …and when the last one was read
         # our own sends: the hub's message ids and WeChat's ids they answered with, and their texts by chat
         self._own_hub: Dict[str, float] = {}
         self._own_server: Dict[str, float] = {}
@@ -1342,7 +1344,12 @@ class HubLink:
                     handling, handling_ev = cur, ev
                     # committed before this stream was taken: kept while not listening, history only
                     replay = stamp(ev.get("createdAt")) < taken - TAKEN_SLACK
-                    signal = self._on_event(gen, ev, stop, replay=replay)
+                    self.handling += 1
+                    self.event_at = time.monotonic()
+                    try:
+                        signal = self._on_event(gen, ev, stop, replay=replay)
+                    finally:
+                        self.handling -= 1
                     if signal == "disconnected":
                         disconnected = True
                         soft_down_at = None

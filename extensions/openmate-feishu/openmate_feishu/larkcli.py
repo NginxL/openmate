@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Callable, Optional
 
+from openmate_core.drain import FINISH, OPEN, Gate
+
 log = logging.getLogger("openmate.larkcli")
 TIMEOUT = 25
 MISSING = "没找到 lark-cli：先在这台电脑上安装飞书 lark-cli，或在扩展设置里填它的路径（lark_cli）"
@@ -166,7 +168,8 @@ def doc_content(data) -> str:
 
 
 class LarkCLI:
-    def __init__(self, config: dict, run: Callable = subprocess.run, store=None):
+    def __init__(self, config: dict, run: Callable = subprocess.run, store=None, gate: Gate = OPEN):
+        self.gate = gate
         self.setting = str(config.get("lark_cli") or "").strip()
         self.profile = str(config.get("lark_cli_profile") or "").strip()
         self._run = run
@@ -244,6 +247,13 @@ class LarkCLI:
 
     def call(self, args, timeout: float = TIMEOUT):
         """Return data from the CLI envelope, or the top-level auth status object."""
+        # a drain waits for it: lark-cli killed while it renews its token is what signs the profile out (Wake)
+        with self.gate.unit("lark-cli", FINISH) as ok:
+            if not ok:
+                raise CalendarError("扩展正在关闭", "timeout", refused=True)
+            return self._call(args, timeout)
+
+    def _call(self, args, timeout: float):
         if _WAKE.look():
             raise CalendarError("电脑刚唤醒，lark-cli 稍后再试", "timeout", refused=True)
         began = time.monotonic()

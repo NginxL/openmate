@@ -139,6 +139,8 @@ def _start_services(app):
                         pass
         return notify
 
+    if getattr(app.backend, "cli", None) is not None:
+        app.backend.cli.gate = app.gate  # (made with the backend, before it had one)
     # the three readers' identity checks tell it when lark-cli's user sign-in is gone, and back (cli_watch.py)
     app.cli_watch = CliWatch(app)
     for name, service_class, pages in (

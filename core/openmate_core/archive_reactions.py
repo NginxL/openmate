@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import views
 from .backend import BackendError
+from .drain import MUST, gate_of
 
 log = logging.getLogger("openmate.reactions")
 
@@ -62,6 +63,7 @@ class ReactionArchive:
         self._pending: set = set()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        gate_of(app).watch("reactions", lambda: len(self._pending))  # kept in memory only till they are read
 
     def heard(self, message_ids: List[str]) -> None:
         """Backend.on_own_reactions: returns at once (the listener's thread)."""
@@ -87,12 +89,13 @@ class ReactionArchive:
             self._wake.clear()
             if app.closing.wait(DEBOUNCE):
                 return
-            with self._mu:
-                ids, self._pending = sorted(self._pending), set()
-            try:
-                self.read(ids)
-            except Exception:
-                log.exception("reactions read again for the archive failed")
+            with gate_of(app).unit("reactions", MUST):
+                with self._mu:
+                    ids, self._pending = sorted(self._pending), set()
+                try:
+                    self.read(ids)
+                except Exception:
+                    log.exception("reactions read again for the archive failed")
 
     def read(self, message_ids: List[str]) -> int:
         """Read these messages' reactions again and keep those that changed; how many were kept."""

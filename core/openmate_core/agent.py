@@ -1018,8 +1018,7 @@ class AgentRunner:
             for run in self.store.runs_in_state(["forwarded"]):
                 if not run.get("noted") and time.time() - float(run.get("created") or 0) < self.app.timing.agent_keep:
                     # handed on, then cut off before the thread was told: told now (once: the send journal's key)
-                    threading.Thread(target=self._forward_noted, args=(run["id"],), name="openmate-agent-forward",
-                                     daemon=True).start()
+                    self.app.gate.spawn(self._forward_noted, (run["id"],), name="openmate-agent-forward")
         resumed = len(self.store.runs_in_state(["running"]))
         if resumed:
             log.info("resuming %d running /agent request(s)", resumed)
@@ -1054,7 +1053,7 @@ class AgentRunner:
                 go = self._resume_forward
             else:
                 go = self._resume_start
-            threading.Thread(target=go, args=(run,), name="openmate-agent-start", daemon=True).start()
+            self.app.gate.spawn(go, (run,), name="openmate-agent-start")
         for run in lost:
             # Cut off by a restart before the conversation was surely started: starting it again could start two.
             with self._lock(run["id"]):
@@ -1647,11 +1646,9 @@ class AgentRunner:
             self.store.run_put(run)
             ended = self._ended_target(run, row)
         self._prune()
-        threading.Thread(target=self._start_run, args=(run, row, epoch), name="openmate-agent-start",
-                         daemon=True).start()
+        self.app.gate.spawn(self._start_run, (run, row, epoch), name="openmate-agent-start")
         if ended is not None:  # (its own thread: never in the way of the request)
-            threading.Thread(target=self._promote_unread, args=(ended,), name="openmate-agent-unread",
-                             daemon=True).start()
+            self.app.gate.spawn(self._promote_unread, (ended,), name="openmate-agent-unread")
 
     def _ended_target(self, run: dict, row: dict) -> Optional[dict]:
         """agent_unread_promote: the earlier /agent run a follow-up asks about, in its topic or by quoting it, when
@@ -1715,8 +1712,7 @@ class AgentRunner:
             self.store.seen_add("recalled:%s:%s" % (chat_id, message_id))
             runs = self.store.runs_for_request(chat_id, message_id)
         if runs:
-            threading.Thread(target=self._stop_recalled_runs, args=(runs, epoch), name="openmate-agent-recall",
-                             daemon=True).start()
+            self.app.gate.spawn(self._stop_recalled_runs, (runs, epoch), name="openmate-agent-recall")
 
     def _stop_recalled_runs(self, runs: List[dict], epoch: int) -> None:
         try:
@@ -1740,7 +1736,7 @@ class AgentRunner:
         with self.app.owned(epoch) as ok:
             taken = ok and self.store.seen_add("stop:%s:%s" % (row["chat_id"], row["id"]))
         if taken:
-            threading.Thread(target=self._on_stop, args=(row, epoch, run_id), name="openmate-agent-stop", daemon=True).start()
+            self.app.gate.spawn(self._on_stop, (row, epoch, run_id), name="openmate-agent-stop")
 
     # ---------------------------------------------------------------- 自动代答
 
@@ -1769,9 +1765,8 @@ class AgentRunner:
                     or self.store.sent_message(row["id"], self.app.cid + "_send")):
                 return
         for run in runs:
-            threading.Thread(target=self._stop_run, args=(run, row),
-                             kwargs={"stop_reason": USER_REPLY_STOP, "epoch": epoch},
-                             name="openmate-agent-user-reply", daemon=True).start()
+            self.app.gate.spawn(self._stop_run, (run, row), {"stop_reason": USER_REPLY_STOP, "epoch": epoch},
+                                name="openmate-agent-user-reply")
 
     def _guest(self, run: dict) -> bool:
         return run.get("kind") in QUIET_KINDS and not self.auto_full
@@ -1851,8 +1846,7 @@ class AgentRunner:
         with self.app.owned(epoch) as ok:
             if not ok or self._recalled(chat_id, row["id"]) or not self.store.seen_add("auto:%s:%s" % (chat_id, row["id"])):
                 return
-        threading.Thread(target=self._auto_start, args=(row, text, now, epoch), name="openmate-agent-auto",
-                         daemon=True).start()
+        self.app.gate.spawn(self._auto_start, (row, text, now, epoch), name="openmate-agent-auto")
 
     def _bot_unanswerable(self, text: str) -> str:
         """Why a bot's @ is left for the user ("" when it may be answered): it asks nothing (a report, a result, what
@@ -2023,7 +2017,7 @@ class AgentRunner:
         with self.app.owned(epoch) as ok:
             if not ok or not self.store.seen_add("doc:%s" % m.id):
                 return
-        threading.Thread(target=self._doc_start, args=(m, now, epoch), name="openmate-agent-doc", daemon=True).start()
+        self.app.gate.spawn(self._doc_start, (m, now, epoch), name="openmate-agent-doc")
 
     def _doc_start(self, m, now: float, epoch: Optional[int] = None) -> None:
         if not self.app.owns(epoch):
@@ -2483,8 +2477,7 @@ class AgentRunner:
                 if target in self._bound_starting:
                     continue
                 self._bound_starting.add(target)
-            threading.Thread(target=self._bound_worker, args=(run, target), name="openmate-agent-bound",
-                             daemon=True).start()
+            self.app.gate.spawn(self._bound_worker, (run, target), name="openmate-agent-bound")
 
     def _bound_queue_notice(self, run: dict) -> None:
         key = "agent:%s:queued" % run["id"]
@@ -2495,7 +2488,7 @@ class AgentRunner:
             if not self.app.closing.is_set() and self._state(run["id"]) == "starting" and self._current_binding(run):
                 self._post_once(run, key, "Persona 会话正在忙，已排队。", **self._where(run))
 
-        threading.Thread(target=notify, name="openmate-agent-queue-notice", daemon=True).start()
+        self.app.gate.spawn(notify, name="openmate-agent-queue-notice")
 
     def _turn_under_way(self, run_ids: List[str]) -> bool:
         """One of these runs is still in its conversation's turn: running, neither waiting for a card's owner nor for
@@ -2940,6 +2933,10 @@ class AgentRunner:
         # an earlier try of this operation may have run (one before a restart too): no answer then proves it did not
         doubtful = bool((run.get("start_doubt") or {}).get("op_sent_at"))
         while not self._stop.is_set() and self._may_submit(run, epoch):
+            if self.app.gate.paused and self._goes_on(run["id"]):
+                deadline += self.app.gate.breathe()  # nothing new is asked during a drain: here, or after the restart
+                if self.app.closing.is_set():
+                    return
             attempt = 0.0
             if time.time() < deadline and self._hub_up(run["id"], deadline) and time.time() < deadline:
                 retry_until = run["created"] + (t.agent_fresh if reopened else t.agent_hub_wait)
@@ -3026,7 +3023,7 @@ class AgentRunner:
                             tries += 1
                             wait = routing.backoff_wait(fo, tries, e.retry_after)
                             log.info("/agent %s: try %d on the same candidate in %.1fs", run["id"], tries + 1, wait)
-                            self._stop.wait(min(wait, max(0.0, deadline - time.time())))
+                            deadline += self._rest(min(wait, max(0.0, deadline - time.time())), run["id"])
                             continue
                         if clean:
                             self._clear_submit(run, sending)
@@ -3047,7 +3044,7 @@ class AgentRunner:
                         self._fail(run["id"], GONE_RESTART_FAILED if run.get("gone_restart")
                                    else named or "没能启动 Agent：%s" % (e.message or "hub 拒绝了请求"))
                         return
-                    self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+                    deadline += self._rest(min(t.agent_hub_probe, max(0.0, deadline - time.time())), run["id"])
                     continue
             if op and self._start_uncertain(run):
                 break
@@ -3224,7 +3221,13 @@ class AgentRunner:
         earlier = run.get("waiting_start") or self._topic_doubt(run)
         if not earlier:
             return True
-        run["waiting_start"] = earlier
+        if run.get("waiting_start") != earlier:
+            run["waiting_start"] = earlier
+            with self._lock(run["id"]):  # kept, so a restart meanwhile goes on waiting
+                cur = self.store.run_get(run["id"])
+                if cur is not None and cur["state"] == "starting":
+                    cur["waiting_start"] = earlier
+                    self.store.run_put(cur)
         t = self.app.timing
         deadline = time.monotonic() + 3 * t.agent_hub_wait
         log.info("/agent start reconciliation %s: waiting for %s", run["id"], earlier)
@@ -3235,7 +3238,7 @@ class AgentRunner:
                 return False
             if current.get("session_id"):
                 return True
-            self._stop.wait(t.agent_hub_probe)
+            deadline += self._rest(t.agent_hub_probe, run["id"])
         return False
 
     @staticmethod
@@ -3378,7 +3381,7 @@ class AgentRunner:
                                 log.info("/agent start reconciliation %s: re-open", run["id"])
                                 self._watch_old_start(reopened, ref, reopened["start_doubt"]["cleanup_until"])
                                 return reopened
-            self._stop.wait(max(0.0, min(t.agent_hub_probe, deadline - time.monotonic())))
+            deadline += self._rest(max(0.0, min(t.agent_hub_probe, deadline - time.monotonic())), run["id"])
         if not self._stop.is_set():
             log.info("/agent start reconciliation %s: deadline (%s)", run["id"], "clear" if absent else "uncertain")
             current = self.store.run_get(run["id"])
@@ -3465,9 +3468,9 @@ class AgentRunner:
                         return
                 except HubError as e:
                     log.info("/agent start reconciliation %s: cleanup probe HTTP %s", run["id"], e.status)
-                self._stop.wait(min(t.agent_doubt_lookup, max(0.0, deadline - time.monotonic())))
+                deadline += self._rest(min(t.agent_doubt_lookup, max(0.0, deadline - time.monotonic())))
 
-        threading.Thread(target=watch, name="openmate-agent-start-cleanup", daemon=True).start()
+        self.app.gate.spawn(watch, name="openmate-agent-start-cleanup")
 
     def _images_dir(self, run_id: str) -> str:
         return os.path.join(str(getattr(self.app, "data_dir", "") or ""), "agent-images", run_id)
@@ -3624,6 +3627,26 @@ class AgentRunner:
         account's sign-in wiped it while the hub was waited for or asked)."""
         return self.app.owns(epoch) and self._state(run["id"]) not in ("stopped", "")
 
+    # ---- a start during a drain (drain.py)
+
+    def _goes_on(self, run_id: str) -> bool:
+        """Whether the start, cut off just now, goes on by itself at the next start of the program: nothing of it is on
+        its way, and what it keeps in the store says how (_resume_cut_off)."""
+        run = self.store.run_get(run_id) if not self._stop.is_set() else None
+        return (run is not None and run["state"] == "starting" and not self._is_bound(run)
+                and bool(self._resume_how(run)))
+
+    def _rest(self, seconds: float, run_id: str = "") -> float:
+        """A wait of a start (the hub away, an answer looked for again). Where a restart would go on with it (_goes_on;
+        no run: work a restart takes up, or can do without), it does not keep a drain waiting, and is held till that
+        is over; the seconds so held come back, for the start's own deadline."""
+        if run_id and not self._goes_on(run_id):
+            self._stop.wait(seconds)
+            return 0.0
+        with self.app.gate.park() as held:
+            self._stop.wait(seconds)
+        return held[0]
+
     def _hub_up(self, run_id: str, deadline: float) -> bool:
         """Wait until the hub answers; False when it did not by the deadline, or the request was stopped (or wiped by
         another account's sign-in) meanwhile."""
@@ -3640,7 +3663,7 @@ class AgentRunner:
             left = deadline - time.time()
             if left <= 0:
                 return False
-            self._stop.wait(min(t.agent_hub_probe, left))
+            self._rest(min(t.agent_hub_probe, left), run_id)
 
     def _start_op(self, run: dict, prompt: str, epoch: Optional[int]):
         """(run, op id, prompt) of a new conversation's start: made once and kept with the run, so every try (and a
@@ -3907,7 +3930,7 @@ class AgentRunner:
         with self.app.owned(epoch) as ok:
             taken = ok and self.store.seen_add("routes:%s:%s" % (row["chat_id"], row["id"]))
         if taken:
-            threading.Thread(target=self._routes_reply, args=(row, epoch), name="openmate-agent-routes", daemon=True).start()
+            self.app.gate.spawn(self._routes_reply, (row, epoch), name="openmate-agent-routes")
 
     def routes_list(self) -> str:
         """The routes as the chat may read them: prefixes, aliases, each route's and model alias's 「启动器 · 模型
@@ -4191,7 +4214,7 @@ class AgentRunner:
                 if retry:
                     reporting = self._reporting(conv)
                     if reporting is None:
-                        self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+                        deadline += self._rest(min(t.agent_hub_probe, max(0.0, deadline - time.time())), run_id)
                         continue
                     if reporting == "stopped":
                         self._mark_forward_stopped(run_id)
@@ -4237,7 +4260,7 @@ class AgentRunner:
                         self._fail(run_id, "没能把这条追问转给 Agent：%s。" % _hub_words(e))
                         return True
                     retry = True
-                    self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.time())))
+                    deadline += self._rest(min(t.agent_hub_probe, max(0.0, deadline - time.time())), run_id)
             else:
                 return True
         if check_delivery:
@@ -4307,7 +4330,7 @@ class AgentRunner:
                     log.info("/agent send reconciliation %s: found", run["id"])
                     return True
                 log.info("/agent send reconciliation %s: not seen", run["id"])
-            self._stop.wait(min(t.agent_hub_probe, max(0.0, deadline - time.monotonic())))
+            deadline += self._rest(min(t.agent_hub_probe, max(0.0, deadline - time.monotonic())), run["id"])
         if not self._stop.is_set():
             log.info("/agent send reconciliation %s: deadline", run["id"])
             self._fail(run["id"], "在 Agent 会话里还没看到这条追问，消息可能稍后送达。")
@@ -4396,8 +4419,7 @@ class AgentRunner:
                     self.store.run_put(cur)
         if taken:
             # its 🤔 goes (the newer request's answers it now), never a ✅ of its own; not in the way of the send
-            threading.Thread(target=self._end_reaction, args=(prev_id, "stopped"), name="openmate-agent-reaction",
-                             daemon=True).start()
+            self.app.gate.spawn(self._end_reaction, (prev_id, "stopped"), name="openmate-agent-reaction")
         return True
 
     def _latest_seq(self, mid: str, sid: str, *, strict: bool = False, timeout: Optional[float] = None) -> int:
@@ -4790,7 +4812,9 @@ class AgentRunner:
             if not self.enabled:
                 continue  # off here (the connector, or a member hub): runs left running are not answered from here
             try:
-                self._round()
+                with self.app.gate.unit("agent") as ok:  # (held here while the program drains)
+                    if ok:
+                        self._round()
             except Exception as e:
                 failed += 1
                 # the wait before doubled, never a power of the count: a thread failing for a day stays a float
@@ -4824,8 +4848,8 @@ class AgentRunner:
             except Exception:
                 log.exception("/agent: the notes of follow-ups waiting on a busy turn could not be posted")
         for run in self.store.runs_in_state(["running"]):
-            if self._stop.is_set():
-                return
+            if self._stop.is_set() or self.app.gate.paused:
+                return  # (a drain waits for this round: the others are read when it is over, or after the restart)
             try:
                 self._poll(run)
             except HubError as e:

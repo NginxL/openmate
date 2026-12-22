@@ -11,6 +11,7 @@ Both sides send requests: the hub calls the program (initialize, connector.*), t
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import logging
@@ -20,8 +21,9 @@ from typing import Any, Callable, Dict, Optional
 
 log = logging.getLogger("openmate.wire")
 
-# Methods answered on the reader thread, in order: nothing after initialize is read before it is answered.
-INLINE_METHODS = frozenset({"initialize", "manifest", "ping"})
+# Methods answered on the reader thread, in order: nothing after initialize is read before it is answered. drain
+# (drain.py) never waits, and must be answered though every thread of the pool is busy; its calls stay in order.
+INLINE_METHODS = frozenset({"initialize", "manifest", "ping", "drain"})
 
 
 class RPCError(Exception):
@@ -78,6 +80,7 @@ class Peer:
         self._ids = itertools.count(1)
         self._prefix = prefix
         self._closed = threading.Event()
+        self.around: Callable[[], Any] = contextlib.nullcontext  # a context around each request and its answer's writing
 
     # ---- reading ----
 
@@ -152,6 +155,10 @@ class Peer:
         p.event.set()
 
     def _answer(self, rid: Any, method: str, params: Any) -> None:
+        with self.around():
+            self._answer_now(rid, method, params)
+
+    def _answer_now(self, rid: Any, method: str, params: Any) -> None:
         try:
             result = self._handler(method, params)
             reply = {"id": rid, "result": result if result is not None else {}}

@@ -53,6 +53,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from openmate_core import images, views
 from openmate_core.backend import BackendError, Chat, Message, SendRejected
+from openmate_core.drain import PAUSED, gate_of
 from openmate_core.textutil import one_line, rfc3339
 from openmate_core.todayapi import link_state
 from openmate_core.wire import RPCError
@@ -303,10 +304,17 @@ class Messaging:
             raise Problem(501, "不支持这个操作", "unsupported")
         epoch, owner = _account(app, q)
         if method == "GET":
-            out = self._get(app, epoch, owner, seg, q)
-            if not app.owns(epoch, owner=owner):  # another account came in while it was read (a hand-over in
-                raise _account_changed()                # progress is waited for: its wipe comes before the generation)
-            return out
+            with gate_of(app).free():
+                out = self._get(app, epoch, owner, seg, q)
+                if not app.owns(epoch, owner=owner):  # another account came in while it was read (a hand-over in
+                    raise _account_changed()            # progress is waited for: its wipe comes before the generation)
+                return out
+        with gate_of(app).unit("send", wait=False) as ok:
+            if not ok:  # (nothing was sent: the App says so, and the user sends it again)
+                raise Problem(503, PAUSED)
+            return self._post(app, epoch, owner, seg, q, body)
+
+    def _post(self, app, epoch: int, owner: str, seg: List[str], q: Dict[str, str], body: bytes):
         n = len(seg)
         if n == 3 and seg[0] == "conversations" and seg[2] == "messages":
             return self.send_text(app, epoch, owner, seg[1], _json(body))
