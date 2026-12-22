@@ -69,6 +69,7 @@ MOST_AT_ONCE = 8  # requests served at once (a page may wait on Feishu)
 UPLOADS_AT_ONCE = 2  # of them with an attachment's bytes in memory (sent, or fetched for the App)
 READ_WAIT = 30.0  # a connection that sends nothing this long is closed
 DRAIN_WAIT = 3.0  # stop() waits this long at most for the requests in flight
+REST_WAIT = 2.0  # what is still coming of a refused request's body is taken this long at most (_rest)
 JSON_MOST = 64 << 10  # a JSON body
 FILE_MOST = 30 << 20  # an attachment's bytes (the backend's FILE_MOST)
 MEDIA_MOST = 25 << 20  # a picture or file fetched for the App (matefeishu_media's MEDIA_MOST)
@@ -195,12 +196,15 @@ class Messaging:
 
             def do_POST(self) -> None:
                 source._handle(self, "POST")
+                _rest(self)
 
             def do_PUT(self) -> None:
                 source._handle(self, "PUT")
+                _rest(self)
 
             def do_DELETE(self) -> None:
                 source._handle(self, "DELETE")
+                _rest(self)
 
         try:
             if stat.S_ISSOCK(os.lstat(self.path).st_mode):
@@ -1299,10 +1303,30 @@ def _body(h, most: int) -> bytes:
         raise Problem(400, "Content-Length 不对")
     if n < 0 or n > most:
         raise Problem(413, "请求太大了")
+    h.body_taken = True
     data = h.rfile.read(n) if n else b""
     if len(data) != n:
         raise Problem(400, "请求没有传完")
     return data
+
+
+def _rest(h) -> None:
+    """After an answer given before the request's body was read (a refusal): what still comes of the body is dropped,
+    for REST_WAIT at most. Closed at once, a caller still sending it could meet a broken pipe instead of the answer
+    (the manager's proxy then says 502, not what was refused and why)."""
+    if getattr(h, "body_taken", False):
+        return
+    try:
+        left = int(h.headers.get("Content-Length") or "0")
+        until = time.monotonic() + REST_WAIT
+        while left > 0 and time.monotonic() < until:
+            h.connection.settimeout(max(0.01, until - time.monotonic()))
+            got = len(h.rfile.read1(min(left, 64 << 10)))
+            if not got:
+                return  # the caller has its answer and went away
+            left -= got
+    except (OSError, ValueError):
+        pass
 
 
 def _send_json(h, status: int, body: dict, close: bool = False) -> None:

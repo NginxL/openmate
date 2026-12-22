@@ -15,8 +15,10 @@ import shutil
 import socket
 import struct
 import tempfile
+import time
 import unittest
 import zlib
+from unittest.mock import patch
 
 from harness import Harness, wait_until
 
@@ -459,6 +461,34 @@ class WriteTest(Base):
         self.assertEqual(self.world.sent, [])
         self.assertEqual(self.world.reactions, [])
         self.assertEqual(self.send("chat_example_dm_a", "hi", cid)[0], 200, "the same client id from the phone")
+
+    def test_a_refusal_reaches_a_caller_still_sending_its_body(self):
+        path = "conversations/chat_example_dm_a/attachments?kind=image&name=a.png&client_id=bbbbbbbb-0000-4000-8000-000000000002"
+        for size, headers, want in ((60, {}, 403), (3 << 20, {}, 403), (messaging.FILE_MOST + 1, PHONE, 413)):
+            conn = _UnixHTTP(self.sock)
+            conn.putrequest("POST", PREFIX + path)
+            for k, v in dict(headers, **{"Content-Length": str(size)}).items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            time.sleep(0.05)  # refused by now
+            conn.send(b"x" * size)  # (closed after the refusal: a broken pipe here, the answer never read)
+            r = conn.getresponse()
+            self.assertEqual((r.status, "error" in json.loads(r.read())), (want, True), size)
+            conn.close()
+
+    def test_a_refused_body_that_never_comes_is_not_waited_for_long(self):
+        with patch.object(messaging, "REST_WAIT", 0.2), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(15)
+            s.connect(self.sock)
+            s.sendall(("POST %smessages/x/reactions HTTP/1.1\r\nContent-Length: 10\r\n\r\n" % PREFIX).encode())
+            began, got = time.monotonic(), b""
+            while True:  # until it is closed
+                part = s.recv(4096)
+                if not part:
+                    break
+                got += part
+            self.assertIn(b" 403 ", got.split(b"\r\n")[0])
+            self.assertLess(time.monotonic() - began, 5.0)  # (READ_WAIT is 30)
 
     def test_the_account_and_the_chat_are_checked_first(self):
         me = self.world.me.id
