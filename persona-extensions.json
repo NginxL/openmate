@@ -830,8 +830,8 @@
       "packages": [
         {
           "url": "packages/openmate-feishu/0.11.117/openmate-feishu-0.11.117.tar.gz",
-          "sha256": "f212158e1f7c9d1d6ebebbf86eae90cab946d3ad873aa39f1ed5389aee979222",
-          "size": 636084
+          "sha256": "ce2f926f80c31743bc4eae018061ec30fb47fc8a8a1b19fe71b5b43bd1f86527",
+          "size": 636411
         }
       ]
     },
@@ -1257,8 +1257,8 @@
       "packages": [
         {
           "url": "packages/openmate-wechat/0.1.111/openmate-wechat-0.1.111.tar.gz",
-          "sha256": "8789c6eb5f9b3f9f6b355bcc56c21ae3dc46c4b45f3d694e0fc311bdc582ce42",
-          "size": 462644
+          "sha256": "cf2b281eea95aff73fd98ee36bb696136acec566c400220fc74c0f5dbfbc8ffb",
+          "size": 462966
         }
       ]
     }
