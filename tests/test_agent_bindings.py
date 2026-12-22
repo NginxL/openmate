@@ -181,12 +181,18 @@ class BindingRoutingTest(unittest.TestCase):
 
     def test_context_since_delivery_caps_at_40_and_reads_an_old_quote(self):
         h = bound(self)
+
+        def noted(n):  # the turn's own notice (no reply), said after its run is done, is one of the chat's lines too
+            wait_until(lambda: sum("没有用回复工具发结果" in r["text"] for r in h.app.store.messages_before(TEAM, None, 50)) == n,
+                       what="the notice stored, before the lines that follow it")
+
         first = ask(h, "/agent 第一条请求")
         running(h, first)
         binding_id = h.app.store.agent_binding(TEAM, h.app._owner)["id"]
         wait_until(lambda: h.app.store.agent_binding(TEAM, h.app._owner)["last_seq"], what="context cursor")
         h.http.end_turn(SID)
         state(h, first, "done")
+        noted(1)
         small = h.world.push(TEAM, "user_example_a", "唯一新消息")
         second = ask(h, "/agent 第二条请求")
         running(h, second)
@@ -197,6 +203,7 @@ class BindingRoutingTest(unittest.TestCase):
         self.assertEqual(h.app.store.agent_binding(TEAM, h.app._owner)["id"], binding_id)
         h.http.end_turn(SID)
         state(h, second, "done")
+        noted(2)
         old_quote = h.world.make(TEAM, "user_example_a", "缓存之外的旧引用", ago=3600)
         for i in range(43):
             h.world.push(TEAM, "user_example_a", "参考-%02d" % i)
