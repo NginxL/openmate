@@ -234,6 +234,7 @@ def _with_lead(text: str, lead: str) -> str:
 PROGRESS_DONE_MARK = "✅ 已完成，结果见后面的回复"
 STOP_WORDS = ("/stop", "/停止", "/停")
 FORWARDED_NOTE = "已转给正在做这件事的 Agent"
+REPLY_SIGN_IN_WAIT = 20.0  # a reply through the tool waits this long for the sign-in after a start (reply_tool)
 NOTE_RETRY = 60.0  # seconds between tries of a note that surely did not go out
 HELD_NOTE = "；它那台电脑上有个确认还没处理，处理后它才会看到这条"
 BUSY_NOTE = "上一条还在处理中，这条已经接着发给它了"  # agent_busy_notice
@@ -956,6 +957,7 @@ class AgentRunner:
         self._placing: Dict[Tuple[str, str], list] = {}  # _place: one at a time per thread ([lock, users])
         self._placing_mu = threading.Lock()
         self._stop = threading.Event()
+        self._sign_in_by = time.monotonic() + app.timing.agent_timeout  # (_sign_in_back)
         self._wake = threading.Event()
         self._swept = 0.0  # when the requests waiting for their answers were last looked at (_tasks_sweep)
         self._thread: Optional[threading.Thread] = None
@@ -1055,9 +1057,26 @@ class AgentRunner:
             else:
                 go = self._resume_start
             threading.Thread(target=go, args=(run,), name="openmate-agent-start", daemon=True).start()
+        if lost:
+            threading.Thread(target=self._tell_cut_off, args=(lost,), name="openmate-agent-start", daemon=True).start()
+
+    def _sign_in_back(self) -> bool:
+        """Right after a start nothing can be sent until the saved sign-in is taken again (ConnectorApp.restored: some
+        seconds, longer while the service is away). What ends a request and says so waits for it here first, at most as
+        long as a request may take (agent_timeout): decided before, its words would be refused and never go out. False
+        when the program stops meanwhile: the request stays as it is, for the next start."""
+        self.app.restored.wait(max(0.0, self._sign_in_by - time.monotonic()))
+        return not (self._stop.is_set() or self.app.closing.is_set())
+
+    def _tell_cut_off(self, lost: List[dict]) -> None:
+        if not self._sign_in_back():
+            return
         for run in lost:
             # Cut off by a restart before the conversation was surely started: starting it again could start two.
             with self._lock(run["id"]):
+                run = self.store.run_get(run["id"])
+                if run is None or run["state"] != "starting":
+                    continue
                 run["state"] = "failed"
                 run["error"] = "restart"
                 self.store.run_put(run)
@@ -4331,6 +4350,8 @@ class AgentRunner:
     def _forward_noted(self, run_id: str) -> None:
         """Tell the thread the follow-up was handed on (once: the send journal's key), and take the 🤔 back for ✅.
         Kept as told once it went out or may have; one that surely did not is tried again later (_retry_notes)."""
+        if not self._sign_in_back():
+            return
         cur = self.store.run_get(run_id)
         if cur is None or cur["state"] != "forwarded" or cur.get("noted"):
             return
@@ -4789,6 +4810,8 @@ class AgentRunner:
                 return
             if not self.enabled:
                 continue  # off here (the connector, or a member hub): runs left running are not answered from here
+            if not self._sign_in_back():
+                return
             try:
                 self._round()
             except Exception as e:
@@ -5444,6 +5467,8 @@ class AgentRunner:
                     self.store.run_put(cur)
 
     def _fail(self, run_id: str, message: str, *, silent: bool = False, require_unanswered: bool = False) -> None:
+        if not self._sign_in_back():
+            return
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] not in ACTIVE:
@@ -5814,6 +5839,7 @@ class AgentRunner:
         """<connector>_agent_reply: only the run this request id names, and only while it may still reply. progress:
         the run's progress message, edited in place (_progress), not the answer. image: a picture sent right after the
         answer's text, part of the same one reply (checked before anything goes out)."""
+        self.app.restored.wait(REPLY_SIGN_IN_WAIT)  # (not back by then: refused below, and the Agent is told so)
         run = self.store.run_get(request.split(".", 1)[0])
         sid = (run or {}).get("session_id") or ""
         if run is not None and self._is_bound(run):

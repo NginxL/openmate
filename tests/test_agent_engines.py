@@ -641,9 +641,12 @@ class EngineEndConfirmationTest(unittest.TestCase):
     def open_runner(self):
         self.store = Store(self.store_path)
         self.addCleanup(self.store.close)
+        signed_in = threading.Event()
+        signed_in.set()
         self.agent = AgentRunner(SimpleNamespace(config={"agent": True, "agent_reply_header": ""},
                                                  platform=SimpleNamespace(name="飞书"), backend=None,
-                                                 hub=self.hub, store=self.store, timing=self.timing))
+                                                 hub=self.hub, store=self.store, timing=self.timing,
+                                                 restored=signed_in, closing=threading.Event()))
         self.agent._post_once = self.posts
 
     def restart_at(self, elapsed_settles):

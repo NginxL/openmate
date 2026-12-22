@@ -749,6 +749,31 @@ class SignOutReplayTest(Base):
         self.assertEqual(h.app.store.runs_for_request("wxid_friend", old["serverId"]), [])
 
 
+class RestartTest(Base):
+    def test_an_answer_waits_for_agentwechat_after_a_restart(self):
+        kw = dict(platform=platform(), initialize=False,
+                  backend_factory=lambda cfg, data: wb.WeChatBackend(None, data, hub_url=self.hub.url))
+        h = Harness(self, config={"agent": True}, **kw)
+        h.initialize(secrets={"hub_token": self.hub.token})
+        h.sign_in()
+        self.hub.message("wxid_friend", "/agent 上线时间？", direction="outgoing")
+        self.assertTrue(wait_until(lambda: h.app.store.runs_in_state(["running"])))
+        sid = h.app.store.runs_in_state(["running"])[0]["session_id"]
+        h.close()
+        h.http.add(sid, "assistant", "text", "周四上午")
+        h.http.end_turn(sid)
+        self.hub.authenticated = False  # AgentWechat restarted too: not signed in yet
+        h2 = h.restart(**kw)
+        h2.initialize(secrets={"hub_token": self.hub.token})
+        time.sleep(0.5)
+        self.assertEqual(len(h2.app.store.runs_in_state(["running"])), 1)
+        self.hub.authenticated = True
+        answers = lambda: [r[2] for r in self.hub.sent("/sends") if r[0] == "POST" and "周四上午" in r[2]["text"]]
+        self.assertTrue(wait_until(answers, timeout=10))
+        time.sleep(0.3)
+        self.assertEqual(len(answers()), 1)
+
+
 class LinkRecoveryTest(Base):
     soft_down = ("down", "AgentWechat 暂时连不上微信，正在重连")
     up = ("up", "")

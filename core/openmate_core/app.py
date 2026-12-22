@@ -308,6 +308,10 @@ class ConnectorApp:
         self._missed_mu = threading.Lock()  # one weighing of the @s to tell at a time (_missed_flush)
         self._tail_wait: Dict[str, Tuple[int, float]] = {}  # chat → (sweep reads failed in a row, monotonic time of the next)
         self._link_up = threading.Event()
+        # cleared from a start with a saved sign-in until the adapter took it, or it is given up: a send before that is
+        # refused there, before it leaves (AgentRunner._sign_in_back waits for it)
+        self.restored = threading.Event()
+        self.restored.set()
         self._done_heard: set = set()  # chats the live link heard marked done in the service's client: ask about them
         self._done_ask = False  # ask the service about every chat that needs the user (after a catch-up)
         self._done_wake = threading.Event()
@@ -537,6 +541,8 @@ class ConnectorApp:
             if self.backend is not None:
                 self.backend.core_account = self._owner
             creds = self._load_credentials()
+            if self.creds == "error":
+                self.restored.clear()  # saved, and not readable now: the next start may read it
             if creds is not None:
                 self._credentials = creds
                 if self.backend is not None:
@@ -604,6 +610,9 @@ class ConnectorApp:
 
     def shutdown(self) -> None:
         self.closing.set()
+        if self.agent is not None:
+            self.agent._stop.set()  # first: what waits for the sign-in ends as stopped, kept for the next start
+        self.restored.set()
         self._done_wake.set()
         with self.lock:  # no hand-over begins after this (_take_in checks closing under this lock)
             self._handed.set()  # nothing waits on a sign-in's hand-over any more (closing says no to all of it)
@@ -1094,6 +1103,10 @@ class ConnectorApp:
                 self.link_watch.saw("connecting")
                 self._link_up.clear()
             self._record_catch_up_boundary(started)
+        if restore:
+            self.restored.clear()
+        else:
+            self.restored.set()
         threading.Thread(target=self._link_loop, args=(gen, stop, restore), name="openmate-link", daemon=True).start()
 
     def _record_catch_up_boundary(self, at: float, only_if_missing: bool = False) -> None:
@@ -1167,6 +1180,7 @@ class ConnectorApp:
                             acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
                             self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
                             self._remember_account(acct)
+                        self.restored.set()
                         if recheck is not None:
                             log.info("a refused sign-in was taken again after %d check(s)", rechecks)
                         restore, recheck = False, None
@@ -1244,6 +1258,7 @@ class ConnectorApp:
                 stop.wait(backoff)
                 backoff = min(backoff * 2, t.backoff_max)
         finally:
+            self.restored.set()  # taken above, or given up (an expired sign-in, another link's now)
             self._recheck_over(marker)
 
     @staticmethod
@@ -3158,6 +3173,7 @@ class ConnectorApp:
             if self.backend is not None:
                 self.backend.saved_credentials = None  # gone for good now (a failed delete keeps it, for the checks)
         self.creds = "none"
+        self.restored.set()
         self.account = None
         self.mark_changed("inbox")
         return {}
