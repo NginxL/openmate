@@ -1126,7 +1126,8 @@ class AgentRunner:
         self._stop.set()
         self._wake.set()
         th = self._thread
-        if th is not None and th is not threading.current_thread():
+        # (one made and not running yet, by a start under way, cannot be joined: it finds _stop set and ends at once)
+        if th is not None and th is not threading.current_thread() and th.is_alive():
             th.join(3.0)
 
     def _prune(self, force: bool = False) -> None:

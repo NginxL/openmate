@@ -1318,6 +1318,64 @@ class PlacementTest(unittest.TestCase):
 
 
 class TimeoutRestartTest(unittest.TestCase):
+    def started_with(self, begun=lambda: None, before=lambda runner: None, after=lambda runner: None):
+        """/agent's polling started once more, before(runner) called when its thread is made and not running yet and
+        after(runner) once it runs, start() not returned either time: what the thread asked of the store until it
+        ended (begun() called ahead of each)."""
+        h = agent(self)
+        runner, store, used = h.app.agent, h.app.store, []
+        runner.stop()
+        runner._stop.clear()
+        runner._thread = None
+        begin, made = threading.Thread.start, []
+
+        class Told:
+            def __getattr__(self, name):
+                if threading.current_thread() in made:
+                    used.append(name)
+                    begun()
+                return getattr(store, name)
+
+        def start(th):
+            if th.name != "openmate-agent":
+                return begin(th)
+            made.append(th)
+            before(runner)
+            begin(th)
+            after(runner)
+
+        h.app.store = Told()
+        self.addCleanup(setattr, h.app, "store", store)
+        with patch.object(threading.Thread, "start", start):
+            runner.start()
+        made[0].join(5)
+        self.assertFalse(made[0].is_alive())
+        return used
+
+    def test_stopped_before_its_polling_runs(self):
+        """The hub may close the input while the start is still under way. The stop met a thread made and not started
+        yet: it raised, and the program ended with 1, its store not closed."""
+        used = self.started_with(before=lambda runner: runner.stop())
+        self.assertEqual(used, [], "the store is closed next: nothing asks it any more")
+
+    def test_a_stop_waits_for_the_first_round_in_the_store(self):
+        inside, go, order = threading.Event(), threading.Event(), []
+
+        def begun():
+            if not inside.is_set():
+                inside.set()
+                go.wait(5)
+                order.append("read")
+
+        def stop(runner):
+            self.assertTrue(inside.wait(5))
+            threading.Timer(0.2, go.set).start()
+            runner.stop()
+            order.append("stopped")
+
+        self.started_with(begun, after=stop)
+        self.assertEqual(order, ["read", "stopped"])
+
     def test_timeout(self):
         h = agent(self, timing=fast(agent_timeout=0.5))
         m = ask(h, "/agent 慢慢来")
