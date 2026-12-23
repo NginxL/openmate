@@ -113,9 +113,10 @@ class ManifestTest(unittest.TestCase):
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
                                        "needs_hours", "bookmarks", "messaging_pinned_only",
-                                       "hub_url", "hub_account"])
+                                       "hub_url", "hub_account", "hub_write_mode"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]],
                          [("starkmesh_key", "last4"), ("hub_read_token", "last4"), ("hub_write_token", "last4")])
+        self.assertEqual(props["hub_write_mode"]["default"], "read_only")
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])
         self.assertIn("config:hub_url:http", MANIFEST["permissions"]["network"])
         self.assertNotIn("default", props["larkx_python"])

@@ -32,8 +32,14 @@ EVENT_KEEPALIVE = "__keepalive__"
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
 _SLOT_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+_CLIENT_ID_RE = re.compile(r"^[0-9A-Za-z._:-]{1,128}$")
 _FORBIDDEN_PATH_FRAGMENTS = ("/members/entities", "/auth/session")
 _READONLY_POST_PATHS = frozenset(("/v1/search/messages",))
+_PHASE_2B_WRITE_PATH_RES = (
+    re.compile(r"^/v1/conversations/dm$"),
+    re.compile(r"^/v1/conversations/[^/?#]+/messages$"),
+    re.compile(r"^/v1/messages/[^/?#]+/replies$"),
+)
 
 
 class BadSetting(Exception):
@@ -401,3 +407,159 @@ class ExternalClient:
             if hold is not None:
                 hold(None)
             conn.close()
+
+
+class ExternalWriteClient:
+    """Strictly isolated write-only HTTP/1.1 client holding ONLY hub_write_token.
+
+    Security invariants:
+    - Completely separate from ExternalClient (read client): never holds or reads hub_read_token,
+      and ExternalClient never holds or escalates to hub_write_token.
+    - Static route allowlist: only Phase 2B write routes are permitted (POST /v1/conversations/dm,
+      POST /v1/conversations/:id/messages, POST /v1/messages/:id/replies). Forbidden paths are blocked client-side.
+    - Every write MUST carry Authorization: Bearer <hub_write_token>, X-OpenMate-Expected-User,
+      X-OpenMate-Client-Id (plus X-OpenMate-Account and X-OpenMate-Expected-Tenant when bound),
+      and body['client_id'].
+    - Direct http.client connection only: no proxies, no 3xx redirects, no retries, JSON cap <= 8 MiB.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        write_token: str,
+        *,
+        account_slot: str = "",
+        expected_user: str = "",
+        expected_tenant: str = "",
+    ):
+        raw_url = url or ""
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_url) or " " in raw_url.strip():
+            raise BadSetting("address")
+        try:
+            parsed = urllib.parse.urlsplit(raw_url.strip())
+            host, port = parsed.hostname, parsed.port
+        except ValueError:
+            raise BadSetting("address")
+        if (parsed.scheme not in ("http", "https") or not host or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise BadSetting("address")
+        if any(c.isspace() or ord(c) < 0x21 or c in "%[]" for c in host):
+            raise BadSetting("address")
+        if not _HOST_RE.match(host) and not is_loopback(host):
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                raise BadSetting("address")
+        if parsed.scheme == "http" and not is_loopback(host):
+            raise BadSetting("insecure")
+        if not _TOKEN_RE.match(write_token or ""):
+            raise BadSetting("write_token")
+        slot = (account_slot or "").strip()
+        if slot and not _SLOT_RE.match(slot):
+            raise BadSetting("account_slot")
+
+        self.https = parsed.scheme == "https"
+        self.host = host
+        self.port = port or (443 if self.https else 80)
+        self.base = parsed.path.rstrip("/")
+        self._write_token = write_token
+        self._lock = threading.Lock()
+        self._account_slot = slot
+        self._expected_user = (expected_user or "").strip()
+        self._expected_tenant = (expected_tenant or "").strip()
+
+    def set_expected_identity(self, user_id: str, tenant_id: str = "", account_slot: Optional[str] = None) -> None:
+        with self._lock:
+            self._expected_user = (user_id or "").strip()
+            self._expected_tenant = (tenant_id or "").strip()
+            if account_slot is not None:
+                self._account_slot = account_slot.strip()
+
+    def clear_expected_identity(self) -> None:
+        with self._lock:
+            self._expected_user = ""
+            self._expected_tenant = ""
+
+    def _conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self.https:
+            return http.client.HTTPSConnection(
+                self.host, self.port, timeout=timeout, context=ssl.create_default_context()
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def _guard_write_path(self, method: str, path: str) -> str:
+        m = (method or "").upper()
+        p = path or ""
+        if not p.startswith("/") or "?" in p or "#" in p:
+            raise ExternalClientError(400, "REJECTED", "非法写入请求路径", recoverable=False)
+        lower_p = p.lower()
+        for bad in _FORBIDDEN_PATH_FRAGMENTS:
+            if bad in lower_p:
+                raise ExternalClientError(403, "READ_ONLY_FORBIDDEN", "禁止访问受限接口路径", recoverable=False)
+        if m != "POST" or not any(rx.fullmatch(p) for rx in _PHASE_2B_WRITE_PATH_RES):
+            raise ExternalClientError(403, "UNSUPPORTED_WRITE_OP", "Phase 2B 写入客户端仅允许基础受控写路由", recoverable=False)
+        return m
+
+    def write_json(
+        self,
+        path: str,
+        body: Dict[str, Any],
+        *,
+        client_id: str,
+        expected_user: str = "",
+        expected_tenant: str = "",
+        account_slot: str = "",
+        timeout: float = 20.0,
+    ) -> Tuple[int, Any]:
+        """Execute one Phase 2B write POST with strict identity and client_id headers. Never retries."""
+        m = self._guard_write_path("POST", path)
+        cid = str(client_id or "").strip()
+        if not cid or not _CLIENT_ID_RE.fullmatch(cid):
+            raise ExternalClientError(400, "INVALID_CLIENT_ID", "缺少合法的确定性 client_id", recoverable=False)
+        with self._lock:
+            eff_slot = (account_slot or self._account_slot or "").strip()
+            eff_user = (expected_user or self._expected_user or "").strip()
+            eff_tenant = (expected_tenant or self._expected_tenant or "").strip()
+        if not eff_user:
+            raise ExternalClientError(409, "IDENTITY_MISMATCH", "写请求缺少必填的预期用户身份头", recoverable=False)
+
+        payload = dict(body or {})
+        payload["client_id"] = cid
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Authorization": "Bearer " + self._write_token,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "openmate-feishu",
+            "X-OpenMate-Expected-User": eff_user,
+            "X-OpenMate-Client-Id": cid,
+        }
+        if eff_slot:
+            headers["X-OpenMate-Account"] = eff_slot
+        if eff_tenant:
+            headers["X-OpenMate-Expected-Tenant"] = eff_tenant
+
+        conn = self._conn(timeout)
+        try:
+            conn.request(m, self.base + path, body=data, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            if 300 <= status < 400:
+                raise ExternalClientError(status, "REDIRECT_FORBIDDEN", "写入接口返回重定向，已拒绝跟随", recoverable=False)
+            raw = resp.read(JSON_MOST + 1)
+        except ExternalClientError:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            raise ExternalDown(type(e).__name__)
+        finally:
+            conn.close()
+        if status >= 400:
+            raise ExternalClient._parse_error(status, raw)
+        if len(raw) > JSON_MOST:
+            raise ExternalDown("response exceeds 8 MiB limit")
+        if not raw.strip():
+            return status, {}
+        try:
+            return status, json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ExternalDown("response is not valid JSON")

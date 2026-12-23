@@ -18,8 +18,10 @@ import json
 import logging
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from openmate_core import write_gate
 from openmate_core.backend import (
     Account,
     Backend,
@@ -35,6 +37,7 @@ from openmate_core.backend import (
     RecentChatsPage,
     RestoreReady,
     SendRejected,
+    UncertainWriteError,
 )
 
 from .client import (
@@ -43,6 +46,7 @@ from .client import (
     ExternalClient,
     ExternalClientError,
     ExternalDown,
+    ExternalWriteClient,
     MEDIA_MOST,
     quote_segment,
 )
@@ -56,6 +60,7 @@ from .normalize import (
     normalize_person,
     normalize_search_hit,
 )
+from . import write_guard
 
 log = logging.getLogger("openmate.feishu.external")
 
@@ -63,7 +68,7 @@ PROTOCOL_VERSION = 1
 MEMBERS_CACHE_TTL = 300.0
 CHAT_META_CACHE_TTL = 300.0
 BUFFER_LIMIT = 5000
-READONLY_MSG = "当前外部飞书后端处于只读模式（Phase 2A），禁止执行写操作"
+READONLY_MSG = "当前外部飞书后端处于只读模式（或未配置写入密钥 hub_write_token），禁止执行写操作"
 
 
 def _url_hash(url: str) -> str:
@@ -95,12 +100,73 @@ def _translate_error(err: Exception) -> BackendError:
     return BackendError("外部飞书服务调用失败", "unknown")
 
 
+def _translate_write_error(err: Exception) -> BackendError:
+    """Translate HTTP/network errors during writes into definite SendRejected vs UncertainWriteError.
+
+    - 400 / 401 / 403 / 404 / 409 (including IDENTITY_MISMATCH) / 413 / 422 -> SendRejected (definite, not sent).
+    - Timeout / disconnect / 5xx / 429 / malformed JSON -> UncertainWriteError (NEVER retry automatically).
+    """
+    if isinstance(err, (SendRejected, UncertainWriteError)):
+        return err
+    if isinstance(err, ExternalDown):
+        return UncertainWriteError(
+            "外部服务连接中断或响应超时（%s），结果不确定，请去飞书核对，不会重发" % (str(err) or "连接中断"),
+            code=str(err) or "NETWORK_UNCERTAIN",
+        )
+    if isinstance(err, ExternalClientError):
+        code = err.code.upper()
+        # Status-first invariant: 5xx, 429, or missing status MUST ALWAYS be UncertainWriteError
+        # regardless of any body error code (never release journal claim when upstream may have executed).
+        if err.status >= 500 or err.status == 429 or err.status <= 0:
+            return UncertainWriteError(
+                err.message or ("外部服务返回异常状态（HTTP %d），结果不确定，请去飞书核对，不会重发" % err.status),
+                status=err.status,
+                code=code or ("HTTP_%d" % err.status),
+            )
+        if err.status == 409:
+            return SendRejected(
+                err.message or "外部服务账号或租户身份核验不一致，未发出",
+                status=409,
+                code=code or "IDENTITY_MISMATCH",
+            )
+        if err.status == 401:
+            return SendRejected(
+                err.message or "外部飞书服务写入认证失效，未发出",
+                status=401,
+                code=code or "AUTH_REQUIRED",
+            )
+        if err.status == 403:
+            return SendRejected(
+                err.message or "外部服务拒绝了写请求（权限不足或模式不允许），未发出",
+                status=403,
+                code=code or "READ_ONLY_FORBIDDEN",
+            )
+        if err.status == 404:
+            return SendRejected(
+                err.message or "外部服务里找不到目标会话或消息，未发出",
+                status=404,
+                code=code or "NOT_FOUND",
+            )
+        if err.status in (400, 413, 422):
+            return SendRejected(
+                err.message or ("外部服务校验拒绝了写请求（HTTP %d），未发出" % err.status),
+                status=err.status,
+                code=code or ("HTTP_%d" % err.status),
+            )
+        return UncertainWriteError(
+            err.message or ("外部服务返回异常状态（HTTP %d），结果不确定，请去飞书核对，不会重发" % err.status),
+            status=err.status,
+            code=code or ("HTTP_%d" % err.status),
+        )
+    return UncertainWriteError("外部飞书服务写入结果不确定，请去飞书核对，不会重发", code=type(err).__name__)
+
+
 class ExternalBackend(Backend):
-    """Thread-safe neutral read-only Feishu backend over protocol v1 HTTP/1.1 + SSE."""
+    """Thread-safe neutral Feishu backend over protocol v1 HTTP/1.1 + SSE (Phase 2A read + Phase 2B controlled write)."""
 
     backend_id = "external"
     forbids_account_switch = True
-    readonly_mode = True
+    supports_client_id = True
     signs_in_elsewhere = True
     feed_positions = False
     reconcile_provider = True
@@ -133,6 +199,9 @@ class ExternalBackend(Backend):
         self._clock = clock
         self.hub_url = str(self.config.get("hub_url") or "").strip()
         self.hub_account = str(self.config.get("hub_account") or "").strip()
+        raw_mode = str(self.config.get("hub_write_mode") or "read_only").strip().lower()
+        # Phase 2B caps write mode at confirm_only (read_only by default; controlled_auto stays confirm_only in 2B).
+        self.hub_write_mode = "confirm_only" if raw_mode in ("confirm_only", "controlled_auto") else "read_only"
         if not self.hub_url:
             raise BackendError("还没有配置外部飞书服务地址（hub_url）", "config")
         # Validate URL early without needing secrets yet (secrets are attached by core right after make_backend).
@@ -141,6 +210,8 @@ class ExternalBackend(Backend):
         self._lock = threading.Lock()
         self._client: Optional[ExternalClient] = None
         self._client_token: str = ""
+        self._write_client: Optional[ExternalWriteClient] = None
+        self._write_client_token: str = ""
         self._store: Any = None
         self._cursors = CursorStore(clock=clock)
         self._bound_user_id: str = ""
@@ -158,6 +229,29 @@ class ExternalBackend(Backend):
         self._active_threads: List[Tuple[str, str]] = []
         self._reads_only_depth = 0
         self.secrets: Dict[str, str] = {}
+
+    def _raw_write_token(self) -> str:
+        return str((self.secrets or {}).get("hub_write_token") or "").strip()
+
+    @property
+    def readonly_mode(self) -> bool:
+        """Strictly read-only when hub_write_mode is read_only OR hub_write_token is missing."""
+        mode = str((self.config or {}).get("hub_write_mode") or self.hub_write_mode or "read_only").strip().lower()
+        if mode not in ("confirm_only", "controlled_auto"):
+            return True
+        if not self._raw_write_token():
+            return True
+        return False
+
+    @property
+    def bound_tenant_id(self) -> str:
+        with self._lock:
+            return self._bound_tenant_id
+
+    def write_policy(self) -> write_gate.WritePolicy:
+        if self.readonly_mode:
+            return write_gate.READ_ONLY_POLICY
+        return write_gate.CONFIRM_ONLY_2B_POLICY
 
     def _validate_url_and_slot(self) -> None:
         try:
@@ -208,6 +302,41 @@ class ExternalBackend(Backend):
             raise BackendError("外部飞书后端已关闭", "unreachable")
         return self._get_client()
 
+    def _get_write_client(self) -> ExternalWriteClient:
+        if self.readonly_mode:
+            raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        with self._lock:
+            if self._reads_only_depth > 0:
+                raise SendRejected("当前处于只读上下文（reads_only），禁止执行写操作", status=403, code="READ_ONLY_FORBIDDEN")
+        token = self._raw_write_token()
+        if not token:
+            raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        with self._lock:
+            if self._write_client is not None and self._write_client_token == token:
+                return self._write_client
+            try:
+                wclient = ExternalWriteClient(
+                    self.hub_url,
+                    token,
+                    account_slot=self._bound_slot or self.hub_account,
+                    expected_user=self._bound_user_id,
+                    expected_tenant=self._bound_tenant_id,
+                )
+            except BadSetting as e:
+                raise SendRejected({
+                    "write_token": "外部服务写入密钥（hub_write_token）格式不对，未发出",
+                    "insecure": "外部服务地址用 http 时只能是本机回环；远端必须用 https",
+                    "account_slot": "外部服务账号标识（hub_account）格式不对",
+                }.get(e.what, "外部飞书服务写入配置不对"), status=400, code="BAD_WRITE_SETTING")
+            self._write_client = wclient
+            self._write_client_token = token
+            return wclient
+
+    def _require_write_client(self) -> ExternalWriteClient:
+        if self._closed:
+            raise SendRejected("外部飞书后端已关闭，未发出", status=503, code="BACKEND_CLOSED")
+        return self._get_write_client()
+
     @contextmanager
     def reads_only(self) -> Iterator[None]:
         with self._lock:
@@ -236,6 +365,8 @@ class ExternalBackend(Backend):
             self._signed_in = True
             if self._client is not None:
                 self._client.set_expected_identity(self._bound_user_id, self._bound_tenant_id, self._bound_slot)
+            if self._write_client is not None:
+                self._write_client.set_expected_identity(self._bound_user_id, self._bound_tenant_id, self._bound_slot)
 
     def _clear_local_state(self) -> None:
         with self._lock:
@@ -252,6 +383,8 @@ class ExternalBackend(Backend):
             self._active_threads.clear()
             if self._client is not None:
                 self._client.clear_expected_identity()
+            if self._write_client is not None:
+                self._write_client.clear_expected_identity()
         if conn is not None:
             try:
                 conn.close()
@@ -1285,38 +1418,304 @@ class ExternalBackend(Backend):
         except ExternalDown as e:
             raise _translate_error(e)
 
-    # ------------------------------------------------------------------ Phase 2A strict read-only write guards
+    # ------------------------------------------------------------------ Phase 2B controlled writes
 
-    def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
-             to_chat: bool = False, **kwargs: Any) -> str:
-        raise SendRejected(READONLY_MSG, status=403)
+    def _is_topic_chat_for_write(self, chat_id: str, *, fetch_remote: bool = True) -> bool:
+        """Fail-closed topic-mode check before writes.
+
+        - During describe (fetch_remote=False), consults local metadata/store caches without blocking offline.
+        - On actual writes (fetch_remote=True), ALWAYS refreshes via read-only GET /v1/conversations/:id so
+          neither stale negative nor stale positive caches can misclassify a group, and raises SendRejected
+          (fail-closed) whenever the conversation type cannot be authoritatively verified.
+        """
+        if not fetch_remote:
+            with self._lock:
+                entry = self._chat_meta.get(chat_id)
+            if entry is not None and bool(entry[1].get("topic_mode", False)):
+                return True
+            if self._store is not None:
+                row = self._store.get_chat(chat_id)
+                if row is not None and row.get("topic"):
+                    return True
+            return False
+        try:
+            chat = self.chat_info(chat_id)
+            return bool(chat.topic)
+        except BackendError as e:
+            status = 404 if e.kind == "not_found" else (403 if e.kind == "rejected" else 503)
+            raise SendRejected(
+                "无法核验目标会话类型（%s），为避免误发到话题群已拒绝发送" % (e.message or e.kind),
+                status=status,
+                code="CHAT_TYPE_UNVERIFIED",
+            )
+
+    def _inspect_reply_target(self, chat_id: str, reply_to: str, *, fetch_remote: bool = True) -> Tuple[Any, bool, bool]:
+        """Return (target_msg, target_tombstoned, target_missing) using only read-scoped checks.
+
+        During actual writes (fetch_remote=True), local store rows alone are NEVER sufficient to approve a target
+        because the messages table omits thread_position/placement and a message may have been recalled after caching:
+        we fast-reject obvious local violations, then ALWAYS fetch fresh remote detail via GET /v1/messages/:id and
+        merge any thread indicators from both local and remote views.
+        """
+        acct = self._bound_user_id or self.core_account
+        local_row = None
+        if self._store is not None:
+            if hasattr(self._store, "is_tombstoned") and self._store.is_tombstoned(acct, chat_id, reply_to):
+                return None, True, False
+            local_row = self._store.message(chat_id, reply_to)
+            if local_row is not None:
+                # Fast-reject if local record already proves blocked/recalled/thread membership.
+                if (local_row.get("blocked")
+                        or str(local_row.get("type") or "").upper() == "SYSTEM"
+                        or str(local_row.get("root_id") or "").strip()
+                        or (str(local_row.get("thread_id") or "").strip()
+                            and str(local_row.get("thread_id") or "").strip() != str(local_row.get("id") or reply_to))):
+                    return local_row, False, False
+            else:
+                # Also check if reply_to exists in a DIFFERENT local chat (wrong-chat guard).
+                other_row = self._store.find_message(reply_to)
+                if other_row is not None and str(other_row.get("chat_id") or "") != chat_id:
+                    return other_row, False, False
+        if not fetch_remote:
+            return local_row, False, False
+        status, detail = self._fetch_message_detail_status(chat_id, reply_to)
+        if status == "not_found":
+            return None, False, True
+        if status == "ok":
+            if detail is None:
+                # Message exists remotely under a different chat_id or failed normalization -> reject.
+                return None, False, True
+            sec = str(getattr(detail, "security_state", "normal") or "normal").strip().lower()
+            if sec != "normal":
+                return detail, True, False
+            # Merge any local thread indicators so neither local nor remote thread evidence can be lost.
+            if local_row is not None:
+                if not detail.root_id and str(local_row.get("root_id") or "").strip():
+                    detail.root_id = str(local_row["root_id"]).strip()
+                if not detail.thread_id and str(local_row.get("thread_id") or "").strip():
+                    detail.thread_id = str(local_row["thread_id"]).strip()
+            return detail, False, False
+        # Remote verification failed transiently -> fail closed (do not send blindly).
+        raise SendRejected("暂时无法核验要引用的目标消息状态，未发出", status=503, code="REPLY_TARGET_UNVERIFIED")
+
+    def check_write_describe(self, op_kind: str, params: Dict[str, Any]) -> None:
+        """Pre-confirmation validation called by write_gate.check_describe before showing a confirmation card."""
+        if self.readonly_mode:
+            raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        if op_kind not in write_guard.PHASE_2B_ALLOWED_OPS:
+            write_guard.validate_unsupported_op(op_kind)
+        bound_uid, bound_tid, bound_slot = self._bound_ids()
+        uid, _, _ = write_guard.validate_identity_binding(
+            bound_user_id=bound_uid or self.core_account,
+            bound_tenant_id=bound_tid,
+            account_slot=bound_slot or self.hub_account,
+        )
+        if op_kind == "create_dm":
+            write_guard.validate_create_dm_request(str(params.get("user_id") or params.get("user") or ""),
+                                                   expected_sender_id=uid)
+            return
+        if op_kind == "send_text" and params.get("user_id") and not params.get("chat_id"):
+            # send_dm describe validates text before DM chat_id exists.
+            write_guard.validate_send_request(
+                chat_id="pending_dm",
+                text=str(params.get("text") or ""),
+                expected_sender_id=uid,
+                rich=bool(params.get("rich", False)),
+                has_image=bool(params.get("has_image", False)),
+            )
+            return
+        chat_id = str(params.get("chat_id") or params.get("chat") or "").strip()
+        reply_to = str(params.get("reply_to") or "").strip() or None
+        root = str(params.get("root") or "").strip() or None
+        tmode = self._is_topic_chat_for_write(chat_id, fetch_remote=False) if chat_id else False
+        t_msg, t_tomb, t_miss = (None, False, False)
+        if chat_id and reply_to:
+            t_msg, t_tomb, t_miss = self._inspect_reply_target(chat_id, reply_to, fetch_remote=False)
+        write_guard.validate_send_request(
+            chat_id=chat_id,
+            text=str(params.get("text") or ""),
+            expected_sender_id=uid,
+            reply_to=reply_to,
+            root=root,
+            to_chat=bool(params.get("to_chat", False)),
+            mentions=params.get("mentions"),
+            rich=bool(params.get("rich", False)),
+            in_thread=bool(params.get("in_thread", False)),
+            attachments=params.get("attachments"),
+            has_image=bool(params.get("has_image", False)),
+            topic_mode=tmode,
+            target_msg=t_msg,
+            target_tombstoned=t_tomb,
+            target_missing=t_miss,
+        )
+
+    def create_chat(
+        self,
+        user_id: str,
+        *,
+        client_id: str = "",
+        expected_user: str = "",
+        expected_tenant: str = "",
+        account: str = "",
+        **kwargs: Any,
+    ) -> str:
+        """Phase 2B controlled create_dm: POST /v1/conversations/dm with strict peer_id verification."""
+        if self.readonly_mode:
+            raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        wclient = self._require_write_client()
+        bound_uid, bound_tid, bound_slot = self._bound_ids()
+        uid, tid, slot = write_guard.validate_identity_binding(
+            bound_user_id=bound_uid,
+            bound_tenant_id=bound_tid,
+            account_slot=bound_slot or self.hub_account,
+            expected_user=expected_user,
+            expected_tenant=expected_tenant,
+            account=account,
+        )
+        target_uid = write_guard.validate_create_dm_request(user_id, expected_sender_id=uid)
+        cid = str(client_id or "").strip() or str(uuid.uuid4())
+        try:
+            _, doc = wclient.write_json(
+                "/v1/conversations/dm",
+                {"client_id": cid, "user_id": target_uid},
+                client_id=cid,
+                expected_user=uid,
+                expected_tenant=tid,
+                account_slot=slot,
+            )
+        except (ExternalClientError, ExternalDown) as e:
+            raise _translate_write_error(e)
+        return write_guard.validate_create_dm_response(doc, target_user_id=target_uid)
+
+    def send(
+        self,
+        chat_id: str,
+        text: str,
+        reply_to: Optional[str] = None,
+        root: Optional[str] = None,
+        to_chat: bool = False,
+        *,
+        client_id: str = "",
+        mentions: Any = None,
+        rich: bool = False,
+        account: str = "",
+        in_thread: bool = False,
+        expected_user: str = "",
+        expected_tenant: str = "",
+        attachments: Any = None,
+        **kwargs: Any,
+    ) -> str:
+        """Phase 2B controlled send: only plain send_text and ordinary main-stream send_reply(direct)."""
+        if self.readonly_mode:
+            raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        wclient = self._require_write_client()
+        bound_uid, bound_tid, bound_slot = self._bound_ids()
+        uid, tid, slot = write_guard.validate_identity_binding(
+            bound_user_id=bound_uid,
+            bound_tenant_id=bound_tid,
+            account_slot=bound_slot or self.hub_account,
+            expected_user=expected_user,
+            expected_tenant=expected_tenant,
+            account=account,
+        )
+        # Fast pre-reject Phase 2C args before issuing any read lookup (0 network calls on rejected features).
+        if to_chat or str(root or "").strip() or in_thread or mentions or rich or attachments or kwargs.get("image"):
+            write_guard.validate_send_request(
+                chat_id=chat_id,
+                text=text,
+                expected_sender_id=uid,
+                reply_to=reply_to,
+                root=root,
+                to_chat=bool(to_chat),
+                mentions=mentions,
+                rich=bool(rich),
+                in_thread=bool(in_thread),
+                attachments=attachments,
+                has_image=bool(kwargs.get("image")),
+            )
+        tmode = self._is_topic_chat_for_write(chat_id, fetch_remote=True)
+        t_msg, t_tomb, t_miss = (None, False, False)
+        if reply_to:
+            t_msg, t_tomb, t_miss = self._inspect_reply_target(chat_id, str(reply_to).strip(), fetch_remote=True)
+        op_kind, validated = write_guard.validate_send_request(
+            chat_id=chat_id,
+            text=text,
+            expected_sender_id=uid,
+            reply_to=reply_to,
+            root=root,
+            to_chat=bool(to_chat),
+            mentions=mentions,
+            rich=bool(rich),
+            in_thread=bool(in_thread),
+            attachments=attachments,
+            has_image=bool(kwargs.get("image")),
+            topic_mode=tmode,
+            target_msg=t_msg,
+            target_tombstoned=t_tomb,
+            target_missing=t_miss,
+        )
+        cid = str(client_id or "").strip() or str(uuid.uuid4())
+        if op_kind == "send_text":
+            path = "/v1/conversations/%s/messages" % quote_segment(validated["chat_id"])
+            body = {
+                "client_id": cid,
+                "text": validated["text"],
+                "expected_sender_id": validated["expected_sender_id"],
+            }
+        else:
+            path = "/v1/messages/%s/replies" % quote_segment(validated["reply_to"])
+            body = {
+                "client_id": cid,
+                "chat_id": validated["chat_id"],
+                "text": validated["text"],
+                "reply_mode": "direct",
+                "expected_sender_id": validated["expected_sender_id"],
+            }
+        try:
+            status, doc = wclient.write_json(
+                path,
+                body,
+                client_id=cid,
+                expected_user=uid,
+                expected_tenant=tid,
+                account_slot=slot,
+            )
+        except (ExternalClientError, ExternalDown) as e:
+            raise _translate_write_error(e)
+        return write_guard.validate_write_response(
+            doc,
+            op_kind=op_kind,
+            http_status=status,
+            expected_chat_id=validated["chat_id"],
+        )
 
     def send_image(self, chat_id: str, path: str, **kwargs: Any) -> str:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("send_image")
+        return ""
 
     def send_file(self, chat_id: str, data: bytes, name: str, mime: str, **kwargs: Any) -> str:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("send_file")
+        return ""
 
     def edit(self, chat_id: str, message_id: str, text: str, **kwargs: Any) -> None:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("edit")
 
     def recall(self, chat_id: str, message_id: str, **kwargs: Any) -> None:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("recall")
 
     def react(self, chat_id: str, message_id: str, reaction: str, **kwargs: Any) -> None:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("react")
 
     def unreact(self, chat_id: str, message_id: str, reaction: str, **kwargs: Any) -> None:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("unreact")
 
     def mark_read(self, chat_id: str, message_id: str, position: int, **kwargs: Any) -> bool:
-        raise SendRejected(READONLY_MSG, status=403)
-
-    def create_chat(self, user_id: str, **kwargs: Any) -> str:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("mark_read")
+        return False
 
     def reply_doc_comment(self, doc_url: str, comment_id: str, text: str) -> str:
-        raise SendRejected(READONLY_MSG, status=403)
+        write_guard.validate_unsupported_op("reply_doc_comment")
+        return ""
 
 
 def create(config: Dict[str, Any], data_dir: str) -> ExternalBackend:

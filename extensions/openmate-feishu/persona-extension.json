@@ -626,6 +626,17 @@
         "description": "固定绑定的外部服务账号槽位标识（例如 primary 或 1），防止外部服务多账号切换时串号。",
         "pattern": "^[0-9A-Za-z_-]{1,32}$",
         "maxLength": 32
+      },
+      "hub_write_mode": {
+        "type": "string",
+        "title": "外部服务写入模式",
+        "description": "控制外部后端允许的对外写范围。默认保持“仅只读”；需要通过外部服务发消息时再切换为“仅确认后发送”并配置写入密钥。",
+        "default": "read_only",
+        "oneOf": [
+          {"const": "read_only", "title": "仅只读（禁止任何外发）"},
+          {"const": "confirm_only", "title": "仅确认后发送（仅基础文本/引用/建私聊，禁用自动外发与隐式表情/编辑）"}
+        ],
+        "x-confirm": "更改外部服务写入模式会影响消息外发权限。确认切换吗？"
       }
     }
   },
@@ -634,8 +645,8 @@
      "description": "在 StarkMesh 后台 设置 › 管理密钥 新建，只勾读取权限：accounts.read、accounts.usage.read、accounts.stats.read、dashboard.read。不填就不显示 StarkMesh。"},
     {"name": "hub_read_token", "title": "外部服务只读密钥", "hint": "last4",
      "description": "用于外部飞书服务的只读查询与事件订阅（填入外部服务地址时必填）。"},
-    {"name": "hub_write_token", "title": "外部服务写入密钥（可选预留）", "hint": "last4",
-     "description": "预留给后续受控写入阶段使用；当前只读模式下即使填写也不会用于外发。"}
+    {"name": "hub_write_token", "title": "外部服务写入密钥（可选）", "hint": "last4",
+     "description": "仅在写入模式开启“仅确认后发送”时用于基础受控写入，须与只读密钥隔离；留空或处于只读模式时外部后端严格只读。"}
   ],
   "permissions": {
     "network": ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com", "larkoffice.com", "*.larkoffice.com",
