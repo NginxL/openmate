@@ -113,10 +113,17 @@ class ManifestTest(unittest.TestCase):
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
                                        "needs_hours", "bookmarks", "messaging_pinned_only",
-                                       "hub_url", "hub_account", "hub_write_mode"])
+                                       "hub_url", "hub_account", "hub_write_mode",
+                                       "hub_settle_remote_read", "hub_settle_own_reply",
+                                       "hub_settle_done_mark", "hub_settle_own_reaction"])
         self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]],
                          [("starkmesh_key", "last4"), ("hub_read_token", "last4"), ("hub_write_token", "last4")])
         self.assertEqual(props["hub_write_mode"]["default"], "read_only")
+        self.assertEqual([c["const"] for c in props["hub_write_mode"]["oneOf"]],
+                         ["read_only", "confirm_only", "controlled_auto"])
+        for k in ("hub_settle_remote_read", "hub_settle_own_reply", "hub_settle_done_mark", "hub_settle_own_reaction"):
+            self.assertEqual(props[k]["type"], "boolean")
+            self.assertIs(props[k]["default"], False)
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])
         self.assertIn("config:hub_url:http", MANIFEST["permissions"]["network"])
         self.assertNotIn("default", props["larkx_python"])

@@ -61,6 +61,7 @@ from .normalize import (
     normalize_message,
     normalize_person,
     normalize_search_hit,
+    parse_timestamp,
 )
 from . import write_guard
 
@@ -164,8 +165,17 @@ def _translate_write_error(err: Exception) -> BackendError:
     return UncertainWriteError("外部飞书服务写入结果不确定，请去飞书核对，不会重发", code=type(err).__name__)
 
 
+class _ExternalReacted(dict):
+    """Dict {message_id: positive_timestamp} carrying .types and .unasked for Core's _done_round."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.types: Dict[str, str] = {}
+        self.unasked: set = set()
+
+
 class ExternalBackend(Backend):
-    """Thread-safe neutral Feishu backend over protocol v1 HTTP/1.1 + SSE (Phase 2A read + Phase 2B/2C controlled writes)."""
+    """Thread-safe neutral Feishu backend over protocol v1 HTTP/1.1 + SSE (Phase 2A–2D graded read/write & settle)."""
 
     backend_id = "external"
     forbids_account_switch = True
@@ -175,9 +185,7 @@ class ExternalBackend(Backend):
     reconcile_provider = True
     strict_origin = True
     strict_recall_check = True
-    read_states = False
-    read_states_enabled = False
-    done_marks = False
+    require_reaction_timestamp = True
     auto_settle_by_own_msg = False
     has_mute = True
     archive_mute_fail_closed = True
@@ -200,8 +208,7 @@ class ExternalBackend(Backend):
         self.hub_url = str(self.config.get("hub_url") or "").strip()
         self.hub_account = str(self.config.get("hub_account") or "").strip()
         raw_mode = str(self.config.get("hub_write_mode") or "read_only").strip().lower()
-        # Phase 2C caps write mode at confirm_only (read_only by default; controlled_auto stays confirm_only in 2C).
-        self.hub_write_mode = "confirm_only" if raw_mode in ("confirm_only", "controlled_auto") else "read_only"
+        self.hub_write_mode = raw_mode if raw_mode in ("read_only", "confirm_only", "controlled_auto") else "read_only"
         if not self.hub_url:
             raise BackendError("还没有配置外部飞书服务地址（hub_url）", "config")
         # Validate URL early without needing secrets yet (secrets are attached by core right after make_backend).
@@ -272,15 +279,78 @@ class ExternalBackend(Backend):
     def _raw_write_token(self) -> str:
         return str((self.secrets or {}).get("hub_write_token") or "").strip()
 
+    def _settle_flag(self, cfg_key: str) -> bool:
+        if cfg_key in self._cap_overrides:
+            return bool(self._cap_overrides[cfg_key])
+        return bool((self.config or {}).get(cfg_key, False))
+
+    @property
+    def settle_remote_read(self) -> bool:
+        return self._settle_flag("hub_settle_remote_read")
+
+    @settle_remote_read.setter
+    def settle_remote_read(self, val: bool) -> None:
+        self._cap_overrides["hub_settle_remote_read"] = bool(val)
+
+    @property
+    def settle_own_reply(self) -> bool:
+        return self._settle_flag("hub_settle_own_reply")
+
+    @settle_own_reply.setter
+    def settle_own_reply(self, val: bool) -> None:
+        self._cap_overrides["hub_settle_own_reply"] = bool(val)
+
+    @property
+    def settle_done_mark(self) -> bool:
+        return self._settle_flag("hub_settle_done_mark")
+
+    @settle_done_mark.setter
+    def settle_done_mark(self, val: bool) -> None:
+        self._cap_overrides["hub_settle_done_mark"] = bool(val)
+
+    @property
+    def settle_own_reaction(self) -> bool:
+        return self._settle_flag("hub_settle_own_reaction")
+
+    @settle_own_reaction.setter
+    def settle_own_reaction(self, val: bool) -> None:
+        self._cap_overrides["hub_settle_own_reaction"] = bool(val)
+
+    @property
+    def read_states(self) -> bool:
+        return self.settle_remote_read
+
+    @read_states.setter
+    def read_states(self, val: bool) -> None:
+        self.settle_remote_read = bool(val)
+
+    @property
+    def read_states_enabled(self) -> bool:
+        return self.settle_remote_read or self.settle_done_mark
+
+    @property
+    def done_marks(self) -> bool:
+        return self.settle_done_mark or self.settle_own_reaction
+
+    @done_marks.setter
+    def done_marks(self, val: bool) -> None:
+        self.settle_done_mark = bool(val)
+
+    @property
+    def effective_write_mode(self) -> str:
+        """Resolved write mode ('read_only' | 'confirm_only' | 'controlled_auto').
+        Automatically degrades to 'read_only' whenever hub_write_token is missing."""
+        mode = str((self.config or {}).get("hub_write_mode") or self.hub_write_mode or "read_only").strip().lower()
+        if mode not in ("confirm_only", "controlled_auto"):
+            return "read_only"
+        if not self._raw_write_token():
+            return "read_only"
+        return mode
+
     @property
     def readonly_mode(self) -> bool:
         """Strictly read-only when hub_write_mode is read_only OR hub_write_token is missing."""
-        mode = str((self.config or {}).get("hub_write_mode") or self.hub_write_mode or "read_only").strip().lower()
-        if mode not in ("confirm_only", "controlled_auto"):
-            return True
-        if not self._raw_write_token():
-            return True
-        return False
+        return self.effective_write_mode == "read_only"
 
     @property
     def bound_tenant_id(self) -> str:
@@ -288,9 +358,12 @@ class ExternalBackend(Backend):
             return self._bound_tenant_id
 
     def write_policy(self) -> write_gate.WritePolicy:
-        if self.readonly_mode:
-            return write_gate.READ_ONLY_POLICY
-        return write_gate.CONFIRM_ONLY_2C_POLICY
+        mode = self.effective_write_mode
+        if mode == "controlled_auto":
+            return write_gate.CONTROLLED_AUTO_POLICY
+        if mode == "confirm_only":
+            return write_gate.CONFIRM_ONLY_2C_POLICY
+        return write_gate.READ_ONLY_POLICY
 
     def _validate_url_and_slot(self) -> None:
         try:
@@ -851,6 +924,13 @@ class ExternalBackend(Backend):
             c, meta = normalize_conversation(raw)
             if c.id:
                 self._remember_chat_meta(c.id, meta)
+                if (self.settle_remote_read or self.settle_done_mark) and meta.get("is_marked_unread"):
+                    c.marked_unread = True
+                elif self.settle_remote_read and meta.get("remote_read_verified") and meta.get("verified_read_position"):
+                    c.read_position = int(meta["verified_read_position"])
+                    c.remote_read_verified = True
+                    if meta.get("last_position"):
+                        c.last_position = int(meta["last_position"])
                 chats.append(c)
         next_cur = str(doc.get("next_cursor") or "").strip() if isinstance(doc, dict) and doc.get("has_more") else None
         return RecentChatsPage(chats=chats, cursor=next_cur or None, card_types={"chat": len(chats)})
@@ -1198,6 +1278,178 @@ class ExternalBackend(Backend):
             "read_user_ids": read_ids,
             "unread_user_ids": unread_ids,
         }
+
+    def chat_read_states(self, chat_ids: List[str]) -> Dict[str, dict]:
+        """Graded remote-read and verified done-mark lookup (Dimensions 1 & 3).
+
+        - Returns {} immediately when both hub_settle_remote_read and hub_settle_done_mark are False.
+        - Remote read_position is emitted ONLY when remote_read_verified=True, not local_read_polluted,
+          and not is_marked_unread.
+        - When is_marked_unread=True, emits {'marked_unread': True} to veto and reset local read_position.
+        - Done state is emitted ONLY when hub_settle_done_mark=True, done_verified=True, not is_marked_unread,
+          and (when done=True) done_at > 0.
+        """
+        allow_read = self.settle_remote_read
+        allow_done = self.settle_done_mark
+        if not (allow_read or allow_done):
+            return {}
+        client = self._require_client()
+        ids = list(dict.fromkeys(str(c).strip() for c in (chat_ids or []) if str(c).strip()))
+        out: Dict[str, dict] = {}
+        any_ok = False
+        last_err: Optional[Exception] = None
+        for cid in ids:
+            try:
+                doc = client.get_json("/v1/conversations/%s" % quote_segment(cid))
+            except ExternalClientError as e:
+                if e.status == 401:
+                    raise _translate_error(e)
+                if e.status in (403, 404):
+                    any_ok = True
+                    out[cid] = {"unreadable": True}
+                    continue
+                last_err = e
+                continue
+            except ExternalDown as e:
+                last_err = e
+                continue
+            if not isinstance(doc, dict):
+                continue
+            any_ok = True
+            _, meta = normalize_conversation(doc)
+            self._remember_chat_meta(cid, meta)
+            if meta.get("unreadable"):
+                out[cid] = {"unreadable": True}
+                continue
+            st: Dict[str, Any] = {"unreadable": False}
+            if meta.get("is_marked_unread"):
+                st["marked_unread"] = True
+                if allow_done:
+                    st["done"] = False
+            else:
+                if allow_read and meta.get("remote_read_verified") and meta.get("verified_read_position"):
+                    st["read_position"] = int(meta["verified_read_position"])
+                    if meta.get("last_position"):
+                        st["last_position"] = int(meta["last_position"])
+                if allow_done and meta.get("done_verified"):
+                    if meta.get("done"):
+                        done_at = float(meta.get("done_at") or 0.0)
+                        if done_at > 0.0:
+                            st["done"] = True
+                            st["done_at"] = done_at
+                    else:
+                        st["done"] = False
+            out[cid] = st
+        if not any_ok and last_err is not None and ids:
+            raise _translate_error(last_err)
+        return out
+
+    def chat_done_states(self, chat_ids: List[str]) -> Dict[str, Optional[float]]:
+        """Graded completion-mark lookup (Dimension 3).
+
+        Active ONLY when hub_settle_done_mark=True. Requires done_verified=True, not is_marked_unread,
+        and a positive completion timestamp (done_at > 0) when done=True; refuses timestamp-less done flags.
+        """
+        if not self.settle_done_mark:
+            return {}
+        client = self._require_client()
+        ids = list(dict.fromkeys(str(c).strip() for c in (chat_ids or []) if str(c).strip()))
+        out: Dict[str, Optional[float]] = {}
+        any_ok = False
+        last_err: Optional[Exception] = None
+        for cid in ids:
+            try:
+                doc = client.get_json("/v1/conversations/%s" % quote_segment(cid))
+            except ExternalClientError as e:
+                if e.status == 401:
+                    raise _translate_error(e)
+                last_err = e
+                continue
+            except ExternalDown as e:
+                last_err = e
+                continue
+            if not isinstance(doc, dict):
+                continue
+            any_ok = True
+            _, meta = normalize_conversation(doc)
+            self._remember_chat_meta(cid, meta)
+            if meta.get("is_marked_unread"):
+                out[cid] = None
+                continue
+            if not meta.get("done_verified"):
+                continue
+            if meta.get("done"):
+                done_at = float(meta.get("done_at") or 0.0)
+                if done_at > 0.0:
+                    out[cid] = done_at
+            else:
+                out[cid] = None
+        if not any_ok and last_err is not None and ids:
+            raise _translate_error(last_err)
+        return out
+
+    def my_reactions(self, message_ids: List[str], ignore: Tuple[str, ...] = ()) -> Dict[str, float]:
+        """Graded own-reaction settlement lookup (Dimension 4).
+
+        Active ONLY when hub_settle_own_reaction=True.
+        Hard fallback rule: if the external API does NOT supply a precise positive timestamp for the user's
+        own reaction (mine_at / reacted_at / my_reacted_at / created_at / timestamp > 0), NEVER fabricate a
+        timestamp and NEVER auto-settle based on bare mine / is_mine alone.
+        """
+        out = _ExternalReacted()
+        if not self.settle_own_reaction:
+            return out
+        client = self._require_client()
+        ids = list(dict.fromkeys(str(m).strip() for m in (message_ids or []) if str(m).strip()))
+        ignore_set = {str(x).strip().upper() for x in (ignore or ()) if str(x).strip()}
+        any_ok = False
+        last_err: Optional[Exception] = None
+        for mid in ids:
+            try:
+                doc = client.get_json("/v1/messages/%s/reactions" % quote_segment(mid))
+            except ExternalClientError as e:
+                if e.status == 401:
+                    raise _translate_error(e)
+                last_err = e
+                out.unasked.add(mid)
+                continue
+            except ExternalDown as e:
+                last_err = e
+                out.unasked.add(mid)
+                continue
+            any_ok = True
+            items = doc.get("items") if isinstance(doc, dict) and isinstance(doc.get("items"), list) else []
+            best_ts = 0.0
+            best_key = ""
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                if not (bool(r.get("mine")) or bool(r.get("is_mine"))):
+                    continue
+                key = str(r.get("key") or "").strip()
+                if not key or key.upper() in ignore_set:
+                    continue
+                raw_ts = None
+                for field in ("mine_at", "reacted_at", "my_reacted_at", "created_at", "timestamp"):
+                    if r.get(field) is not None:
+                        raw_ts = r.get(field)
+                        break
+                ts = parse_timestamp(raw_ts)
+                if ts <= 0.0:
+                    log.debug(
+                        "external my_reactions: skipping mine reaction %s on %s because no precise timestamp was provided",
+                        key, mid,
+                    )
+                    continue
+                if ts > best_ts:
+                    best_ts = ts
+                    best_key = key
+            if best_ts > 0.0 and best_key:
+                out[mid] = best_ts
+                out.types[mid] = best_key
+        if not any_ok and last_err is not None and ids:
+            raise _translate_error(last_err)
+        return out
 
     # ------------------------------------------------------------------ members & users
 

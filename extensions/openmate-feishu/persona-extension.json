@@ -630,13 +630,38 @@
       "hub_write_mode": {
         "type": "string",
         "title": "外部服务写入模式",
-        "description": "控制外部后端允许的对外写范围。默认保持“仅只读”；需要通过外部服务发消息时再切换为“仅确认后发送”并配置写入密钥。",
+        "description": "控制外部后端允许的对外写范围。默认保持“仅只读”；按需切换为“仅确认后发送”或“受控自动动作”时，必须同时配置独立的写入密钥（缺密钥会自动降级回只读）。",
         "default": "read_only",
         "oneOf": [
           {"const": "read_only", "title": "仅只读（禁止任何外发）"},
-          {"const": "confirm_only", "title": "仅确认后发送（仅基础文本/引用/建私聊，禁用自动外发与隐式表情/编辑）"}
+          {"const": "confirm_only", "title": "仅确认后发送（所有写操作逐条确认，自动代答强制草稿，禁用隐式表情与进度编辑）"},
+          {"const": "controlled_auto", "title": "受控自动动作（仅限已验证场景与自动代答白名单群，强制写账本、身份锁与撤回核验）"}
         ],
         "x-confirm": "更改外部服务写入模式会影响消息外发权限。确认切换吗？"
+      },
+      "hub_settle_remote_read": {
+        "type": "boolean",
+        "title": "外部服务远端已读自动收起收件箱",
+        "description": "默认关闭。仅当外部服务显式返回经验证的远端已读位置（非本地乐观推进且未被手动标未读）时，才用于收起收件箱和计算未读快照。",
+        "default": false
+      },
+      "hub_settle_own_reply": {
+        "type": "boolean",
+        "title": "外部服务本人回复自动收起收件箱",
+        "description": "默认关闭。开启后，严格仅限实时新消息（live_new）或消息页手发（messaging_manual）且非自动化回声（agent_echo）的本人回复才可收起收件箱；历史补拉、编辑更新和本地占位绝不收起。",
+        "default": false
+      },
+      "hub_settle_done_mark": {
+        "type": "boolean",
+        "title": "外部服务完成标记自动收起收件箱",
+        "description": "默认关闭。仅当外部服务显式验证完成语义并提供可靠完成时间边界后，才按完成标记收起收件箱与「需要我」。",
+        "default": false
+      },
+      "hub_settle_own_reaction": {
+        "type": "boolean",
+        "title": "外部服务本人表情回应自动结单",
+        "description": "默认关闭。即使打开，若外部接口未提供本人点表情的精确时间戳，也绝不仅凭无时间戳的本人表情标记自动结单。",
+        "default": false
       }
     }
   },
@@ -646,7 +671,7 @@
     {"name": "hub_read_token", "title": "外部服务只读密钥", "hint": "last4",
      "description": "用于外部飞书服务的只读查询与事件订阅（填入外部服务地址时必填）。"},
     {"name": "hub_write_token", "title": "外部服务写入密钥（可选）", "hint": "last4",
-     "description": "仅在写入模式开启“仅确认后发送”时用于基础受控写入，须与只读密钥隔离；留空或处于只读模式时外部后端严格只读。"}
+     "description": "仅在写入模式开启“仅确认后发送”或“受控自动动作”时生效，须与只读密钥隔离；留空或处于只读模式时外部后端严格只读。"}
   ],
   "permissions": {
     "network": ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com", "larkoffice.com", "*.larkoffice.com",

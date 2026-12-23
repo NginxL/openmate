@@ -112,10 +112,37 @@ def normalize_conversation(obj: Dict[str, Any]) -> Tuple[Chat, Dict[str, Any]]:
         open_id=open_id if open_id.startswith("oc_") else "",
         last_active_at=last_active,
     )
+    is_marked_unread = bool(d.get("is_marked_unread") or d.get("marked_unread"))
+    local_read_polluted = (
+        bool(d.get("local_read_polluted"))
+        or str(d.get("read_position_source") or "").strip().lower() == "local"
+    )
+    remote_read_verified = (
+        d.get("remote_read_verified") is True
+        and not local_read_polluted
+        and not is_marked_unread
+    )
+    raw_read_pos = _parse_optional_int(
+        d.get("server_read_position") if d.get("server_read_position") is not None else d.get("read_position")
+    )
+    verified_read_pos = (
+        raw_read_pos if (remote_read_verified and raw_read_pos is not None and raw_read_pos > 0) else None
+    )
+    last_pos = _parse_optional_int(d.get("last_position"))
+    done_verified = (d.get("done_verified") is True) and not is_marked_unread
+    done_at = parse_timestamp(d.get("done_at") if d.get("done_at") is not None else d.get("done_at_ms"))
     meta = {
         "pinned": bool(d.get("pinned", False)),
         "pinned_rank_ms": _parse_int(d.get("pinned_rank_ms"), 0),
         "done": bool(d.get("done", False)),
+        "done_verified": done_verified,
+        "done_at": done_at,
+        "is_marked_unread": is_marked_unread,
+        "local_read_polluted": local_read_polluted,
+        "remote_read_verified": remote_read_verified,
+        "verified_read_position": verified_read_pos,
+        "last_position": last_pos if (last_pos is not None and last_pos > 0) else None,
+        "unreadable": bool(d.get("unreadable", False)),
         "muted_known": muted_known,
         "muted": muted,
         "topic_mode": topic_mode,
