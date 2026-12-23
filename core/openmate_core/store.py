@@ -7,6 +7,7 @@ crash leaves either the old or the new row, never half of one.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -347,6 +348,14 @@ _MESSAGE_COLUMNS = (
 _ARCHIVABLE = ("type != 'SYSTEM' AND (trim(text, ' ' || char(9, 10, 11, 12, 13, 160, 12288)) != '' "
                "OR media NOT IN ('', '[]'))")  # wider than views.has_content (other blanks): the caller checks again
 _WHEN = "(CASE WHEN at > 0 THEN at ELSE received END)"  # as in the messages_chat_when index, word for word
+
+
+def normalized_body_hash(text: str) -> str:
+    """Deterministic SHA-256 over whitespace-normalized message body text for client_id-less echo fallback."""
+    norm = " ".join(str(text or "").split())
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
 def history_sql(chat_id: str, older_than: Optional[tuple], newer_than: Optional[tuple], inclusive: bool, limit: int):
@@ -862,29 +871,30 @@ class Store:
         for cid, st in (states or {}).items():
             if not cid or not isinstance(st, dict):
                 continue
+            marked_unread = bool(st.get("marked_unread") is True)
             read = st.get("read_position")
             last = st.get("last_position")
             done = st.get("done_at") if "done_at" in st else None
             if done is not None and not isinstance(done, (int, float)) or isinstance(done, bool):
                 done = None
-            rows.append((str(cid), int(read) if type(read) is int and read > 0 else None,
+            rows.append((str(cid), int(read) if (not marked_unread and type(read) is int and read > 0) else None,
                          int(last) if type(last) is int and last > 0 else None,
-                         None if done is None else float(done or 0)))
+                         None if done is None else float(done or 0), marked_unread))
         if not rows:
             return []
         changed: List[str] = []
 
         def run(db):
-            for cid, read, last, done in rows:
+            for cid, read, last, done, marked_unread in rows:
                 old = db.execute("SELECT read_position, last_position, done_at, owner FROM read_states "
                                  "WHERE chat_id = ?", (cid,)).fetchone()
                 if old is not None and old["owner"] != (owner or ""):
                     old = None  # another account's row: replaced
                 r0, l0, d0 = (int(old["read_position"]), int(old["last_position"]), float(old["done_at"])) \
                     if old is not None else (0, 0, 0.0)
-                r1 = max(r0, read or 0)
+                r1 = 0 if marked_unread else max(r0, read or 0)
                 l1 = max(l0, last or 0, r1)
-                d1 = d0 if done is None else (max(d0, done) if done > 0 else 0.0)
+                d1 = 0.0 if marked_unread else (d0 if done is None else (max(d0, done) if done > 0 else 0.0))
                 if old is not None and (r1, l1, d1) == (r0, l0, d0):
                     continue
                 db.execute("INSERT INTO read_states (chat_id, read_position, last_position, done_at, checked, owner) "
@@ -1387,15 +1397,20 @@ class Store:
                 if m.text and not m.text.strip():
                     m.text = ""  # spaces alone are no text: it stays one to read again
                 msg_origin = ""
+                echo_origin = ""
                 if strict_origin:
+                    msg_client_id = str(getattr(m, "client_id", "") or "").strip()
                     echo_origin = _detect_send_origin(
-                        db, m.id, str(getattr(m, "client_id", "") or ""), acct, m.chat_id
+                        db, m.id, msg_client_id, acct, m.chat_id
                     )
                     hint = str(getattr(m, "origin_hint", "") or origin or "").strip()
-                    if hint in _VALID_ORIGINS:
+                    if echo_origin == "agent_echo":
+                        # Write journal / sends reconciliation always takes highest precedence over any origin hint.
+                        msg_origin = "agent_echo"
+                    elif echo_origin == "messaging_manual":
+                        msg_origin = "messaging_manual"
+                    elif hint in _VALID_ORIGINS:
                         msg_origin = hint
-                    elif echo_origin:
-                        msg_origin = echo_origin
                     elif m.same_as:
                         msg_origin = "sync_copy"
                     elif from_history:
@@ -1403,7 +1418,33 @@ class Store:
                     elif m.edited is True:
                         msg_origin = "edit_update"
                     else:
-                        msg_origin = "live_new"
+                        # Conservative fallback: own message arriving within +-120s of an uncertain/pending non-UI write
+                        # in the same chat with matching normalized body hash -> mark 'unconfirmed' to prevent self-triggering.
+                        unconfirmed_match = False
+                        if m.mine and (m.text or "").strip():
+                            norm_body = " ".join((m.text or "").split())
+                            inc_hash = normalized_body_hash(norm_body)
+                            cand_rows = db.execute(
+                                "SELECT result_json FROM write_journal "
+                                "WHERE account_id = ? AND chat_id = ? AND source != 'messaging_ui' "
+                                "AND state IN ('uncertain', 'pending') AND ABS(updated_at - ?) <= 120.0",
+                                (acct, m.chat_id, now),
+                            ).fetchall()
+                            for cr in cand_rows:
+                                try:
+                                    cd = json.loads(cr["result_json"] or "{}")
+                                except ValueError:
+                                    continue
+                                if isinstance(cd, dict):
+                                    chash = str(cd.get("_body_hash") or "").strip()
+                                    if chash and inc_hash and chash == inc_hash:
+                                        unconfirmed_match = True
+                                        break
+                                    ctext = str(cd.get("body") or cd.get("sent_text") or "").strip()
+                                    if ctext and " ".join(ctext.split()) == norm_body:
+                                        unconfirmed_match = True
+                                        break
+                        msg_origin = "unconfirmed" if unconfirmed_match else "live_new"
                     eff_from_history = 1 if (
                         from_history or msg_origin in ("history_backfill", "history_catchup", "edit_update",
                                                        "agent_echo", "sync_copy", "local_placeholder", "unconfirmed")
@@ -1432,14 +1473,26 @@ class Store:
                         # Record legacy row's origin if missing, without flipping from_history or deleting/reinserting.
                         ex_row = db.execute("SELECT from_history FROM messages WHERE chat_id = ? AND id = ?",
                                             (m.chat_id, m.id)).fetchone()
+                        cid_val = str(getattr(m, "client_id", "") or "").strip()
                         db.execute(
                             "INSERT OR IGNORE INTO message_origins "
                             "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
                             "VALUES (?, ?, ?, ?, 'normal', ?, ?, 0)",
                             (acct, m.chat_id, m.id,
-                             "history_backfill" if (ex_row and ex_row["from_history"]) else (msg_origin or "live_new"),
-                             str(getattr(m, "client_id", "") or ""), now),
+                             "agent_echo" if echo_origin == "agent_echo" else (
+                                 "history_backfill" if (ex_row and ex_row["from_history"]) else (msg_origin or "live_new")
+                             ),
+                             cid_val, now),
                         )
+                        if echo_origin == "agent_echo":
+                            # Monotonic tightening only: if a late echo confirms agent_echo by client_id,
+                            # tighten first_origin to 'agent_echo' so it can NEVER trigger or settle.
+                            db.execute(
+                                "UPDATE message_origins SET first_origin = 'agent_echo', "
+                                "client_id = CASE WHEN ? != '' THEN ? ELSE client_id END "
+                                "WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                                (cid_val, cid_val, acct, m.chat_id, m.id),
+                            )
                     blank = (
                         None if strict_origin else
                         (db.execute("SELECT " + _INSERT_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ? "
@@ -1507,6 +1560,8 @@ class Store:
                 if strict_origin:
                     row["first_origin"] = msg_origin or "live_new"
                     row["security_state"] = "normal"
+                    if getattr(m, "client_id", ""):
+                        row["client_id"] = str(m.client_id)
                 new.append(row)
             return new
 
@@ -1951,24 +2006,51 @@ class Store:
             "AND substr(key, 7, instr(substr(key, 7), ':') - 1) IN (SELECT id FROM runs))" + but,
             (before, *keep)), count=False)
 
-    def sent_any(self, msg_id: str) -> bool:
-        """Whether a completed send of any kind returned the service's message ID: one of this extension's own sends
-        (it outlives a restart, which what the agent keeps in memory does not)."""
-        if not msg_id:
+    def sent_any(self, msg_id: str, *, client_id: str = "", account_id: str = "") -> bool:
+        """Whether a send of any kind (excluding messaging_ui manual sends) matches msg_id or client_id in
+        write_journal (confirmed, uncertain, or pending) or the legacy sends ledger."""
+        mid_s = str(msg_id or "").strip()
+        cid_s = str(client_id or "").strip()
+        if not mid_s and not cid_s:
             return False
-        if self._one(
-            "SELECT 1 FROM write_journal WHERE state = 'confirmed' AND source != 'messaging_ui' "
-            "AND result_message_id = ? LIMIT 1",
-            (msg_id,),
-        ) is not None:
+        if cid_s:
+            if account_id:
+                hit = self._one(
+                    "SELECT 1 FROM write_journal WHERE account_id = ? AND client_id = ? "
+                    "AND state IN ('confirmed', 'uncertain', 'pending') AND source != 'messaging_ui' LIMIT 1",
+                    (account_id, cid_s),
+                )
+            else:
+                hit = self._one(
+                    "SELECT 1 FROM write_journal WHERE client_id = ? "
+                    "AND state IN ('confirmed', 'uncertain', 'pending') AND source != 'messaging_ui' LIMIT 1",
+                    (cid_s,),
+                )
+            if hit is not None:
+                return True
+        if not mid_s:
+            return False
+        if account_id:
+            wj_hit = self._one(
+                "SELECT 1 FROM write_journal WHERE account_id = ? AND result_message_id = ? "
+                "AND state IN ('confirmed', 'uncertain', 'pending') AND source != 'messaging_ui' LIMIT 1",
+                (account_id, mid_s),
+            )
+        else:
+            wj_hit = self._one(
+                "SELECT 1 FROM write_journal WHERE result_message_id = ? "
+                "AND state IN ('confirmed', 'uncertain', 'pending') AND source != 'messaging_ui' LIMIT 1",
+                (mid_s,),
+            )
+        if wj_hit is not None:
             return True
         try:
             return self._one("SELECT 1 FROM sends WHERE state = 'done' "
-                             "AND json_extract(result, '$.message_ref') = ? LIMIT 1", (msg_id,)) is not None
+                             "AND json_extract(result, '$.message_ref') = ? LIMIT 1", (mid_s,)) is not None
         except sqlite3.OperationalError:  # an SQLite without JSON
             for r in self._all("SELECT result FROM sends WHERE state = 'done'"):
                 try:
-                    if json.loads(r["result"]).get("message_ref") == msg_id:
+                    if json.loads(r["result"]).get("message_ref") == mid_s:
                         return True
                 except ValueError:
                     continue
@@ -2595,6 +2677,51 @@ class Store:
         )
         return dict(r) if r else None
 
+    def attach_message_origins(self, rows_by_chat: Dict[str, List[dict]], account_id: str = "") -> None:
+        """Batch-attach persisted first_origin and security_state from message_origins onto message row dicts.
+
+        Rows without a persisted message_origins entry get first_origin='' (fail-closed in strict own-reply mode).
+        """
+        acct = str(account_id or self.meta_get("account_id") or "").strip()
+        pairs: List[Tuple[str, str]] = []
+        row_map: Dict[Tuple[str, str], List[dict]] = {}
+        for cid, rows in (rows_by_chat or {}).items():
+            for r in rows or ():
+                mid = str(r.get("id") or "").strip()
+                rcid = str(r.get("chat_id") or cid or "").strip()
+                if not rcid or not mid:
+                    continue
+                k = (rcid, mid)
+                if k not in row_map:
+                    row_map[k] = []
+                    pairs.append(k)
+                row_map[k].append(r)
+        if not pairs:
+            return
+        found: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        # Query in bounded batches grouped by chat_id to stay well below SQLite variable limits.
+        by_chat: Dict[str, List[str]] = {}
+        for cid, mid in pairs:
+            by_chat.setdefault(cid, []).append(mid)
+        for cid, mids in by_chat.items():
+            for i in range(0, len(mids), 400):
+                part = mids[i:i + 400]
+                q = (
+                    "SELECT message_id, first_origin, security_state FROM message_origins "
+                    "WHERE account_id = ? AND chat_id = ? AND message_id IN (%s)"
+                    % ",".join("?" * len(part))
+                )
+                for rec in self._all(q, [acct, cid] + part):
+                    found[(cid, str(rec["message_id"]))] = (
+                        str(rec["first_origin"] or ""),
+                        str(rec["security_state"] or "normal"),
+                    )
+        for k, targets in row_map.items():
+            fo, sec = found.get(k, ("", "normal"))
+            for r in targets:
+                r["first_origin"] = fo
+                r["security_state"] = sec
+
     def message_handled_claim(
         self, account_id: str, chat_id: str, message_id: str, purpose: str, outcome: str,
         now: Optional[float] = None,
@@ -2728,9 +2855,15 @@ class Store:
     def _decode_write_journal_row(r: sqlite3.Row) -> dict:
         d = dict(r)
         try:
-            d["result"] = json.loads(d.get("result_json") or "{}")
+            res = json.loads(d.get("result_json") or "{}")
         except ValueError:
-            d["result"] = {}
+            res = {}
+        if isinstance(res, dict):
+            bhash = str(res.pop("_body_hash", "") or "")
+        else:
+            bhash = ""
+        d["result"] = res
+        d["body_hash"] = bhash
         return d
 
     def write_journal_get(self, op_key: str, part_index: int = 0) -> Optional[dict]:
@@ -2771,6 +2904,8 @@ class Store:
         target_id: str = "",
         client_id: str = "",
         request_digest: str = "",
+        body_text: str = "",
+        body_hash: str = "",
         allow_retry_definite: bool = True,
         now: Optional[float] = None,
     ) -> Tuple[str, dict]:
@@ -2789,6 +2924,8 @@ class Store:
         p_idx = int(part_index)
         cid = str(client_id or "").strip() or deterministic_client_id(account_id, op_k, p_idx)
         dig = str(request_digest or "")
+        bhash = str(body_hash or "").strip() or normalized_body_hash(body_text)
+        init_rjson = json.dumps({"_body_hash": bhash}, separators=(",", ":")) if bhash else "{}"
 
         def run(db):
             existing = db.execute(
@@ -2812,12 +2949,12 @@ class Store:
                         "UPDATE write_journal SET account_id = ?, tenant_id = ?, backend_id = ?, backend_gen = ?, "
                         "op_kind = ?, source = ?, chat_id = ?, target_id = ?, client_id = ?, request_digest = ?, "
                         "state = 'pending', result_message_id = '', http_status = 0, error_code = '', "
-                        "result_json = '{}', updated_at = ? "
+                        "result_json = ?, updated_at = ? "
                         "WHERE op_key = ? AND part_index = ? AND state IN ('failed_definite', 'rejected')",
                         (
                             str(account_id or ""), str(tenant_id or ""), str(backend_id or ""), int(backend_gen or 0),
                             str(op_kind), str(source or ""), str(chat_id or ""), str(target_id or ""),
-                            cid, dig, ts, op_k, p_idx,
+                            cid, dig, init_rjson, ts, op_k, p_idx,
                         ),
                     )
                     fresh = db.execute(
@@ -2831,11 +2968,11 @@ class Store:
                    (op_key, part_index, account_id, tenant_id, backend_id, backend_gen, op_kind, source,
                     chat_id, target_id, client_id, request_digest, state, result_message_id,
                     http_status, error_code, result_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, '', '{}', ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, '', ?, ?, ?)""",
                 (
                     op_k, p_idx, str(account_id or ""), str(tenant_id or ""), str(backend_id or ""),
                     int(backend_gen or 0), str(op_kind), str(source or ""), str(chat_id or ""),
-                    str(target_id or ""), cid, dig, ts, ts,
+                    str(target_id or ""), cid, dig, init_rjson, ts, ts,
                 ),
             )
             fresh = db.execute(
@@ -2879,7 +3016,6 @@ class Store:
             mid = ""
             err = err or "LOCAL_PLACEHOLDER"
         ts = float(now if now is not None else time.time())
-        rjson = json.dumps(result or {}, ensure_ascii=False, separators=(",", ":"))
         lres_dict = mirror_legacy_result if mirror_legacy_result is not None else (result or {})
         ljson = json.dumps(lres_dict, ensure_ascii=False, separators=(",", ":"))
         op_k = str(op_key)
@@ -2915,11 +3051,20 @@ class Store:
                     )
                 return self._decode_write_journal_row(cur)
             new_chat = str(chat_id) if chat_id is not None else str(cur["chat_id"] or "")
+            # Preserve persisted _body_hash across terminal updates (e.g. pending -> uncertain) for echo fallback.
+            stored_res = dict(result or {})
+            try:
+                prev_res = json.loads(cur["result_json"] or "{}")
+            except ValueError:
+                prev_res = {}
+            if isinstance(prev_res, dict) and prev_res.get("_body_hash") and not stored_res.get("_body_hash"):
+                stored_res["_body_hash"] = str(prev_res["_body_hash"])
+            merged_rjson = json.dumps(stored_res, ensure_ascii=False, separators=(",", ":"))
             db.execute(
                 "UPDATE write_journal SET state = ?, result_message_id = ?, chat_id = ?, "
                 "http_status = ?, error_code = ?, result_json = ?, updated_at = ? "
                 "WHERE op_key = ? AND part_index = ?",
-                (st, mid if st == "confirmed" else "", new_chat, int(http_status or 0), err, rjson, ts, op_k, p_idx),
+                (st, mid if st == "confirmed" else "", new_chat, int(http_status or 0), err, merged_rjson, ts, op_k, p_idx),
             )
             if mkey:
                 if st == "confirmed":

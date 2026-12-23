@@ -430,10 +430,25 @@ def talk_closed(rows: List[dict]) -> bool:
     return _talk_closed(msgs, views.unanswered_run(msgs))
 
 
-def _talk_closed(msgs: List[dict], run: List[dict]) -> bool:
+def _never_settle(_row: dict) -> bool:
+    return False
+
+
+def _talk_closed(msgs: List[dict], run: List[dict], *,
+                 can_settle: Optional[Callable[[dict], bool]] = None) -> bool:
     if not run or len(run) == len(msgs) or len(run) > CLOSER_MOST:
         return False
-    mine = msgs[len(msgs) - len(run) - 1]
+    if can_settle is None:
+        mine = msgs[len(msgs) - len(run) - 1]
+    else:
+        first_idx = msgs.index(run[0])
+        mine = None
+        for idx in range(first_idx - 1, -1, -1):
+            if msgs[idx].get("mine") and can_settle(msgs[idx]):
+                mine = msgs[idx]
+                break
+        if mine is None:
+            return False
     # each line of theirs soon after the one before (mine first): a gap of hours starts a new thing, even after a
     # short answer then; a line with no time (0) says nothing either way
     prev = mine.get("at") or 0
@@ -454,12 +469,13 @@ class _NeedsMessages(NamedTuple):
     senders: set
 
     @classmethod
-    def from_rows(cls, rows: List[dict]) -> Optional[_NeedsMessages]:
+    def from_rows(cls, rows: List[dict], *,
+                  can_settle: Optional[Callable[[dict], bool]] = None) -> Optional[_NeedsMessages]:
         messages = [r for r in rows if not views.is_system(r) and views.has_content(r)]
-        run = views.unanswered_run(messages)
+        run = views.unanswered_run(messages, can_settle=can_settle)
         if not run:
             return None
-        return cls(run[-1], max(r.get("at") or 0 for r in rows), _talk_closed(messages, run),
+        return cls(run[-1], max(r.get("at") or 0 for r in rows), _talk_closed(messages, run, can_settle=can_settle),
                    any(r["at_me"] for r in run), [r for r in rows if r.get("at_me") and not r.get("mine")],
                    {r.get("sender_id") for r in rows if not r.get("mine")})
 
@@ -472,11 +488,12 @@ class _NeedsMessagesCache:
         self._scope = None
         self._entries: OrderedDict[str, Tuple[int, int, Optional[_NeedsMessages]]] = OrderedDict()
 
-    def read(self, store, chat_ids: Iterable[str], limit: int = 60) -> Dict[str, Optional[_NeedsMessages]]:
+    def read(self, store, chat_ids: Iterable[str], limit: int = 60, *,
+             own_reply_mode: str = "legacy", account_id: str = "") -> Dict[str, Optional[_NeedsMessages]]:
         out, missing = {}, {}
         with self._lock:
             generation, versions = store.chat_versions(chat_ids)
-            scope = (store, generation)
+            scope = (store, generation, own_reply_mode, account_id)
             if scope != self._scope:
                 self._entries.clear()
                 self._scope = scope
@@ -490,7 +507,16 @@ class _NeedsMessagesCache:
         if not missing:
             return out
 
-        loaded = {cid: _NeedsMessages.from_rows(rows) for cid, rows in store.inbox_rows_many(missing, limit).items()}
+        raw = store.inbox_rows_many(missing, limit)
+        if own_reply_mode == "strict":
+            if hasattr(store, "attach_message_origins"):
+                store.attach_message_origins(raw, account_id)
+            can_settle: Optional[Callable[[dict], bool]] = views.strict_own_reply_settles
+        elif own_reply_mode == "disabled":
+            can_settle = _never_settle
+        else:
+            can_settle = None
+        loaded = {cid: _NeedsMessages.from_rows(rows, can_settle=can_settle) for cid, rows in raw.items()}
         with self._lock:
             current, versions = store.chat_versions(missing)
             if scope == self._scope and generation == current:
@@ -546,13 +572,16 @@ class ChatsToday:
             return []
         epoch, scope, changes = account_epoch(app), store.snapshot_scope, store.changes
         now, hours, me = time.time(), self.needs_hours(), app.me_name()
-        key = (store, changes, scope, epoch, me, hours, app.timing.inbox_window, app.timing.inbox_most)
+        own_mode = app._settle_own_reply_mode() if hasattr(app, "_settle_own_reply_mode") else "legacy"
+        owner = str(store.meta_get("account_id") or "") if own_mode == "strict" else ""
+        key = (store, changes, scope, epoch, me, hours, app.timing.inbox_window, app.timing.inbox_most,
+               own_mode, owner)
         cached = self._cache.get("needs") if only is None else None
         people = getattr(app, "people", None)
         if cached is not None and cached[0] == key and cached[1] <= now <= cached[2]:
             needs, done, bot_count, expired, closed, unknown = cached[3]
         else:
-            until, result = self._read_needs(now, hours, me, only)
+            until, result = self._read_needs(now, hours, me, only, own_mode, owner)
             needs, done, bot_count, expired, closed, unknown = result
             if only is None and changes == store.changes:
                 self._cache["needs"] = (key, now, until, result)
@@ -564,7 +593,7 @@ class ChatsToday:
         self._last.expired, self._last.closed = expired, closed
         return list(needs)
 
-    def _read_needs(self, now, hours, me, only):
+    def _read_needs(self, now, hours, me, only, own_mode="legacy", owner=""):
         app = self.app
         out = []
         closed = bot_count = 0
@@ -576,7 +605,7 @@ class ChatsToday:
         cache = self._cache.get("messages")
         if cache is None:
             cache = self._cache.setdefault("messages", _NeedsMessagesCache())
-        batched = cache.read(app.store, (c["id"] for c in chats))
+        batched = cache.read(app.store, (c["id"] for c in chats), own_reply_mode=own_mode, account_id=owner)
         for chat in chats:
             messages = batched[chat["id"]]
             dm = views.chat_kind(chat) == "dm"

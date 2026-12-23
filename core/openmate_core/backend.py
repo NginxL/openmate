@@ -146,6 +146,10 @@ class Chat:
     #: the account's read position in the chat (Feishu's readPosition: the main stream read up to this position), as
     #: the recent-chat feed says it (Backend.read_states); None when it does not
     read_position: Optional[int] = None
+    #: whether the conversation is explicitly marked unread in the service (vetoes remote read-position settling)
+    marked_unread: bool = False
+    #: whether read_position was explicitly verified as remote (not polluted by local optimistic read advancement)
+    remote_read_verified: bool = False
 
 
 @dataclass
@@ -359,6 +363,17 @@ class Backend(abc.ABC):
     read_states_enabled: Optional[bool] = None
     #: Whether own main-stream messages automatically advance stored read_states during ingest.
     auto_settle_by_own_msg: bool = True
+    #: Four-dimension graded settle switches (None preserves legacy backend behavior 100%).
+    #: Dimension 1: settle Inbox by explicitly verified remote read position (never local optimistic pollution).
+    settle_remote_read: Optional[bool] = None
+    #: Dimension 2: settle Inbox by own reply (strict_origin restricts to live_new / messaging_manual, never agent_echo).
+    settle_own_reply: Optional[bool] = None
+    #: Dimension 3: settle Inbox / needs by explicitly verified done mark with reliable timestamp boundary.
+    settle_done_mark: Optional[bool] = None
+    #: Dimension 4: settle needs / owner_response by own reaction (requires precise reaction timestamp when strict).
+    settle_own_reaction: Optional[bool] = None
+    #: When True, my_reactions() entries without an explicit positive timestamp (>0) NEVER settle needs automatically.
+    require_reaction_timestamp: bool = False
     #: Fail closed on group archiving when mute state is unavailable or muted_known is False.
     archive_mute_fail_closed: bool = False
     #: Enforce persistent message_origins, forbid from_history 1->0 flip, and irreversible recall tombstones.

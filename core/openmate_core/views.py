@@ -4,7 +4,7 @@ models. Pure functions of rows; the app supplies the store and its settings."""
 from __future__ import annotations
 
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .textutil import display_text, local_stamp, one_line, rfc3339
 
@@ -121,12 +121,35 @@ def reply_target(platform: str, chat: Optional[dict], chat_id: str, topic: bool 
     return "以你的身份发到%s群「%s」（群里的人都能看到）" % (platform, name)
 
 
-def unanswered_run(rows: List[dict]) -> List[dict]:
-    """The trailing run of other people's messages (after my last one)."""
-    i = len(rows)
-    while i > 0 and not rows[i - 1].get("mine"):
-        i -= 1
-    return rows[i:]
+STRICT_OWN_REPLY_ORIGINS = frozenset(("live_new", "messaging_manual"))
+
+
+def strict_own_reply_settles(row: dict) -> bool:
+    """Strict own-reply settlement rule for external backends:
+    ONLY mine=True with first_origin in ('live_new', 'messaging_manual') and normal security state
+    may settle an Inbox item or need. agent_echo, history_backfill, edit_update, local_placeholder,
+    unconfirmed, and rows without a recorded origin NEVER settle."""
+    return (
+        bool(row.get("mine"))
+        and str(row.get("first_origin") or "") in STRICT_OWN_REPLY_ORIGINS
+        and str(row.get("security_state") or "normal") == "normal"
+    )
+
+
+def unanswered_run(rows: List[dict], *, can_settle: Optional[Callable[[dict], bool]] = None) -> List[dict]:
+    """The trailing run of other people's messages (after my last settling reply)."""
+    if can_settle is None:
+        i = len(rows)
+        while i > 0 and not rows[i - 1].get("mine"):
+            i -= 1
+        return rows[i:]
+    last_settle = -1
+    for idx in range(len(rows) - 1, -1, -1):
+        r = rows[idx]
+        if r.get("mine") and can_settle(r):
+            last_settle = idx
+            break
+    return [r for r in rows[last_settle + 1:] if not r.get("mine")]
 
 
 PRIVATE_PREVIEW = "（这个私聊设置为不交给收件箱 AI：内容不在这里，打开会话查看）"
@@ -144,7 +167,9 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
                 reads: Optional[set] = None, mine_in_chat: Sequence[dict] = (),
                 wants: Optional[List[Tuple[str, str]]] = None, now: Optional[float] = None,
                 ripening: Optional[List[float]] = None, last_text: bool = False,
-                read_state: Optional[dict] = None, bot: bool = False) -> Optional[dict]:
+                read_state: Optional[dict] = None, bot: bool = False,
+                can_settle: Optional[Callable[[dict], bool]] = None,
+                allow_read_pos: bool = True, allow_done_mark: bool = True) -> Optional[dict]:
     """One thing for a chat from its recent rows (oldest first), or None when there is nothing to show.
 
     read_state (Platform.read_states; larkx 0.5.0): where the account stands in the chat in the service's own client
@@ -182,12 +207,13 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
             if not is_system(r) and (has_content(r) or unreadable(r, kind_dm, now, ripening))]
     if not msgs:
         return None
-    run = unanswered_run(msgs)
+    run = unanswered_run(msgs, can_settle=can_settle)
     done = ""
+    last_settle = len(msgs) - 1
     if run:
         latest = run[-1]
         considered = run
-    else:
+    elif can_settle is None:
         # I spoke last: the thread is over, if anyone had said anything before me.
         mine_from = len(msgs)
         while mine_from > 0 and msgs[mine_from - 1].get("mine"):
@@ -196,6 +222,22 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         if not considered:
             return None
         latest = msgs[-1]
+        done = "replied"
+    else:
+        last_settle = -1
+        for idx in range(len(msgs) - 1, -1, -1):
+            if msgs[idx].get("mine") and can_settle(msgs[idx]):
+                last_settle = idx
+                break
+        if last_settle < 0:
+            return None
+        mine_from = last_settle
+        while mine_from > 0 and msgs[mine_from - 1].get("mine"):
+            mine_from -= 1
+        considered = unanswered_run(msgs[:mine_from], can_settle=can_settle)
+        if not considered:
+            return None
+        latest = msgs[last_settle]
         done = "replied"
     if kind_dm:
         kind = "bot" if bot and not private else "dm"
@@ -210,7 +252,8 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         # muted: the @ of the user is the thing, not the chatter after it
         latest = [r for r in considered if r.get("at_me")][-1]
     read_there = ""
-    if not done and not root and read_covers(read_state, latest):
+    if not done and not root and read_covers(read_state, latest,
+                                             allow_read_pos=allow_read_pos, allow_done_mark=allow_done_mark):
         done = read_there = "read"
     name = chat_name(chat, chat_id)
     head = where(platform, chat, chat_id)
@@ -258,8 +301,8 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
             thing["why"] = "规则：群消息没有 @我，直接归为噪音（不调用模型）"
     if read_there:
         thing["done"] = "read"
-        thing["why"] = "在%s里已读" % platform if int(read_state.get("read_position") or 0) >= int(
-            latest.get("position") or 0) else "在%s里标了完成" % platform
+        by_pos = allow_read_pos and int(read_state.get("read_position") or 0) >= int(latest.get("position") or 0)
+        thing["why"] = "在%s里已读" % platform if by_pos else "在%s里标了完成" % platform
     elif done == "read":
         thing["done"] = "read"
         thing["why"] = MUTED_WHY
@@ -273,14 +316,16 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
         # would have made it replied), that line read as the service says
         after = float(latest.get("at") or 0)
         later = sorted((r for r in mine_in_chat if float(r.get("at") or 0) > after and r not in msgs
-                        and not is_system(r) and has_content(r)), key=_place)
+                        and not is_system(r) and has_content(r)
+                        and (can_settle is None or can_settle(r))), key=_place)
         if later and latest["id"] not in reads:
             if wants is not None:
                 wants.append((chat_id, latest["id"]))
             later = []
     if done == "replied" and evidence:
         # (only what the context shows: the evidence never carries more of a chat's words than the thing does)
-        mine = [r for r in msgs[mine_from:] if not hidden and r in shown]
+        mine = [r for r in msgs[mine_from:last_settle + 1] if not hidden and r in shown
+                and (can_settle is None or can_settle(r))]
         reply = {"kind": "reply", "at": rfc3339(latest.get("at") or 0), "position": latest["id"],
                  "text": "" if hidden else "\n".join(text_of(r) for r in mine if text_of(r))[:OWNER_REPLY_MOST]}
         if latest.get("parent_id"):
@@ -308,17 +353,20 @@ def inbox_thing(chat: dict, rows: List[dict], *, platform: str, tz, me: str, rul
     return thing
 
 
-def read_covers(state: Optional[dict], latest: dict) -> bool:
+def read_covers(state: Optional[dict], latest: dict, *,
+                allow_read_pos: bool = True, allow_done_mark: bool = True) -> bool:
     """The account read this main-stream line in the service's own client (its chat's read position past the line's
     position), or put the chat in 完成 after the line came (Store.read_states' done_at). A line in a topic, or one
     without a position, never: the read position is the main stream's."""
     pos = int(latest.get("position") or 0)
     if not state or latest.get("root_id") or pos <= 0:
         return False
-    if int(state.get("read_position") or 0) >= pos:
+    if allow_read_pos and int(state.get("read_position") or 0) >= pos:
         return True
-    done = float(state.get("done_at") or 0)
-    return done > 0 and done >= float(latest.get("at") or 0)
+    if allow_done_mark:
+        done = float(state.get("done_at") or 0)
+        return done > 0 and done >= float(latest.get("at") or 0)
+    return False
 
 
 def _place(r: dict) -> tuple:
@@ -342,13 +390,14 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
     than since is left out. until: when topics became items of their own; a topic group's lines said before it were
     its one item, which is handed over done (with those lines only, so it stays that one item).
     topic_times, when provided, records the cutoff timestamp for each topic item returned."""
+    can_settle = kw.get("can_settle")
     if kw.get("reads") is not None:  # inbox_read_reply: the user's own lines anywhere in the chat
-        kw["mine_in_chat"] = [r for r in rows if r.get("mine")]
+        kw["mine_in_chat"] = [r for r in rows if r.get("mine") and (can_settle is None or can_settle(r))]
     if not topics or chat_kind(chat) == "dm":
         thing = inbox_thing(chat, rows, **kw)
         return [thing] if thing is not None else []
     topic_mode = bool(chat.get("topic"))
-    scopes = inbox_scopes(chat, rows, topics=True)
+    scopes = inbox_scopes(chat, rows, topics=True, can_settle=can_settle)
     _, main, _, _ = scopes[0]
     out = []
     if not topic_mode:
@@ -377,8 +426,9 @@ def inbox_things(chat: dict, rows: List[dict], *, topics: bool = False, since: f
     return out
 
 
-def inbox_scopes(chat: dict, rows: List[dict], *, topics: bool = False) -> List[Tuple[str, List[dict], Optional[dict],
-                                                                                      float]]:
+def inbox_scopes(chat: dict, rows: List[dict], *, topics: bool = False,
+                 can_settle: Optional[Callable[[dict], bool]] = None) -> List[Tuple[str, List[dict], Optional[dict],
+                                                                                    float]]:
     """The lines each of a chat's Inbox things is made of, as inbox_things splits them: [(root, rows, lead,
     latest_at)], the chat's own first (root ""), rows oldest first. Without topics, or in a direct chat, the chat's
     own alone, all its rows. In an ordinary group the chat's own also takes the user's own replies in the topics of its
@@ -395,7 +445,8 @@ def inbox_scopes(chat: dict, rows: List[dict], *, topics: bool = False) -> List[
     main = split.pop("", [])
     if not topic_mode:
         ids = {str(r.get("id") or "") for r in main}
-        answered = [r for key, part in split.items() if key in ids for r in part if r.get("mine")]
+        answered = [r for key, part in split.items() if key in ids for r in part
+                    if r.get("mine") and (can_settle is None or can_settle(r))]
         main = sorted(main + answered, key=_place)
     out: List[Tuple[str, List[dict], Optional[dict], float]] = [
         ("", main, None, max((float(r.get("at") or 0) for r in main), default=0.0))]

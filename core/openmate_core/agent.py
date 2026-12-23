@@ -1205,11 +1205,18 @@ class AgentRunner:
             return kind in kinds and any((kind, chat, self._digest(w)) in self._own for w in words)
 
     def _sent_here(self, row: dict) -> bool:
-        """Whether row is a send of this extension's read back, by its message id in the send journal (a done send of
-        any kind: a confirmed tool send or direct message, an Inbox reply, an /agent reply or routes list, an outbound
-        send, the channel's): what _own and _posted keep is this run's only, and a restart between a send and its echo
-        empties them."""
-        return bool(self.store is not None and self.store.sent_any(str(row.get("id") or "")))
+        """Whether row is a send of this extension's read back, by its message id or client_id in write_journal /
+        sends ledger (survives restarts and covers uncertain/pending writes as well as confirmed ones)."""
+        if row.get("first_origin") == "agent_echo":
+            return True
+        if self.store is None:
+            return False
+        acct = str(self.store.meta_get("account_id") or getattr(self.app, "_owner", "") or "")
+        return bool(self.store.sent_any(
+            str(row.get("id") or ""),
+            client_id=str(row.get("client_id") or ""),
+            account_id=acct,
+        ))
 
     def _remember_post(self, body: str, run: Optional[dict] = None) -> bool:
         """What is about to go out, so its echo is never a request; False (nothing remembered, and it must not go out)
@@ -1321,6 +1328,8 @@ class AgentRunner:
             return
         now = time.time()
         at = row.get("at") or 0
+        if row.get("edited") is True and getattr(self.app.backend, "strict_origin", False):
+            return  # strict-origin external backends never trigger commands or auto-replies from edited messages
         if (row.get("edited") is True and self.app.platform.message_retention
                 and (not at or now - at > self.app.timing.agent_fresh)):
             return  # an old edit may be the first delivery here after pruning
@@ -1745,6 +1754,9 @@ class AgentRunner:
                 return
             # Keep the mark even when the request has yet to arrive or is still being looked up before a run exists.
             self.store.seen_add("recalled:%s:%s" % (chat_id, message_id))
+            if getattr(self.app.backend, "strict_origin", False) and hasattr(self.store, "mark_tombstone"):
+                owner = self.store.meta_get("account_id") or getattr(self.app, "_owner", "")
+                self.store.mark_tombstone(owner, chat_id, message_id, state="recalled", reason="recall_check")
             runs = self.store.runs_for_request(chat_id, message_id)
         if runs:
             threading.Thread(target=self._stop_recalled_runs, args=(runs, epoch), name="openmate-agent-recall",
@@ -1797,6 +1809,7 @@ class AgentRunner:
                     and (parent == r["request_id"] or r.get("asker_id") in mentions
                          or (topic and root == r["thread_key"]))]
             if (not runs or self._own_echo(row, all_sends=True)
+                    or self._sent_here(row)
                     or self.store.sent_by_a_run(chat_id, row["id"])
                     or self.store.sent_message(row["id"], self.app.cid + "_send")):
                 return
@@ -1996,11 +2009,18 @@ class AgentRunner:
                 if self._recalled(chat_id, row["id"]):
                     return
                 if not bot:
+                    strict_orig = bool(getattr(self.app.backend, "strict_origin", False))
+                    owner_acct = str(self.store.meta_get("account_id") or getattr(self.app, "_owner", "") or "")
                     for mine in self.store.recent_own_messages(chat_id, now - OWNER_PRESENT_SECONDS, now):
                         if (self._mark_line_in(mine["text"]) or self._own_echo(mine, all_sends=True)
                                 or self.store.sent_by_a_run(chat_id, mine["id"])
-                                or self.store.sent_message(mine["id"], self.app.cid + "_send")):
+                                or self.store.sent_message(mine["id"], self.app.cid + "_send")
+                                or self.store.sent_any(mine["id"], account_id=owner_acct)):
                             continue
+                        if strict_orig and hasattr(self.store, "message_origin_get"):
+                            orig = self.store.message_origin_get(owner_acct, chat_id, mine["id"])
+                            if orig is not None and str(orig.get("first_origin") or "") not in ("live_new", "messaging_manual"):
+                                continue
                         log.info("自动代答: not answered (a person's @ after I wrote here %d s ago); left for the user",
                                  now - mine["sent_at"])
                         return
@@ -2021,7 +2041,7 @@ class AgentRunner:
                     asked = view(text) if view is not None else strip_leading_mentions(text)
                 run = self._new_run(row, asked.strip(), now)
                 run["kind"] = "auto"
-                draft_only = not write_gate.allows_auto_reply_direct(self.app)
+                draft_only = not write_gate.allows_auto_reply_chat(self.app, chat_id)
                 if draft_only:
                     run["draft_only"] = True
                 if not draft_only and self.auto_in_thread and row.get("placement") in ("chat", "thread", "thread_chat"):
@@ -4480,7 +4500,7 @@ class AgentRunner:
             ]
             return _block("instructions", "文档代答说明", "\n".join(lines))
         if run.get("kind") == "auto":
-            if run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app):
+            if run.get("draft_only") or not write_gate.allows_auto_reply_chat(self.app, run["chat_id"]):
                 lines = [
                     "%s在%s的群里 @ 了我。当前外部后端处于受控逐条确认模式（confirm_only）：禁止免确认直接回复群消息。" % (
                         run.get("asker") or "有人", p),
@@ -5802,8 +5822,77 @@ class AgentRunner:
         model: the body is the conversation's own words (an answer, a progress), not a notice of this program's: its
         row says so, and the tone card it was written with (_authorship)."""
 
+        src = "agent_auto" if run.get("kind") == "auto" else "agent"
+        use_journal = bool(
+            hasattr(self.app, "journaled_write")
+            and (getattr(self.app.backend, "supports_client_id", False)
+                 or write_gate.policy_for(self.app).mode != "legacy")
+        )
+        if use_journal:
+            op_kind = "send_thread_reply" if root else ("send_reply" if reply_to else "send_text")
+            req_digest = write_gate.canonical_digest({
+                "op_kind": op_kind,
+                "chat_id": run["chat_id"],
+                "reply_to": reply_to or "",
+                "root": root or "",
+                "to_chat": bool(to_chat),
+                "body": body,
+                "mentions": list(mentions or ()),
+            })
+            existing = self.store.write_journal_get(key, 0) if hasattr(self.store, "write_journal_get") else None
+            if existing is None or str(existing.get("state") or "") not in ("confirmed", "uncertain", "pending"):
+                if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_chat(self.app, run["chat_id"])):
+                    raise RPCError("当前外部后端处于逐条确认模式，自动代答只能通过 %s_send 起草确认卡，禁止直接发出" % self.app.cid,
+                                   "confirm_required")
+                try:
+                    write_gate.WriteGate.check_execute(
+                        self.app,
+                        op_kinds=op_kind,
+                        source=src,
+                        chat_id=run["chat_id"],
+                        has_user_confirmation=False,
+                        verify_scope=False,
+                    )
+                except SendRejected as e:
+                    raise RPCError("没有发出去：%s" % e.message, e.code or "rejected")
+                epoch = self.app.account_epoch() if final else None
+                self._still_ours(run)
+                if final:
+                    self._check_final_request(run["chat_id"], run["request_id"], epoch)
+                    self._still_ours(run)
+                if self._is_bound(run) and (final or key.startswith("agent:%s:progress:" % run["id"])):
+                    self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
+                self._reject_recalled(run["chat_id"], run["request_id"])
+
+            def go_journal(client_id: str) -> dict:
+                if not self._remember_post(body, run):
+                    raise RPCError("换了%s账号，这个 /agent 请求是之前那个账号的，不再以你的身份发出" % self.app.platform.name)
+                extra = {"mentions": mentions} if mentions else {}
+                mid = self.app.send_as_user(
+                    run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat,
+                    client_id=client_id, source=src, gate_checked=True, **extra
+                )
+                chat = self.store.get_chat(run["chat_id"])
+                self.app.record_sent(run["chat_id"], body, str(mid or ""), reply_to=reply_to, root=root,
+                                     session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
+                                     setting="agent",
+                                     summary="「！」请求以你的身份回复到" + views.where(self.app.platform.name, chat, run["chat_id"]),
+                                     **(self._authorship(run) if model else {}))
+                return {"text": "已回复", "message_ref": mid, "run": run["id"]}
+
+            return self.app.journaled_write(
+                key, 0, op_kind, src, go_journal,
+                chat_id=run["chat_id"],
+                target_id=reply_to or root or "",
+                request_digest=req_digest,
+                body_text=body,
+                mirror_legacy_key=key,
+                legacy_kind="agent",
+                gate_checked=True,
+            )
+
         def go() -> dict:
-            if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app)):
+            if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_chat(self.app, run["chat_id"])):
                 raise RPCError("当前外部后端处于逐条确认模式，自动代答只能通过 %s_send 起草确认卡，禁止直接发出" % self.app.cid,
                                "confirm_required")
             epoch = self.app.account_epoch() if final else None
@@ -5817,7 +5906,6 @@ class AgentRunner:
             if not self._remember_post(body, run):
                 raise RPCError("换了%s账号，这个 /agent 请求是之前那个账号的，不再以你的身份发出" % self.app.platform.name)
             extra = {"mentions": mentions} if mentions else {}  # only when set, like send_as_user's own words
-            src = "agent_auto" if run.get("kind") == "auto" else "agent"
             mid = self.app.send_as_user(run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat,
                                         source=src, **extra)
             chat = self.store.get_chat(run["chat_id"])
@@ -5958,8 +6046,8 @@ class AgentRunner:
             raise RPCError("回复内容是空的")
         if not self.enabled:
             raise RPCError("这里已经不再以你的身份回复（连接器关了，或者由另一个 hub 负责）")
-        if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app)):
-            raise RPCError("当前外部后端处于逐条确认模式，自动代答只能通过 %s_send 起草确认卡，禁止直接发送" % self.app.cid,
+        if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_chat(self.app, run["chat_id"])):
+            raise RPCError("当前外部后端处于逐条确认模式或该群未放开自动代答，只能通过 %s_send 起草确认卡，禁止直接发送" % self.app.cid,
                            "confirm_required")
         if run.get("kind") == "doc" and not write_gate.allows_doc_auto_reply(self.app):
             raise RPCError("当前外部后端模式禁止文档评论自动代答", "confirm_required")

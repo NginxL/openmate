@@ -136,6 +136,20 @@ CONFIRM_ONLY_2C_POLICY = WritePolicy(
     allowed_op_kinds=PHASE_2C_ALLOWED_OP_KINDS,
 )
 
+CONTROLLED_AUTO_POLICY = WritePolicy(
+    mode="controlled_auto",
+    allow_confirmed_tools=True,
+    allow_messaging_manual=True,
+    allow_agent_implicit_writes=False,
+    allow_auto_reply=True,
+    allow_doc_auto_reply=False,
+    allow_channel_writes=False,
+    allow_outbound_writes=False,
+    allow_inbox_writes=True,
+    require_confirm_scope=True,
+    allowed_op_kinds=PHASE_2C_ALLOWED_OP_KINDS,
+)
+
 CONFIRM_ONLY_POLICY = CONFIRM_ONLY_2C_POLICY
 
 
@@ -255,7 +269,7 @@ def _check_source_allowed(policy: WritePolicy, source: str, has_user_confirmatio
     if src == "tool":
         if not policy.allow_confirmed_tools:
             return "当前写入模式禁止通过写工具外发"
-        if policy.mode == "confirm_only" and not has_user_confirmation:
+        if policy.require_confirm_scope and not has_user_confirmation:
             return "外部后端强制逐条确认，未获用户确认禁止执行写操作"
     elif src == "messaging_ui":
         if not policy.allow_messaging_manual:
@@ -441,6 +455,7 @@ class WriteGate:
         tool_name: str = "",
         args: Optional[Dict[str, Any]] = None,
         request_id: str = "",
+        chat_id: str = "",
         has_user_confirmation: bool = False,
         verify_scope: bool = True,
         now: Optional[float] = None,
@@ -455,12 +470,23 @@ class WriteGate:
         src_err = _check_source_allowed(policy, source, has_user_confirmation=has_user_confirmation)
         if src_err:
             raise SendRejected(src_err, status=403, code="WRITE_POLICY_FORBIDDEN")
+        src = str(source or "").strip().lower()
+        if policy.mode == "controlled_auto" and src == "agent_auto":
+            store = getattr(app, "store", None)
+            allowlist = set(store.autoreply_chats()) if (store is not None and hasattr(store, "autoreply_chats")) else set()
+            cid = str(chat_id or "").strip()
+            if not cid or cid not in allowlist:
+                raise SendRejected(
+                    "当前群不在自动代答白名单内，受控自动模式（controlled_auto）拒绝自动外发",
+                    status=403,
+                    code="AUTOREPLY_CHAT_NOT_ALLOWED",
+                )
         ops = _op_kinds_list(op_kinds)
         op_err = _check_op_allowed(policy, ops)
         if op_err:
             raise SendRejected(op_err, status=403, code="UNSUPPORTED_WRITE_OP")
         sc = current_scope(app)
-        if verify_scope and str(source or "").lower() == "tool" and tool_name and args is not None:
+        if verify_scope and src == "tool" and tool_name and args is not None:
             WriteGate.verify_confirm_scope(
                 app, tool_name=tool_name, args=args, request_id=request_id, scope=sc, now=now
             )
@@ -485,6 +511,20 @@ def allows_auto_reply_direct(app: Any) -> bool:
         return False
     pol = policy_for(app)
     return bool(pol.allow_auto_reply)
+
+
+def allows_auto_reply_chat(app: Any, chat_id: str) -> bool:
+    """True when direct auto-reply is allowed for this specific chat_id."""
+    if not allows_auto_reply_direct(app):
+        return False
+    pol = policy_for(app)
+    if pol.mode == "controlled_auto":
+        store = getattr(app, "store", None)
+        if store is None or not hasattr(store, "autoreply_chats"):
+            return False
+        cid = str(chat_id or "").strip()
+        return bool(cid and cid in set(store.autoreply_chats()))
+    return True
 
 
 def allows_doc_auto_reply(app: Any) -> bool:

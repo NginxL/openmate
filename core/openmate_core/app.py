@@ -681,7 +681,73 @@ class ConnectorApp:
             return False
         return True
 
+    def _settle_remote_read_active(self) -> bool:
+        """Dimension 1: settle Inbox/snapshot by verified remote read_position."""
+        if not self.platform.read_states or getattr(self.platform, "read_states_enabled", None) is False:
+            return False
+        if self.backend is not None:
+            explicit = getattr(self.backend, "settle_remote_read", None)
+            if explicit is not None:
+                return bool(explicit)
+            if getattr(self.backend, "read_states_enabled", None) is False:
+                return False
+        return True
+
+    def _settle_own_reply_mode(self) -> str:
+        """Dimension 2: 'legacy' (default for legacy backends), 'disabled', or 'strict' (live_new/messaging_manual only)."""
+        if self.backend is not None:
+            explicit = getattr(self.backend, "settle_own_reply", None)
+            if explicit is False:
+                return "disabled"
+            if explicit is True:
+                return "strict" if getattr(self.backend, "strict_origin", False) else "legacy"
+        return "legacy"
+
+    def _own_reply_settler(self) -> Optional[Callable[[dict], bool]]:
+        mode = self._settle_own_reply_mode()
+        if mode == "disabled":
+            return lambda _r: False
+        if mode == "strict":
+            return views.strict_own_reply_settles
+        return None
+
+    def _settle_done_mark_active(self) -> bool:
+        """Dimension 3 (Inbox / read_states / snapshot): settle by explicitly verified done_at.
+        Legacy platforms with Platform.read_states=False (e.g. WeChat) remain False here so their
+        done_marks continue to affect only ChatsToday.service_done."""
+        if not self.platform.read_states or getattr(self.platform, "read_states_enabled", None) is False:
+            return False
+        if self.backend is not None:
+            explicit = getattr(self.backend, "settle_done_mark", None)
+            if explicit is not None:
+                return bool(explicit)
+            if getattr(self.backend, "read_states_enabled", None) is False:
+                return False
+        return True
+
+    def _settle_done_poll_active(self) -> bool:
+        """Whether the background done loop polls chat_done_states."""
+        if self.backend is None:
+            return False
+        explicit = getattr(self.backend, "settle_done_mark", None)
+        if explicit is not None:
+            return bool(explicit)
+        return bool(getattr(self.backend, "done_marks", False))
+
+    def _settle_own_reaction_active(self) -> bool:
+        """Dimension 4: settle needs / owner_response by own reaction (with strict timestamp enforcement when configured)."""
+        if self.backend is not None:
+            explicit = getattr(self.backend, "settle_own_reaction", None)
+            if explicit is not None:
+                return bool(explicit)
+            return bool(getattr(self.backend, "done_marks", False))
+        return False
+
     def _auto_settle_by_own_msg(self) -> bool:
+        # Strict-origin external backends never advance read_states optimistically from local own messages;
+        # own-reply settlement is controlled explicitly by settle_own_reply via first_origin filtering.
+        if self.backend is not None and getattr(self.backend, "strict_origin", False):
+            return False
         return (self._read_states_active()
                 and bool(getattr(self.platform, "auto_settle_by_own_msg", True))
                 and bool(getattr(self.backend, "auto_settle_by_own_msg", True)))
@@ -1107,7 +1173,7 @@ class ConnectorApp:
 
     def ask_done(self, chat_ids: List[str]) -> None:
         """Ask the service soon whether these chats are done there (a backend with done_marks; others: nothing)."""
-        if self.backend is None or not getattr(self.backend, "done_marks", False):
+        if self.backend is None or not (self._settle_done_poll_active() or self._settle_own_reaction_active()):
             return
         with self.lock:
             self._done_heard.update(str(c) for c in chat_ids if c)
@@ -1154,10 +1220,10 @@ class ConnectorApp:
         t = self.timing
         next_check = time.monotonic() + t.done_check
         next_tail = time.monotonic() + t.tail_sweep
-        done_marks = getattr(self.backend, "done_marks", False)
         tails = t.tail_sweep > 0 and (getattr(self.backend, "feed_positions", False)
                                       or getattr(self.backend, "reconcile_provider", False))  # (_tail_sweep / three-chain)
         while not self.closing.is_set():
+            done_marks = self._settle_done_poll_active() or self._settle_own_reaction_active()
             # without done marks only the link's watch has a time of its own (none: a change of the link wakes it)
             waits = [w for w in (max(0.0, next_check - time.monotonic()) if done_marks else None,
                                  max(0.0, next_tail - time.monotonic()) if tails else None,
@@ -1221,48 +1287,73 @@ class ConnectorApp:
             needs, marked = today.done_snapshot(only)
         if not needs:
             return 0
+        done_active = self._settle_done_poll_active()
+        react_active = self._settle_own_reaction_active()
+        if not (done_active or react_active):
+            return 0
         states: Dict[str, Optional[float]] = {}
         reacted: Dict[str, float] = {}
         failed: Optional[BackendError] = None
-        try:
-            states = self.backend.chat_done_states([t["_chat"]["id"] for t in needs])
-        except CredentialsExpired:
-            raise
-        except BackendError as e:
-            failed = e
-        if states and self._read_states_active():  # the Inbox's items in those chats see the 完成 marks too
+        if done_active:
             try:
-                self._note_done_states(dict(states), epoch)
-            except Exception:
-                log.exception("the 完成 marks were not kept beside the read positions")
+                states = self.backend.chat_done_states([t["_chat"]["id"] for t in needs])
+            except CredentialsExpired:
+                raise
+            except BackendError as e:
+                failed = e
+            if states and self._settle_done_mark_active():
+                try:
+                    self._note_done_states(dict(states), epoch)
+                except Exception:
+                    log.exception("the 完成 marks were not kept beside the read positions")
         agent = self.agent
         ignore = tuple(r for r in (getattr(agent, "ack", ""), getattr(agent, "fail_reaction", "")) if r)
-        try:  # a reaction of the account's on the message that made the need: answered without words
-            reacted = self.backend.my_reactions([t["_version"] for t in needs], ignore)
-        except CredentialsExpired:
-            raise
-        except BackendError as e:
-            failed = failed or e
-            states = {c: w for c, w in states.items() if w is not None}  # not known not to be answered: 恢复 marks stay
+        require_react_ts = bool(getattr(self.backend, "require_reaction_timestamp", False))
+        unasked: set = set()
+        if react_active:
+            try:  # a reaction of the account's on the message that made the need: answered without words
+                raw_reacted = self.backend.my_reactions([t["_version"] for t in needs], ignore)
+            except CredentialsExpired:
+                raise
+            except BackendError as e:
+                failed = failed or e
+                states = {c: w for c, w in states.items() if w is not None}  # not known not to be answered: 恢复 marks stay
+                raw_reacted = {}
+            unasked = set(getattr(raw_reacted, "unasked", ()) or ())
+            raw_types = getattr(raw_reacted, "types", None) or {}
+            if require_react_ts:
+                # Strict fallback rule: refuse to auto-settle from mine/is_mine without a positive reaction timestamp.
+                reacted = {
+                    mid: float(ts)
+                    for mid, ts in (raw_reacted or {}).items()
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) > 0.0
+                }
+                types = {mid: raw_types[mid] for mid in reacted if mid in raw_types}
+            else:
+                reacted = dict(raw_reacted or {})
+                types = dict(raw_types)
+            if failed is None or reacted:  # the Inbox's evidence of what the user did (owner_response): as read now
+                try:
+                    with self.owned(epoch) as ok:
+                        if ok:
+                            self.store.set_owner_reactions([
+                                (t["_chat"]["id"], t["_version"],
+                                 (types.get(t["_version"]) or "") if t["_version"] in reacted else None)
+                                for t in needs if t["_version"] not in unasked])
+                except Exception:
+                    log.exception("keeping the reactions read failed")
         if failed is not None and not states and not reacted:
             raise failed
-        unasked = set(getattr(reacted, "unasked", ()) or ())
-        if failed is None or reacted:  # the Inbox's evidence of what the user did (owner_response): as read now
-            types = getattr(reacted, "types", None) or {}
-            try:
-                with self.owned(epoch) as ok:
-                    if ok:
-                        self.store.set_owner_reactions([
-                            (t["_chat"]["id"], t["_version"],
-                             (types.get(t["_version"]) or "") if t["_version"] in reacted else None)
-                            for t in needs if t["_version"] not in unasked])
-            except Exception:
-                log.exception("keeping the reactions read failed")
-        for t in needs:
-            if t["_version"] in reacted:  # that very message: its version (no time to weigh), whatever 完成 said
-                states[t["_chat"]["id"]] = 0.0
-            elif t["_version"] in unasked and states.get(t["_chat"]["id"]) is None:
-                states.pop(t["_chat"]["id"], None)  # its reactions are not known: a 恢复 mark stays
+        if react_active:
+            for t in needs:
+                ver = t["_version"]
+                if ver in reacted:
+                    if require_react_ts:
+                        states[t["_chat"]["id"]] = float(reacted[ver])
+                    else:
+                        states[t["_chat"]["id"]] = 0.0  # legacy: its version (no time to weigh), whatever 完成 said
+                elif ver in unasked and states.get(t["_chat"]["id"]) is None:
+                    states.pop(t["_chat"]["id"], None)  # its reactions are not known: a 恢复 mark stays
         with self._done_mu:
             with self.lock:
                 same = gen == self._gen and epoch == self._account_epoch
@@ -3970,6 +4061,7 @@ class ConnectorApp:
         chat_id: str = "",
         target_id: str = "",
         request_digest: str = "",
+        body_text: str = "",
         mirror_legacy_key: str = "",
         legacy_kind: str = "",
         tool_name: str = "",
@@ -4017,6 +4109,7 @@ class ConnectorApp:
                 tool_name=tool_name,
                 args=tool_args,
                 request_id=op_key,
+                chat_id=chat_id,
                 has_user_confirmation=has_user_confirmation,
             )
 
@@ -4034,6 +4127,7 @@ class ConnectorApp:
             target_id=target_id,
             client_id=client_id,
             request_digest=request_digest,
+            body_text=body_text,
             allow_retry_definite=True,
         )
         if outcome == "confirmed":
@@ -4207,6 +4301,7 @@ class ConnectorApp:
                 self,
                 op_kinds=op_kind,
                 source=eff_source,
+                chat_id=chat_id,
                 has_user_confirmation=(eff_source in ("tool", "messaging_ui", "inbox")),
                 verify_scope=False,
             )
@@ -4353,10 +4448,14 @@ class ConnectorApp:
             # (no backend yet, or none could be made: the Inbox still reads what is kept, without it)
             read_reply = bool(self._declared("inbox_read_reply")) and bool(self.platform.owner_response) and \
                 self.backend is not None and type(self.backend).my_reads is not Backend.my_reads
-            # privacy exclusions (inbox_exclude_chats / _direct_chats), the service's read positions, programs' chats
+            # privacy exclusions (inbox_exclude_chats / _direct_chats), four-dimension settle switches, programs' chats
+            settle_remote = self._settle_remote_read_active()
+            settle_done = self._settle_done_mark_active()
+            own_mode = self._settle_own_reply_mode()
+            settle_react = self._settle_own_reaction_active()
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
                         self.platform.name, self.platform.inbox_topics, read_reply, self._exclusions(),
-                        bool(self._read_states_active()), self._declared("inbox_bot_kind") is True)
+                        (settle_remote, settle_done, own_mode, settle_react), self._declared("inbox_bot_kind") is True)
             key = (store, store.snapshot_scope, epoch, store.changes, settings,
                    t.inbox_most, t.inbox_window, int(now // 60))
             cached = self._inbox_cache
@@ -4389,9 +4488,16 @@ class ConnectorApp:
     def _collect_chat_inbox(self, store: Store, key: tuple, now: float, since: float,
                             settings: tuple) -> _InboxCollection:
         (rules, triage, private, me, can_reply, tz, has_mute, has_avatars, platform, inbox_topics, read_reply, ex,
-         read_states, _) = settings
+         settle_flags, _) = settings
+        settle_remote, settle_done, own_mode, settle_react = settle_flags
+        allow_read_or_done = bool(settle_remote or settle_done)
+        can_settle = (
+            (lambda _r: False) if own_mode == "disabled"
+            else (views.strict_own_reply_settles if own_mode == "strict" else None)
+        )
+        owner = store.meta_get("account_id")
         chats = [c for c in store.chats_since(since, self.timing.inbox_most) if not self._excluded(c["id"], c, ex)]
-        positions = store.read_states([c["id"] for c in chats], store.meta_get("account_id")) if read_states else {}
+        positions = store.read_states([c["id"] for c in chats], owner) if allow_read_or_done else {}
         bots = self._bot_chats(chats, key[2])
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = self._inbox_mutes(store, groups) if has_mute else {}
@@ -4408,7 +4514,7 @@ class ConnectorApp:
                 store.meta_set("inbox_topics_at", repr(topics_from))
 
         generation, versions = store.chat_versions(c["id"] for c in chats)
-        scope = (store, store.snapshot_scope, generation, me, can_reply, tz, rules, platform)
+        scope = (store, store.snapshot_scope, generation, me, can_reply, tz, rules, platform, settle_flags)
         entries = {}
         missing = {60: {}, TOPIC_ROWS: {}}
         for chat in chats:
@@ -4428,9 +4534,12 @@ class ConnectorApp:
         for limit, pending in missing.items():
             if not pending:
                 continue
-            reacted = store.owner_reactions(pending)
+            reacted = store.owner_reactions(pending) if settle_react else {}
             reads = store.owner_reads(pending) if read_reply else {}
-            for cid, rows in store.inbox_rows_many(pending, limit).items():
+            rows_by_chat = store.inbox_rows_many(pending, limit)
+            if own_mode == "strict" and hasattr(store, "attach_message_origins"):
+                store.attach_message_origins(rows_by_chat, owner)
+            for cid, rows in rows_by_chat.items():
                 chat_key = pending[cid]
                 self.mark_senders(rows)  # sender_kinds: the context's lines and the item's tags say who wrote
                 _, _, chat, topics, _, mute, sort_by_model, _, _, bot = chat_key
@@ -4446,7 +4555,10 @@ class ConnectorApp:
                                            reads=reads.get(cid, set()) if read_reply else None, wants=wants,
                                            now=now, ripening=ripening,
                                            last_text=self.platform.inbox_last_text,
-                                           read_state=positions.get(cid), bot=bot)
+                                           read_state=positions.get(cid), bot=bot,
+                                           can_settle=can_settle,
+                                           allow_read_pos=settle_remote,
+                                           allow_done_mark=settle_done)
                 entries[cid] = (chat_key, [(topic_times.get(item["thread"], float("inf")), item) for item in items],
                                 tuple(wants), min(ripening, default=float("inf")))
                 wants.clear()
@@ -4749,7 +4861,7 @@ class ConnectorApp:
             self.journaled_write(
                 key, 0, op_kind, "inbox", send,
                 chat_id=chat_id, target_id=reply_to or root or "",
-                request_digest=req_digest, mirror_legacy_key=key, legacy_kind="inbox",
+                request_digest=req_digest, body_text=text, mirror_legacy_key=key, legacy_kind="inbox",
                 has_user_confirmation=True,
             )
         except SendRejected as e:
@@ -5283,10 +5395,19 @@ class ConnectorApp:
 
     def _note_feed_reads(self, chats: Iterable[Chat], epoch: Optional[int]) -> None:
         """The read positions a page of the recent-chat feed said (Chat.read_position), kept (read_states)."""
-        if not self._read_states_active() or not getattr(self.backend, "read_states", False) or self.store is None:
+        allow_read = self._settle_remote_read_active() and bool(getattr(self.backend, "read_states", False))
+        allow_done = self._settle_done_mark_active()
+        if not (allow_read or allow_done) or self.store is None:
             return
-        states = {c.id: {"read_position": c.read_position, "last_position": c.last_position}
-                  for c in chats if type(getattr(c, "read_position", None)) is int}
+        strict = bool(getattr(self.backend, "strict_origin", False))
+        states: Dict[str, dict] = {}
+        for c in chats:
+            if getattr(c, "marked_unread", False):
+                states[c.id] = {"marked_unread": True}
+            elif allow_read and type(getattr(c, "read_position", None)) is int:
+                if strict and not getattr(c, "remote_read_verified", False):
+                    continue
+                states[c.id] = {"read_position": c.read_position, "last_position": c.last_position}
         if not states:
             return
         changed: List[str] = []
@@ -5302,15 +5423,21 @@ class ConnectorApp:
     def _note_done_states(self, states: Dict[str, Optional[float]], epoch: Optional[int]) -> None:
         """What chat_done_states said, kept beside the read positions: a chat in 完成 covers its lines up to when
         it went there (a time the service did not say: its newest line the store has)."""
-        if not self._read_states_active() or self.store is None or not states:
+        if not self._settle_done_mark_active() or self.store is None or not states:
             return
+        strict = bool(getattr(self.backend, "strict_origin", False))
         notes = {}
         for cid, when in states.items():
             if when is None:
                 notes[cid] = {"done_at": 0.0}
             else:
+                if strict and not (isinstance(when, (int, float)) and not isinstance(when, bool) and float(when) > 0):
+                    # External backends require an explicit positive completion timestamp boundary.
+                    continue
                 chat = self.store.get_chat(cid)
                 notes[cid] = {"done_at": float(when or (chat or {}).get("last_at") or time.time())}
+        if not notes:
+            return
         changed: List[str] = []
         with self.owned(epoch) as ok:
             if ok:
@@ -5367,10 +5494,19 @@ class ConnectorApp:
             except ValueError:
                 pass
         hidden = self._private_dm(chat)
-        rows = store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60).get(cid) or []
+        own_mode = self._settle_own_reply_mode()
+        can_settle = self._own_reply_settler()
+        allow_read_pos = self._settle_remote_read_active()
+        allow_done_mark = self._settle_done_mark_active()
+        rows_by_chat = store.inbox_rows_many([cid], TOPIC_ROWS if topics else 60)
+        if own_mode == "strict" and hasattr(store, "attach_message_origins"):
+            store.attach_message_origins(rows_by_chat, store.meta_get("account_id"))
+        rows = rows_by_chat.get(cid) or []
         things = views.inbox_things(chat, rows, topics=topics, since=float("-inf"), until=topics_from,
                                     platform=self.platform.name, tz=self.tz, me=self.me_name(), rules="",
-                                    can_reply=False, mute=mute, triage=triage, private=hidden, read_state=read_state)
+                                    can_reply=False, mute=mute, triage=triage, private=hidden, read_state=read_state,
+                                    can_settle=can_settle, allow_read_pos=allow_read_pos,
+                                    allow_done_mark=allow_done_mark)
         return rows, topics, {t["thread"]: t for t in things}
 
     def m_inbox_settle(self, params: dict) -> dict:
@@ -5404,7 +5540,10 @@ class ConnectorApp:
                 ask.append(cid)
         states: Dict[str, dict] = {}
         backend = self.backend
-        if (self._read_states_active() and ask and backend is not None and getattr(backend, "read_states", False)
+        allow_read_pos = self._settle_remote_read_active()
+        allow_done_mark = self._settle_done_mark_active()
+        if ((allow_read_pos or allow_done_mark) and ask and backend is not None
+                and (getattr(backend, "read_states", False) or getattr(backend, "settle_done_mark", None) is True)
                 and self.signed_in and self.link == "up"):
             ask = list(dict.fromkeys(ask))[:SETTLE_ASK_MOST]
             try:
@@ -5415,8 +5554,17 @@ class ConnectorApp:
                 log.info("inbox.settle: the read states were not read (%s), the ones kept are used", e.kind)
             except Exception:
                 log.exception("inbox.settle: reading the read states failed")
-            notes = {c: {k: st[k] for k in ("read_position", "last_position") if k in st}
-                     for c, st in states.items() if not st.get("unreadable")}
+            notes: Dict[str, dict] = {}
+            for c, st in states.items():
+                if st.get("unreadable"):
+                    continue
+                if st.get("marked_unread"):
+                    # Manual mark-unread atomically resets BOTH read_position and done_at in store.note_read_states.
+                    notes[c] = {"marked_unread": True}
+                elif allow_read_pos:
+                    part = {k: st[k] for k in ("read_position", "last_position") if k in st}
+                    if part:
+                        notes[c] = part
             if notes:
                 changed: List[str] = []
                 with self.owned(epoch) as ok:
@@ -5425,11 +5573,12 @@ class ConnectorApp:
                     changed = store.note_read_states(notes, owner)
                 if changed:
                     self.mark_changed("inbox")
-            dones = {c: (float(st.get("done_at") or 0) if st.get("done") else None) for c, st in states.items()
-                     if "done" in st and not st.get("unreadable")}
-            if dones:
-                self._note_done_states(dones, epoch)
-        reads = store.read_states(list(chats), owner) if self._read_states_active() else {}
+            if allow_done_mark:
+                dones = {c: (float(st.get("done_at") or 0) if st.get("done") else None) for c, st in states.items()
+                         if "done" in st and not st.get("unreadable") and not st.get("marked_unread")}
+                if dones:
+                    self._note_done_states(dones, epoch)
+        reads = store.read_states(list(chats), owner) if (allow_read_pos or allow_done_mark) else {}
         groups = [c for c, chat in chats.items() if chat is not None and views.chat_kind(chat) == "group"]
         # as inbox.collect reads them
         mutes = self._inbox_mutes(store, groups) if getattr(backend, "has_mute", False) and groups else {}
@@ -5471,18 +5620,22 @@ class ConnectorApp:
         if views.chat_kind(chat) == "group" and getattr(self.backend, "has_mute", False):
             mute = self._inbox_mutes(store, [chat_id]).get(chat_id, ("", 0.0))[0]
         triage = chat_id in frozenset(_id_list(self._declared("inbox_triage_chats")))
+        can_settle = self._own_reply_settler()
+        allow_read_pos = self._settle_remote_read_active()
+        allow_done_mark = self._settle_done_mark_active()
         rows, topics, things = self._inbox_view(chat, mute, triage, read_state)
         dm = views.chat_kind(chat) == "dm"
         now = time.time()
         out: List[dict] = []
-        for root, part, _, _ in views.inbox_scopes(chat, rows, topics=topics):
+        for root, part, _, _ in views.inbox_scopes(chat, rows, topics=topics, can_settle=can_settle):
             thing = things.get("%s:%s" % (chat_id, root) if root else chat_id)
             if thing is None or thing.get("done"):
                 continue  # (none of it, or handed as done: replied, read there, a muted group's chatter)
             # (as views.inbox_thing takes its rows)
             shown = [r for r in part if not views.is_system(r) and (views.has_content(r) or views.unreadable(r, dm, now))]
-            for r in views.unanswered_run(shown):
-                if r.get("mine") or (not root and views.read_covers(read_state, r)):
+            for r in views.unanswered_run(shown, can_settle=can_settle):
+                if r.get("mine") or (not root and views.read_covers(
+                        read_state, r, allow_read_pos=allow_read_pos, allow_done_mark=allow_done_mark)):
                     continue
                 out.append(r if views.has_content(r) else dict(r, text=views.UNREADABLE % self.platform.name))
         return sorted(out, key=views.place)
@@ -5501,7 +5654,8 @@ class ConnectorApp:
         ex = self._exclusions()
         now = time.time()
         chats = store.chats_since(now - self.timing.inbox_window, self.timing.inbox_most)
-        reads = store.read_states([c["id"] for c in chats], owner) if self._read_states_active() else {}
+        reads = (store.read_states([c["id"] for c in chats], owner)
+                 if (self._settle_remote_read_active() or self._settle_done_mark_active()) else {})
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = store.mutes(groups, owner) if groups else {}
         private = frozenset(_id_list(self._declared("inbox_private_dms")))

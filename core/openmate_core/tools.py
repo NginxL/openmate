@@ -259,9 +259,19 @@ def _status(app, a: dict) -> str:
     return "\n".join(lines)
 
 
+def _read_states_enabled_for_tools(app) -> bool:
+    if not getattr(app.platform, "read_states", False):
+        return False
+    if hasattr(app, "_settle_remote_read_active") and hasattr(app, "_settle_done_mark_active"):
+        return bool(app._settle_remote_read_active() or app._settle_done_mark_active())
+    return True
+
+
 def _unread(app, chats: List[dict]) -> Dict[str, int]:
-    """{chat id: lines not read in the service's own client} by the read positions it said (Platform.read_states;
-    a chat it said nothing of is left out): ConnectorApp.unread_lines."""
+    """{chat id: lines not read in the service's own client} by the read positions it said (Platform.read_states
+    and active remote-read / done-mark settle dimensions; empty when both are disabled): ConnectorApp.unread_lines."""
+    if not _read_states_enabled_for_tools(app):
+        return {}
     store = app.store
     reads = store.read_states([c["id"] for c in chats], store.meta_get("account_id"))
     return {cid: len(app.unread_lines(cid, st)) for cid, st in reads.items()}
@@ -278,13 +288,14 @@ def _chats(app, a: dict) -> str:
 
 def _chats_read(app, a: dict) -> str:
     query = str(a.get("query") or "").strip()
-    read_states = bool(getattr(app.platform, "read_states", False))
-    only = read_states and a.get("unread_only") is True
-    if a.get("unread_only") is not None and read_states and type(a.get("unread_only")) is not bool:
+    platform_reads = bool(getattr(app.platform, "read_states", False))
+    read_states_active = _read_states_enabled_for_tools(app)
+    only = platform_reads and a.get("unread_only") is True
+    if a.get("unread_only") is not None and platform_reads and type(a.get("unread_only")) is not bool:
         raise RPCError("unread_only 要写 true 或 false")
     limit = _limit(a, 30, 100)
     chats = app.store.chats_recent(max(limit, 300) if only else limit, query)
-    unread = _unread(app, chats) if read_states else {}
+    unread = _unread(app, chats) if read_states_active else {}
     if only:
         chats = [ch for ch in chats if unread.get(ch["id"])][:limit]
     if not chats:
@@ -1167,7 +1178,7 @@ def do(app, params: dict) -> dict:
         return _result(app.journaled_write(
             key, 0, op_kind, "tool", send,
             chat_id=chat_id, target_id=reply_to or root or "",
-            request_digest=req_digest, mirror_legacy_key=key, legacy_kind=name,
+            request_digest=req_digest, body_text=text, mirror_legacy_key=key, legacy_kind=name,
             tool_name=name, tool_args=scope_args, has_user_confirmation=True, gate_checked=True,
         ))
     if name == c + "_send_dm":
@@ -1239,7 +1250,7 @@ def do(app, params: dict) -> dict:
 
         return _result(app.journaled_write(
             key, 1, "send_text", "tool", send_dm_text,
-            chat_id=chat_id, target_id=user, request_digest=req_digest,
+            chat_id=chat_id, target_id=user, request_digest=req_digest, body_text=text,
             mirror_legacy_key=key, legacy_kind=name,
             tool_name=name, tool_args=dm_scope_args, has_user_confirmation=True, gate_checked=True,
         ))
