@@ -74,7 +74,8 @@ class ManifestTest(unittest.TestCase):
                                                 "notify", "style.read", "todos.read"])
         # machines.read: /agent's placement by load; style.read: the tone card a reply is written with (read-only)
         self.assertEqual(perms["network"], ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com",
-                                            "larkoffice.com", "*.larkoffice.com", "config:starkmesh_url:http"])
+                                            "larkoffice.com", "*.larkoffice.com", "config:starkmesh_url:http",
+                                            "config:hub_url:http"])
         props = MANIFEST["configuration"]["properties"]
         for entry in perms["network"]:
             if entry.startswith("config:"):
@@ -111,9 +112,12 @@ class ManifestTest(unittest.TestCase):
                                        "lark_cli", "lark_cli_profile", "meetings", "meetings_kb", "meeting_transcript",
                                        "meetings_days", "approvals", "mail", "mail_inbox", "mail_kb", "mail_send",
                                        "starkmesh_url", "starkmesh_alerts", "starkmesh_alert_left",
-                                       "needs_hours", "bookmarks", "messaging_pinned_only"])
-        self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]], [("starkmesh_key", "last4")])
+                                       "needs_hours", "bookmarks", "messaging_pinned_only",
+                                       "hub_url", "hub_account"])
+        self.assertEqual([(s["name"], s.get("hint")) for s in MANIFEST["secrets"]],
+                         [("starkmesh_key", "last4"), ("hub_read_token", "last4"), ("hub_write_token", "last4")])
         self.assertIn("config:starkmesh_url:http", MANIFEST["permissions"]["network"])
+        self.assertIn("config:hub_url:http", MANIFEST["permissions"]["network"])
         self.assertNotIn("default", props["larkx_python"])
         self.assertEqual(config_defaults(MANIFEST).get("lark_cli_profile", ""), "", "lark-cli's default unless named")
 

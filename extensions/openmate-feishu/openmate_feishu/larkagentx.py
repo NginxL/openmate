@@ -1354,7 +1354,7 @@ def media_ref(kind: str, chat_id: str, msg_id: str, key: str) -> str:
 
 def parse_ref(ref: str) -> Optional[Tuple[str, str, str, str]]:
     parts = (ref or "").split(":")
-    if len(parts) != 5 or parts[0] != REF_PREFIX:
+    if len(parts) != 5 or parts[0] not in (REF_PREFIX, "ext1"):
         return None
     kind, chat_id, msg_id, key = (unquote(p) for p in parts[1:])
     if kind not in MEDIA_KINDS.values() or not chat_id.isdigit() or not msg_id.isdigit() or not key:
@@ -1384,6 +1384,7 @@ class _GroupScan:
 class LarkXBackend(Backend):
     """Thread-safe: the session, the sign-in flows and the caches are behind one lock; network calls run outside it."""
 
+    backend_id = "larkagentx"
     render_version = RENDER_VERSION
     #: Persona's Messages page (messaging.py): told the messages whose reactions changed, anyone's (a push)
     on_reactions_changed: Optional[Callable[[List[str]], None]] = None

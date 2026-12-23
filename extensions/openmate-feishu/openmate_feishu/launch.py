@@ -20,6 +20,8 @@ import subprocess
 import sys
 from typing import Callable, Dict, MutableMapping, Optional, Tuple
 
+from .backend_select import select_backend
+
 CHILD = "OPENMATE_LARKX_CHILD"  # in the re-executed program: the interpreter it was started with
 FIRST_FD = "OPENMATE_LARKX_FIRST_FD"  # the inherited pipe that holds the protocol's first line
 LINE_MOST = 4 << 20  # a first line longer than this is not looked at; it goes on to the core as it is
@@ -136,8 +138,10 @@ def check_python(path: str, run: Callable = subprocess.run) -> str:
 
 def decide(env: Dict[str, str], config: Optional[dict], check: Callable[[str], str] = check_python) -> Tuple[str, str]:
     """What to do with the settings of initialize: ("exec", interpreter) or ("stay", the reason, "" for none)."""
-    backend = (env.get("OPENMATE_BACKEND") or "larkagentx").strip().lower()
-    if backend != "larkagentx" or config is None:
+    if config is None:
+        return "stay", ""
+    backend = select_backend(env, config)
+    if backend != "larkagentx":
         return "stay", ""
     python = str(config.get("larkx_python") or "").strip()
     if not python:
@@ -196,8 +200,8 @@ def handoff(launcher: str, env: Optional[MutableMapping[str, str]] = None, stdin
             return read_all(fd)
         finally:
             os.close(fd)
-    backend = (env.get("OPENMATE_BACKEND") or "larkagentx").strip().lower()
-    if backend != "larkagentx":
+    explicit = (env.get("OPENMATE_BACKEND") or "").strip().lower()
+    if explicit and explicit != "larkagentx":
         return b""
     line, config = first_initialize(stdin_fd, stdout_fd, early)
     what, arg = decide(dict(env), config, check)

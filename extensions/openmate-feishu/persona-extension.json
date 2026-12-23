@@ -612,16 +612,34 @@
         "title": "消息页默认只看置顶会话",
         "description": "Persona「消息」页的飞书列表顶层只列你在飞书里置顶的会话，其余收进一行「其他会话（N）」，点开再看。",
         "default": false
+      },
+      "hub_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "外部飞书服务地址（可选）",
+        "description": "留空使用默认内置连接方式。填写本机外部飞书后端地址（例如 http://127.0.0.1:8082；仅本机回环允许 http，非本机须使用 https）后，扩展将通过该服务读取飞书消息。需同时配置只读访问密钥和账号标识。",
+        "maxLength": 512
+      },
+      "hub_account": {
+        "type": "string",
+        "title": "外部服务账号标识",
+        "description": "固定绑定的外部服务账号槽位标识（例如 primary 或 1），防止外部服务多账号切换时串号。",
+        "pattern": "^[0-9A-Za-z_-]{1,32}$",
+        "maxLength": 32
       }
     }
   },
   "secrets": [
     {"name": "starkmesh_key", "title": "StarkMesh 只读管理密钥", "hint": "last4",
-     "description": "在 StarkMesh 后台 设置 › 管理密钥 新建，只勾读取权限：accounts.read、accounts.usage.read、accounts.stats.read、dashboard.read。不填就不显示 StarkMesh。"}
+     "description": "在 StarkMesh 后台 设置 › 管理密钥 新建，只勾读取权限：accounts.read、accounts.usage.read、accounts.stats.read、dashboard.read。不填就不显示 StarkMesh。"},
+    {"name": "hub_read_token", "title": "外部服务只读密钥", "hint": "last4",
+     "description": "用于外部飞书服务的只读查询与事件订阅（填入外部服务地址时必填）。"},
+    {"name": "hub_write_token", "title": "外部服务写入密钥（可选预留）", "hint": "last4",
+     "description": "预留给后续受控写入阶段使用；当前只读模式下即使填写也不会用于外发。"}
   ],
   "permissions": {
     "network": ["feishu.cn", "*.feishu.cn", "larksuite.com", "*.larksuite.com", "larkoffice.com", "*.larkoffice.com",
-                "config:starkmesh_url:http"],
+                "config:starkmesh_url:http", "config:hub_url:http"],
     "hub": ["agents.control", "agents.read", "assistant.ask", "extensions.call:openmate-wechat", "inbox.read", "kb.read", "machines.read", "notify", "style.read", "todos.read"],
     "launcher_keys": true
   },

@@ -24,13 +24,19 @@ DLP_BLOCKED_TEXT = "[飞书的安全策略拦下了这条消息，内容看不�
 
 
 def make_backend(config: Dict, data_dir: str) -> Backend:
-    which = (os.environ.get("OPENMATE_BACKEND") or "larkagentx").strip().lower()
+    from .backend_select import select_backend
+
+    which = select_backend(os.environ, config)
     if which == "fixture":
         from openmate_core.fixture import FixtureBackend
 
         return FixtureBackend()
+    if which == "external":
+        from .external.backend import create
+
+        return create(config, data_dir)
     if which != "larkagentx":
-        raise BackendError("OPENMATE_BACKEND=%s 不认识：只有 larkagentx 和 fixture" % which, "config")
+        raise BackendError("OPENMATE_BACKEND=%s 不认识：只有 larkagentx、external 和 fixture" % which, "config")
     from . import larkagentx
 
     return larkagentx.create(config, data_dir)

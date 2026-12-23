@@ -13,9 +13,19 @@ Written for OpenMate after the behaviour nwverse/persona-extensions describes fo
 from __future__ import annotations
 
 import re
-import string
 from typing import Dict, List, Optional
-from urllib.parse import urlsplit
+
+from .rich_text import (
+    code_block,
+    code_block_words,
+    code_span,
+    emotion_text,
+    escape,
+    join_runs as _join,
+    link,
+    link_text_parts,
+    wire_fields,
+)
 
 TEXT, IMG, P, FIGURE, AT, A, B, I, U = 1, 2, 3, 4, 5, 6, 7, 8, 9
 EMOTION, DIV, LINK, MEDIA, DOCS = 10, 14, 17, 18, 22
@@ -26,53 +36,7 @@ HEADINGS = {H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6}
 FORMATS = frozenset((B, I, A, LINK, UL, OL, QUOTE, CODE, CODE_BLOCK, CODE_BLOCK_V2, HR, MARKDOWN) + tuple(HEADINGS))
 PLACEHOLDERS = {IMG: "[图片]", EMOTION: "[表情]", MEDIA: "[视频]"}
 DEPTH_MOST = 20
-# ASCII punctuation, each escaped with a backslash, except "(", ")" and "]": "\\(" "\\)" "\\[" "\\]" open and close
-# formulas in renderers with math (Persona's web), and with "[" escaped no link or image can start anyway ("$" is
-# escaped, so no formula starts either)
-_ESCAPED = frozenset(string.punctuation) - frozenset("()]")
 _FENCE = re.compile(r"^(`{3,}|~{3,})([^\n`]*)\n(.*?)\n?\1[ \t]*$", re.S)
-
-
-def escape(words: str) -> str:
-    """Literal words: each ASCII punctuation mark escaped, so none starts Markdown or HTML."""
-    return "".join("\\" + c if c in _ESCAPED else c for c in words)
-
-
-def link(href: str, words: str = "") -> str:
-    """A Markdown link to an http(s) address, or the escaped words (or address) when it has no such address."""
-    href, words = (href or "").strip(), (words or "").strip()
-    ok = bool(href) and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in href)
-    if ok:
-        try:
-            parts = urlsplit(href)
-            ok = parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
-        except ValueError:
-            ok = False
-    if not ok:
-        return escape(words or href)
-    for c, code in (("\\", "%5C"), ("(", "%28"), (")", "%29"), ("<", "%3C"), (">", "%3E")):
-        href = href.replace(c, code)
-    if not words or words == href:
-        return "<%s>" % href
-    # a link's words: its brackets as character references (a "]" would end the words, "\\[" "\\]" a formula)
-    label = escape(words).replace("\\[", "&#91;").replace("]", "&#93;")
-    return "[%s](%s)" % (label, href)
-
-
-def code_span(words: str) -> str:
-    words = re.sub(r"\r\n?|\n", " ", words or "")
-    if not words.strip():
-        return escape(words)
-    fence = "`" * (max([len(r) for r in re.findall(r"`+", words)] or [0]) + 1)
-    pad = " " if words[:1] in ("`", " ") or words[-1:] in ("`", " ") else ""
-    return fence + pad + words + pad + fence
-
-
-def code_block(words: str, lang: str = "") -> str:
-    words = (words or "").replace("\r\n", "\n").replace("\r", "\n")
-    fence = "`" * max(3, (max([len(r) for r in re.findall(r"`+", words)] or [0]) + 1))
-    lang = lang.strip() if re.match(r"^[A-Za-z0-9_+.#-]{1,30}$", (lang or "").strip()) else ""
-    return fence + lang + "\n" + words.rstrip("\n") + "\n" + fence
 
 
 def _tag(el: dict) -> int:
@@ -103,8 +67,6 @@ def rich_markdown(rich: dict, P_, title: str = "") -> str:
 
 
 def _render(rich: dict, P_, title: str) -> str:
-    from .larkagentx import code_block_words, emotion_text, link_text_parts, wire_fields
-
     dictionary = (rich.get("elements") or {}).get("dictionary") or {} if isinstance(rich, dict) else {}
     if not isinstance(dictionary, dict) or not dictionary:
         return ""
@@ -278,17 +240,6 @@ def _render(rich: dict, P_, title: str) -> str:
     if loose.strip():
         out.append(loose.strip("\n") + "\n\n")
     return "".join(out).strip()
-
-
-def _join(pieces) -> str:
-    """Runs of a line side by side; two bold ones that meet read as one ("**a****b**" would show its stars)."""
-    out = ""
-    for p in pieces:
-        if out.endswith("**") and p.startswith("**") and not out.endswith("\\**"):
-            out = out[:-2] + p[2:]
-        else:
-            out += p
-    return out
 
 
 def _is_block(el: dict) -> bool:
