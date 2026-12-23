@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 JSON_MOST = 8 << 20        # 8 MiB max JSON response body
 MEDIA_MOST = 25 << 20      # 25 MiB absolute media ceiling
+FILE_UPLOAD_MOST = 30 << 20  # 30 MiB strict file upload ceiling
 SSE_LINE_MOST = 2 << 20    # 2 MiB max single SSE line
 STREAM_IDLE = 45.0         # > 2x 15s keepalive interval
 EVENT_OPEN = "__open__"
@@ -35,11 +36,19 @@ _SLOT_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 _CLIENT_ID_RE = re.compile(r"^[0-9A-Za-z._:-]{1,128}$")
 _FORBIDDEN_PATH_FRAGMENTS = ("/members/entities", "/auth/session")
 _READONLY_POST_PATHS = frozenset(("/v1/search/messages",))
-_PHASE_2B_WRITE_PATH_RES = (
-    re.compile(r"^/v1/conversations/dm$"),
-    re.compile(r"^/v1/conversations/[^/?#]+/messages$"),
-    re.compile(r"^/v1/messages/[^/?#]+/replies$"),
+_PHASE_2C_WRITE_ROUTES = (
+    ("POST", re.compile(r"^/v1/conversations/dm$")),
+    ("POST", re.compile(r"^/v1/conversations/[^/?#]+/messages$")),
+    ("POST", re.compile(r"^/v1/messages/[^/?#]+/replies$")),
+    ("POST", re.compile(r"^/v1/uploads/images$")),
+    ("POST", re.compile(r"^/v1/conversations/[^/?#]+/files$")),
+    ("PATCH", re.compile(r"^/v1/messages/[^/?#]+$")),
+    ("POST", re.compile(r"^/v1/messages/[^/?#]+/recall$")),
+    ("POST", re.compile(r"^/v1/messages/[^/?#]+/reactions$")),
+    ("DELETE", re.compile(r"^/v1/messages/[^/?#]+/reactions/[^/?#]+$")),
+    ("POST", re.compile(r"^/v1/conversations/[^/?#]+/read-position$")),
 )
+_FILE_UPLOAD_PATH_RE = re.compile(r"^/v1/conversations/[^/?#]+/files$")
 
 
 class BadSetting(Exception):
@@ -188,9 +197,11 @@ class ExternalClient:
         p = path or ""
         if not p.startswith("/"):
             raise ExternalClientError(400, "REJECTED", "非法请求路径", recoverable=False)
-        lower_p = p.split("?", 1)[0].lower()
+        raw_p = p.split("?", 1)[0]
+        lower_p = raw_p.lower()
+        unquoted_p = urllib.parse.unquote(raw_p).lower()
         for bad in _FORBIDDEN_PATH_FRAGMENTS:
-            if bad in lower_p:
+            if bad in lower_p or bad in unquoted_p:
                 raise ExternalClientError(403, "READ_ONLY_FORBIDDEN", "禁止访问受限接口路径", recoverable=False)
         if self.readonly:
             if m not in ("GET", "HEAD") and not (m == "POST" and lower_p in _READONLY_POST_PATHS):
@@ -415,11 +426,12 @@ class ExternalWriteClient:
     Security invariants:
     - Completely separate from ExternalClient (read client): never holds or reads hub_read_token,
       and ExternalClient never holds or escalates to hub_write_token.
-    - Static route allowlist: only Phase 2B write routes are permitted (POST /v1/conversations/dm,
-      POST /v1/conversations/:id/messages, POST /v1/messages/:id/replies). Forbidden paths are blocked client-side.
+    - Static route allowlist: only explicit Phase 2B/2C write routes are permitted. Forbidden paths
+      (/auth/session, /members/entities, DELETE /v1/messages/:id, POST /v1/conversations/:id/images)
+      are permanently blocked client-side.
     - Every write MUST carry Authorization: Bearer <hub_write_token>, X-OpenMate-Expected-User,
       X-OpenMate-Client-Id (plus X-OpenMate-Account and X-OpenMate-Expected-Tenant when bound),
-      and body['client_id'].
+      and client_id in body (POST/PATCH) or query (DELETE/binary upload).
     - Direct http.client connection only: no proxies, no 3xx redirects, no retries, JSON cap <= 8 MiB.
     """
 
@@ -490,29 +502,36 @@ class ExternalWriteClient:
     def _guard_write_path(self, method: str, path: str) -> str:
         m = (method or "").upper()
         p = path or ""
-        if not p.startswith("/") or "?" in p or "#" in p:
+        if not p.startswith("/") or "?" in p or "#" in p or any(ord(c) < 0x20 or ord(c) == 0x7F for c in p):
             raise ExternalClientError(400, "REJECTED", "非法写入请求路径", recoverable=False)
         lower_p = p.lower()
+        unquoted_p = urllib.parse.unquote(p).lower()
         for bad in _FORBIDDEN_PATH_FRAGMENTS:
-            if bad in lower_p:
+            if bad in lower_p or bad in unquoted_p:
                 raise ExternalClientError(403, "READ_ONLY_FORBIDDEN", "禁止访问受限接口路径", recoverable=False)
-        if m != "POST" or not any(rx.fullmatch(p) for rx in _PHASE_2B_WRITE_PATH_RES):
-            raise ExternalClientError(403, "UNSUPPORTED_WRITE_OP", "Phase 2B 写入客户端仅允许基础受控写路由", recoverable=False)
+        if "/../" in unquoted_p or unquoted_p.endswith("/.."):
+            raise ExternalClientError(400, "REJECTED", "非法写入请求路径", recoverable=False)
+        if not any(rm == m and rx.fullmatch(p) for rm, rx in _PHASE_2C_WRITE_ROUTES):
+            raise ExternalClientError(403, "UNSUPPORTED_WRITE_OP", "写入客户端拒绝不在白名单内的写路由", recoverable=False)
         return m
 
-    def write_json(
+    def _build_target(self, path: str, query: Optional[Dict[str, Any]] = None) -> str:
+        if not query:
+            return self.base + path
+        pairs = [(str(k), str(v)) for k, v in query.items() if v is not None and str(v) != ""]
+        if not pairs:
+            return self.base + path
+        return self.base + path + "?" + urllib.parse.urlencode(pairs)
+
+    def _write_headers(
         self,
-        path: str,
-        body: Dict[str, Any],
         *,
         client_id: str,
         expected_user: str = "",
         expected_tenant: str = "",
         account_slot: str = "",
-        timeout: float = 20.0,
-    ) -> Tuple[int, Any]:
-        """Execute one Phase 2B write POST with strict identity and client_id headers. Never retries."""
-        m = self._guard_write_path("POST", path)
+        content_type: str = "",
+    ) -> Tuple[str, Dict[str, str]]:
         cid = str(client_id or "").strip()
         if not cid or not _CLIENT_ID_RE.fullmatch(cid):
             raise ExternalClientError(400, "INVALID_CLIENT_ID", "缺少合法的确定性 client_id", recoverable=False)
@@ -522,26 +541,32 @@ class ExternalWriteClient:
             eff_tenant = (expected_tenant or self._expected_tenant or "").strip()
         if not eff_user:
             raise ExternalClientError(409, "IDENTITY_MISMATCH", "写请求缺少必填的预期用户身份头", recoverable=False)
-
-        payload = dict(body or {})
-        payload["client_id"] = cid
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
             "Authorization": "Bearer " + self._write_token,
             "Accept": "application/json",
-            "Content-Type": "application/json",
             "User-Agent": "openmate-feishu",
             "X-OpenMate-Expected-User": eff_user,
             "X-OpenMate-Client-Id": cid,
         }
+        if content_type:
+            headers["Content-Type"] = content_type
         if eff_slot:
             headers["X-OpenMate-Account"] = eff_slot
         if eff_tenant:
             headers["X-OpenMate-Expected-Tenant"] = eff_tenant
+        return cid, headers
 
+    def _send_once(
+        self,
+        method: str,
+        target: str,
+        data: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, Any]:
         conn = self._conn(timeout)
         try:
-            conn.request(m, self.base + path, body=data, headers=headers)
+            conn.request(method, target, body=data, headers=headers)
             resp = conn.getresponse()
             status = resp.status
             if 300 <= status < 400:
@@ -563,3 +588,72 @@ class ExternalWriteClient:
             return status, json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise ExternalDown("response is not valid JSON")
+
+    def write_json(
+        self,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        *,
+        method: str = "POST",
+        query: Optional[Dict[str, Any]] = None,
+        client_id: str,
+        expected_user: str = "",
+        expected_tenant: str = "",
+        account_slot: str = "",
+        timeout: float = 20.0,
+    ) -> Tuple[int, Any]:
+        """Execute one allowlisted write request (POST/PATCH JSON or DELETE with query). Never retries."""
+        m = self._guard_write_path(method, path)
+        if m == "POST" and _FILE_UPLOAD_PATH_RE.fullmatch(path):
+            raise ExternalClientError(400, "REJECTED", "文件上传必须使用二进制流接口", recoverable=False)
+        ctype = "application/json" if m in ("POST", "PATCH") else ""
+        cid, headers = self._write_headers(
+            client_id=client_id,
+            expected_user=expected_user,
+            expected_tenant=expected_tenant,
+            account_slot=account_slot,
+            content_type=ctype,
+        )
+        q = dict(query or {})
+        data: Optional[bytes] = None
+        if m in ("POST", "PATCH"):
+            payload = dict(body or {})
+            payload["client_id"] = cid
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        else:
+            q["client_id"] = cid
+        target = self._build_target(path, q)
+        return self._send_once(m, target, data, headers, timeout)
+
+    def write_binary(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        query: Dict[str, Any],
+        content_type: str = "application/octet-stream",
+        client_id: str,
+        expected_user: str = "",
+        expected_tenant: str = "",
+        account_slot: str = "",
+        timeout: float = 120.0,
+    ) -> Tuple[int, Any]:
+        """Execute one allowlisted binary file upload (POST /v1/conversations/:id/files). Never retries."""
+        m = self._guard_write_path("POST", path)
+        if not _FILE_UPLOAD_PATH_RE.fullmatch(path):
+            raise ExternalClientError(403, "UNSUPPORTED_WRITE_OP", "二进制流仅允许用于文件发送路由", recoverable=False)
+        if not isinstance(data, (bytes, bytearray)) or len(data) <= 0:
+            raise ExternalClientError(400, "REJECTED", "上传文件内容不能为空", recoverable=False)
+        if len(data) > FILE_UPLOAD_MOST:
+            raise ExternalClientError(413, "TOO_LARGE", "上传文件超过 30 MiB 上限", recoverable=False)
+        cid, headers = self._write_headers(
+            client_id=client_id,
+            expected_user=expected_user,
+            expected_tenant=expected_tenant,
+            account_slot=account_slot,
+            content_type=(content_type or "application/octet-stream"),
+        )
+        q = dict(query or {})
+        q["client_id"] = cid
+        target = self._build_target(path, q)
+        return self._send_once(m, target, bytes(data), headers, timeout)

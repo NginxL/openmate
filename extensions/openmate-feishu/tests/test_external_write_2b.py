@@ -644,15 +644,13 @@ class ExternalPhase2BContractTest(unittest.TestCase):
                 self.assertEqual(j0["state"], "failed_definite")
                 self.assertIsNone(app.store.write_journal_get("action:bad-dm-" + label, 1))
 
-    # 5. Phase 2C complex writes all SendRejected without downgrade (0 write HTTP calls)
+    # 5. Permanent prohibitions & Phase 2B policy-locked ops rejected without downgrade (0 write HTTP calls)
     def test_phase2c_complex_writes_all_rejected_without_downgrade(self):
         b = self._make_backend()
         app = self._make_app(b)
         self.addCleanup(app.store.close)
         app.store.upsert_chat(Chat(id="C_GROUP", kind="group", name="普通群", topic=False))
         app.store.upsert_chat(Chat(id="C_TOPIC", kind="group", name="话题群", topic=True))
-        # Seed a local cached row without root_id/thread_id (store drops thread_position/placement) to verify
-        # pre-write inspection still fetches remote detail and rejects it as an in-thread message!
         app.store.add_messages(
             [Message(id="M_LOCAL_TPOS", chat_id="C_GROUP", position=0, sender_id="U2", sender_name="张三",
                      text="本地缓存缺 thread_position 的话题消息", at=1700000005.0)],
@@ -660,57 +658,48 @@ class ExternalPhase2BContractTest(unittest.TestCase):
         )
 
         before_w = len(self.srv.write_requests)
+        # Permanent prohibitions that MUST ALWAYS raise SendRejected with 0 write calls.
         rejected_calls = [
-            lambda: b.send("C_GROUP", "hello", reply_to="M_MAIN", root="M_MAIN"),
-            lambda: b.send("C_GROUP", "hello", reply_to="M_MAIN", in_thread=True),
             lambda: b.send("C_GROUP", "hello", reply_to="M_MAIN", to_chat=True),
-            lambda: b.send("C_GROUP", "@张三 hello", mentions=[("U2", "张三", 0)]),
             lambda: b.send("C_GROUP", "**bold**", rich=True),
+            lambda: b.send("C_GROUP", "@张三 **bold**", mentions=[("U2", "张三", 0)], rich=True),
             lambda: b.send("C_GROUP", "with file", attachments=[{"name": "a.txt"}]),
-            lambda: b.send("C_TOPIC", "话题群新发"),
             lambda: b.send("C_GROUP", "回撤回消息", reply_to="M_RECALLED"),
-            lambda: b.send("C_GROUP", "回话题内消息", reply_to="M_THREAD_REPLY"),
-            lambda: b.send("C_GROUP", "回仅thread_id消息", reply_to="M_THREAD_ID_ONLY"),
-            lambda: b.send("C_GROUP", "回本地缓存缺thread_position的话题消息", reply_to="M_LOCAL_TPOS"),
             lambda: b.send("C_GROUP", "回别群消息", reply_to="M_OTHER_CHAT"),
             lambda: b.send("C_GROUP", "回不存在消息", reply_to="M_NO_SUCH"),
             lambda: b.send("C_GROUP", "   "),
             lambda: b.send("C_GROUP", "x" * 8001),
-            lambda: b.send_image("C_GROUP", "/tmp/x.png"),
-            lambda: b.send_file("C_GROUP", b"abc", "a.txt", "text/plain"),
-            lambda: b.edit("C_GROUP", "M_MAIN", "edited"),
-            lambda: b.recall("C_GROUP", "M_MAIN"),
-            lambda: b.react("C_GROUP", "M_MAIN", "THUMBSUP"),
-            lambda: b.unreact("C_GROUP", "M_MAIN", "THUMBSUP"),
-            lambda: b.mark_read("C_GROUP", "M_MAIN", 10),
             lambda: b.reply_doc_comment("https://feishu.cn/docx/x", "c1", "hi"),
         ]
         for fn in rejected_calls:
             with self.assertRaises(SendRejected):
                 fn()
-        self.assertEqual(len(self.srv.write_requests), before_w, "ALL rejected Phase 2C ops must issue 0 write HTTP calls")
+        self.assertEqual(len(self.srv.write_requests), before_w, "ALL rejected ops must issue 0 write HTTP calls")
 
-        # Extension write tools (edit / react / mark_read / mail_reply) refused at describe and do time too!
-        for tool_name, targs in (
-            ("matefeishu_edit", {"chat": "C_GROUP", "message_id": "M_MAIN", "text": "x"}),
-            ("matefeishu_react", {"chat": "C_GROUP", "message_id": "M_MAIN", "key": "OK", "active": True}),
-            ("matefeishu_mark_read", {"chat": "C_GROUP", "message_id": "M_MAIN"}),
-            ("matefeishu_mail_reply", {"message_id": "mail_1", "body": "reply"}),
-        ):
-            with self.assertRaises(RPCError):
-                toolmod.describe(app, {"name": tool_name, "args": targs})
-            with self.assertRaises(RPCError):
-                toolmod.do(app, {"name": tool_name, "args": targs, "request_id": "deny-" + tool_name})
+        # mail_reply remains outside external write allowlist; and under CONFIRM_ONLY_2B_POLICY,
+        # 2C extension write tools are also refused at describe and do time.
+        with self.assertRaises(RPCError):
+            toolmod.describe(app, {"name": "matefeishu_mail_reply", "args": {"message_id": "mail_1", "body": "reply"}})
+        with self.assertRaises(RPCError):
+            toolmod.do(app, {"name": "matefeishu_mail_reply", "args": {"message_id": "mail_1", "body": "reply"},
+                             "request_id": "deny-mail"})
 
-        # Topic-mode fail-closed: stale negative cache MUST NOT allow sending after group switches to topic_mode=True,
-        # and remote chat_info 503 failure MUST fail closed (0 write HTTP calls).
-        b.chat_info("C_GROUP")  # populate negative cache topic_mode=False
-        self.srv.conversations["C_GROUP"]["topic_mode"] = True
+        orig_policy = b.write_policy
+        b.write_policy = lambda: write_gate.CONFIRM_ONLY_2B_POLICY
         try:
-            with self.assertRaises(SendRejected):
-                b.send("C_GROUP", "群已切成话题群")
+            for tool_name, targs in (
+                ("matefeishu_edit", {"chat": "C_GROUP", "message_id": "M_MAIN", "text": "x"}),
+                ("matefeishu_react", {"chat": "C_GROUP", "message_id": "M_MAIN", "key": "OK", "active": True}),
+                ("matefeishu_mark_read", {"chat": "C_GROUP", "message_id": "M_MAIN"}),
+            ):
+                with self.assertRaises(RPCError):
+                    toolmod.describe(app, {"name": tool_name, "args": targs})
+                with self.assertRaises(RPCError):
+                    toolmod.do(app, {"name": tool_name, "args": targs, "request_id": "deny-2b-" + tool_name})
         finally:
-            self.srv.conversations["C_GROUP"]["topic_mode"] = False
+            b.write_policy = orig_policy
+
+        # Chat type fail-closed: remote chat_info 503 failure MUST fail closed (0 write HTTP calls).
         self.srv.force_read_503.add("/v1/conversations/C_GROUP")
         try:
             with self.assertRaises(SendRejected) as ctx_unv:
@@ -720,13 +709,18 @@ class ExternalPhase2BContractTest(unittest.TestCase):
             self.srv.force_read_503.discard("/v1/conversations/C_GROUP")
         self.assertEqual(len(self.srv.write_requests), before_w)
 
-        # ExternalWriteClient static allowlist blocks non-2B routes and forbidden paths client-side
+        # ExternalWriteClient static allowlist blocks forbidden paths and disallowed methods client-side
         wc = ExternalWriteClient(self.srv.url, self.srv.write_token, account_slot="primary",
                                  expected_user=self.srv.identity["user_id"], expected_tenant="tenant_2b")
-        for bad_path in ("/v1/conversations/C_GROUP/images", "/v1/messages/M_MAIN/recall",
-                         "/v1/conversations/C_GROUP/members/entities", "/v1/auth/session"):
+        for method, bad_path in (
+            ("POST", "/v1/conversations/C_GROUP/images"),
+            ("DELETE", "/v1/messages/M_MAIN"),
+            ("POST", "/v1/conversations/C_GROUP/members/entities"),
+            ("DELETE", "/v1/auth/session"),
+            ("POST", "/v1/auth/session"),
+        ):
             with self.assertRaises(ExternalClientError):
-                wc.write_json(bad_path, {}, client_id="cid-1")
+                wc.write_json(bad_path, {}, method=method, client_id="cid-1")
         self.assertEqual(len(self.srv.write_requests), before_w)
 
     # 6. Strict read/write token isolation & 409/404/403/400 definite errors
@@ -817,9 +811,11 @@ class ExternalPhase2BContractTest(unittest.TestCase):
         ok_res = toolmod.do(app_rw, {"name": "matefeishu_send", "args": ok_args, "request_id": "after-definite-ok"})
         self.assertTrue(ok_res["message_ref"].startswith("M_TEXT_"))
 
-    # 8. messaging.py external mode: text & direct reply through write_journal; attachments/reactions blocked
+    # 8. messaging.py external mode: text & direct reply through write_journal; 2B policy still blocks 2C ops
     def test_messaging_external_mode_text_reply_and_blocked_attachments_reactions(self):
         b = self._make_backend(write_mode="confirm_only", include_write_token=True)
+        # Pin policy to CONFIRM_ONLY_2B_POLICY to verify Phase 2B write_gate lockdown remains exact.
+        b.write_policy = lambda: write_gate.CONFIRM_ONLY_2B_POLICY
         app = self._make_app(b)
         self.addCleanup(app.store.close)
         app.store.upsert_chat(Chat(id="C_GROUP", kind="group", name="普通群", topic=False))

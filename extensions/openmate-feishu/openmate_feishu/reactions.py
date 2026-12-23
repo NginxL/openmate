@@ -175,12 +175,46 @@ def _react_card(app, a: Dict) -> Tuple[str, str]:
 
 
 def _react_do(app, a: Dict, key: str, as_asked) -> dict:
-    from openmate_core.backend import BackendError
+    from openmate_core import write_gate
+    from openmate_core.backend import BackendError, UncertainWriteError
 
     row, emoji, active = _react_target(app, a)
     chat_id, mid = row["chat_id"], row["id"]
     # the account it is done as, taken before as_asked checks it: the archive takes its reactions only for that one
     epoch = app.account_epoch()
+
+    if getattr(app.backend, "supports_client_id", False) and hasattr(app, "journaled_write"):
+        op_kind = "react" if active else "unreact"
+
+        def run_ext(client_id: str) -> dict:
+            as_asked()
+            if not app.signed_in:
+                raise _error("还没有登录飞书，没有改表情回应")
+            sc = write_gate.current_scope(app)
+            (app.backend.react if active else app.backend.unreact)(
+                chat_id, mid, emoji,
+                client_id=client_id, expected_user=sc.account_id, expected_tenant=sc.tenant_id,
+            )
+            try:
+                now = app.backend.reaction_counts([mid]).get(mid)
+            except BackendError as e:
+                raise UncertainWriteError("改完没能读回表情回应（%s），结果不确定" % e.message, code="REACTION_READBACK_FAILED")
+            if now is None or any(r.get("key") == emoji and r.get("mine") for r in now) != active:
+                raise UncertainWriteError("飞书没有确认这次表情回应的改动", code="REACTION_READBACK_MISMATCH")
+            if app.platform.archive_reactions:
+                with app.owned(epoch) as ok:
+                    if ok:
+                        app.reaction_archive.note(chat_id, mid, now)
+            return {"text": "已%s表情回应 %s" % ("添加" if active else "撤掉", emoji)}
+
+        return app.journaled_write(
+            key, 0, op_kind, "tool", run_ext,
+            chat_id=chat_id, target_id=mid,
+            request_digest=write_gate.args_digest(REACT_TOOL, a),
+            mirror_legacy_key=key, legacy_kind=REACT_TOOL,
+            tool_name=REACT_TOOL, tool_args=a,
+            has_user_confirmation=True, gate_checked=True,
+        )
 
     def run():
         as_asked()
@@ -218,7 +252,8 @@ def _read_target(app, a: Dict) -> dict:
         raise _error("系统消息不能用来标已读")
     if int(row.get("position") or 0) <= 0:
         raise _error("这条消息没有在会话里的位置，标不了已读")
-    if row.get("root_id") and row["root_id"] != row["id"]:
+    if ((row.get("root_id") and row["root_id"] != row["id"])
+            or (row.get("thread_id") and row["thread_id"] != row["id"])):
         raise _error("话题里的回复标不了已读（飞书按会话的位置记已读）")
     return row
 
@@ -230,9 +265,32 @@ def _read_card(app, a: Dict) -> Tuple[str, str]:
 
 
 def _read_do(app, a: Dict, key: str, as_asked) -> dict:
-    from openmate_core.backend import BackendError
+    from openmate_core import write_gate
+    from openmate_core.backend import BackendError, UncertainWriteError
 
     row = _read_target(app, a)
+
+    if getattr(app.backend, "supports_client_id", False) and hasattr(app, "journaled_write"):
+        def run_ext(client_id: str) -> dict:
+            as_asked()
+            if not app.signed_in:
+                raise _error("还没有登录飞书，没有标已读")
+            sc = write_gate.current_scope(app)
+            if not app.backend.mark_read(
+                row["chat_id"], row["id"], int(row["position"]),
+                client_id=client_id, expected_user=sc.account_id, expected_tenant=sc.tenant_id,
+            ):
+                raise UncertainWriteError("飞书没有确认已读", code="MARK_READ_UNCONFIRMED")
+            return {"text": "已标为已读"}
+
+        return app.journaled_write(
+            key, 0, "mark_read", "tool", run_ext,
+            chat_id=row["chat_id"], target_id=row["id"],
+            request_digest=write_gate.args_digest(MARK_READ_TOOL, a),
+            mirror_legacy_key=key, legacy_kind=MARK_READ_TOOL,
+            tool_name=MARK_READ_TOOL, tool_args=a,
+            has_user_confirmation=True, gate_checked=True,
+        )
 
     def run():
         as_asked()

@@ -653,14 +653,15 @@ class Messaging:
         cids = self._client_ids(app, epoch, owner)
         out = []
         pol = write_gate.policy_for(app)
+        allow_thread_reply = write_gate.allows_messaging_op(app, "send_thread_reply")
         allow_reply = write_gate.allows_messaging_op(app, "send_reply") and (
-            pol.mode == "legacy" or not bool(chat.get("topic"))
+            pol.mode == "legacy" or not bool(chat.get("topic")) or allow_thread_reply
         )
         allow_react = write_gate.allows_messaging_op(app, "react")
         for r in rows:
             parent = store.message(chat_id, r["parent_id"]) if r.get("parent_id") else None
             recalled = store.seen_has("recalled:%s:%s" % (chat_id, r["id"]))
-            row_can_reply = allow_reply and (pol.mode == "legacy" or not bool(r.get("root_id")))
+            row_can_reply = allow_reply and (pol.mode == "legacy" or not bool(r.get("root_id")) or allow_thread_reply)
             out.append(_message(r, me, parent, recalled, counts.get(r["id"]), cids.get(r["id"]),
                                 avatar if dm and not r.get("mine") else "",
                                 allow_reply=row_can_reply, allow_react=allow_react))
@@ -712,8 +713,15 @@ class Messaging:
     def send_text(self, app, epoch: int, owner: str, chat_id: str, o: dict) -> dict:
         client = _client_id(o.get("client_id"))
         text = o.get("text")
-        if any(o.get(k) for k in ("mentions", "thread", "mode", "prepared")):
-            raise Problem(501, "这里只能发纯文字（可以引用一条消息），不能 @人、进话题或用别的输入方式", "unsupported")
+        if o.get("to_chat"):
+            raise Problem(501, "不支持将话题回复同时同步到群主流（to_chat=True），未发出", "unsupported")
+        if any(o.get(k) for k in ("mentions", "mode", "prepared")):
+            raise Problem(501, "这里只能发纯文字（可以引用一条消息），不能 @人 或用别的输入方式", "unsupported")
+        pol = write_gate.policy_for(app)
+        raw_thread = o.get("thread")
+        if raw_thread:
+            if pol.mode == "legacy" or not write_gate.allows_messaging_op(app, "send_thread_reply"):
+                raise Problem(501, "这里只能发纯文字（可以引用一条消息），不能 @人、进话题或用别的输入方式", "unsupported")
         if not isinstance(text, str) or not text.strip() or "\x00" in text:
             raise Problem(400, "消息内容是空的")
         if len(text) > TEXT_MOST:
@@ -721,9 +729,38 @@ class Messaging:
         reply_to = o.get("reply_to") or ""
         if not isinstance(reply_to, str):
             raise Problem(400, "要引用的消息不在这个会话里")
-        op_kind = "send_reply" if reply_to else "send_text"
+        root_id = ""
+        in_thread = False
+        if isinstance(raw_thread, str) and raw_thread.strip():
+            root_id = raw_thread.strip()
+            in_thread = True
+            if not reply_to:
+                reply_to = root_id
+        elif raw_thread is True:
+            in_thread = True
+            if not reply_to:
+                raise Problem(400, "话题回复缺少目标消息 id")
+        elif raw_thread not in (None, False, ""):
+            raise Problem(400, "话题参数格式不对")
         _expect(o, owner)
-        digest = _digest(["text", chat_id, text, reply_to])
+        chat_row = app.store.get_chat(chat_id) if chat_id else None
+        target = app.store.message(chat_id, reply_to) if reply_to else None
+        if reply_to and target is not None:
+            if target.get("root_id") and pol.mode != "legacy":
+                root_id = root_id or str(target.get("root_id") or "")
+            elif bool((chat_row or {}).get("topic")) and pol.mode != "legacy":
+                root_id = root_id or reply_to
+            elif in_thread and not root_id:
+                root_id = reply_to
+        op_kind = (
+            "send_thread_reply"
+            if (root_id or in_thread or (reply_to and bool((chat_row or {}).get("topic")) and pol.mode != "legacy"))
+            else ("send_reply" if reply_to else "send_text")
+        )
+        digest_parts = ["text", chat_id, text, reply_to]
+        if root_id or in_thread:
+            digest_parts.extend([root_id, "thread" if in_thread else ""])
+        digest = _digest(digest_parts)
         done = self._sent_before(app, owner, client, digest, "这条消息")
         if done is not None:  # a retry of one that went: its first result, whatever changed since
             return done
@@ -735,13 +772,14 @@ class Messaging:
             raise Problem(501, e.message or "当前模式不支持在消息页发送文字", "unsupported")
         chat = self._destination(app, epoch, chat_id)
         if reply_to:
-            target = app.store.message(chat_id, reply_to)
-            if target is None or views.is_system(target) or target.get("root_id"):
+            if target is None or views.is_system(target) or (pol.mode == "legacy" and target.get("root_id")):
                 raise Problem(400, "要引用的消息不在这个会话里")
 
         def go(det_client_id: str) -> str:
             self._still(app, epoch, owner)
             extra: Dict[str, Any] = {"account": owner}
+            if in_thread:
+                extra["in_thread"] = True
             if getattr(app.backend, "supports_client_id", False):
                 extra["client_id"] = det_client_id
                 sc = write_gate.current_scope(app)
@@ -749,7 +787,7 @@ class Messaging:
                     extra["expected_user"] = sc.account_id
                 if sc.tenant_id:
                     extra["expected_tenant"] = sc.tenant_id
-            mid = str(app.backend.send(chat_id, text, reply_to or None, None, **extra) or "")
+            mid = str(app.backend.send(chat_id, text, reply_to or None, root_id or None, **extra) or "")
             if not mid or mid.startswith("local:"):
                 raise UncertainWriteError("飞书没有给出正式消息 id，结果不确定，请去飞书核对，不会重发")
             _record(app, chat_id, text, mid, reply_to,
@@ -757,11 +795,13 @@ class Messaging:
             return mid
 
         return self._once(app, epoch, owner, client, digest, chat_id, go, "这条消息",
-                          op_kind=op_kind, target_id=reply_to)
+                          op_kind=op_kind, target_id=reply_to or root_id)
 
     def send_attachment(self, app, epoch: int, owner: str, chat_id: str, q: Dict[str, str], data: bytes) -> dict:
         client = _client_id(q.get("client_id"))
         kind, name, mime = q.get("kind") or "", (q.get("name") or "").strip(), (q.get("mime") or "").strip()[:100]
+        if (q.get("to_chat") or "").strip().lower() in ("1", "true", "yes"):
+            raise Problem(501, "不支持将附件同时同步到群主流（to_chat=True），未发出", "unsupported")
         if q.get("reply_to") or (q.get("thread") or "").lower() in ("1", "true"):
             raise Problem(501, "图片和文件只能单独发，不能引用消息或发进话题", "unsupported")
         if kind not in ("image", "file"):
@@ -780,7 +820,10 @@ class Messaging:
         backend = app.backend
         if kind == "image":
             ext, _ = images.kind_of(data[:16])
-            if not ext or len(data) > images.IMAGE_MOST:
+            img_cap = min(images.IMAGE_MOST, int(getattr(backend, "image_max_bytes", images.IMAGE_MOST) or images.IMAGE_MOST))
+            if not ext or len(data) > img_cap:
+                if img_cap < images.IMAGE_MOST:
+                    raise Problem(400, "只能发 %.1f MB 以内的 PNG 或 JPG 图片" % (img_cap / 1048576.0))
                 raise Problem(400, "只能发 %d MB 以内的 PNG 或 JPG 图片" % (images.IMAGE_MOST >> 20))
             if not getattr(backend, "can_send_images", False):
                 raise Problem(501, "现在不能发图片", "unsupported")
@@ -796,16 +839,33 @@ class Messaging:
             return done
         chat = self._destination(app, epoch, chat_id)
 
-        def go(_det_client_id: str) -> str:
+        def go(det_client_id: str) -> str:
             self._still(app, epoch, owner)
+            sc = write_gate.current_scope(app)
             if kind == "image":
                 path, _ = images.keep(data, app.data_dir)  # (RPCError: refused, nothing sent)
-                mid = (backend.send_image(chat_id, path, account=owner) if _takes_account(backend.send_image)
-                       else backend.send_image(chat_id, path))
+                extra: Dict[str, Any] = {}
+                if _takes_account(backend.send_image):
+                    extra["account"] = owner
+                if getattr(backend, "supports_client_id", False):
+                    extra["client_id"] = det_client_id
+                    if sc.account_id:
+                        extra["expected_user"] = sc.account_id
+                    if sc.tenant_id:
+                        extra["expected_tenant"] = sc.tenant_id
+                mid = backend.send_image(chat_id, path, **extra)
                 said, words = "[图片]", "一张图片"
             else:
-                mid = (backend.send_file(chat_id, data, name, mime, account=owner)
-                       if _takes_account(backend.send_file) else backend.send_file(chat_id, data, name, mime))
+                extra = {}
+                if _takes_account(backend.send_file):
+                    extra["account"] = owner
+                if getattr(backend, "supports_client_id", False):
+                    extra["client_id"] = det_client_id
+                    if sc.account_id:
+                        extra["expected_user"] = sc.account_id
+                    if sc.tenant_id:
+                        extra["expected_tenant"] = sc.tenant_id
+                mid = backend.send_file(chat_id, data, name, mime, **extra)
                 said, words = "[文件] " + name, "一个文件"
             mid = str(mid or "")
             if not mid or mid.startswith("local:"):
@@ -820,7 +880,9 @@ class Messaging:
         key, remove = o.get("key"), o.get("remove", False)
         if not isinstance(key, str) or not _KEY.fullmatch(key) or type(remove) is not bool:
             raise Problem(400, "表情回应的参数不对")
+        explicit_cid = _client_id(o.get("client_id")) if o.get("client_id") is not None else ""
         op_kind = "unreact" if remove else "react"
+        other_op = "react" if remove else "unreact"
         try:
             write_gate.WriteGate.check_execute(
                 app, op_kinds=op_kind, source="messaging_ui", has_user_confirmation=True, verify_scope=False
@@ -835,28 +897,127 @@ class Messaging:
         self._destination(app, epoch, row["chat_id"])
         self._still(app, epoch, owner)
         put = app.backend.unreact if remove else app.backend.react
-        try:
-            if _takes_account(put):  # (LarkXBackend: only as this account, checked where its session is taken)
-                put(row["chat_id"], message_id, key, account=owner)
-            else:
-                put(row["chat_id"], message_id, key)
-        except SendRejected as e:  # surely not put
-            if not app.owns(epoch, owner=owner, settle=False):
-                raise _account_changed()
-            raise Problem(400, "没有回应：%s" % (e.message or "飞书拒绝了"))
-        except BackendError as e:
-            if e.kind == "expired":
-                raise _not_signed_in()
-            if e.kind == "not_found":
-                raise Problem(404, "没有这条消息", "not_found")
-            raise _unknown("这个表情回应")
-        except Exception:
-            log.warning("a reaction ended with an unknown outcome")
-            raise _unknown("这个表情回应")
+        sc = write_gate.current_scope(app)
+        store = app.store
+        strict_journal = bool(explicit_cid or sc.policy_mode != "legacy")
+        req_digest = _digest(["react", row["chat_id"], message_id, key, str(remove)])
+        lock_key = "messaging-react:%s:%s:%s" % (owner, message_id, key)
+        if explicit_cid:
+            op_key = "messaging-react:%s:%s" % (owner, explicit_cid)
+            other_key = ""
+        else:
+            op_key = "messaging-react:%s:%s:%s:%s" % (owner, message_id, key, op_kind)
+            other_key = "messaging-react:%s:%s:%s:%s" % (owner, message_id, key, other_op)
         with self._mu:
-            self._reactions.pop(message_id, None)
-        self._poke(row["chat_id"])
-        return {}
+            if lock_key in self._inflight:
+                raise _unknown("这个表情回应")
+            self._inflight.add(lock_key)
+        try:
+            part_index = 0
+            det_cid = ""
+            wj_claimed = False
+            if strict_journal:
+                if hasattr(store, "write_journal_has_blocking"):
+                    if store.write_journal_has_blocking(op_key) is not None:
+                        raise _unknown("这个表情回应")
+                    if other_key and store.write_journal_has_blocking(other_key) is not None:
+                        raise _unknown("这个表情回应")
+                if explicit_cid and hasattr(store, "write_journal_get"):
+                    existing = store.write_journal_get(op_key, 0)
+                    if existing is not None:
+                        st = str(existing.get("state") or "")
+                        if st == "confirmed":
+                            old_dig = str(existing.get("request_digest") or "")
+                            if old_dig and old_dig != req_digest:
+                                raise Problem(409, "这个 client_id 已经用来做过另一项表情回应了", "op_id_reused")
+                            return {}
+                        if st in ("uncertain", "pending"):
+                            raise _unknown("这个表情回应")
+                elif not explicit_cid and hasattr(store, "write_journal_parts"):
+                    prev_parts = store.write_journal_parts(op_key)
+                    if prev_parts:
+                        part_index = max(int(p.get("part_index") or 0) for p in prev_parts) + 1
+                det_cid = deterministic_client_id(sc.account_id or owner, op_key, part_index)
+                if hasattr(store, "write_journal_claim"):
+                    outcome, _ = store.write_journal_claim(
+                        op_key, part_index,
+                        account_id=sc.account_id or owner,
+                        tenant_id=sc.tenant_id,
+                        backend_id=sc.backend_id,
+                        backend_gen=sc.backend_gen,
+                        op_kind=op_kind,
+                        source="messaging_ui",
+                        chat_id=row["chat_id"],
+                        target_id=message_id,
+                        client_id=det_cid,
+                        request_digest=req_digest,
+                        allow_retry_definite=True,
+                    )
+                    if outcome == "confirmed":
+                        return {}
+                    if outcome == "digest_mismatch":
+                        raise Problem(409, "这个 client_id 已经用来做过另一项表情回应了", "op_id_reused")
+                    if outcome != "claimed":
+                        raise _unknown("这个表情回应")
+                    wj_claimed = True
+            extra: Dict[str, Any] = {}
+            if _takes_account(put):  # (LarkXBackend: only as this account, checked where its session is taken)
+                extra["account"] = owner
+            if getattr(app.backend, "supports_client_id", False):
+                extra["client_id"] = det_cid
+                if sc.account_id:
+                    extra["expected_user"] = sc.account_id
+                if sc.tenant_id:
+                    extra["expected_tenant"] = sc.tenant_id
+            try:
+                put(row["chat_id"], message_id, key, **extra)
+            except SendRejected as e:  # surely not put
+                if wj_claimed:
+                    store.write_journal_finish(
+                        op_key, part_index, "rejected",
+                        http_status=int(getattr(e, "status", 0) or 0),
+                        error_code=str(getattr(e, "code", "") or "SEND_REJECTED"),
+                        result={"error": e.message},
+                    )
+                if not app.owns(epoch, owner=owner, settle=False):
+                    raise _account_changed()
+                raise Problem(400, "没有回应：%s" % (e.message or "飞书拒绝了"))
+            except BackendError as e:
+                if wj_claimed:
+                    jstate = "failed_definite" if e.kind in ("expired", "not_found", "rejected") else "uncertain"
+                    store.write_journal_finish(
+                        op_key, part_index, jstate,
+                        http_status=int(getattr(e, "status", 0) or 0),
+                        error_code=str(getattr(e, "code", "") or e.kind or "BACKEND_ERROR"),
+                        result={"error": e.message},
+                    )
+                if e.kind == "expired":
+                    raise _not_signed_in()
+                if e.kind == "not_found":
+                    raise Problem(404, "没有这条消息", "not_found")
+                raise _unknown("这个表情回应")
+            except Exception as e:
+                if wj_claimed:
+                    store.write_journal_finish(
+                        op_key, part_index, "uncertain",
+                        error_code=type(e).__name__,
+                        result={"error": type(e).__name__},
+                    )
+                log.warning("a reaction ended with an unknown outcome")
+                raise _unknown("这个表情回应")
+            if wj_claimed:
+                store.write_journal_finish(
+                    op_key, part_index, "confirmed",
+                    chat_id=row["chat_id"], http_status=200,
+                    result={"message_id": message_id, "key": key, "remove": remove},
+                )
+            with self._mu:
+                self._reactions.pop(message_id, None)
+            self._poke(row["chat_id"])
+            return {}
+        finally:
+            with self._mu:
+                self._inflight.discard(lock_key)
 
     def _once(self, app, epoch: int, owner: str, client: str, digest: str, chat_id: str, go, what: str,
               *, op_kind: str = "send_text", target_id: str = "") -> dict:

@@ -42,6 +42,21 @@ def write_tools(app) -> Dict:
     return {EDIT_TOOL: (schema, lambda a: _card(app, a), lambda a, key, as_asked: _do(app, a, key, as_asked))}
 
 
+def _effective_limits(app) -> Tuple[int, float]:
+    max_len, window = TEXT_MOST, WINDOW
+    get_cfg = getattr(getattr(app, "backend", None), "operation_config", None)
+    if callable(get_cfg):
+        try:
+            cfg = get_cfg() or {}
+            if cfg.get("max_text_length") is not None:
+                max_len = min(max_len, max(0, int(cfg["max_text_length"])))
+            if cfg.get("edit_window_seconds") is not None:
+                window = min(window, max(0.0, float(cfg["edit_window_seconds"])))
+        except Exception:
+            pass
+    return max_len, window
+
+
 def _target(app, a: Dict) -> Tuple[dict, str]:
     if app.store is None:
         raise _error("扩展还在启动，请稍后再试")
@@ -50,12 +65,13 @@ def _target(app, a: Dict) -> Tuple[dict, str]:
     chat_id = str(a.get("chat") or "").strip()
     mid = str(a.get("message_id") or "").strip()
     text = a.get("text")
+    max_len, window = _effective_limits(app)
     if not chat_id or not mid:
         raise _error("缺少会话 id 或消息 id")
     if not isinstance(text, str) or not text.strip():
         raise _error("改后的内容是空的")
-    if len(text) > TEXT_MOST:
-        raise _error("改后的内容太长（最多 %d 个字）" % TEXT_MOST)
+    if len(text) > max_len:
+        raise _error("改后的内容太长（最多 %d 个字）" % max_len)
     row = app.store.message(chat_id, mid)  # this chat's own: a message of another chat is not known here
     if row is None:
         raise _error("这个会话里没有这条消息（只能改本地已知的消息）")
@@ -63,8 +79,12 @@ def _target(app, a: Dict) -> Tuple[dict, str]:
         raise _error("这不是你自己发的消息，改不了")
     if (row.get("type") or "TEXT").upper() != "TEXT" or row.get("blocked"):
         raise _error("只能改文字消息（这条是 %s）" % (row.get("type") or "").upper())
-    if float(row.get("at") or 0) < time.time() - WINDOW:
-        raise _error("这条消息发出已超过 24 小时，飞书不让再改")
+    clock_fn = getattr(getattr(app, "backend", None), "_clock", None)
+    now_ts = float(clock_fn()) if callable(clock_fn) else time.time()
+    if window <= 0 or float(row.get("at") or 0) < now_ts - window:
+        if window >= WINDOW:
+            raise _error("这条消息发出已超过 24 小时，飞书不让再改")
+        raise _error("这条消息发出已超过当前允许的编辑时限（%d 秒），飞书不让再改" % int(window))
     if text.strip() == (row.get("text") or "").strip():  # (the read-back compares without the ends' blanks too)
         raise _error("改后的内容和原文一样，不用改")
     return row, text
@@ -95,10 +115,43 @@ def _read_back(app, chat_id: str, row: dict):
 
 
 def _do(app, a: Dict, key: str, as_asked) -> dict:
-    from openmate_core.backend import BackendError
+    from openmate_core import write_gate
+    from openmate_core.backend import BackendError, SendRejected, UncertainWriteError
 
     row, text = _target(app, a)
     chat_id, mid = row["chat_id"], row["id"]
+
+    if getattr(app.backend, "supports_client_id", False) and hasattr(app, "journaled_write"):
+        def run_ext(client_id: str) -> dict:
+            as_asked()
+            if not app.signed_in:
+                raise _error("还没有登录飞书，没有修改")
+            epoch = app.account_epoch()
+            sc = write_gate.current_scope(app)
+            app.backend.edit(
+                chat_id, mid, text,
+                client_id=client_id, expected_user=sc.account_id, expected_tenant=sc.tenant_id,
+            )
+            try:
+                now = _read_back(app, chat_id, row)
+            except BackendError as e:
+                raise UncertainWriteError("改完没能读回这条消息（%s），结果不确定" % e.message, code="EDIT_READBACK_FAILED")
+            if now is None or (now.text or "").strip() != text.strip():
+                raise UncertainWriteError("读回的内容不是改后的，结果不确定", code="EDIT_READBACK_MISMATCH")
+            try:
+                app.ingest([now], live=False, epoch=epoch)
+            except Exception as e:
+                log.info("the edited message was not stored again (%s)", type(e).__name__)
+            return {"text": "已修改这条消息", "message_ref": mid}
+
+        return app.journaled_write(
+            key, 0, "edit", "tool", run_ext,
+            chat_id=chat_id, target_id=mid,
+            request_digest=write_gate.args_digest(EDIT_TOOL, a),
+            mirror_legacy_key=key, legacy_kind=EDIT_TOOL,
+            tool_name=EDIT_TOOL, tool_args=a,
+            has_user_confirmation=True, gate_checked=True,
+        )
 
     def run():
         as_asked()
@@ -108,6 +161,8 @@ def _do(app, a: Dict, key: str, as_asked) -> dict:
         failed: Optional[BackendError] = None
         try:
             app.backend.edit(chat_id, mid, text)
+        except SendRejected:
+            raise
         except BackendError as e:
             failed = e  # a refusal, or no answer: what Feishu holds now decides
         try:
