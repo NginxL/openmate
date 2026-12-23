@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -261,7 +262,56 @@ _SCHEMA = [
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS search_cursors_exp ON search_cursors (expires_at)",
+    # Phase 2B unified per-part persistent write journal and signed confirmation scopes
+    """CREATE TABLE IF NOT EXISTS write_journal (
+        op_key TEXT NOT NULL,
+        part_index INTEGER NOT NULL DEFAULT 0,
+        account_id TEXT NOT NULL DEFAULT '',
+        tenant_id TEXT NOT NULL DEFAULT '',
+        backend_id TEXT NOT NULL DEFAULT '',
+        backend_gen INTEGER NOT NULL DEFAULT 0,
+        op_kind TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '',
+        chat_id TEXT NOT NULL DEFAULT '',
+        target_id TEXT NOT NULL DEFAULT '',
+        client_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL,
+        result_message_id TEXT NOT NULL DEFAULT '',
+        http_status INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT NOT NULL DEFAULT '',
+        result_json TEXT NOT NULL DEFAULT '{}',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (op_key, part_index))""",
+    "CREATE INDEX IF NOT EXISTS write_journal_client ON write_journal (account_id, client_id)",
+    "CREATE INDEX IF NOT EXISTS write_journal_mid ON write_journal (account_id, result_message_id) WHERE result_message_id != ''",
+    "CREATE INDEX IF NOT EXISTS write_journal_uncertain ON write_journal (account_id, chat_id, state) WHERE state = 'uncertain'",
+    """CREATE TABLE IF NOT EXISTS confirm_scopes (
+        card_key TEXT PRIMARY KEY,
+        tool_name TEXT NOT NULL,
+        args_digest TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT '',
+        tenant_id TEXT NOT NULL DEFAULT '',
+        backend_id TEXT NOT NULL DEFAULT '',
+        backend_gen INTEGER NOT NULL DEFAULT 0,
+        policy_mode TEXT NOT NULL DEFAULT '',
+        expires_at REAL NOT NULL,
+        created_at REAL NOT NULL,
+        consumed_by TEXT NOT NULL DEFAULT '',
+        consumed_at REAL NOT NULL DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS confirm_scopes_lookup ON confirm_scopes (tool_name, args_digest, expires_at)",
 ]
+
+_WRITE_JOURNAL_NS = uuid.uuid5(uuid.NAMESPACE_URL, "https://openmate.local/write-journal/v1")
+WRITE_JOURNAL_STATES = frozenset(("pending", "uncertain", "confirmed", "failed_definite", "rejected"))
+_WRITE_JOURNAL_FINAL_LOCK = frozenset(("uncertain", "confirmed"))
+
+
+def deterministic_client_id(account_id: str, op_key: str, part_index: int = 0) -> str:
+    """Deterministic UUIDv5 per (account_id, op_key, part_index); never regenerated randomly across retries."""
+    seed = "%s:%s:%d" % (str(account_id or ""), str(op_key or ""), int(part_index))
+    return str(uuid.uuid5(_WRITE_JOURNAL_NS, seed))
 
 _TOMBSTONE_STATES = frozenset((
     "recalled",
@@ -420,6 +470,11 @@ class Store:
             self._db.execute("DELETE FROM agent_bindings WHERE chat_id IN (SELECT chat_id FROM gone)")
             if "owner" not in {r[1] for r in self._db.execute("PRAGMA table_info(mutes)").fetchall()}:
                 self._db.execute("ALTER TABLE mutes ADD COLUMN owner TEXT NOT NULL DEFAULT ''")  # (made without it)
+            cs_cols = {r[1] for r in self._db.execute("PRAGMA table_info(confirm_scopes)").fetchall()}
+            if cs_cols and "consumed_by" not in cs_cols:
+                self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN consumed_by TEXT NOT NULL DEFAULT ''")
+            if cs_cols and "consumed_at" not in cs_cols:
+                self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN consumed_at REAL NOT NULL DEFAULT 0")
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 # a new store; an older one's version is _migrate's to set (with what it marks), never set over here
                 self._db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
@@ -1113,15 +1168,85 @@ class Store:
         now = now or time.time()
         changed = set()
 
-        def _detect_send_origin(db, msg_id: str) -> str:
-            if not msg_id:
+        def _detect_send_origin(db, msg_id: str, client_id: str = "", acct: str = "", chat_id: str = "") -> str:
+            # Check unified write_journal first (covers confirmed, uncertain, pending; reconciles uncertain echo by client_id).
+            wj_row = None
+            cid_s = str(client_id or "").strip()
+            mid_s = str(msg_id or "").strip()
+            if cid_s:
+                wj_row = db.execute(
+                    "SELECT op_key, part_index, source, state, chat_id, result_message_id, result_json FROM write_journal "
+                    "WHERE account_id = ? AND client_id = ? AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
+                    (acct, cid_s),
+                ).fetchone()
+                if (wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
+                        and mid_s and not mid_s.startswith("local:")
+                        and (not str(wj_row["chat_id"] or "") or str(wj_row["chat_id"]) == chat_id)):
+                    # Passive echo reconciliation: converge pending/uncertain -> confirmed in BOTH write_journal
+                    # and legacy sends within the same transaction, without triggering any new action.
+                    try:
+                        merged = json.loads(wj_row["result_json"] or "{}")
+                        if not isinstance(merged, dict):
+                            merged = {}
+                    except ValueError:
+                        merged = {}
+                    merged.pop("error", None)
+                    if str(wj_row["source"] or "") == "messaging_ui":
+                        merged["message_id"] = mid_s
+                    else:
+                        merged["message_ref"] = mid_s
+                        merged.setdefault("text", "已发送")
+                    if chat_id:
+                        merged.setdefault("chat", chat_id)
+                        merged.setdefault("chat_id", chat_id)
+                    rjson = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+                    db.execute(
+                        "UPDATE write_journal SET state = 'confirmed', result_message_id = ?, "
+                        "chat_id = CASE WHEN chat_id = '' THEN ? ELSE chat_id END, "
+                        "result_json = ?, updated_at = ? "
+                        "WHERE op_key = ? AND part_index = ? AND state IN ('pending', 'uncertain')",
+                        (mid_s, chat_id, rjson, now, wj_row["op_key"], int(wj_row["part_index"])),
+                    )
+                    legacy_row = db.execute(
+                        "SELECT result FROM sends WHERE key = ? AND state IN ('uncertain', 'sending')",
+                        (wj_row["op_key"],),
+                    ).fetchone()
+                    if legacy_row is not None:
+                        try:
+                            lres = json.loads(legacy_row["result"] or "{}")
+                            if not isinstance(lres, dict):
+                                lres = {}
+                        except ValueError:
+                            lres = {}
+                        lres.pop("error", None)
+                        if str(wj_row["source"] or "") == "messaging_ui":
+                            lres["message_id"] = mid_s
+                        else:
+                            lres["message_ref"] = mid_s
+                            lres.setdefault("text", "已发送")
+                        if chat_id:
+                            lres.setdefault("chat", chat_id)
+                        db.execute(
+                            "UPDATE sends SET state = 'done', result = ?, updated = ? "
+                            "WHERE key = ? AND state IN ('uncertain', 'sending')",
+                            (json.dumps(lres, ensure_ascii=False, separators=(",", ":")), now, wj_row["op_key"]),
+                        )
+            if wj_row is None and mid_s:
+                wj_row = db.execute(
+                    "SELECT op_key, part_index, source, state FROM write_journal "
+                    "WHERE account_id = ? AND result_message_id = ? AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
+                    (acct, mid_s),
+                ).fetchone()
+            if wj_row is not None:
+                return "messaging_manual" if str(wj_row["source"] or "") == "messaging_ui" else "agent_echo"
+            if not mid_s:
                 return ""
             try:
                 rows = db.execute(
                     "SELECT kind, result FROM sends WHERE state IN ('done', 'uncertain', 'sending') "
                     "AND (json_extract(result, '$.message_ref') = ? OR json_extract(result, '$.message_id') = ?) "
                     "LIMIT 1",
-                    (msg_id, msg_id),
+                    (mid_s, mid_s),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
@@ -1130,7 +1255,7 @@ class Store:
                         res = json.loads(r["result"])
                     except ValueError:
                         continue
-                    if res.get("message_ref") == msg_id or res.get("message_id") == msg_id:
+                    if res.get("message_ref") == mid_s or res.get("message_id") == mid_s:
                         rows = [r]
                         break
             if not rows:
@@ -1263,9 +1388,14 @@ class Store:
                     m.text = ""  # spaces alone are no text: it stays one to read again
                 msg_origin = ""
                 if strict_origin:
+                    echo_origin = _detect_send_origin(
+                        db, m.id, str(getattr(m, "client_id", "") or ""), acct, m.chat_id
+                    )
                     hint = str(getattr(m, "origin_hint", "") or origin or "").strip()
                     if hint in _VALID_ORIGINS:
                         msg_origin = hint
+                    elif echo_origin:
+                        msg_origin = echo_origin
                     elif m.same_as:
                         msg_origin = "sync_copy"
                     elif from_history:
@@ -1273,7 +1403,7 @@ class Store:
                     elif m.edited is True:
                         msg_origin = "edit_update"
                     else:
-                        msg_origin = _detect_send_origin(db, m.id) or "live_new"
+                        msg_origin = "live_new"
                     eff_from_history = 1 if (
                         from_history or msg_origin in ("history_backfill", "history_catchup", "edit_update",
                                                        "agent_echo", "sync_copy", "local_placeholder", "unconfirmed")
@@ -1826,6 +1956,12 @@ class Store:
         (it outlives a restart, which what the agent keeps in memory does not)."""
         if not msg_id:
             return False
+        if self._one(
+            "SELECT 1 FROM write_journal WHERE state = 'confirmed' AND source != 'messaging_ui' "
+            "AND result_message_id = ? LIMIT 1",
+            (msg_id,),
+        ) is not None:
+            return True
         try:
             return self._one("SELECT 1 FROM sends WHERE state = 'done' "
                              "AND json_extract(result, '$.message_ref') = ? LIMIT 1", (msg_id,)) is not None
@@ -2585,3 +2721,485 @@ class Store:
             (float(since), int(limit)),
         )
         return [_message_row(r) for r in rows]
+
+    # ---- Phase 2B: unified per-part write_journal & confirm_scopes ----
+
+    @staticmethod
+    def _decode_write_journal_row(r: sqlite3.Row) -> dict:
+        d = dict(r)
+        try:
+            d["result"] = json.loads(d.get("result_json") or "{}")
+        except ValueError:
+            d["result"] = {}
+        return d
+
+    def write_journal_get(self, op_key: str, part_index: int = 0) -> Optional[dict]:
+        r = self._one(
+            "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+            (str(op_key), int(part_index)),
+        )
+        return self._decode_write_journal_row(r) if r else None
+
+    def write_journal_parts(self, op_key: str) -> List[dict]:
+        rows = self._all(
+            "SELECT * FROM write_journal WHERE op_key = ? ORDER BY part_index ASC",
+            (str(op_key),),
+        )
+        return [self._decode_write_journal_row(r) for r in rows]
+
+    def write_journal_has_blocking(self, op_key: str) -> Optional[dict]:
+        """Return the first pending/uncertain part for op_key (across all backends and restarts), or None."""
+        r = self._one(
+            "SELECT * FROM write_journal WHERE op_key = ? AND state IN ('pending', 'uncertain') "
+            "ORDER BY part_index ASC LIMIT 1",
+            (str(op_key),),
+        )
+        return self._decode_write_journal_row(r) if r else None
+
+    def write_journal_claim(
+        self,
+        op_key: str,
+        part_index: int,
+        *,
+        account_id: str,
+        tenant_id: str = "",
+        backend_id: str = "",
+        backend_gen: int = 0,
+        op_kind: str,
+        source: str = "",
+        chat_id: str = "",
+        target_id: str = "",
+        client_id: str = "",
+        request_digest: str = "",
+        allow_retry_definite: bool = True,
+        now: Optional[float] = None,
+    ) -> Tuple[str, dict]:
+        """Atomically claim (op_key, part_index) before any remote write bytes leave the process.
+
+        Returns (outcome, row):
+        - ("claimed", row): caller owns the single attempt and must call write_journal_finish().
+        - ("confirmed", row): already confirmed with matching digest; MUST NOT resend.
+        - ("digest_mismatch", row): already confirmed under a different payload; MUST NOT resend.
+        - ("uncertain", row): prior attempt outcome is uncertain; MUST NOT resend across restarts/backends.
+        - ("pending", row): another attempt is currently in-flight; MUST NOT resend.
+        - ("failed_definite" | "rejected", row): only when allow_retry_definite is False.
+        """
+        ts = float(now if now is not None else time.time())
+        op_k = str(op_key)
+        p_idx = int(part_index)
+        cid = str(client_id or "").strip() or deterministic_client_id(account_id, op_k, p_idx)
+        dig = str(request_digest or "")
+
+        def run(db):
+            existing = db.execute(
+                "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                (op_k, p_idx),
+            ).fetchone()
+            if existing is not None:
+                cur = self._decode_write_journal_row(existing)
+                st = str(cur["state"])
+                if st == "confirmed":
+                    old_dig = str(cur.get("request_digest") or "")
+                    if dig and old_dig and dig != old_dig:
+                        return "digest_mismatch", cur
+                    return "confirmed", cur
+                if st in ("uncertain", "pending"):
+                    return st, cur
+                if st in ("failed_definite", "rejected"):
+                    if not allow_retry_definite:
+                        return st, cur
+                    db.execute(
+                        "UPDATE write_journal SET account_id = ?, tenant_id = ?, backend_id = ?, backend_gen = ?, "
+                        "op_kind = ?, source = ?, chat_id = ?, target_id = ?, client_id = ?, request_digest = ?, "
+                        "state = 'pending', result_message_id = '', http_status = 0, error_code = '', "
+                        "result_json = '{}', updated_at = ? "
+                        "WHERE op_key = ? AND part_index = ? AND state IN ('failed_definite', 'rejected')",
+                        (
+                            str(account_id or ""), str(tenant_id or ""), str(backend_id or ""), int(backend_gen or 0),
+                            str(op_kind), str(source or ""), str(chat_id or ""), str(target_id or ""),
+                            cid, dig, ts, op_k, p_idx,
+                        ),
+                    )
+                    fresh = db.execute(
+                        "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                        (op_k, p_idx),
+                    ).fetchone()
+                    return "claimed", self._decode_write_journal_row(fresh)
+                return "uncertain", cur
+            db.execute(
+                """INSERT INTO write_journal
+                   (op_key, part_index, account_id, tenant_id, backend_id, backend_gen, op_kind, source,
+                    chat_id, target_id, client_id, request_digest, state, result_message_id,
+                    http_status, error_code, result_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, '', '{}', ?, ?)""",
+                (
+                    op_k, p_idx, str(account_id or ""), str(tenant_id or ""), str(backend_id or ""),
+                    int(backend_gen or 0), str(op_kind), str(source or ""), str(chat_id or ""),
+                    str(target_id or ""), cid, dig, ts, ts,
+                ),
+            )
+            fresh = db.execute(
+                "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                (op_k, p_idx),
+            ).fetchone()
+            return "claimed", self._decode_write_journal_row(fresh)
+
+        return self._tx(run, count=False)
+
+    def write_journal_finish(
+        self,
+        op_key: str,
+        part_index: int,
+        state: str,
+        *,
+        result_message_id: str = "",
+        chat_id: Optional[str] = None,
+        http_status: int = 0,
+        error_code: str = "",
+        result: Optional[dict] = None,
+        mirror_legacy_key: str = "",
+        mirror_legacy_result: Optional[dict] = None,
+        now: Optional[float] = None,
+    ) -> Optional[dict]:
+        """Finalize a claimed write_journal part (and optional legacy sends mirror) atomically in one transaction.
+
+        Invariants enforced in SQL transaction:
+        - local:* message IDs are NEVER stored as confirmed; they are forced to 'uncertain' with empty message ID.
+        - A row already in 'uncertain' or 'confirmed' NEVER downgrades back to 'failed_definite', 'rejected', or 'pending'.
+        - A row already 'confirmed' (e.g. reconciled by an early live echo during 'pending') NEVER downgrades to
+          'uncertain', and its legacy sends mirror is kept 'done' rather than overwritten back to 'uncertain'.
+        """
+        st = str(state or "")
+        if st not in WRITE_JOURNAL_STATES or st == "pending":
+            raise ValueError("invalid terminal write_journal state: %r" % (state,))
+        mid = str(result_message_id or "").strip()
+        err = str(error_code or "")
+        if st == "confirmed" and mid.startswith("local:"):
+            st = "uncertain"
+            mid = ""
+            err = err or "LOCAL_PLACEHOLDER"
+        ts = float(now if now is not None else time.time())
+        rjson = json.dumps(result or {}, ensure_ascii=False, separators=(",", ":"))
+        lres_dict = mirror_legacy_result if mirror_legacy_result is not None else (result or {})
+        ljson = json.dumps(lres_dict, ensure_ascii=False, separators=(",", ":"))
+        op_k = str(op_key)
+        p_idx = int(part_index)
+        mkey = str(mirror_legacy_key or "")
+
+        def run(db):
+            cur = db.execute(
+                "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                (op_k, p_idx),
+            ).fetchone()
+            if cur is None:
+                return None
+            cur_state = str(cur["state"])
+            if cur_state in _WRITE_JOURNAL_FINAL_LOCK and st in ("failed_definite", "rejected"):
+                return self._decode_write_journal_row(cur)
+            if cur_state == "confirmed" and st != "confirmed":
+                # Already confirmed (e.g., passive echo arrived while pending/uncertain): preserve confirmed & legacy done.
+                if mkey:
+                    confirmed_d = self._decode_write_journal_row(cur)
+                    c_res = dict(confirmed_d.get("result") or {})
+                    c_mid = str(confirmed_d.get("result_message_id") or "")
+                    if c_mid:
+                        if str(confirmed_d.get("source") or "") == "messaging_ui":
+                            c_res.setdefault("message_id", c_mid)
+                        else:
+                            c_res.setdefault("message_ref", c_mid)
+                            c_res.setdefault("text", "已发送")
+                    db.execute(
+                        "UPDATE sends SET state = 'done', result = ?, updated = ? "
+                        "WHERE key = ? AND state != 'done'",
+                        (json.dumps(c_res, ensure_ascii=False, separators=(",", ":")), ts, mkey),
+                    )
+                return self._decode_write_journal_row(cur)
+            new_chat = str(chat_id) if chat_id is not None else str(cur["chat_id"] or "")
+            db.execute(
+                "UPDATE write_journal SET state = ?, result_message_id = ?, chat_id = ?, "
+                "http_status = ?, error_code = ?, result_json = ?, updated_at = ? "
+                "WHERE op_key = ? AND part_index = ?",
+                (st, mid if st == "confirmed" else "", new_chat, int(http_status or 0), err, rjson, ts, op_k, p_idx),
+            )
+            if mkey:
+                if st == "confirmed":
+                    db.execute(
+                        "UPDATE sends SET state = 'done', result = ?, updated = ? WHERE key = ?",
+                        (ljson, ts, mkey),
+                    )
+                elif st == "uncertain":
+                    db.execute(
+                        "UPDATE sends SET state = 'uncertain', result = ?, updated = ? "
+                        "WHERE key = ? AND state != 'done'",
+                        (ljson, ts, mkey),
+                    )
+                elif st in ("failed_definite", "rejected"):
+                    db.execute("DELETE FROM sends WHERE key = ? AND state = 'sending'", (mkey,))
+            fresh = db.execute(
+                "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                (op_k, p_idx),
+            ).fetchone()
+            return self._decode_write_journal_row(fresh) if fresh else None
+
+        return self._tx(run, count=False)
+
+    def write_journal_interrupted(self, now: Optional[float] = None) -> int:
+        """Promote any 'pending' write_journal parts left by a crash/restart to 'uncertain'."""
+        ts = float(now if now is not None else time.time())
+        return self._tx(
+            lambda db: db.execute(
+                "UPDATE write_journal SET state = 'uncertain', "
+                "error_code = CASE WHEN error_code = '' THEN 'PROCESS_RESTART' ELSE error_code END, "
+                "updated_at = ? WHERE state = 'pending'",
+                (ts,),
+            ).rowcount,
+            count=False,
+        )
+
+    def write_journal_reconcile_echo(
+        self,
+        account_id: str,
+        chat_id: str,
+        client_id: str,
+        server_message_id: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[dict]:
+        """Passively converge an 'uncertain' write_journal row to 'confirmed' on exact real echo match."""
+        cid = str(client_id or "").strip()
+        mid = str(server_message_id or "").strip()
+        if not cid or not mid or mid.startswith("local:"):
+            return None
+        ts = float(now if now is not None else time.time())
+
+        def run(db):
+            row = db.execute(
+                "SELECT * FROM write_journal WHERE account_id = ? AND client_id = ? "
+                "AND state IN ('pending', 'uncertain') LIMIT 1",
+                (str(account_id or ""), cid),
+            ).fetchone()
+            if row is None:
+                return None
+            row_chat = str(row["chat_id"] or "")
+            if row_chat and chat_id and row_chat != chat_id:
+                return None
+            try:
+                merged = json.loads(row["result_json"] or "{}")
+                if not isinstance(merged, dict):
+                    merged = {}
+            except ValueError:
+                merged = {}
+            merged.pop("error", None)
+            if str(row["source"] or "") == "messaging_ui":
+                merged["message_id"] = mid
+            else:
+                merged["message_ref"] = mid
+                merged.setdefault("text", "已发送")
+            if chat_id:
+                merged.setdefault("chat", str(chat_id))
+                merged.setdefault("chat_id", str(chat_id))
+            rjson = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+            db.execute(
+                "UPDATE write_journal SET state = 'confirmed', result_message_id = ?, "
+                "chat_id = CASE WHEN chat_id = '' THEN ? ELSE chat_id END, "
+                "result_json = ?, updated_at = ? "
+                "WHERE op_key = ? AND part_index = ? AND state IN ('pending', 'uncertain')",
+                (mid, str(chat_id or ""), rjson, ts, row["op_key"], int(row["part_index"])),
+            )
+            legacy_row = db.execute(
+                "SELECT result FROM sends WHERE key = ? AND state IN ('uncertain', 'sending')",
+                (row["op_key"],),
+            ).fetchone()
+            if legacy_row is not None:
+                try:
+                    lres = json.loads(legacy_row["result"] or "{}")
+                    if not isinstance(lres, dict):
+                        lres = {}
+                except ValueError:
+                    lres = {}
+                lres.pop("error", None)
+                if str(row["source"] or "") == "messaging_ui":
+                    lres["message_id"] = mid
+                else:
+                    lres["message_ref"] = mid
+                    lres.setdefault("text", "已发送")
+                if chat_id:
+                    lres.setdefault("chat", str(chat_id))
+                db.execute(
+                    "UPDATE sends SET state = 'done', result = ?, updated = ? "
+                    "WHERE key = ? AND state IN ('uncertain', 'sending')",
+                    (json.dumps(lres, ensure_ascii=False, separators=(",", ":")), ts, row["op_key"]),
+                )
+            fresh = db.execute(
+                "SELECT * FROM write_journal WHERE op_key = ? AND part_index = ?",
+                (row["op_key"], int(row["part_index"])),
+            ).fetchone()
+            return self._decode_write_journal_row(fresh) if fresh else None
+
+        return self._tx(run, count=False)
+
+    def write_journal_find_by_client(self, account_id: str, client_id: str) -> Optional[dict]:
+        r = self._one(
+            "SELECT * FROM write_journal WHERE account_id = ? AND client_id = ? LIMIT 1",
+            (str(account_id or ""), str(client_id or "")),
+        )
+        return self._decode_write_journal_row(r) if r else None
+
+    def write_journal_find_by_message(self, account_id: str, message_id: str) -> Optional[dict]:
+        if not message_id:
+            return None
+        r = self._one(
+            "SELECT * FROM write_journal WHERE account_id = ? AND result_message_id = ? LIMIT 1",
+            (str(account_id or ""), str(message_id)),
+        )
+        return self._decode_write_journal_row(r) if r else None
+
+    def confirm_scope_put(
+        self,
+        card_key: str,
+        tool_name: str,
+        args_digest: str,
+        *,
+        account_id: str,
+        tenant_id: str = "",
+        backend_id: str = "",
+        backend_gen: int = 0,
+        policy_mode: str = "",
+        expires_at: float,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+
+        def run(db):
+            db.execute(
+                """INSERT OR REPLACE INTO confirm_scopes
+                   (card_key, tool_name, args_digest, account_id, tenant_id,
+                    backend_id, backend_gen, policy_mode, expires_at, created_at, consumed_by, consumed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)""",
+                (
+                    str(card_key), str(tool_name), str(args_digest),
+                    str(account_id or ""), str(tenant_id or ""),
+                    str(backend_id or ""), int(backend_gen or 0),
+                    str(policy_mode or ""), float(expires_at), ts,
+                ),
+            )
+
+        self._tx(run, count=False)
+
+    def confirm_scope_get(self, card_key: str) -> Optional[dict]:
+        r = self._one("SELECT * FROM confirm_scopes WHERE card_key = ?", (str(card_key),))
+        return dict(r) if r else None
+
+    def confirm_scope_find(self, tool_name: str, args_digest: str) -> List[dict]:
+        rows = self._all(
+            "SELECT * FROM confirm_scopes WHERE tool_name = ? AND args_digest = ? ORDER BY created_at DESC",
+            (str(tool_name), str(args_digest)),
+        )
+        return [dict(r) for r in rows]
+
+    def confirm_scope_claim(
+        self,
+        tool_name: str,
+        args_digest: str,
+        *,
+        account_id: str,
+        tenant_id: str,
+        backend_id: str,
+        backend_gen: int,
+        request_id: str,
+        now: Optional[float] = None,
+    ) -> Tuple[str, Optional[dict], List[str]]:
+        """Atomically verify and consume one confirmation card for request_id.
+
+        Rules:
+        - If a matching, unexpired card is already bound to this exact request_id (e.g., retry after a definite
+          failure), reuse it.
+        - Otherwise, atomically bind ONE unconsumed, unexpired card matching the exact
+          (account_id, tenant_id, backend_id, backend_gen) tuple to request_id so a single describe cannot be
+          replayed with different request_ids.
+        - Returns (status, card_row, mismatch_reasons) where status is one of:
+          'ok' | 'missing' | 'mismatch' | 'consumed' | 'expired'.
+        """
+        ts = float(now if now is not None else time.time())
+        req = str(request_id or "").strip()
+
+        def run(db):
+            rows = db.execute(
+                "SELECT * FROM confirm_scopes WHERE tool_name = ? AND args_digest = ? ORDER BY created_at DESC",
+                (str(tool_name), str(args_digest)),
+            ).fetchall()
+            if not rows:
+                return "missing", None, []
+
+            def _matches(r) -> Tuple[bool, List[str]]:
+                reasons = []
+                if str(r["account_id"] or "") != str(account_id or ""):
+                    reasons.append("账号已变更")
+                if str(r["tenant_id"] or "") != str(tenant_id or ""):
+                    reasons.append("租户已变更")
+                if str(r["backend_id"] or "") != str(backend_id or ""):
+                    reasons.append("后端已切换")
+                if int(r["backend_gen"] or 0) != int(backend_gen or 0):
+                    reasons.append("后端代际已更新")
+                return (len(reasons) == 0), reasons
+
+            # 1. Reuse card already bound to this exact request_id (allows retry after definite failure).
+            if req:
+                for r in rows:
+                    if str(r["consumed_by"] or "") == req:
+                        ok, reasons = _matches(r)
+                        if ok and float(r["expires_at"] or 0) > ts:
+                            return "ok", dict(r), []
+                        if not ok and float(r["expires_at"] or 0) > ts:
+                            return "mismatch", dict(r), reasons
+                        return "expired", dict(r), []
+
+            # 2. Atomically claim one unconsumed, unexpired card matching the exact scope tuple.
+            unconsumed_mismatch: List[str] = []
+            any_unconsumed_mismatch = False
+            any_consumed_matching = False
+            for r in rows:
+                exp = float(r["expires_at"] or 0)
+                cby = str(r["consumed_by"] or "")
+                ok, reasons = _matches(r)
+                if not cby:
+                    if ok and exp > ts:
+                        if req:
+                            cur = db.execute(
+                                "UPDATE confirm_scopes SET consumed_by = ?, consumed_at = ? "
+                                "WHERE card_key = ? AND consumed_by = ''",
+                                (req, ts, r["card_key"]),
+                            )
+                            if cur.rowcount == 1:
+                                fresh = db.execute(
+                                    "SELECT * FROM confirm_scopes WHERE card_key = ?", (r["card_key"],)
+                                ).fetchone()
+                                return "ok", dict(fresh) if fresh else dict(r), []
+                        else:
+                            return "ok", dict(r), []
+                    elif not ok and exp > ts:
+                        any_unconsumed_mismatch = True
+                        unconsumed_mismatch.extend(reasons)
+                else:
+                    if ok and exp > ts:
+                        any_consumed_matching = True
+
+            if any_consumed_matching:
+                return "consumed", None, []
+            if any_unconsumed_mismatch:
+                return "mismatch", None, list(dict.fromkeys(unconsumed_mismatch))
+            # Distinguish scope mismatch on consumed cards vs pure expiration.
+            for r in rows:
+                ok, reasons = _matches(r)
+                if not ok and float(r["expires_at"] or 0) > ts:
+                    return "mismatch", None, reasons
+            return "expired", None, []
+
+        return self._tx(run, count=False)
+
+    def confirm_scope_prune(self, before: Optional[float] = None) -> int:
+        cutoff = float(before if before is not None else (time.time() - 7 * _DAY))
+        return self._tx(
+            lambda db: db.execute("DELETE FROM confirm_scopes WHERE expires_at < ?", (cutoff,)).rowcount,
+            count=False,
+        )

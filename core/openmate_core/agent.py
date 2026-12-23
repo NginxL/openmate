@@ -52,8 +52,8 @@ import uuid
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from . import cards, images, modelimages, placement, routing, tone, views
-from .backend import BackendError
+from . import cards, images, modelimages, placement, routing, tone, views, write_gate
+from .backend import BackendError, SendRejected
 from .hub import HubError, hub_time, session_busy
 from .store import SENDS_KEEP
 from .textutil import clip, local_stamp, mention_spans, one_line, strip_leading_mentions
@@ -1806,10 +1806,12 @@ class AgentRunner:
                              name="openmate-agent-user-reply", daemon=True).start()
 
     def _guest(self, run: dict) -> bool:
+        if run.get("draft_only"):
+            return False
         return run.get("kind") in QUIET_KINDS and not self.auto_full
 
     def _full_auto(self, run: dict) -> bool:
-        return self.auto_full and self._can_have_draft(run)
+        return (self.auto_full or bool(run.get("draft_only"))) and self._can_have_draft(run)
 
     @staticmethod
     def _can_have_draft(run: dict) -> bool:
@@ -2019,12 +2021,15 @@ class AgentRunner:
                     asked = view(text) if view is not None else strip_leading_mentions(text)
                 run = self._new_run(row, asked.strip(), now)
                 run["kind"] = "auto"
-                if self.auto_in_thread and row.get("placement") in ("chat", "thread", "thread_chat"):
+                draft_only = not write_gate.allows_auto_reply_direct(self.app)
+                if draft_only:
+                    run["draft_only"] = True
+                if not draft_only and self.auto_in_thread and row.get("placement") in ("chat", "thread", "thread_chat"):
                     # a group's @ read where it shows (a direct chat and a thread-first group's topic itself read no
                     # placement: as before): its replies and its draft go in a thread, as the setting said when it
                     # was asked (_where, auto_draft_root); one already in a thread (a topic's too) goes back there
                     run["auto_thread"] = True
-                run["guest"] = self._guest(run)
+                run["guest"] = False if draft_only else self._guest(run)
                 run["asker"] = row.get("sender_name") or ""
                 run["asker_id"] = sender  # a person, as the service said just now: the one the answer @s (_asker_at)
                 run["asker_at"] = at_name
@@ -2047,7 +2052,8 @@ class AgentRunner:
         epoch: the account generation it was heard in (as on_message)."""
         if (getattr(self.app.backend, "doc_auto_reply_supported", True) is False
                 or getattr(self.app.backend, "readonly_mode", False)
-                or getattr(self.app.platform, "readonly_mode", False)):
+                or getattr(self.app.platform, "readonly_mode", False)
+                or not write_gate.allows_doc_auto_reply(self.app)):
             return
         if not (self.enabled and self.auto_docs) or not m.id or not m.doc_url:
             return
@@ -2192,8 +2198,9 @@ class AgentRunner:
     def _ack_request(self, run: dict, epoch: Optional[int] = None) -> None:
         """Say the request was taken: a reaction on it (agent_ack_reaction; none when empty). Never in the way."""
         backend = getattr(self.app, "backend", None)
-        if not self.ack or backend is None or run.get("kind") == "doc":
-            return  # a document's comment has no chat message to react on
+        if (not self.ack or backend is None or run.get("kind") == "doc"
+                or not write_gate.allows_implicit_agent_write(self.app, "react")):
+            return  # a document's comment has no chat message to react on, or implicit writes disabled by write_gate
         with self.app.owned(epoch) as ok:
             if not ok or not self.store.seen_add("ack:%s" % run["id"]):
                 return
@@ -2224,6 +2231,8 @@ class AgentRunner:
 
     def _recall_ack(self, run_id: str, epoch: Optional[int]) -> None:
         """Take back a message sent as an ack, once even if the stop and the send finish together."""
+        if not write_gate.allows_implicit_agent_write(self.app, "recall"):
+            return
         with self._lock(run_id), self.app.owned(epoch) as ok:
             if not ok:
                 return
@@ -2243,6 +2252,8 @@ class AgentRunner:
     def _end_reaction(self, run_id: str, outcome: str) -> None:
         """Swap the request's 🤔 for how it ended: "done" ✅, "failed" ❌ (a timeout too), "stopped" nothing. Only where
         the 🤔 went on, once per run, never in the way of the run."""
+        if not write_gate.allows_implicit_agent_write(self.app, "unreact"):
+            return
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if (cur is None or not cur.get("acked") or cur.get("ack_end") or cur.get("stop_reason") == RECALL_STOP
@@ -3987,7 +3998,7 @@ class AgentRunner:
                 if not self.app.owns(epoch) or not self._remember_post(body):
                     raise RPCError("换了%s账号，这条不再以你的身份发出" % self.app.platform.name)
                 mid = self.app.send_as_user(row["chat_id"], body, where["reply_to"] or None, where["root"] or None,
-                                            to_chat=where["to_chat"])
+                                            to_chat=where["to_chat"], source="agent")
                 chat = self.store.get_chat(row["chat_id"])
                 self.app.record_sent(row["chat_id"], body, str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                                      setting="agent",
@@ -4469,6 +4480,15 @@ class AgentRunner:
             ]
             return _block("instructions", "文档代答说明", "\n".join(lines))
         if run.get("kind") == "auto":
+            if run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app):
+                lines = [
+                    "%s在%s的群里 @ 了我。当前外部后端处于受控逐条确认模式（confirm_only）：禁止免确认直接回复群消息。" % (
+                        run.get("asker") or "有人", p),
+                    '- 查清楚问题后，仅调用一次 %s_send 起草回复草稿：chat 填 "%s"，reply_to 填 "%s"，text 写成纯文字建议回复；'
+                    "不要调用 %s_agent_reply，也不要发接单/完成表情或编辑消息。" % (c, run["chat_id"], run["request_id"], c),
+                    "- 草稿会生成确认卡片，必须经我本人点击确认后才会发出；不需要回复时直接说明原因结束，不要调用任何发消息工具。",
+                ]
+                return _block("instructions", "自动代答说明（仅草稿确认模式）", "\n".join(lines))
             guest = self._guest(run)
             bot = run.get("asker_kind") == "bot"
             lines = [
@@ -5783,6 +5803,9 @@ class AgentRunner:
         row says so, and the tone card it was written with (_authorship)."""
 
         def go() -> dict:
+            if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app)):
+                raise RPCError("当前外部后端处于逐条确认模式，自动代答只能通过 %s_send 起草确认卡，禁止直接发出" % self.app.cid,
+                               "confirm_required")
             epoch = self.app.account_epoch() if final else None
             self._still_ours(run)
             if final:
@@ -5794,7 +5817,9 @@ class AgentRunner:
             if not self._remember_post(body, run):
                 raise RPCError("换了%s账号，这个 /agent 请求是之前那个账号的，不再以你的身份发出" % self.app.platform.name)
             extra = {"mentions": mentions} if mentions else {}  # only when set, like send_as_user's own words
-            mid = self.app.send_as_user(run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat, **extra)
+            src = "agent_auto" if run.get("kind") == "auto" else "agent"
+            mid = self.app.send_as_user(run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat,
+                                        source=src, **extra)
             chat = self.store.get_chat(run["chat_id"])
             self.app.record_sent(run["chat_id"], body, str(mid or ""), reply_to=reply_to, root=root,
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
@@ -5813,7 +5838,7 @@ class AgentRunner:
             backend = self.app.backend
             if backend is None or not self.app.signed_in:
                 raise RPCError("飞书还没登录，回复不了这条评论")
-            if not self.auto_docs or not self.enabled:
+            if not self.auto_docs or not self.enabled or not write_gate.allows_doc_auto_reply(self.app):
                 raise RPCError("文档代答已经关了，这条评论不再回复")
             if not run.get("comment_id"):
                 raise RPCError("不知道这条评论的 id，回复不了：请到文档里看一下")
@@ -5933,6 +5958,11 @@ class AgentRunner:
             raise RPCError("回复内容是空的")
         if not self.enabled:
             raise RPCError("这里已经不再以你的身份回复（连接器关了，或者由另一个 hub 负责）")
+        if run.get("kind") == "auto" and (run.get("draft_only") or not write_gate.allows_auto_reply_direct(self.app)):
+            raise RPCError("当前外部后端处于逐条确认模式，自动代答只能通过 %s_send 起草确认卡，禁止直接发送" % self.app.cid,
+                           "confirm_required")
+        if run.get("kind") == "doc" and not write_gate.allows_doc_auto_reply(self.app):
+            raise RPCError("当前外部后端模式禁止文档评论自动代答", "confirm_required")
         if run.get("kind") == "auto" and run.get("chat_id") not in set(self.store.autoreply_chats()):
             raise RPCError("这个群的自动代答已经关了，不再回复")
         if run.get("asker_kind") == "bot" and self._asker_at(run) is None:
@@ -6325,7 +6355,7 @@ class AgentRunner:
             self._still_ours(run)
             self._reject_recalled(run["chat_id"], run["request_id"])
             w = self._where(run)  # where its text went (a backend that cannot place a picture: into the chat)
-            mid = self.app.send_image_as_user(run["chat_id"], path, w["reply_to"], w["root"], w["to_chat"])
+            mid = self.app.send_image_as_user(run["chat_id"], path, w["reply_to"], w["root"], w["to_chat"], source="agent")
             chat = self.store.get_chat(run["chat_id"])
             self.app.record_sent(run["chat_id"], "[图片] %s" % name, str(mid or ""),
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",
@@ -6380,7 +6410,7 @@ class AgentRunner:
         return view(text) if view is not None else text
 
     def _can_edit(self) -> bool:
-        return bool(getattr(self.app.platform, "can_edit", True))
+        return bool(getattr(self.app.platform, "can_edit", True)) and write_gate.allows_implicit_agent_write(self.app, "edit")
 
     def _check_reply_state(self, run: dict) -> None:
         if run["state"] in ("stopped", "failed") or (
@@ -6443,7 +6473,8 @@ class AgentRunner:
         """Edit a message /agent sent, as the user; told to the sent-as-user ledger like a send. False when the
         service has no editing or refused it."""
         backend = getattr(self.app, "backend", None)
-        if (backend is None or self._gone(run["id"]) or self._recalled(run["chat_id"], run["request_id"])
+        if (backend is None or not write_gate.allows_implicit_agent_write(self.app, "edit")
+                or self._gone(run["id"]) or self._recalled(run["chat_id"], run["request_id"])
                 or not self._remember_post(body, run)):
             return False
         try:

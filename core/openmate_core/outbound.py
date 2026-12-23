@@ -257,7 +257,7 @@ class Outbound:
             try:
                 mid = app.send_as_user(chat_id, text, place["reply_to"] or None, place["root"] or None,
                                        mentions=spans or None, rich=False, account=account,
-                                       in_thread=place["in_thread"])
+                                       in_thread=place["in_thread"], source="outbound")
             except (SendRejected, RPCError):
                 if taken:  # surely not sent: back to just what it was (a draft, or nobody)
                     app.agent.auto_answer_unsent(chat_id, answers, "sent:" + key, before)

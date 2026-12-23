@@ -290,9 +290,20 @@ class SendRejected(BackendError):
     """A send that certainly did not go out (refused before anything was transmitted, or refused by the service). Any
     other exception from send() is taken as "it may have gone out", and the core will never send it again."""
 
-    def __init__(self, message: str, status: int = 0):
+    def __init__(self, message: str, status: int = 0, *, code: str = ""):
         super().__init__(message, "rejected")
         self.status = status  # the service's HTTP status when it refused (0: none), for the log
+        self.code = str(code or "")
+
+
+class UncertainWriteError(BackendError):
+    """A write whose outcome is unknown (timeout, disconnect, 5xx, empty or local:* message id).
+    The core records the journal part as uncertain and NEVER retries or falls back to another write."""
+
+    def __init__(self, message: str, *, status: int = 0, code: str = ""):
+        super().__init__(message, "uncertain")
+        self.status = int(status or 0)
+        self.code = str(code or "")
 
 
 # ---- the interface ----
@@ -358,6 +369,8 @@ class Backend(abc.ABC):
     reconcile_provider: bool = False
     #: False when this backend has no real-time document comment event source and must disable doc auto-reply.
     doc_auto_reply_supported: bool = True
+    #: True when send() / create_chat() accept client_id, expected_user, and expected_tenant keyword arguments.
+    supports_client_id: bool = False
     #: Set by the core: call it with {user_id: "bot" | "user"} when the backend learns what someone is after it
     #: answered people_kinds (WeChat finds an official account with a person-like id later): the core keeps what it
     #: was told before for good, so this is how it changes (from any thread; it returns at once).
@@ -716,6 +729,19 @@ class Backend(abc.ABC):
     def message_detail(self, chat_id: str, message_id: str) -> Optional[Message]:
         """Fetch a single message's latest state (including recall/delete/DLP) for audit reconcile."""
         return self.quoted_message(chat_id, message_id)
+
+    @property
+    def bound_tenant_id(self) -> str:
+        """Authoritatively bound remote tenant id for this backend, or empty string when not applicable."""
+        return ""
+
+    def write_policy(self):
+        """Optional WritePolicy object (openmate_core.write_gate.WritePolicy) controlling write capabilities."""
+        return None
+
+    def check_write_describe(self, op_kind: str, params: Dict) -> None:
+        """Optional backend-specific pre-confirmation validation hook; raise SendRejected/RPCError to refuse card."""
+        return None
 
     def close(self) -> None:
         """The program is stopping."""

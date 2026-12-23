@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -20,23 +21,24 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from threading import Timer
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import archive_reactions
 from . import tools as toolmod
 from . import views
+from . import write_gate
 from .agent import AgentRunner, settle_cut_off
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
 from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, IdentityProof, IngestResult, Message,
-                      RecentChatsPage, SendRejected, SignInRefused)
+                      RecentChatsPage, SendRejected, SignInRefused, UncertainWriteError)
 from .events import Changed
 from .hub import HubAPI, HubError
 from .linkwatch import NOTIFY_WAIT, LinkWatch
 from .outbound import CAPABILITY as OUTBOUND, Outbound
 from .people import People
 from .platform import Platform, Timing
-from .store import SENDS_KEEP, Store
+from .store import SENDS_KEEP, Store, deterministic_client_id
 from .textutil import one_line, rfc3339, zone
 from .wire import Peer, RPCError
 
@@ -503,6 +505,10 @@ class ConnectorApp:
             cut = self.store.sends_interrupted()
             if cut:
                 log.warning("%d send(s) were cut off by a restart: marked uncertain", cut)
+            wcut = self.store.write_journal_interrupted()
+            if wcut:
+                log.warning("%d write_journal part(s) were cut off by a restart: marked uncertain", wcut)
+            self.store.confirm_scope_prune()
             # what a stop left held in the middle of a send (a reply's place, a claimed fallback or timeout notice),
             # settled by the send journal (nothing is sent for it): all of it before the journal is pruned and before
             # the backend, the live link or the runner start. No message is taken in while a run is unsettled: a
@@ -3851,21 +3857,59 @@ class ConnectorApp:
 
     # ------------------------------------------------------------------ sends (journal: each key once)
 
+    @staticmethod
+    def _accepts_kw(fn: Any, name: str, *, allow_var_kw: bool = False) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for p in sig.parameters.values():
+            if allow_var_kw and p.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                return True
+        return False
+
     def send_known(self, key: str) -> Optional[dict]:
         """What the journal says of key without taking it: the first result when it went out, an RPCError (in the
         words send_once uses) when it is still going or may have gone, None when it does not know the key."""
+        blocking = self.store.write_journal_has_blocking(key) if hasattr(self.store, "write_journal_has_blocking") else None
+        if blocking is not None:
+            if key in self._inflight or ("%s:%d" % (key, int(blocking.get("part_index") or 0))) in self._inflight:
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+            raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里确认是否已发出。" % self.platform.name)
         row = self.store.send_get(key)
-        if row is None:
-            return None
-        if row["state"] == "done":
-            return row["result"]
-        if key in self._inflight:
-            raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
-        raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里确认是否已发出。" % self.platform.name)
+        if row is not None:
+            if row["state"] == "done":
+                return row["result"]
+            # If passive echo reconciliation already confirmed the unified write_journal part, honor it.
+            if hasattr(self.store, "write_journal_parts"):
+                parts = self.store.write_journal_parts(key)
+                confirmed_msg_parts = [
+                    p for p in parts
+                    if str(p.get("state") or "") == "confirmed"
+                    and str(p.get("op_kind") or "") != "create_dm"
+                ]
+                if parts and all(str(p.get("state") or "") == "confirmed" for p in parts) and confirmed_msg_parts:
+                    res = dict(confirmed_msg_parts[-1].get("result") or {})
+                    mid = str(confirmed_msg_parts[-1].get("result_message_id") or "")
+                    if mid and not res.get("message_ref") and not res.get("message_id"):
+                        res["message_ref"] = mid
+                    res.setdefault("text", "已发送")
+                    return res
+            if key in self._inflight:
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+            raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里确认是否已发出。" % self.platform.name)
+        return None
 
     def send_once(self, key: str, kind: str, send) -> dict:
         """Run send() once for key. A key that went out answers its first result again; one whose earlier attempt has
         an unknown outcome is refused, never sent again; one that surely failed may try again."""
+        blocking = self.store.write_journal_has_blocking(key) if hasattr(self.store, "write_journal_has_blocking") else None
+        if blocking is not None:
+            if key in self._inflight or ("%s:%d" % (key, int(blocking.get("part_index") or 0))) in self._inflight:
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+            raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里确认是否已发出。" % self.platform.name)
         row = self.store.send_get(key)
         if row is not None:
             if row["state"] == "done":
@@ -3890,6 +3934,24 @@ class ConnectorApp:
             except Exception as e:
                 msg = e.message if isinstance(e, BackendError) else "发送时出错"
                 self.store.send_finish(key, "uncertain", {"error": msg})
+                if hasattr(self.store, "write_journal_claim") and self.store.write_journal_get(key, 0) is None:
+                    sc = write_gate.current_scope(self)
+                    status_s, _ = self.store.write_journal_claim(
+                        key, 0,
+                        account_id=sc.account_id,
+                        tenant_id=sc.tenant_id,
+                        backend_id=sc.backend_id,
+                        backend_gen=sc.backend_gen,
+                        op_kind=kind,
+                        source=kind,
+                    )
+                    if status_s == "claimed":
+                        self.store.write_journal_finish(
+                            key, 0, "uncertain",
+                            http_status=int(getattr(e, "status", 0) or 0),
+                            error_code=str(getattr(e, "code", "") or type(e).__name__),
+                            result={"error": msg},
+                        )
                 log.warning("a send ended with an unknown outcome (%s)", type(e).__name__)
                 raise RPCError("发送结果不确定（%s），可能已经发出去了。不会自动重发，请先在%s里确认。" % (msg, self.platform.name))
             self.store.send_finish(key, "done", result)
@@ -3897,15 +3959,232 @@ class ConnectorApp:
         finally:
             self._inflight.discard(key)
 
+    def journaled_write(
+        self,
+        op_key: str,
+        part_index: int,
+        op_kind: str,
+        source: str,
+        fn: Callable[[str], dict],
+        *,
+        chat_id: str = "",
+        target_id: str = "",
+        request_digest: str = "",
+        mirror_legacy_key: str = "",
+        legacy_kind: str = "",
+        tool_name: str = "",
+        tool_args: Optional[Dict[str, Any]] = None,
+        has_user_confirmation: bool = False,
+        gate_checked: bool = False,
+    ) -> dict:
+        """Execute one sharded write part through the unified write_journal and write_gate.
+
+        Guarantees:
+        - Parts already recorded as 'uncertain' or 'confirmed' NEVER resend (even across restarts or backend switches).
+        - Deterministic UUIDv5 client_id per (account_id, op_key, part_index) is passed into fn(client_id).
+        - Empty or local:* message IDs on message-producing ops are forced to 'uncertain' and NEVER retried.
+        - Definite failures (SendRejected / pre-flight RPCError) record 'rejected' or 'failed_definite'.
+        """
+        part_inflight = "%s:%d" % (op_key, int(part_index))
+        existing = self.store.write_journal_get(op_key, part_index)
+        if existing is not None:
+            st = str(existing.get("state") or "")
+            if st == "confirmed":
+                old_dig = str(existing.get("request_digest") or "")
+                if request_digest and old_dig and request_digest != old_dig:
+                    raise RPCError("这个请求标识已经用来发过另一条内容了", "op_id_reused")
+                return dict(existing.get("result") or {})
+            if st == "pending" and part_inflight in self._inflight:
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+            if st in ("uncertain", "pending"):
+                raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里核对是否已发出。" % self.platform.name, "uncertain")
+        if mirror_legacy_key:
+            legacy_row = self.store.send_get(mirror_legacy_key)
+            if legacy_row is not None:
+                if legacy_row["state"] == "done":
+                    return dict(legacy_row.get("result") or {})
+                if mirror_legacy_key in self._inflight:
+                    raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+                raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里核对是否已发出。" % self.platform.name, "uncertain")
+
+        if gate_checked:
+            sc = write_gate.current_scope(self)
+        else:
+            sc = write_gate.WriteGate.check_execute(
+                self,
+                op_kinds=op_kind,
+                source=source,
+                tool_name=tool_name,
+                args=tool_args,
+                request_id=op_key,
+                has_user_confirmation=has_user_confirmation,
+            )
+
+        client_id = deterministic_client_id(sc.account_id, op_key, part_index)
+        outcome, row = self.store.write_journal_claim(
+            op_key,
+            part_index,
+            account_id=sc.account_id,
+            tenant_id=sc.tenant_id,
+            backend_id=sc.backend_id,
+            backend_gen=sc.backend_gen,
+            op_kind=op_kind,
+            source=source,
+            chat_id=chat_id,
+            target_id=target_id,
+            client_id=client_id,
+            request_digest=request_digest,
+            allow_retry_definite=True,
+        )
+        if outcome == "confirmed":
+            return dict(row.get("result") or {})
+        if outcome == "digest_mismatch":
+            raise RPCError("这个请求标识已经用来发过另一条内容了", "op_id_reused")
+        if outcome != "claimed":
+            if outcome == "pending" and part_inflight in self._inflight:
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+            raise RPCError("上一次用同一个请求发送时结果不确定（可能已经发出去了），为避免重复不会再发。请先在%s里核对是否已发出。" % self.platform.name, "uncertain")
+
+        legacy_claimed = False
+        if mirror_legacy_key:
+            legacy_claimed = self.store.send_claim(mirror_legacy_key, legacy_kind or op_kind)
+            if not legacy_claimed:
+                self.store.write_journal_finish(op_key, part_index, "failed_definite", error_code="LEGACY_INFLIGHT")
+                legacy_row = self.store.send_get(mirror_legacy_key)
+                if legacy_row is not None and legacy_row["state"] == "done":
+                    return dict(legacy_row.get("result") or {})
+                raise RPCError("同一个请求正在发送，请稍等，不会重复发送")
+
+        self._inflight.add(part_inflight)
+        if mirror_legacy_key:
+            self._inflight.add(mirror_legacy_key)
+        mkey = mirror_legacy_key if legacy_claimed else ""
+        try:
+            try:
+                result = fn(client_id)
+            except SendRejected as e:
+                status = int(getattr(e, "status", 0) or 0)
+                code = str(getattr(e, "code", "") or "")
+                jstate = "rejected" if status == 403 or code in ("READ_ONLY_FORBIDDEN", "WRITE_POLICY_FORBIDDEN", "REJECTED") else "failed_definite"
+                self.store.write_journal_finish(
+                    op_key, part_index, jstate,
+                    http_status=status, error_code=code or "SEND_REJECTED",
+                    result={"error": e.message},
+                    mirror_legacy_key=mkey,
+                )
+                log.info("a %s write was refused, nothing went out%s", op_kind, " (HTTP %d)" % status if status else "")
+                raise RPCError("没有发出去：%s" % e.message, code or "rejected")
+            except RPCError as e:
+                self.store.write_journal_finish(
+                    op_key, part_index, "failed_definite",
+                    error_code=str(getattr(e, "code", "") or "RPC_ERROR"),
+                    result={"error": e.args[0] if e.args else "出错了"},
+                    mirror_legacy_key=mkey,
+                )
+                raise
+            except Exception as e:
+                msg = e.message if isinstance(e, BackendError) else "发送时出错"
+                status = int(getattr(e, "status", 0) or 0)
+                code = str(getattr(e, "code", "") or type(e).__name__)
+                fin = self.store.write_journal_finish(
+                    op_key, part_index, "uncertain",
+                    http_status=status, error_code=code,
+                    result={"error": msg},
+                    mirror_legacy_key=mkey,
+                )
+                if fin is not None and str(fin.get("state") or "") == "confirmed":
+                    # An exact live echo already confirmed this write while the response was in flight.
+                    res_ok = dict(fin.get("result") or {})
+                    if fin.get("result_message_id") and not res_ok.get("message_ref"):
+                        res_ok["message_ref"] = str(fin["result_message_id"])
+                    res_ok.setdefault("text", "已发送")
+                    return res_ok
+                log.warning("a %s write ended with an unknown outcome (%s)", op_kind, type(e).__name__)
+                raise RPCError("发送结果不确定（%s），可能已经发出去了。请先在%s里核对，不会自动重发。" % (msg, self.platform.name), "uncertain")
+
+            res_dict = dict(result or {})
+            mid = str(res_dict.get("message_ref") or res_dict.get("message_id") or "").strip()
+            res_chat = str(res_dict.get("chat_id") or chat_id or "").strip()
+            msg_producing = op_kind in ("send_text", "send_reply", "send_image", "send_file")
+            strict_mid = bool(getattr(self.backend, "forbids_account_switch", False) or getattr(self.backend, "strict_origin", False))
+            if msg_producing and (mid.startswith("local:") or (strict_mid and not mid)):
+                err_code = "LOCAL_PLACEHOLDER" if mid.startswith("local:") else "MISSING_MESSAGE_ID"
+                fin = self.store.write_journal_finish(
+                    op_key, part_index, "uncertain",
+                    chat_id=res_chat, error_code=err_code,
+                    result={"error": "服务未返回正式消息 ID"},
+                    mirror_legacy_key=mkey,
+                )
+                if fin is not None and str(fin.get("state") or "") == "confirmed":
+                    res_ok = dict(fin.get("result") or {})
+                    if fin.get("result_message_id") and not res_ok.get("message_ref"):
+                        res_ok["message_ref"] = str(fin["result_message_id"])
+                    res_ok.setdefault("text", "已发送")
+                    return res_ok
+                raise RPCError("发送结果不确定（服务未返回正式消息 ID），可能已经发出去了。请先在%s里核对，不会自动重发。" % self.platform.name, "uncertain")
+
+            self.store.write_journal_finish(
+                op_key, part_index, "confirmed",
+                result_message_id=mid,
+                chat_id=res_chat,
+                http_status=200,
+                result=res_dict,
+                mirror_legacy_key=mkey,
+            )
+            return res_dict
+        finally:
+            self._inflight.discard(part_inflight)
+            if mirror_legacy_key:
+                self._inflight.discard(mirror_legacy_key)
+
     def _not_handing_off(self) -> None:
         """A send that reaches the adapter while a sign-in is being taken in is refused: whoever asked for it checked
         whose it was before that began (the adapter may answer as the new account already)."""
         if self._handoff and self._handoff_by is not threading.current_thread():
             raise SendRejected("正在换%s账号，这条没有发出，请稍后再发" % self.platform.name)
 
+    def create_chat_as_user(
+        self,
+        user_id: str,
+        *,
+        client_id: str = "",
+        source: str = "tool",
+        gate_checked: bool = False,
+    ) -> str:
+        """Open or create a direct chat through write_gate with optional deterministic client_id."""
+        if self._switching:
+            raise SendRejected("正在切换%s后端，没有创建私聊，请稍后再试" % self.platform.name, status=409, code="BACKEND_SWITCHING")
+        if self._is_readonly():
+            raise SendRejected("当前%s外部后端处于只读模式，禁止创建私聊" % self.platform.name, status=403, code="READ_ONLY_FORBIDDEN")
+        if not self.signed_in:
+            raise SendRejected("还没有登录%s" % self.platform.name)
+        self._not_handing_off()
+        if self.link == "expired":
+            raise SendRejected("%s登录已失效，请重新扫码登录" % self.platform.name)
+        if not gate_checked:
+            write_gate.WriteGate.check_execute(
+                self,
+                op_kinds="create_dm",
+                source=source or "tool",
+                has_user_confirmation=(source in ("", "tool", "messaging_ui")),
+                verify_scope=False,
+            )
+        extra: Dict[str, Any] = {}
+        fn = self.backend.create_chat
+        allow_var = bool(getattr(self.backend, "supports_client_id", False))
+        if client_id and self._accepts_kw(fn, "client_id", allow_var_kw=allow_var):
+            extra["client_id"] = client_id
+        sc = write_gate.current_scope(self)
+        if sc.account_id and self._accepts_kw(fn, "expected_user", allow_var_kw=allow_var):
+            extra["expected_user"] = sc.account_id
+        if sc.tenant_id and self._accepts_kw(fn, "expected_tenant", allow_var_kw=allow_var):
+            extra["expected_tenant"] = sc.tenant_id
+        return str(fn(user_id, **extra) or "")
+
     def send_as_user(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
                      to_chat: bool = False, mentions: Optional[List[Tuple[str, str, int]]] = None,
-                     rich: bool = False, account: str = "", in_thread: bool = False) -> str:
+                     rich: bool = False, account: str = "", in_thread: bool = False,
+                     client_id: str = "", source: str = "", gate_checked: bool = False) -> str:
         """mentions [(user id, name, offset)] (textutil.mention_spans): real @s, each "@name" at offset in text, only
         where the backend can_mention (SendRejected else). rich: the text is in the Markdown subset (markup) and goes
         formatted, only where the backend can_format (SendRejected else). account: sent only as this account (the
@@ -3913,14 +4192,24 @@ class ConnectorApp:
         not at all (SendRejected where the chat has no threads). Both only for a backend that takes them (outbound
         sends, outbound.py): passed on only when given."""
         if self._switching:
-            raise SendRejected("正在切换%s后端，这条没有发出，请稍后再试" % self.platform.name)
+            raise SendRejected("正在切换%s后端，这条没有发出，请稍后再试" % self.platform.name, status=409, code="BACKEND_SWITCHING")
         if self._is_readonly():
-            raise SendRejected("当前%s外部后端处于只读模式，禁止发送消息" % self.platform.name, status=403)
+            raise SendRejected("当前%s外部后端处于只读模式，禁止发送消息" % self.platform.name, status=403, code="READ_ONLY_FORBIDDEN")
         if not self.signed_in:
             raise SendRejected("还没有登录%s" % self.platform.name)
         self._not_handing_off()
         if self.link == "expired":
             raise SendRejected("%s登录已失效，请重新扫码登录" % self.platform.name)
+        if not gate_checked:
+            op_kind = "send_reply" if (reply_to or root) else "send_text"
+            eff_source = source or "tool"
+            write_gate.WriteGate.check_execute(
+                self,
+                op_kinds=op_kind,
+                source=eff_source,
+                has_user_confirmation=(eff_source in ("tool", "messaging_ui", "inbox")),
+                verify_scope=False,
+            )
         if mentions and not getattr(self.backend, "can_mention", False):
             raise SendRejected("%s这里不能 @人" % self.platform.name)
         if rich and not getattr(self.backend, "can_format", False):
@@ -3949,8 +4238,17 @@ class ConnectorApp:
             extra["account"] = account
         if in_thread:
             extra["in_thread"] = True
+        send_fn = self.backend.send
+        allow_var = bool(getattr(self.backend, "supports_client_id", False))
+        if client_id and self._accepts_kw(send_fn, "client_id", allow_var_kw=allow_var):
+            extra["client_id"] = client_id
+        sc = write_gate.current_scope(self)
+        if sc.account_id and self._accepts_kw(send_fn, "expected_user", allow_var_kw=allow_var):
+            extra["expected_user"] = sc.account_id
+        if sc.tenant_id and self._accepts_kw(send_fn, "expected_tenant", allow_var_kw=allow_var):
+            extra["expected_tenant"] = sc.tenant_id
         try:
-            mid = self.backend.send(chat_id, text, reply_to or None, root or None, **extra)
+            mid = send_fn(chat_id, text, reply_to or None, root or None, **extra)
         except SendRejected:
             if self.channel is not None:
                 self.channel.outgoing(chat_id, heard, failed=True, post=rich)  # surely not sent: it stands for nothing
@@ -3964,18 +4262,27 @@ class ConnectorApp:
         return mid
 
     def send_image_as_user(self, chat_id: str, path: str, reply_to: str = "", root: str = "",
-                           to_chat: bool = False) -> str:
+                           to_chat: bool = False, source: str = "", gate_checked: bool = False) -> str:
         """A picture (checked and copied by images.take) into the chat as the user; where its text went (reply_to,
         root) when the backend can place a picture so (image_threads), else into the chat."""
         if self._switching:
-            raise SendRejected("正在切换%s后端，这张图片没有发出，请稍后再试" % self.platform.name)
+            raise SendRejected("正在切换%s后端，这张图片没有发出，请稍后再试" % self.platform.name, status=409, code="BACKEND_SWITCHING")
         if self._is_readonly():
-            raise SendRejected("当前%s外部后端处于只读模式，禁止发送图片" % self.platform.name, status=403)
+            raise SendRejected("当前%s外部后端处于只读模式，禁止发送图片" % self.platform.name, status=403, code="READ_ONLY_FORBIDDEN")
         if not self.signed_in:
             raise SendRejected("还没有登录%s" % self.platform.name)
         self._not_handing_off()
         if self.link == "expired":
             raise SendRejected("%s登录已失效，请重新扫码登录" % self.platform.name)
+        if not gate_checked:
+            eff_source = source or "tool"
+            write_gate.WriteGate.check_execute(
+                self,
+                op_kinds="send_image",
+                source=eff_source,
+                has_user_confirmation=(eff_source in ("tool", "messaging_ui")),
+                verify_scope=False,
+            )
         if not getattr(self.backend, "can_send_images", False):
             raise SendRejected("%s这里现在不能发图片" % self.platform.name)
         if (reply_to or root) and not getattr(self.backend, "image_threads", False) and getattr(
@@ -4404,13 +4711,30 @@ class ConnectorApp:
             log.info("an Inbox reply's typed @s were not all where they were written: sent as words")
             text, spans, rich = toolmod.shaped(self, plain, [])
 
-        def send():
+        op_kind = "send_reply" if (reply_to or root) else "send_text"
+        req_digest = write_gate.canonical_digest({
+            "op": op_kind, "chat": chat_id, "reply_to": reply_to or "", "root": root or "",
+            "text": text, "mentions": spans or [], "rich": bool(rich),
+        })
+
+        def send(cid: str):
             if not self.owns(epoch):  # another account signed in since it was asked: not said as that one
                 raise RPCError("刚换了%s账号，这条回复没有发出" % self.platform.name)
-            mid = self.send_as_user(chat_id, text, reply_to, root, mentions=spans or None, rich=rich)
+            mid = self.send_as_user(
+                chat_id, text, reply_to, root, mentions=spans or None, rich=rich,
+                client_id=cid, source="inbox", gate_checked=True,
+            )
             return {"text": "已发送", "message_ref": mid}
 
-        self.send_once(key, "inbox", send)
+        try:
+            self.journaled_write(
+                key, 0, op_kind, "inbox", send,
+                chat_id=chat_id, target_id=reply_to or root or "",
+                request_digest=req_digest, mirror_legacy_key=key, legacy_kind="inbox",
+                has_user_confirmation=True,
+            )
+        except SendRejected as e:
+            raise RPCError("没有发出去：%s" % e.message, e.code or "rejected")
         return {}
 
     def _typed_ats(self, chat_id: str, text: str) -> List[Tuple[str, str]]:

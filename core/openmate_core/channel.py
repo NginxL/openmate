@@ -46,9 +46,9 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
-from . import images, views
+from . import images, views, write_gate
 from .agent import STOP_WORDS, _where
-from .backend import BackendError
+from .backend import BackendError, SendRejected, UncertainWriteError
 from .hub import HubError
 from .textutil import rfc3339
 from .wire import RPCError
@@ -311,11 +311,14 @@ class ChannelBridge:
         def go() -> dict:
             if not app.owns(epoch, owner=owner):  # another account signed in meanwhile: not said in its name
                 raise RPCError("换了%s账号，这条不再以你的身份发出" % app.platform.name, "cannot_send")
+            op_kind = "send_reply" if (where["reply_to"] or where["root"]) else "send_text"
+            if not write_gate.allows_channel_write(app, op_kind):
+                raise RPCError("当前外部后端模式禁止渠道自动外发", "cannot_send")
             at = time.time()  # before it is in the chat: a reply to it always comes after
             # its echo is known by its id (send_as_user tells outgoing), only in this chat: not /agent's text cache,
             # which would take the user's own same words for an echo for ten minutes
             mid = app.send_as_user(chat, body, where["reply_to"] or None, where["root"] or None,
-                                   to_chat=where["to_chat"])
+                                   to_chat=where["to_chat"], source="channel")
             app.record_sent(chat, body, str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                             setting="channel",
                             summary=summary + views.where(app.platform.name, app.store.get_chat(chat), chat))
@@ -344,8 +347,10 @@ class ChannelBridge:
         def go() -> dict:
             if not app.owns(epoch, owner=owner):
                 raise RPCError("换了%s账号，这张图片不再以你的身份发出" % app.platform.name, "cannot_send")
+            if not write_gate.allows_channel_write(app, "send_image"):
+                raise RPCError("当前外部后端模式禁止渠道发送图片", "cannot_send")
             at = time.time()
-            mid = app.send_image_as_user(chat, path, where["reply_to"], where["root"], where["to_chat"])
+            mid = app.send_image_as_user(chat, path, where["reply_to"], where["root"], where["to_chat"], source="channel")
             app.record_sent(chat, "[图片]", str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                             setting="channel",
                             summary=summary + views.where(app.platform.name, app.store.get_chat(chat), chat))
@@ -755,20 +760,93 @@ class ChannelBridge:
 
     def _take_back(self, chat: str, mid: str, epoch: int) -> str:
         backend = self.app.backend
+        if backend is None or not write_gate.allows_channel_write(self.app, "recall"):
+            return "ended"
+        store = self.app.store
+        op_key = "channel-recall:%s:%s" % (chat, mid)
+        strict_uncertain = bool(
+            getattr(backend, "forbids_account_switch", False) or getattr(backend, "strict_origin", False)
+        )
+        sc = write_gate.current_scope(self.app)
+        claimed = False
+        if store is not None and hasattr(store, "write_journal_claim"):
+            outcome, _ = store.write_journal_claim(
+                op_key, 0,
+                account_id=sc.account_id,
+                tenant_id=sc.tenant_id,
+                backend_id=sc.backend_id,
+                backend_gen=sc.backend_gen,
+                op_kind="recall",
+                source="channel",
+                chat_id=chat,
+                target_id=mid,
+                allow_retry_definite=True,
+            )
+            if outcome == "confirmed":
+                return "recalled"
+            if outcome in ("uncertain", "pending"):
+                # Never retry or downgrade to edit when a previous recall outcome is uncertain.
+                return "uncertain"
+            claimed = (outcome == "claimed")
         try:
             backend.recall(chat, mid)
+            if claimed and store is not None:
+                store.write_journal_finish(op_key, 0, "confirmed", chat_id=chat, http_status=200, result={"recalled": mid})
             log.info("a channel question answered elsewhere was taken back")
             return "recalled"
-        except BackendError as e:
+        except SendRejected as e:
+            if claimed and store is not None:
+                store.write_journal_finish(
+                    op_key, 0, "rejected", chat_id=chat,
+                    http_status=int(getattr(e, "status", 0) or 0),
+                    error_code=str(getattr(e, "code", "") or "SEND_REJECTED"),
+                    result={"error": e.message},
+                )
             log.info("a channel question could not be taken back (%s): marked ended instead", e.kind)
-        if not self.app.owns(epoch):
+        except UncertainWriteError as e:
+            if claimed and store is not None:
+                store.write_journal_finish(
+                    op_key, 0, "uncertain", chat_id=chat,
+                    http_status=int(getattr(e, "status", 0) or 0),
+                    error_code=str(getattr(e, "code", "") or "UNCERTAIN"),
+                    result={"error": e.message},
+                )
+            log.warning("a channel recall outcome is uncertain (%s): refusing edit downgrade and retries", e.kind)
+            return "uncertain"
+        except BackendError as e:
+            if e.kind == "uncertain" or strict_uncertain:
+                if claimed and store is not None:
+                    store.write_journal_finish(
+                        op_key, 0, "uncertain", chat_id=chat,
+                        error_code=str(e.kind or "UNCERTAIN"),
+                        result={"error": e.message},
+                    )
+                log.warning("a channel recall outcome is uncertain (%s): refusing edit downgrade and retries", e.kind)
+                return "uncertain"
+            if claimed and store is not None:
+                store.write_journal_finish(
+                    op_key, 0, "failed_definite", chat_id=chat,
+                    error_code=str(e.kind or "BACKEND_ERROR"),
+                    result={"error": e.message},
+                )
+            log.info("a channel question could not be taken back (%s): marked ended instead", e.kind)
+        except Exception as e:
+            if claimed and store is not None:
+                store.write_journal_finish(
+                    op_key, 0, "uncertain", chat_id=chat,
+                    error_code=type(e).__name__,
+                    result={"error": type(e).__name__},
+                )
+            log.warning("a channel recall failed unexpectedly (%s): refusing edit downgrade", type(e).__name__)
+            return "uncertain"
+        if not self.app.owns(epoch) or not write_gate.allows_channel_write(self.app, "edit"):
             return "failed"
         try:
             backend.edit(chat, mid, self.app.agent.with_suffix(ENDED_NOTE, None, ("", "")))
             return "edited"
         except BackendError as e:
             log.info("a channel question could not be marked ended either (%s)", e.kind)
-            return "failed"
+            return "uncertain" if (e.kind == "uncertain" or strict_uncertain) else "failed"
 
 
 _KIND_WORDS = {"IMAGE": "图片", "FILE": "文件", "AUDIO": "语音", "VOICE": "语音", "VIDEO": "视频", "MEDIA": "视频",
