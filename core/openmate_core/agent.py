@@ -6354,8 +6354,16 @@ class AgentRunner:
         def go() -> dict:
             self._still_ours(run)
             self._reject_recalled(run["chat_id"], run["request_id"])
-            w = self._where(run)  # where its text went (a backend that cannot place a picture: into the chat)
-            mid = self.app.send_image_as_user(run["chat_id"], path, w["reply_to"], w["root"], w["to_chat"], source="agent")
+            w = self._where(run)  # where its text went (legacy backends without image_threads post pictures to the chat)
+            if ((w["reply_to"] or w["root"])
+                    and not getattr(self.app.backend, "image_threads", False)
+                    and not getattr(self.app.backend, "forbids_account_switch", False)):
+                img_reply_to, img_root, img_to_chat = "", "", False
+            else:
+                img_reply_to, img_root, img_to_chat = w["reply_to"], w["root"], w["to_chat"]
+            mid = self.app.send_image_as_user(
+                run["chat_id"], path, img_reply_to, img_root, img_to_chat, source="agent"
+            )
             chat = self.store.get_chat(run["chat_id"])
             self.app.record_sent(run["chat_id"], "[图片] %s" % name, str(mid or ""),
                                  session_id=run.get("session_id") or "", machine_id=run.get("machine_id") or "",

@@ -40,8 +40,23 @@ PHASE_2B_ALLOWED_OP_KINDS: FrozenSet[str] = frozenset((
     "send_reply",
 ))
 
+PHASE_2C_ALLOWED_OP_KINDS: FrozenSet[str] = frozenset((
+    "create_dm",
+    "send_text",
+    "send_reply",
+    "send_thread_reply",
+    "send_image",
+    "send_file",
+    "edit",
+    "recall",
+    "react",
+    "unreact",
+    "mark_read",
+))
+
 IM_TOOL_OP_KINDS: Dict[str, str] = {
     "edit": "edit",
+    "recall": "recall",
     "react": "react",
     "mark_read": "mark_read",
     "mail_reply": "mail_reply",
@@ -106,6 +121,22 @@ CONFIRM_ONLY_2B_POLICY = WritePolicy(
     require_confirm_scope=True,
     allowed_op_kinds=PHASE_2B_ALLOWED_OP_KINDS,
 )
+
+CONFIRM_ONLY_2C_POLICY = WritePolicy(
+    mode="confirm_only",
+    allow_confirmed_tools=True,
+    allow_messaging_manual=True,
+    allow_agent_implicit_writes=False,
+    allow_auto_reply=False,
+    allow_doc_auto_reply=False,
+    allow_channel_writes=False,
+    allow_outbound_writes=False,
+    allow_inbox_writes=True,
+    require_confirm_scope=True,
+    allowed_op_kinds=PHASE_2C_ALLOWED_OP_KINDS,
+)
+
+CONFIRM_ONLY_POLICY = CONFIRM_ONLY_2C_POLICY
 
 
 @dataclass(frozen=True)
@@ -485,11 +516,13 @@ def allows_messaging_op(app: Any, op_kind: str) -> bool:
     return True
 
 
-def im_tool_op_kind(app: Any, tool_name: str) -> str:
+def im_tool_op_kind(app: Any, tool_name: str, args: Optional[Dict[str, Any]] = None) -> str:
     """Map every extension write tool name to a canonical op_kind so NO extension write tool bypasses write_gate."""
     prefix = str(getattr(app, "cid", "") or "") + "_"
     if prefix and tool_name.startswith(prefix):
         suffix = tool_name[len(prefix):]
     else:
         suffix = str(tool_name or "")
+    if suffix == "react" and isinstance(args, dict) and args.get("active") is False:
+        return "unreact"
     return IM_TOOL_OP_KINDS.get(suffix, "extension:" + suffix)

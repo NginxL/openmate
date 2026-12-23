@@ -4105,7 +4105,7 @@ class ConnectorApp:
             res_dict = dict(result or {})
             mid = str(res_dict.get("message_ref") or res_dict.get("message_id") or "").strip()
             res_chat = str(res_dict.get("chat_id") or chat_id or "").strip()
-            msg_producing = op_kind in ("send_text", "send_reply", "send_image", "send_file")
+            msg_producing = op_kind in ("send_text", "send_reply", "send_thread_reply", "send_image", "send_file")
             strict_mid = bool(getattr(self.backend, "forbids_account_switch", False) or getattr(self.backend, "strict_origin", False))
             if msg_producing and (mid.startswith("local:") or (strict_mid and not mid)):
                 err_code = "LOCAL_PLACEHOLDER" if mid.startswith("local:") else "MISSING_MESSAGE_ID"
@@ -4201,7 +4201,7 @@ class ConnectorApp:
         if self.link == "expired":
             raise SendRejected("%s登录已失效，请重新扫码登录" % self.platform.name)
         if not gate_checked:
-            op_kind = "send_reply" if (reply_to or root) else "send_text"
+            op_kind = "send_thread_reply" if (root or in_thread) else ("send_reply" if reply_to else "send_text")
             eff_source = source or "tool"
             write_gate.WriteGate.check_execute(
                 self,
@@ -4228,7 +4228,8 @@ class ConnectorApp:
             self.channel.outgoing(chat_id, heard, post=rich)
         # only when set: a backend that never reads "thread_chat" or takes no @s need not know the words
         extra: Dict[str, Any] = {}
-        if to_chat and root:
+        if to_chat and (root or getattr(self.backend, "forbids_account_switch", False)
+                        or getattr(self.backend, "supports_client_id", False)):
             extra["to_chat"] = True
         if mentions:
             extra["mentions"] = list(mentions)
@@ -4262,9 +4263,10 @@ class ConnectorApp:
         return mid
 
     def send_image_as_user(self, chat_id: str, path: str, reply_to: str = "", root: str = "",
-                           to_chat: bool = False, source: str = "", gate_checked: bool = False) -> str:
-        """A picture (checked and copied by images.take) into the chat as the user; where its text went (reply_to,
-        root) when the backend can place a picture so (image_threads), else into the chat."""
+                           to_chat: bool = False, source: str = "", gate_checked: bool = False,
+                           client_id: str = "", in_thread: bool = False) -> str:
+        """A picture (checked and copied by images.take) into the chat as the user; refuses to downgrade a threaded or
+        quoted image into the main stream when backend.image_threads is False."""
         if self._switching:
             raise SendRejected("正在切换%s后端，这张图片没有发出，请稍后再试" % self.platform.name, status=409, code="BACKEND_SWITCHING")
         if self._is_readonly():
@@ -4285,21 +4287,38 @@ class ConnectorApp:
             )
         if not getattr(self.backend, "can_send_images", False):
             raise SendRejected("%s这里现在不能发图片" % self.platform.name)
-        if (reply_to or root) and not getattr(self.backend, "image_threads", False) and getattr(
-                self.backend, "forbids_account_switch", False):
-            raise SendRejected("当前后端不支持把图片发到指定话题或引用位置，已拒绝降级发到群主流")
+        if (reply_to or root or in_thread) and not getattr(self.backend, "image_threads", False):
+            raise SendRejected(
+                "当前后端不支持把图片发到指定话题或引用位置，已拒绝降级发到群主流",
+                status=400,
+                code="IMAGE_THREADS_UNSUPPORTED",
+            )
         agent = self.agent
         target = root or reply_to
         gen = agent.own_send(chat_id, target, kind="IMAGE") if agent is not None else None
         if self.channel is not None:
             # its echo in the 渠道's chat (it may come before its id is known) is no line of the user's
             self.channel.outgoing(chat_id, "", picture=True)
+        img_fn = self.backend.send_image
+        allow_var = bool(getattr(self.backend, "supports_client_id", False))
+        extra: Dict[str, Any] = {}
+        if (reply_to or root) and getattr(self.backend, "image_threads", False):
+            extra["reply_to"] = reply_to or None
+            extra["root"] = root or None
+            extra["to_chat"] = bool(to_chat)
+        elif to_chat and self._accepts_kw(img_fn, "to_chat", allow_var_kw=allow_var):
+            extra["to_chat"] = True
+        if in_thread and self._accepts_kw(img_fn, "in_thread", allow_var_kw=allow_var):
+            extra["in_thread"] = True
+        if client_id and self._accepts_kw(img_fn, "client_id", allow_var_kw=allow_var):
+            extra["client_id"] = client_id
+        sc = write_gate.current_scope(self)
+        if sc.account_id and self._accepts_kw(img_fn, "expected_user", allow_var_kw=allow_var):
+            extra["expected_user"] = sc.account_id
+        if sc.tenant_id and self._accepts_kw(img_fn, "expected_tenant", allow_var_kw=allow_var):
+            extra["expected_tenant"] = sc.tenant_id
         try:
-            if (reply_to or root) and getattr(self.backend, "image_threads", False):
-                mid = self.backend.send_image(chat_id, path, reply_to=reply_to or None, root=root or None,
-                                              to_chat=bool(to_chat))
-            else:
-                mid = self.backend.send_image(chat_id, path)
+            mid = img_fn(chat_id, path, **extra)
         except SendRejected:
             if self.channel is not None:
                 self.channel.outgoing(chat_id, "", failed=True, picture=True)  # surely not sent: no picture stands

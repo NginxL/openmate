@@ -50,6 +50,7 @@ from . import images, views, write_gate
 from .agent import STOP_WORDS, _where
 from .backend import BackendError, SendRejected, UncertainWriteError
 from .hub import HubError
+from .store import deterministic_client_id
 from .textutil import rfc3339
 from .wire import RPCError
 
@@ -768,6 +769,7 @@ class ChannelBridge:
             getattr(backend, "forbids_account_switch", False) or getattr(backend, "strict_origin", False)
         )
         sc = write_gate.current_scope(self.app)
+        det_client_id = deterministic_client_id(sc.account_id, op_key, 0)
         claimed = False
         if store is not None and hasattr(store, "write_journal_claim"):
             outcome, _ = store.write_journal_claim(
@@ -780,6 +782,7 @@ class ChannelBridge:
                 source="channel",
                 chat_id=chat,
                 target_id=mid,
+                client_id=det_client_id,
                 allow_retry_definite=True,
             )
             if outcome == "confirmed":
@@ -789,9 +792,29 @@ class ChannelBridge:
                 return "uncertain"
             claimed = (outcome == "claimed")
         try:
-            backend.recall(chat, mid)
+            recall_fn = backend.recall
+            allow_var = bool(getattr(backend, "supports_client_id", False))
+            extra_kw: Dict[str, str] = {}
+            if det_client_id and self.app._accepts_kw(recall_fn, "client_id", allow_var_kw=allow_var):
+                extra_kw["client_id"] = det_client_id
+            if sc.account_id and self.app._accepts_kw(recall_fn, "expected_user", allow_var_kw=allow_var):
+                extra_kw["expected_user"] = sc.account_id
+            if sc.tenant_id and self.app._accepts_kw(recall_fn, "expected_tenant", allow_var_kw=allow_var):
+                extra_kw["expected_tenant"] = sc.tenant_id
+            recall_fn(chat, mid, **extra_kw)
             if claimed and store is not None:
                 store.write_journal_finish(op_key, 0, "confirmed", chat_id=chat, http_status=200, result={"recalled": mid})
+            if store is not None:
+                if hasattr(store, "mark_tombstone") and sc.account_id:
+                    try:
+                        store.mark_tombstone(sc.account_id, chat, mid, state="recalled", reason="channel_recall")
+                    except Exception:
+                        log.debug("channel recall tombstone could not be recorded", exc_info=True)
+                if hasattr(store, "seen_add"):
+                    try:
+                        store.seen_add("recalled:%s:%s" % (chat, mid))
+                    except Exception:
+                        pass
             log.info("a channel question answered elsewhere was taken back")
             return "recalled"
         except SendRejected as e:

@@ -18,8 +18,9 @@ import hashlib
 import threading
 
 from . import cards, images, modelimages, views, write_gate
-from .backend import BackendError, SendRejected
+from .backend import BackendError, SendRejected, UncertainWriteError
 from . import markup
+from .store import deterministic_client_id
 from .textutil import clip, local_stamp, mention_spans, one_line
 from .wire import RPCError
 
@@ -855,22 +856,75 @@ def _image_line(pic: tuple) -> str:
         pic[2], "%.1f MB" % (size / 1048576.0) if size >= 1048576 else "%d KB" % max(1, size // 1024), pic[1][:16])
 
 
+def _send_scope_payload(
+    raw_args: Dict[str, Any],
+    *,
+    chat_id: str,
+    text: str,
+    reply_to: str,
+    root: Optional[str],
+    to_chat: bool,
+    in_thread: bool,
+    mentions: Any,
+    rich: bool,
+    image_sha256: str,
+) -> Dict[str, Any]:
+    """Bind both raw tool args and resolved placement/text/mentions/image SHA to confirm_scopes & write_journal."""
+    return {
+        "raw": dict(raw_args),
+        "resolved": {
+            "chat_id": chat_id,
+            "text": text,
+            "reply_to": reply_to or "",
+            "root": root or "",
+            "to_chat": bool(to_chat),
+            "in_thread": bool(in_thread),
+            "mentions": [list(m) for m in (mentions or ())],
+            "rich": bool(rich),
+            "image_sha256": image_sha256 or "",
+        },
+    }
+
+
+def _dm_scope_payload(
+    raw_args: Dict[str, Any],
+    *,
+    user_id: str,
+    text: str,
+    rich: bool,
+    image_sha256: str,
+) -> Dict[str, Any]:
+    return {
+        "raw": dict(raw_args),
+        "resolved": {
+            "user_id": user_id,
+            "text": text,
+            "rich": bool(rich),
+            "image_sha256": image_sha256 or "",
+        },
+    }
+
+
 def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: str = "", root: str = "",
-                  *, op_key: str = "", part_index: int = 1) -> str:
+                  to_chat: bool = False, in_thread: bool = False, *, op_key: str = "", part_index: int = 1,
+                  gate_checked: bool = False) -> str:
     """The send's picture after its text, as the account the text went as (as_asked) and where it went: what to add
     to the answer (a failure says so; the text has gone)."""
     if pic is None:
         return ""
+    det_client_id = ""
     if op_key and app.store is not None and hasattr(app.store, "write_journal_claim"):
         sc = write_gate.current_scope(app)
+        det_client_id = deterministic_client_id(sc.account_id, op_key, part_index)
         dig = write_gate.canonical_digest({"op": "send_image", "chat": chat_id, "sha256": pic[1],
-                                           "reply_to": reply_to or "", "root": root or ""})
+                                           "reply_to": reply_to or "", "root": root or "",
+                                           "to_chat": bool(to_chat), "in_thread": bool(in_thread)})
         outcome, _ = app.store.write_journal_claim(
             op_key, part_index,
             account_id=sc.account_id, tenant_id=sc.tenant_id,
             backend_id=sc.backend_id, backend_gen=sc.backend_gen,
             op_kind="send_image", source="tool", chat_id=chat_id,
-            target_id=reply_to or root or "", request_digest=dig,
+            target_id=reply_to or root or "", client_id=det_client_id, request_digest=dig,
             allow_retry_definite=True,
         )
         if outcome == "confirmed":
@@ -879,10 +933,17 @@ def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: s
             return "；图片的结果不确定（可能已经发出），请先在%s里看一下，不要直接重发" % app.platform.name
     try:
         as_asked()
-        mid = app.send_image_as_user(chat_id, pic[0], reply_to=reply_to or "", root=root or "", source="tool")
+        mid = app.send_image_as_user(
+            chat_id, pic[0], reply_to=reply_to or "", root=root or "", to_chat=bool(to_chat),
+            source="tool", gate_checked=gate_checked, client_id=det_client_id, in_thread=bool(in_thread),
+        )
+        mid_s = str(mid or "").strip()
+        strict_mid = bool(getattr(app.backend, "forbids_account_switch", False) or getattr(app.backend, "strict_origin", False))
+        if mid_s.startswith("local:") or (strict_mid and not mid_s):
+            raise UncertainWriteError("外部服务未返回正式图片消息 ID，结果不确定，请去飞书核对，不会重发")
         if op_key and app.store is not None and hasattr(app.store, "write_journal_finish"):
-            app.store.write_journal_finish(op_key, part_index, "confirmed", result_message_id=str(mid or ""),
-                                           chat_id=chat_id, http_status=200, result={"message_ref": str(mid or "")})
+            app.store.write_journal_finish(op_key, part_index, "confirmed", result_message_id=mid_s,
+                                           chat_id=chat_id, http_status=200, result={"message_ref": mid_s})
         return "，图片也发出了"
     except (SendRejected, RPCError) as e:
         if op_key and app.store is not None and hasattr(app.store, "write_journal_finish"):
@@ -907,7 +968,8 @@ def describe(app, params: dict) -> dict:
     a = _args(params)
     c = app.cid
     if name == c + "_send":
-        pre_ops = ["send_reply" if (a.get("reply_to") or (":" in str(a.get("chat") or ""))) else "send_text"]
+        is_thread_hint = bool(a.get("in_thread")) or (":" in str(a.get("chat") or ""))
+        pre_ops = ["send_thread_reply" if is_thread_hint else ("send_reply" if a.get("reply_to") else "send_text")]
         if str(a.get("image") or "").strip():
             pre_ops.append("send_image")
         # Fast gate denial before touching store/card state when read-only or write mode forbids this op.
@@ -915,7 +977,8 @@ def describe(app, params: dict) -> dict:
         epoch = app.account_epoch()
         chat_id, text, reply_to, root, visible, summary, mentions, rich = _send_card(app, a)
         pic = _card_image(app, name, a, confirmed=False)
-        op_kinds = ["send_reply" if (reply_to or root) else "send_text"]
+        in_thread = bool(a.get("in_thread", False))
+        op_kinds = ["send_thread_reply" if (root or in_thread) else ("send_reply" if reply_to else "send_text")]
         if pic is not None:
             op_kinds.append("send_image")
         sc = write_gate.WriteGate.check_describe(
@@ -929,9 +992,11 @@ def describe(app, params: dict) -> dict:
                 "reply_to": reply_to or None,
                 "root": root or None,
                 "to_chat": bool(a.get("to_chat", False)),
+                "in_thread": in_thread,
                 "mentions": mentions,
                 "rich": bool(rich),
                 "has_image": pic is not None,
+                "image_path": pic[0] if pic is not None else "",
             },
         )
         if pic is not None:
@@ -943,7 +1008,12 @@ def describe(app, params: dict) -> dict:
             app.agent.auto_answer_card(chat_id, reply_to)
             # shown, every check passed: a thread it opens on an automatic reply's request is remembered for its approval
             app.agent.auto_draft_shown(chat_id, reply_to, root or "", epoch)
-        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=a, scope=sc)
+        scope_args = _send_scope_payload(
+            a, chat_id=chat_id, text=text, reply_to=reply_to, root=root,
+            to_chat=bool(a.get("to_chat", False)), in_thread=in_thread,
+            mentions=mentions, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
+        )
+        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=scope_args, scope=sc)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     if name == c + "_send_dm":
         pre_ops = ["create_dm", "send_text"]
@@ -963,15 +1033,19 @@ def describe(app, params: dict) -> dict:
                 "text": text,
                 "rich": bool(rich),
                 "has_image": pic is not None,
+                "image_path": pic[0] if pic is not None else "",
             },
         )
         if pic is not None:
             summary += "\n——\n" + _image_line(pic)
-        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=a, scope=sc)
+        dm_scope_args = _dm_scope_payload(
+            a, user_id=user, text=text, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
+        )
+        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=dm_scope_args, scope=sc)
         return {"action": {"name": name, "visible": visible}, "summary": summary}
     extra = _platform_writes(app).get(name)
     if extra is not None:
-        ext_op = write_gate.im_tool_op_kind(app, name)
+        ext_op = write_gate.im_tool_op_kind(app, name, a)
         sc = write_gate.WriteGate.check_describe(app, tool_name=name, op_kinds=ext_op, args=a)
         visible, summary = extra[1](a)
         write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=a, scope=sc)
@@ -1018,10 +1092,12 @@ def do(app, params: dict) -> dict:
             # (a store busy for a moment): nothing sent, the same request may try again
             raise RPCError("没能读出这条消息的发送信息（%s），没有发出，请再试一次" % type(e).__name__)
 
-        op_kind = "send_reply" if (reply_to or root) else "send_text"
+        in_thread = bool(a.get("in_thread", False))
+        to_chat = bool(a.get("to_chat", False))
+        op_kind = "send_thread_reply" if (root or in_thread) else ("send_reply" if reply_to else "send_text")
         op_kinds = [op_kind] + (["send_image"] if str(a.get("image") or "").strip() else [])
         try:
-            write_gate.WriteGate.check_execute(
+            sc = write_gate.WriteGate.check_execute(
                 app,
                 op_kinds=op_kinds,
                 source="tool",
@@ -1029,15 +1105,24 @@ def do(app, params: dict) -> dict:
                 args=a,
                 request_id=request_id,
                 has_user_confirmation=True,
+                verify_scope=False,
             )
         except SendRejected as e:
             raise RPCError("没有发出去：%s" % e.message, e.code or "rejected")
 
-        req_digest = write_gate.args_digest(name, a)
+        pic = _card_image(app, name, a, confirmed=True)  # before scope verify & text: a changed picture sends nothing
+        scope_args = _send_scope_payload(
+            a, chat_id=chat_id, text=text, reply_to=reply_to, root=root,
+            to_chat=to_chat, in_thread=in_thread,
+            mentions=mentions, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
+        )
+        write_gate.WriteGate.verify_confirm_scope(
+            app, tool_name=name, args=scope_args, request_id=request_id, scope=sc,
+        )
+        req_digest = write_gate.args_digest(name, scope_args)
 
         def send(client_id: str):
             as_asked()
-            pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
             taken, before = False, None
             if app.agent is not None:
                 app.agent.auto_card_check(chat_id, reply_to, _conversation(params), at_ids(a.get("at")))
@@ -1047,25 +1132,43 @@ def do(app, params: dict) -> dict:
             try:
                 mid = app.send_as_user(
                     chat_id, text, reply_to or None, root,
-                    to_chat=bool(a.get("to_chat", False)),
-                    mentions=mentions or None, rich=rich,
+                    to_chat=to_chat,
+                    mentions=mentions or None, rich=rich, in_thread=in_thread,
                     client_id=client_id, source="tool", gate_checked=True,
                 )
             except (SendRejected, RPCError):
                 if taken:  # surely not sent: back as it was (the draft may be approved again)
                     app.agent.auto_answer_unsent(chat_id, reply_to, "sent:" + key, before)
                 raise
-            # the picture where the text went: a new message of a topic group opened a topic, the picture goes in it
+            # the picture where the text went: a new message of a topic group opened a topic, the picture goes in it;
+            # when in_thread=True opened a thread on reply_to, pass root=reply_to and in_thread=True so the picture
+            # NEVER downgrades to a direct main-stream reply. Legacy non-external backends without image_threads keep
+            # their historical chat-level placement.
             new_topic = bool(pic is not None and mid and not reply_to and not root and _opens_topic(app, chat_id))
-            where = (str(mid), str(mid)) if new_topic else (reply_to or "", root or "")
-            pic_note = _send_picture(app, chat_id, pic, as_asked, *where, op_key=key, part_index=1)
+            if new_topic:
+                pic_reply, pic_root, pic_in_thread = str(mid), str(mid), False
+            else:
+                pic_reply = reply_to or ""
+                pic_root = root or (reply_to if in_thread else "")
+                pic_in_thread = in_thread
+            if ((pic_reply or pic_root or pic_in_thread)
+                    and not getattr(app.backend, "image_threads", False)
+                    and not getattr(app.backend, "forbids_account_switch", False)):
+                pic_reply, pic_root, pic_in_thread, pic_to_chat = "", "", False, False
+            else:
+                pic_to_chat = to_chat
+            pic_note = _send_picture(
+                app, chat_id, pic, as_asked, pic_reply, pic_root,
+                to_chat=pic_to_chat, in_thread=pic_in_thread,
+                op_key=key, part_index=1, gate_checked=True,
+            )
             return {"text": "已发送到%s%s" % (visible, pic_note), "message_ref": mid}
 
         return _result(app.journaled_write(
             key, 0, op_kind, "tool", send,
             chat_id=chat_id, target_id=reply_to or root or "",
             request_digest=req_digest, mirror_legacy_key=key, legacy_kind=name,
-            tool_name=name, tool_args=a, has_user_confirmation=True, gate_checked=True,
+            tool_name=name, tool_args=scope_args, has_user_confirmation=True, gate_checked=True,
         ))
     if name == c + "_send_dm":
         known = app.send_known(key)
@@ -1074,7 +1177,7 @@ def do(app, params: dict) -> dict:
         user, text, who, _, rich = _dm_card(app, a)
         op_kinds = ["create_dm", "send_text"] + (["send_image"] if str(a.get("image") or "").strip() else [])
         try:
-            write_gate.WriteGate.check_execute(
+            sc_dm = write_gate.WriteGate.check_execute(
                 app,
                 op_kinds=op_kinds,
                 source="tool",
@@ -1082,9 +1185,18 @@ def do(app, params: dict) -> dict:
                 args=a,
                 request_id=request_id,
                 has_user_confirmation=True,
+                verify_scope=False,
             )
         except SendRejected as e:
             raise RPCError("没有发出去：%s" % e.message, e.code or "rejected")
+
+        dm_pic = _card_image(app, name, a, confirmed=True)
+        dm_scope_args = _dm_scope_payload(
+            a, user_id=user, text=text, rich=bool(rich), image_sha256=(dm_pic[1] if dm_pic is not None else ""),
+        )
+        write_gate.WriteGate.verify_confirm_scope(
+            app, tool_name=name, args=dm_scope_args, request_id=request_id, scope=sc_dm,
+        )
 
         # Part 0: create_dm (sharded so a confirmed DM is never re-created, and a rejected/uncertain DM never sends text).
         dm_digest = write_gate.canonical_digest({"op": "create_dm", "user": user})
@@ -1108,36 +1220,35 @@ def do(app, params: dict) -> dict:
         dm_res = app.journaled_write(
             key, 0, "create_dm", "tool", open_dm,
             target_id=user, request_digest=dm_digest,
-            tool_name=name, tool_args=a, has_user_confirmation=True, gate_checked=True,
+            tool_name=name, tool_args=dm_scope_args, has_user_confirmation=True, gate_checked=True,
         )
         chat_id = str(dm_res.get("chat_id") or "")
         if not chat_id:
             raise RPCError("没能打开和 %s 的私聊：会话 ID 为空，未发送正文" % who)
 
         # Part 1: send_text (mirrored to legacy sends key for backwards compatibility).
-        req_digest = write_gate.args_digest(name, a)
+        req_digest = write_gate.args_digest(name, dm_scope_args)
 
         def send_dm_text(client_id: str) -> dict:
             as_asked()  # again: opening the chat asked the service, and the account may have changed meanwhile
-            pic = _card_image(app, name, a, confirmed=True)  # before the text: a changed picture sends nothing
             mid = app.send_as_user(
                 chat_id, text, rich=rich, client_id=client_id, source="tool", gate_checked=True,
             )
-            pic_note = _send_picture(app, chat_id, pic, as_asked, op_key=key, part_index=2)
+            pic_note = _send_picture(app, chat_id, dm_pic, as_asked, op_key=key, part_index=2, gate_checked=True)
             return {"text": "已私聊 %s%s" % (who, pic_note), "message_ref": mid, "chat_id": chat_id}
 
         return _result(app.journaled_write(
             key, 1, "send_text", "tool", send_dm_text,
             chat_id=chat_id, target_id=user, request_digest=req_digest,
             mirror_legacy_key=key, legacy_kind=name,
-            tool_name=name, tool_args=a, has_user_confirmation=True, gate_checked=True,
+            tool_name=name, tool_args=dm_scope_args, has_user_confirmation=True, gate_checked=True,
         ))
     extra = _platform_writes(app).get(name)
     if extra is not None:
         known = app.send_known(key)
         if known is not None:
             return _result(known)
-        ext_op = write_gate.im_tool_op_kind(app, name)
+        ext_op = write_gate.im_tool_op_kind(app, name, a)
         try:
             write_gate.WriteGate.check_execute(
                 app,

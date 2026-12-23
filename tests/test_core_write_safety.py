@@ -69,13 +69,17 @@ class _StubBackend(Backend):
         self.forbids_account_switch = forbids_switch
         self.strict_origin = strict_origin
         self.can_recall = True
+        self.can_send_images = True
+        self.image_threads = False
         self.send_calls = []
+        self.send_image_calls = []
         self.create_dm_calls = []
         self.react_calls = []
         self.unreact_calls = []
         self.edit_calls = []
         self.recall_calls = []
         self.send_behavior = None
+        self.send_image_behavior = None
         self.create_dm_behavior = None
         self.recall_behavior = None
         self.edit_behavior = None
@@ -154,10 +158,21 @@ class _StubBackend(Backend):
         if self.edit_behavior is not None:
             self.edit_behavior(chat_id, message_id, text)
 
-    def recall(self, chat_id, message_id):
-        self.recall_calls.append((chat_id, message_id))
+    def recall(self, chat_id, message_id, **kwargs):
+        self.recall_calls.append((chat_id, message_id, dict(kwargs)))
         if self.recall_behavior is not None:
             self.recall_behavior(chat_id, message_id)
+
+    def send_image(self, chat_id, path, reply_to=None, root=None, to_chat=False, *,
+                   client_id="", expected_user="", expected_tenant="", **kwargs):
+        self.send_image_calls.append({
+            "chat_id": chat_id, "path": path, "reply_to": reply_to, "root": root,
+            "to_chat": to_chat, "client_id": client_id,
+            "expected_user": expected_user, "expected_tenant": expected_tenant,
+        })
+        if self.send_image_behavior is not None:
+            return self.send_image_behavior(chat_id, path, reply_to, root, client_id)
+        return "M_IMG_%d" % len(self.send_image_calls)
 
 
 def _make_app(tmp_dir, backend, *, account_id="U100", account_name="Alice", config=None, store=None):
@@ -535,6 +550,169 @@ class CoreWriteSafetyTest(unittest.TestCase):
         self.assertEqual(how4, "ended")
         self.assertEqual(len(ext_b.recall_calls), 0)
         self.assertEqual(len(ext_b.edit_calls), 0)
+
+        # 4. Successful channel recall immediately persists local recall tombstone
+        ok_b = _StubBackend(backend_id="larkagentx", tenant_id="", policy=write_gate.LEGACY_POLICY,
+                            forbids_switch=False, strict_origin=False)
+        app3 = _make_app(self.tmp, ok_b, store=app.store)
+        app3.store.upsert_chat(Chat(id="C_CHAN", kind="group", name="Chan"))
+        app3.store.add_messages(
+            [Message(id="M_ASK_OK", chat_id="C_CHAN", position=1, sender_id="U100", mine=True,
+                     text="待撤回问题", at=time.time())],
+            from_history=False, strict_origin=True, account_id="U100",
+        )
+        how5 = app3.channel._take_back("C_CHAN", "M_ASK_OK", app3.account_epoch())
+        self.assertEqual(how5, "recalled")
+        self.assertIsNotNone(app3.store.is_tombstoned("U100", "C_CHAN", "M_ASK_OK"))
+        self.assertTrue(app3.store.seen_has("recalled:C_CHAN:M_ASK_OK"))
+        stored_row = app3.store.message("C_CHAN", "M_ASK_OK")
+        self.assertTrue(stored_row["blocked"])
+        self.assertNotIn("待撤回问题", stored_row["text"])
+
+    def test_send_image_as_user_refuses_downgrade_when_image_threads_false(self):
+        png_path = os.path.join(self.tmp, "pic.png")
+        with open(png_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        # Both legacy/generic AND external backends with image_threads=False MUST refuse threaded/quoted images
+        for backend_id, forbids_switch, pol in (
+            ("default", False, write_gate.LEGACY_POLICY),
+            ("external", True, write_gate.CONFIRM_ONLY_2C_POLICY),
+        ):
+            with self.subTest(backend_id=backend_id):
+                b = _StubBackend(backend_id=backend_id, tenant_id="T1", policy=pol,
+                                 forbids_switch=forbids_switch, strict_origin=forbids_switch)
+                b.can_send_images = True
+                b.image_threads = False
+                app = _make_app(self.tmp, b)
+                self.addCleanup(app.store.close)
+                with self.assertRaises(SendRejected) as ctx1:
+                    app.send_image_as_user("C1", png_path, reply_to="M_1", source="tool")
+                self.assertEqual(ctx1.exception.code, "IMAGE_THREADS_UNSUPPORTED")
+                with self.assertRaises(SendRejected) as ctx2:
+                    app.send_image_as_user("C1", png_path, root="M_ROOT", source="tool")
+                self.assertEqual(ctx2.exception.code, "IMAGE_THREADS_UNSUPPORTED")
+                self.assertEqual(len(b.send_image_calls), 0, "MUST NEVER downgrade threaded image to main stream")
+
+                # Plain main-stream image (empty reply_to and root) still succeeds
+                mid = app.send_image_as_user("C1", png_path, source="tool")
+                self.assertEqual(mid, "M_IMG_1")
+                self.assertEqual(len(b.send_image_calls), 1)
+
+    def test_send_image_as_user_passes_threads_and_sharded_journal_in_2c(self):
+        png_path = os.path.join(self.tmp, "thread_pic.png")
+        with open(png_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48)
+
+        ext_b = _StubBackend(backend_id="external", tenant_id="T2C", policy=write_gate.CONFIRM_ONLY_2C_POLICY)
+        ext_b.can_send_images = True
+        ext_b.image_threads = True
+        app = _make_app(self.tmp, ext_b)
+        app.platform.send_tool_images = True
+        self.addCleanup(app.store.close)
+        app.store.upsert_chat(Chat(id="C1", kind="group", name="测试群"))
+        app.store.add_messages(
+            [Message(id="M_ROOT", chat_id="C1", position=1, sender_id="U2", sender_name="Bob",
+                     text="话题根", at=time.time())],
+            from_history=True, strict_origin=True, account_id="U100",
+        )
+        app.store.add_messages(
+            [Message(id="M_SUB", chat_id="C1", position=0, sender_id="U2", sender_name="Bob",
+                     text="话题内消息", root_id="M_ROOT", at=time.time())],
+            from_history=True, strict_origin=True, account_id="U100",
+        )
+
+        # Describe & do text + image into thread -> sharded part 0 (send_thread_reply) + part 1 (send_image)
+        args = {"chat": "C1", "reply_to": "M_SUB", "text": "带图回复话题", "image": png_path}
+        toolmod.describe(app, {"name": "matefeishu_send", "args": args})
+        res = toolmod.do(app, {"name": "matefeishu_send", "args": args, "request_id": "req-2c-img-1"})
+        self.assertIn("图片也发出了", res["text"])
+        self.assertEqual(len(ext_b.send_calls), 1)
+        self.assertEqual(len(ext_b.send_image_calls), 1)
+        ic = ext_b.send_image_calls[0]
+        self.assertEqual(ic["reply_to"], "M_SUB")
+        self.assertEqual(ic["root"], "M_ROOT")
+        self.assertEqual(ic["client_id"], deterministic_client_id("U100", "action:req-2c-img-1", 1))
+        self.assertEqual(ic["expected_user"], "U100")
+        self.assertEqual(ic["expected_tenant"], "T2C")
+        j0 = app.store.write_journal_get("action:req-2c-img-1", 0)
+        j1 = app.store.write_journal_get("action:req-2c-img-1", 1)
+        self.assertEqual(j0["op_kind"], "send_thread_reply")
+        self.assertEqual(j0["state"], "confirmed")
+        self.assertEqual(j1["op_kind"], "send_image")
+        self.assertEqual(j1["state"], "confirmed")
+
+        # If image part returns local:* placeholder -> part 1 marked uncertain, retry resends 0 text and 0 image!
+        ext_b.send_image_behavior = lambda c, p, r, rt, cid: "local:img99"
+        args2 = {"chat": "C1", "reply_to": "M_SUB", "text": "带图不明", "image": png_path}
+        toolmod.describe(app, {"name": "matefeishu_send", "args": args2})
+        res2 = toolmod.do(app, {"name": "matefeishu_send", "args": args2, "request_id": "req-2c-img-unc"})
+        self.assertIn("不确定", res2["text"])
+        j1_unc = app.store.write_journal_get("action:req-2c-img-unc", 1)
+        self.assertEqual(j1_unc["state"], "uncertain")
+        with self.assertRaises(RPCError):
+            toolmod.do(app, {"name": "matefeishu_send", "args": args2, "request_id": "req-2c-img-unc"})
+        self.assertEqual(len(ext_b.send_calls), 2)
+        self.assertEqual(len(ext_b.send_image_calls), 2)
+
+        # Verify confirm_scopes binds resolved root_id & mentions (drift between describe and do invalidates card!)
+        app.store.add_messages(
+            [Message(id="M_DRIFT", chat_id="C1", position=2, sender_id="U2", sender_name="Bob",
+                     text="原主流消息", at=time.time())],
+            from_history=True, strict_origin=True, account_id="U100",
+        )
+        drift_args = {"chat": "C1", "reply_to": "M_DRIFT", "text": "确认回复"}
+        toolmod.describe(app, {"name": "matefeishu_send", "args": drift_args})
+        # Simulate backfill updating M_DRIFT with a root_id after the card was shown
+        app.store._db.execute("UPDATE messages SET root_id = ? WHERE chat_id = ? AND id = ?", ("M_ROOT", "C1", "M_DRIFT"))
+        app.store._db.commit()
+        before_d = len(ext_b.send_calls)
+        with self.assertRaises(RPCError) as ctx_drift:
+            toolmod.do(app, {"name": "matefeishu_send", "args": drift_args, "request_id": "req-drift-root"})
+        self.assertEqual(ctx_drift.exception.code, "confirm_scope_missing")
+        self.assertEqual(len(ext_b.send_calls), before_d, "drifted root_id MUST invalidate confirm card with 0 sends")
+
+        # Legacy non-external backend with image_threads=False keeps historical chat-level image behavior in tools.py,
+        # while direct app.send_image_as_user(..., reply_to=...) still strictly refuses downgrade!
+        leg_b = _StubBackend(backend_id="default", tenant_id="", policy=write_gate.LEGACY_POLICY,
+                             forbids_switch=False, strict_origin=False)
+        leg_b.can_send_images = True
+        leg_b.image_threads = False
+        app_leg = _make_app(self.tmp, leg_b, store=app.store)
+        app_leg.platform.send_tool_images = True
+        leg_args = {"chat": "C1", "reply_to": "M_ROOT", "text": "旧后端回复带图", "image": png_path}
+        toolmod.describe(app_leg, {"name": "matefeishu_send", "args": leg_args})
+        leg_res = toolmod.do(app_leg, {"name": "matefeishu_send", "args": leg_args, "request_id": "req-leg-img"})
+        self.assertIn("图片也发出了", leg_res["text"])
+        self.assertEqual(len(leg_b.send_image_calls), 1)
+        self.assertIsNone(leg_b.send_image_calls[0]["reply_to"])
+        self.assertIsNone(leg_b.send_image_calls[0]["root"])
+        with self.assertRaises(SendRejected) as ctx_direct_leg:
+            app_leg.send_image_as_user("C1", png_path, reply_to="M_ROOT", source="tool")
+        self.assertEqual(ctx_direct_leg.exception.code, "IMAGE_THREADS_UNSUPPORTED")
+
+    def test_confirm_only_2c_policy_whitelist_and_pilot_auto_locks(self):
+        pol = write_gate.CONFIRM_ONLY_2C_POLICY
+        for op in ("create_dm", "send_text", "send_reply", "send_thread_reply",
+                   "send_image", "send_file", "edit", "recall", "react", "unreact", "mark_read"):
+            self.assertIn(op, pol.allowed_op_kinds)
+        self.assertFalse(pol.allow_auto_reply)
+        self.assertFalse(pol.allow_agent_implicit_writes)
+        self.assertFalse(pol.allow_doc_auto_reply)
+        self.assertFalse(pol.allow_channel_writes)
+        self.assertFalse(pol.allow_outbound_writes)
+        self.assertTrue(pol.require_confirm_scope)
+
+        # im_tool_op_kind distinguishes react vs unreact
+        ext_b = _StubBackend(backend_id="external", tenant_id="T1", policy=pol)
+        app = _make_app(self.tmp, ext_b)
+        self.addCleanup(app.store.close)
+        self.assertEqual(write_gate.im_tool_op_kind(app, "matefeishu_react", {"active": True}), "react")
+        self.assertEqual(write_gate.im_tool_op_kind(app, "matefeishu_react", {"active": False}), "unreact")
+        self.assertFalse(write_gate.allows_auto_reply_direct(app))
+        self.assertFalse(write_gate.allows_implicit_agent_write(app, "react"))
+        self.assertFalse(write_gate.allows_implicit_agent_write(app, "edit"))
+        self.assertFalse(write_gate.allows_implicit_agent_write(app, "recall"))
 
 
 if __name__ == "__main__":
