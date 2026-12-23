@@ -171,6 +171,11 @@ class Platform:
     #: service's own client is settled (inbox.settle) and handed done "read" by inbox.collect, the snapshot's unread
     #: chats come from them, and the chats tool can list only the unread ones. Feishu: yes. WeChat: no (as before)
     read_states: bool = False
+    #: Optional platform-level defaults/overrides for external backend capabilities (kept backward-compatible).
+    has_mute: Optional[bool] = None
+    read_states_enabled: Optional[bool] = None
+    auto_settle_by_own_msg: bool = True
+    readonly_mode: bool = False
 
 
 @dataclass

@@ -28,8 +28,8 @@ from . import views
 from .agent import AgentRunner, settle_cut_off
 from .channel import ChannelBridge
 from .ui import UI, ChatsToday
-from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, Message, RecentChatsPage, SendRejected,
-                      SignInRefused)
+from .backend import (Account, Backend, BackendError, Chat, CredentialsExpired, IdentityProof, IngestResult, Message,
+                      RecentChatsPage, SendRejected, SignInRefused)
 from .events import Changed
 from .hub import HubAPI, HubError
 from .linkwatch import NOTIFY_WAIT, LinkWatch
@@ -258,6 +258,12 @@ class ConnectorApp:
         self._creds_cv = threading.Condition()
         self._creds_next: Optional[tuple] = None  # (gen, seq, creds): the newest rotation the writer has not taken
         self._creds_writer: Optional[threading.Thread] = None
+        self._cred_vault: Optional[dict] = None  # v2 per-backend credential envelope (keeps other backends intact)
+        self._switching = False  # True while switching backends: freezes in-flight/new writes
+        self.backend_generation = 0
+        self._reconcile_mu = threading.Lock()
+        self._reconcile_running = False
+        self._reconcile_pending = False
         self.account: Optional[Account] = None
         self.link = "idle"  # idle | connecting | up | down | expired | error
         self.link_reason = ""
@@ -513,6 +519,8 @@ class ConnectorApp:
                 self.backend.on_credentials_sync = self._credentials_rotated_now
                 self.backend.on_history = self._history_from_backend
                 self.backend.on_history_for = self._history_for_account
+                self.backend.on_history_checked = self.ingest_checked
+                self.backend.on_resync_required = self._on_resync_required
                 self.backend.on_people_kinds = self._people_kinds_from_backend
                 self.backend.on_chat_gone = self._chat_gone
                 self.backend.on_doc_mention = self._doc_mention
@@ -520,6 +528,10 @@ class ConnectorApp:
                 self.backend.on_reacted = self._reacted
                 if self.platform.archive_reactions:
                     self.backend.on_own_reactions = self.reaction_archive.heard
+                attach = getattr(self.backend, "attach_store", None)
+                if callable(attach):
+                    attach(self.store)
+                self._note_backend_generation()
             except BackendError as e:
                 self.setup_error = e.message
                 self.setup_kind = e.kind
@@ -651,15 +663,187 @@ class ConnectorApp:
             raise RPCError("没有和 hub 的连接", "closed")
         return self.peer.call(method, params, timeout)
 
+    def _backend_id(self) -> str:
+        return str(getattr(self.backend, "backend_id", "") or "default")
+
+    def _read_states_active(self) -> bool:
+        if not self.platform.read_states:
+            return False
+        if getattr(self.platform, "read_states_enabled", None) is False:
+            return False
+        if self.backend is not None and getattr(self.backend, "read_states_enabled", None) is False:
+            return False
+        return True
+
+    def _auto_settle_by_own_msg(self) -> bool:
+        return (self._read_states_active()
+                and bool(getattr(self.platform, "auto_settle_by_own_msg", True))
+                and bool(getattr(self.backend, "auto_settle_by_own_msg", True)))
+
+    def _is_readonly(self) -> bool:
+        return bool(getattr(self.platform, "readonly_mode", False)) or bool(getattr(self.backend, "readonly_mode", False))
+
+    def _note_backend_generation(self) -> None:
+        """Track backend switches across restarts, bump backend_gen, and keep catch-up overlap safe on rollback."""
+        if self.store is None:
+            return
+        bid = self._backend_id()
+        prev = self.store.meta_get("active_backend")
+        try:
+            gen = int(self.store.meta_get("backend_gen") or 0)
+        except ValueError:
+            gen = 0
+        owner = self.store.meta_get("account_id")
+        if prev != bid:
+            if prev:
+                gen += 1
+                self.store.meta_set("backend_gen", str(gen))
+            if prev or getattr(self.backend, "archive_mute_fail_closed", False):
+                # Clear stale cached mute states (including first-time upgrade from legacy store without active_backend).
+                self.store.clear_mutes()
+                with self.lock:
+                    self._mutes_tried.clear()
+            if prev and owner:
+                row = self.store.sync_state_get(bid, owner, "global", "")
+                if row and float(row.get("watermark_at") or 0) > 0:
+                    safe = min(float(row["watermark_at"]), time.time() - self.timing.catchup_margin)
+                    if safe > 0:
+                        self.store.meta_set("last_live_at", str(safe))
+        if owner and getattr(self.backend, "strict_origin", False):
+            self.store.backfill_blocked_tombstones(owner)
+        self.backend_generation = gen
+        self.store.meta_set("active_backend", bid)
+
+    def begin_backend_switch(self) -> int:
+        """Freeze new writes, stop active links, and bump backend_generation while switching backends."""
+        with self.lock:
+            self._switching = True
+            self._next_link()
+            self.link, self.link_reason = "idle", ""
+            self._link_up.clear()
+        self.backend_generation += 1
+        if self.store is not None:
+            self.store.meta_set("backend_gen", str(self.backend_generation))
+        return self.backend_generation
+
+    def finish_backend_switch(self) -> None:
+        with self.lock:
+            self._switching = False
+
+    def _known_accounts(self) -> set:
+        """All account IDs known to belong to this local store or sealed credential buckets."""
+        ids = set()
+        if self._owner:
+            ids.add(str(self._owner))
+        if self.store is not None:
+            aid = self.store.meta_get("account_id")
+            if aid:
+                ids.add(str(aid))
+            for lock in self.store.account_locks_all():
+                for k in ("core_account_id", "remote_user_id"):
+                    v = str(lock.get(k) or "")
+                    if v:
+                        ids.add(v)
+        buckets = []
+        if isinstance(self._cred_vault, dict) and isinstance(self._cred_vault.get("backends"), dict):
+            buckets.extend(v for v in self._cred_vault["backends"].values() if isinstance(v, dict))
+        if isinstance(self._credentials, dict):
+            buckets.append(self._credentials)
+        for b in buckets:
+            for k in ("user_id", "account_id", "account"):
+                v = str(b.get(k) or "")
+                if v:
+                    ids.add(v)
+        return ids
+
+    def _verify_external_identity(self, acct: Account, proof: Optional[IdentityProof] = None) -> Optional[IdentityProof]:
+        """Enforce strict four-tuple account lock for backends that forbid automatic account-switch wipes."""
+        if self.backend is None or not getattr(self.backend, "forbids_account_switch", False):
+            return proof
+        if proof is None:
+            proof = self.backend.verify_identity()
+        if proof is not None:
+            if not proof.user_id:
+                raise BackendError("外部服务未返回有效账号身份，暂未接管", "unreachable")
+            if not proof.bootstrapped:
+                raise BackendError("外部服务正在同步账号身份，暂未接管", "unreachable")
+            if proof.session_user_id and proof.session_user_id != proof.user_id:
+                raise BackendError("外部服务会话账号与缓存身份不一致，已拒绝接管", "config")
+            if acct.id and proof.user_id != acct.id:
+                raise BackendError("外部服务身份核验不一致，已拒绝接管", "config")
+        target_uid = (proof.user_id if proof is not None else "") or acct.id
+        if not target_uid:
+            raise BackendError("外部服务缺少账号 ID，已拒绝接管", "config")
+        known = self._known_accounts()
+        if known and target_uid not in known:
+            raise BackendError("外部服务当前账号与本地已绑定账号不一致，已拒绝接管以保护本地数据", "config")
+        if self.store is not None:
+            existing = self.store.meta_get("account_id")
+            if existing and existing != target_uid:
+                raise BackendError("外部模式下禁止切换账号，已拒绝清空本地数据", "config")
+            lock = self.store.account_lock_get(self._backend_id())
+            if lock is not None:
+                if lock.get("core_account_id") and lock["core_account_id"] != target_uid:
+                    raise BackendError("外部服务账号与已锁定核心账号不一致，已拒绝接管", "config")
+                if lock.get("remote_user_id") and lock["remote_user_id"] != target_uid:
+                    raise BackendError("外部服务远端用户与已锁定账号不一致，已拒绝接管", "config")
+                if lock.get("remote_tenant_id"):
+                    if proof is None or not proof.tenant_id or lock["remote_tenant_id"] != proof.tenant_id:
+                        raise BackendError("外部服务租户缺失或与本地绑定租户不一致，已拒绝接管", "config")
+                if lock.get("hub_slot"):
+                    if proof is None or not proof.account_slot or lock["hub_slot"] != proof.account_slot:
+                        raise BackendError("外部服务账号槽位缺失或与本地绑定槽位不一致，已拒绝接管", "config")
+        return proof
+
+    def _record_account_lock(self, acct: Account, proof: Optional[IdentityProof] = None) -> None:
+        if self.store is None or not acct.id or self.backend is None:
+            return
+        if not getattr(self.backend, "forbids_account_switch", False):
+            return
+        self.store.account_lock_set(
+            self._backend_id(),
+            acct.id,
+            (proof.user_id if proof is not None and proof.user_id else acct.id),
+            hub_slot=(proof.account_slot if proof is not None else ""),
+            remote_tenant_id=(proof.tenant_id if proof is not None else ""),
+            remote_account_id=(proof.account_slot if proof is not None else ""),
+            session_fingerprint=(proof.session_user_id if proof is not None else ""),
+            strict_no_wipe=True,
+        )
+
     def _load_credentials(self) -> Optional[dict]:
         for attempt in range(3):
             try:
                 res = self.hub_call("connector.secrets.load", {"contribution": self.cid}) or {}
                 data = res.get("data") if isinstance(res, dict) else None
                 if not data:
+                    self._cred_vault = None
                     self.creds = "none"
                     return None
-                return json.loads(base64.b64decode(data).decode("utf-8"))
+                raw = json.loads(base64.b64decode(data).decode("utf-8"))
+                if not isinstance(raw, dict):
+                    self._cred_vault = None
+                    self.creds = "none"
+                    return None
+                bid = self._backend_id()
+                if raw.get("_vault_version") == 2 and isinstance(raw.get("backends"), dict):
+                    self._cred_vault = raw
+                    bucket = raw["backends"].get(bid)
+                    if isinstance(bucket, dict) and bucket:
+                        return dict(bucket)
+                    self.creds = "none"
+                    return None
+                if bid == "external":
+                    # Preserve legacy bare LarkAgentX credentials in their own sealed bucket so switching back needs no QR.
+                    self._cred_vault = {
+                        "_vault_version": 2,
+                        "active_backend": "external",
+                        "backends": {"larkagentx": dict(raw)},
+                    }
+                    self.creds = "none"
+                    return None
+                self._cred_vault = None
+                return raw
             except (ValueError, TypeError):
                 log.warning("stored credentials are unreadable: treated as signed out")
                 self.creds = "none"
@@ -672,7 +856,16 @@ class ConnectorApp:
         return None
 
     def _save_credentials(self, creds: dict) -> None:
-        data = base64.b64encode(json.dumps(creds, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        bid = self._backend_id()
+        if self._cred_vault is not None or bid == "external":
+            base = dict(self._cred_vault) if isinstance(self._cred_vault, dict) else {"_vault_version": 2, "backends": {}}
+            backends = dict(base.get("backends") or {})
+            backends[bid] = dict(creds)
+            payload = {"_vault_version": 2, "active_backend": bid, "backends": backends}
+            self._cred_vault = payload
+        else:
+            payload = creds
+        data = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
         self.hub_call("connector.secrets.save", {"contribution": self.cid, "data": data})
 
     def _rotation(self, creds: dict) -> tuple:
@@ -956,7 +1149,8 @@ class ConnectorApp:
         next_check = time.monotonic() + t.done_check
         next_tail = time.monotonic() + t.tail_sweep
         done_marks = getattr(self.backend, "done_marks", False)
-        tails = t.tail_sweep > 0 and getattr(self.backend, "feed_positions", False)  # (_tail_sweep)
+        tails = t.tail_sweep > 0 and (getattr(self.backend, "feed_positions", False)
+                                      or getattr(self.backend, "reconcile_provider", False))  # (_tail_sweep / three-chain)
         while not self.closing.is_set():
             # without done marks only the link's watch has a time of its own (none: a change of the link wakes it)
             waits = [w for w in (max(0.0, next_check - time.monotonic()) if done_marks else None,
@@ -975,7 +1169,10 @@ class ConnectorApp:
             if tails and time.monotonic() >= next_tail:
                 next_tail = time.monotonic() + t.tail_sweep
                 if self.link == "up":
-                    self._tail_sweep_soon()  # beside the done round, never in its way
+                    if getattr(self.backend, "reconcile_provider", False):
+                        self._reconcile_soon()
+                    else:
+                        self._tail_sweep_soon()  # beside the done round, never in its way
             if not done_marks:
                 continue
             with self.lock:
@@ -1027,7 +1224,7 @@ class ConnectorApp:
             raise
         except BackendError as e:
             failed = e
-        if states and self.platform.read_states:  # the Inbox's items in those chats see the 完成 marks too
+        if states and self._read_states_active():  # the Inbox's items in those chats see the 完成 marks too
             try:
                 self._note_done_states(dict(states), epoch)
             except Exception:
@@ -1177,8 +1374,24 @@ class ConnectorApp:
                                 log.warning("a refused sign-in tried again came back as another account: left expired")
                                 self._set_link(gen, "expired", CredentialsExpired().message)
                                 return
+                            proof = getattr(ready, "proof", None)
+                            if getattr(self.backend, "forbids_account_switch", False):
+                                try:
+                                    proof = self._verify_external_identity(ready.account, proof)
+                                except BackendError as e:
+                                    self._drop_restore(ready)
+                                    if e.kind == "config":
+                                        log.warning("external identity mismatch: refused restore without wiping store")
+                                        self._set_link(gen, "error", e.message)
+                                        self._recheck_over(marker)
+                                        marker = None
+                                        return
+                                    raise
                             acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
-                            self._bind_account(acct)  # a sign-in stopped half-way may have left another account's store
+                            if proof is not None:
+                                self._bind_account(acct, proof=proof)  # a sign-in stopped half-way may have left another account's store
+                            else:
+                                self._bind_account(acct)
                             self._remember_account(acct)
                         if recheck is not None:
                             log.info("a refused sign-in was taken again after %d check(s)", rechecks)
@@ -1352,12 +1565,29 @@ class ConnectorApp:
         with self._wipe_mu:
             yield self.owns(epoch, account, owner, settle=False)
 
-    def _bind_account(self, acct: Account) -> None:
+    def _bind_account(self, acct: Account, *, proof: Optional[IdentityProof] = None) -> None:
         """The store belongs to this account from now on: another account's chats and marks are forgotten first, in
-        one transaction with the store's new owner; a store nobody had yet is this account's at once."""
+        one transaction with the store's new owner; a store nobody had yet is this account's at once.
+        When backend.forbids_account_switch is True, a mismatch raises BackendError and NEVER wipes the store."""
         if self.store is None or not acct.id:
             return
-        if self.store.meta_get("account_id") == acct.id:
+        existing = self.store.meta_get("account_id")
+        forbid = bool(getattr(self.backend, "forbids_account_switch", False))
+        if forbid:
+            known = self._known_accounts()
+            if (existing and existing != acct.id) or (known and acct.id not in known):
+                raise BackendError("外部模式下账号与本地已绑定账号不匹配，已拒绝切换且未清空本地库", "config")
+            if existing == acct.id:
+                self._record_account_lock(acct, proof)
+                return
+            with self._done_mu:
+                with self._wipe_mu:
+                    self.store.meta_set("account_id", acct.id)
+                    self._record_account_lock(acct, proof)
+                    with self.lock:
+                        self._owner = acct.id
+            return
+        if existing == acct.id:
             return
         # another account's, or nobody's yet (whatever a session not bound read into it is let go too: every store
         # has been bound at its first sign-in or restore since the first version)
@@ -1756,7 +1986,17 @@ class ConnectorApp:
             log.warning("catch-up: could not save the last live receipt (%s)", loggable(e))
 
     def _on_live_recalled(self, gen: int, chat_id: str, message_id: str, epoch: int) -> None:
-        if gen == self._gen and self.agent is not None:
+        if gen != self._gen:
+            return
+        if self.store is not None and chat_id and message_id and getattr(self.backend, "strict_origin", False):
+            try:
+                with self.owned(epoch) as ok:
+                    if ok:
+                        owner = self.store.meta_get("account_id") or self._owner
+                        self.store.mark_tombstone(owner, chat_id, message_id, state="recalled", reason="live_event")
+            except Exception:
+                log.exception("could not persist recall tombstone")
+        if self.agent is not None:
             self.agent.on_recalled(chat_id, message_id, epoch)
 
     def _next_link(self) -> int:
@@ -2045,6 +2285,15 @@ class ConnectorApp:
                     cycle.debts[chat_id] = (before, since, rounds + 1)
 
     def _catch_up(self, gen: int, link: int, resume: bool) -> None:
+        if getattr(self.backend, "reconcile_provider", False):
+            try:
+                self.reconcile_now(gen=gen, epoch=self.account_epoch(), include_audit=True)
+            except CredentialsExpired as e:
+                self._set_link(gen, "expired", e.message)
+            except Exception:
+                if not self.closing.is_set():
+                    log.exception("three-chain reconcile failed")
+            return
         cycle = self._catchup_work if resume else None
         attempt = _CatchUpAttempt(self.timing.catchup_budget)
         expired = False
@@ -2748,11 +2997,370 @@ class ConnectorApp:
                          TAIL_SWEEP_PAGES)
         return added
 
+    # ------------------------------------------------------------------ three-chain reconcile (external backends)
+
+    def _on_resync_required(self, reason: str = "") -> None:
+        """Called by an external event stream on resync_required: schedule full three-chain reconcile (live=False)."""
+        log.info("external stream requested resync (%s)", reason or "unspecified")
+        self._reconcile_soon()
+
+    def _reconcile_soon(self) -> None:
+        with self._reconcile_mu:
+            if self.closing.is_set():
+                return
+            if self._reconcile_running:
+                self._reconcile_pending = True
+                return
+            self._reconcile_running = True
+            gen = self._gen
+
+        def run():
+            cur_gen = gen
+            while True:
+                try:
+                    self.reconcile_now(gen=cur_gen, epoch=self.account_epoch(), include_audit=True)
+                except CredentialsExpired as e:
+                    self._set_link(cur_gen, "expired", e.message)
+                except Exception:
+                    if not self.closing.is_set():
+                        log.exception("scheduled three-chain reconcile failed")
+                with self._reconcile_mu:
+                    if self._reconcile_pending and not self.closing.is_set():
+                        self._reconcile_pending = False
+                        cur_gen = self._gen
+                        continue
+                    self._reconcile_running = False
+                    return
+
+        threading.Thread(target=run, name="openmate-reconcile", daemon=True).start()
+
+    def reconcile_now(
+        self,
+        *,
+        gen: Optional[int] = None,
+        epoch: Optional[int] = None,
+        include_audit: bool = True,
+        chat_limit: int = 100,
+        thread_limit: int = 50,
+        audit_chat_limit: int = 20,
+        audit_msg_limit: int = 50,
+    ) -> dict:
+        """Unified three-chain reconcile (live=False) driven by core:
+        Chain 1 (chat_main): main-stream paged watermarks with overlap, advancing only after confirmed ingest + sync_state=='ready'.
+        Chain 2 (chat_thread): active/known threads paged independently by thread_position watermark.
+        Chain 3 (audit): periodic recall/edit/metadata verification within bounded budget."""
+        stats = {"chats": 0, "main_stored": 0, "threads": 0, "thread_stored": 0, "audited_msgs": 0, "recalled": 0, "owed": 0}
+        if self.store is None or self.backend is None or self.closing.is_set():
+            return stats
+        if epoch is None:
+            epoch = self.account_epoch()
+        if gen is None:
+            gen = self._gen
+        owner = self.store.meta_get("account_id") or self._owner
+        bid = self._backend_id()
+        now = time.time()
+        t = self.timing
+        overlap = 5
+
+        def still_valid() -> bool:
+            return not self.closing.is_set() and self.owns(epoch) and gen == self._gen
+
+        # ---- Chain 1: main stream ----
+        chats: List[Chat] = []
+        cursor: Optional[str] = None
+        seen_cursors = set()
+        while len(chats) < chat_limit and still_valid():
+            page = self.backend.recent_chats_page(min(100, chat_limit - len(chats)), cursor)
+            if page is None:
+                chats = self.backend.recent_chats(chat_limit)[:chat_limit]
+                break
+            chats.extend(page.chats)
+            if not page.cursor or page.cursor in seen_cursors:
+                break
+            seen_cursors.add(page.cursor)
+            cursor = page.cursor
+        with self.owned(epoch) as ok:
+            if not ok:
+                return stats
+            for c in chats:
+                self.store.upsert_chat(c)
+                if getattr(self.backend, "archive_mute_fail_closed", False) and (c.kind or "group") == "group":
+                    mstate = "unknown" if not getattr(c, "muted_known", True) else ("muted" if c.muted else "normal")
+                    self.store.set_mute(c.id, mstate, owner)
+
+        for chat in chats:
+            if not still_valid():
+                return stats
+            st = self.store.sync_state_get(bid, owner, "chat_main", chat.id) or {}
+            prev_wm = int(st.get("watermark_pos") or 0)
+            target_floor = max(1, prev_wm - overlap) if prev_wm > 0 else 0
+            before: Optional[int] = None
+            highest_pos = prev_wm
+            sync_ready = True
+            covered = prev_wm == 0
+            pages_read = 0
+            failed_chat = False
+            while pages_read < max(1, t.catchup_pages) and still_valid():
+                pages_read += 1
+                try:
+                    hp = self.backend.history_page(chat.id, before_position=before, tail=(before is None),
+                                                   limit=max(1, min(100, t.catchup_messages)))
+                except CredentialsExpired:
+                    raise
+                except BackendError:
+                    failed_chat = True
+                    break
+                if hp is None:
+                    msgs = self.backend.history(chat.id, before, max(1, t.catchup_messages))
+                    hp = {"items": msgs, "sync_state": "ready", "has_older": False}
+                    sync_state = "ready"
+                else:
+                    sync_state = str(hp.get("sync_state") or "").strip()
+                items = list(hp.get("items") or [])
+                if sync_state != "ready":
+                    sync_ready = False
+                # Confirmed ingest: raises on DB error, so watermark never advances if storage fails.
+                res = self.ingest_checked(items, live=False, epoch=epoch, catchup=True, origin="history_backfill")
+                if not res.accepted:
+                    return stats
+                stats["main_stored"] += res.stored_count
+                if res.max_main_pos > highest_pos:
+                    highest_pos = res.max_main_pos
+                main_positions = [int(m.position) for m in items if int(m.position or 0) > 0 and not m.root_id]
+                if not hp.get("has_older"):
+                    covered = True
+                    break
+                if not items or not main_positions:
+                    # has_older is True, yet no usable main-stream position to page safely further: do not advance watermark.
+                    covered = False
+                    sync_ready = False
+                    break
+                oldest = min(main_positions)
+                if prev_wm > 0 and oldest <= target_floor:
+                    covered = True
+                    break
+                if before is not None and oldest >= before:
+                    sync_ready = False
+                    break
+                if prev_wm == 0 and any(0 < float(m.at or 0) < now - t.inbox_window for m in items):
+                    covered = True
+                    break
+                before = oldest
+            if failed_chat:
+                stats["owed"] += 1
+                self.store.sync_state_set(
+                    bid, owner, "chat_main", chat.id,
+                    watermark_pos=prev_wm,
+                    watermark_at=float(st.get("watermark_at") or 0),
+                    cursor={"owed": True, "reason": "fetch_failed"},
+                    now=now,
+                )
+                continue
+            stats["chats"] += 1
+            if sync_ready and covered:
+                self.store.sync_state_set(
+                    bid, owner, "chat_main", chat.id,
+                    watermark_pos=highest_pos,
+                    watermark_at=now,
+                    cursor={"owed": False, "sync_state": "ready"},
+                    now=now,
+                )
+            else:
+                stats["owed"] += 1
+                self.store.sync_state_set(
+                    bid, owner, "chat_main", chat.id,
+                    watermark_pos=prev_wm,  # do NOT advance contiguous watermark while incomplete
+                    watermark_at=float(st.get("watermark_at") or 0),
+                    cursor={"owed": True, "sync_state": "partial" if not sync_ready else "more_pages"},
+                    now=now,
+                )
+
+        # ---- Chain 2: active & known threads ----
+        thread_targets: List[Tuple[str, str]] = []
+        seen_threads = set()
+        for pair in self.store.recent_active_threads(now - 7 * 86400, limit=thread_limit):
+            if pair not in seen_threads:
+                seen_threads.add(pair)
+                thread_targets.append(pair)
+        try:
+            extra_threads = self.backend.active_thread_targets() or []
+        except CredentialsExpired:
+            raise
+        except BackendError:
+            extra_threads = []
+        for pair in extra_threads:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                key_pair = (str(pair[0]), str(pair[1]))
+                if key_pair[0] and key_pair[1] and key_pair not in seen_threads:
+                    seen_threads.add(key_pair)
+                    thread_targets.append(key_pair)
+
+        for chat_id, root_id in thread_targets[:thread_limit]:
+            if not still_valid():
+                return stats
+            scope_id = "%s:%s" % (chat_id, root_id)
+            st = self.store.sync_state_get(bid, owner, "chat_thread", scope_id) or {}
+            prev_twm = int(st.get("watermark_pos") or 0)
+            highest_tpos = prev_twm
+            before_tp: Optional[int] = None
+            t_pages = 0
+            t_ok = True
+            thread_complete = False
+            while t_pages < 3 and still_valid():
+                t_pages += 1
+                try:
+                    tp = self.backend.thread_history_page(chat_id, root_id, before_thread_position=before_tp, limit=100)
+                except CredentialsExpired:
+                    raise
+                except BackendError:
+                    t_ok = False
+                    break
+                if tp is None:
+                    replies = self.backend.thread_history(chat_id, root_id, 100)
+                    if replies is None:
+                        thread_complete = True
+                        break
+                    tp = {"root": None, "items": replies, "has_older": False}
+                batch: List[Message] = []
+                root_msg = tp.get("root")
+                if isinstance(root_msg, Message):
+                    batch.append(root_msg)
+                t_items = [m for m in (tp.get("items") or []) if isinstance(m, Message) and m.id != root_id]
+                batch.extend(t_items)
+                res = self.ingest_checked(batch, live=False, epoch=epoch, thread_history=True, origin="history_backfill")
+                if not res.accepted:
+                    return stats
+                stats["thread_stored"] += res.stored_count
+                if res.max_thread_pos > highest_tpos:
+                    highest_tpos = res.max_thread_pos
+                t_positions = [int(m.thread_position) for m in t_items if isinstance(m.thread_position, int) and m.thread_position > 0]
+                if not tp.get("has_older"):
+                    thread_complete = True
+                    break
+                if not t_items or not t_positions:
+                    # More older pages exist, yet no usable replies/thread_position to page further safely.
+                    break
+                oldest_tp = min(t_positions)
+                if prev_twm > 0 and oldest_tp <= max(1, prev_twm - 2):
+                    thread_complete = True
+                    break
+                if before_tp is not None and oldest_tp >= before_tp:
+                    # Cursor stalled without reaching older replies: mark owed instead of advancing watermark.
+                    break
+                before_tp = oldest_tp
+            if t_ok and thread_complete:
+                stats["threads"] += 1
+                self.store.sync_state_set(
+                    bid, owner, "chat_thread", scope_id,
+                    watermark_pos=highest_tpos,
+                    watermark_at=now,
+                    cursor={"owed": False},
+                    now=now,
+                )
+            else:
+                stats["owed"] += 1
+                self.store.sync_state_set(
+                    bid, owner, "chat_thread", scope_id,
+                    watermark_pos=prev_twm,
+                    watermark_at=float(st.get("watermark_at") or 0),
+                    cursor={"owed": True, "reason": "fetch_failed" if not t_ok else "incomplete"},
+                    now=now,
+                )
+
+        # ---- Chain 3: periodic audit (recalls, edits, conversation metadata) ----
+        if include_audit and still_valid():
+            audit_prev = self.store.sync_state_get(bid, owner, "audit", "global") or {}
+            failed_chats: List[str] = []
+            failed_msgs: List[str] = []
+            for chat in chats[:audit_chat_limit]:
+                if not still_valid():
+                    return stats
+                try:
+                    fresh = self.backend.chat_info(chat.id)
+                except CredentialsExpired:
+                    raise
+                except BackendError:
+                    failed_chats.append(chat.id)
+                    continue
+                with self.owned(epoch) as ok:
+                    if not ok:
+                        return stats
+                    self.store.upsert_chat(fresh)
+                    if getattr(self.backend, "archive_mute_fail_closed", False) and (fresh.kind or "group") == "group":
+                        mstate = "unknown" if not getattr(fresh, "muted_known", True) else ("muted" if fresh.muted else "normal")
+                        self.store.set_mute(fresh.id, mstate, owner)
+            recent_msgs = self.store.recent_key_messages(now - 86400, limit=audit_msg_limit)
+            for row in recent_msgs:
+                if not still_valid():
+                    return stats
+                cid, mid = row["chat_id"], row["id"]
+                try:
+                    detail = self.backend.message_detail(cid, mid)
+                except CredentialsExpired:
+                    raise
+                except BackendError:
+                    failed_msgs.append("%s:%s" % (cid, mid))
+                    continue
+                stats["audited_msgs"] += 1
+                if detail is None:
+                    continue
+                sec = str(getattr(detail, "security_state", "") or "normal").lower()
+                if sec in ("recalled", "recalled_retained", "deleted", "dlp_blocked", "restricted"):
+                    with self.owned(epoch) as ok:
+                        if not ok:
+                            return stats
+                        self.store.mark_tombstone(owner, cid, mid, state=sec, reason="audit")
+                    stats["recalled"] += 1
+                    if sec in ("recalled", "recalled_retained") and self.agent is not None:
+                        self.agent.on_recalled(cid, mid, epoch)
+                elif detail.edited or (detail.text and detail.text != row.get("text")):
+                    self.ingest_checked([detail], live=False, epoch=epoch, origin="edit_update")
+            audit_incomplete = bool(failed_chats or failed_msgs)
+            if audit_incomplete:
+                stats["owed"] += 1
+                self.store.sync_state_set(
+                    bid, owner, "audit", "global",
+                    watermark_at=float(audit_prev.get("watermark_at") or 0),
+                    cursor={"owed": True, "audited": stats["audited_msgs"],
+                            "failed_chats": failed_chats[:20], "failed_msgs": failed_msgs[:50]},
+                    now=now,
+                )
+            else:
+                self.store.sync_state_set(
+                    bid, owner, "audit", "global",
+                    watermark_at=now,
+                    cursor={"owed": False, "audited": stats["audited_msgs"]},
+                    now=now,
+                )
+
+        self.store.sync_state_set(bid, owner, "global", "", watermark_at=now, cursor={"stats": stats}, now=now)
+        self.last_sync = now
+        if stats["main_stored"] or stats["thread_stored"] or stats["recalled"]:
+            self.mark_changed("inbox", "chats")
+        return stats
+
+    def ingest_checked(self, msgs: List[Message], *, live: bool = False, account: str = "",
+                       epoch: Optional[int] = None, catchup: bool = False, thread_history: bool = False,
+                       origin: str = "") -> IngestResult:
+        """Checked persistence that never swallows storage errors. Watermarks must advance only after accepted==True."""
+        if self.store is None:
+            raise BackendError("本地数据库尚未初始化", "unreachable")
+        if epoch is None:
+            epoch = self.account_epoch()
+        if not self.owns(epoch) or (account and not self.owns(epoch, account)):
+            return IngestResult(0, [], 0, 0, accepted=False)
+        new_rows = self.ingest(list(msgs), live=live, account=account, epoch=epoch,
+                               catchup=catchup, thread_history=thread_history, origin=origin)
+        max_main = max((int(m.position) for m in msgs if int(m.position or 0) > 0 and not m.root_id), default=0)
+        max_thread = max((int(m.thread_position) for m in msgs
+                          if isinstance(getattr(m, "thread_position", None), int) and m.thread_position > 0), default=0)
+        return IngestResult(len(new_rows), new_rows, max_main, max_thread, accepted=True)
+
     # ------------------------------------------------------------------ storing messages
 
     def ingest(self, msgs: List[Message], live: bool, account: str = "", epoch: Optional[int] = None, *,
                catchup: bool = False, thread_history: bool = False,
-               live_receipt: Optional[Tuple[int, float, float]] = None) -> List[dict]:
+               live_receipt: Optional[Tuple[int, float, float]] = None, origin: str = "") -> List[dict]:
         """account: whose the messages are, when the adapter says (another account's are never kept). epoch: the
         account generation (account_epoch) when they were asked for or heard (None: now); none of them, nor anything
         they bring (the chat, the names, a chat back from gone, an /agent request), is kept once another account's
@@ -2820,17 +3428,20 @@ class ConnectorApp:
         for m in msgs:  # a chat gone comes back with a newer message of someone's (joined again)
             if (m.type or "") != "SYSTEM" and (m.at or 0) > latest.get(m.chat_id, 0):
                 latest[m.chat_id] = float(m.at or 0)
+        strict_origin = bool(getattr(self.backend, "strict_origin", False))
         with self.owned(epoch, account) as ok:
             if not ok:
                 return stale()
             if latest:
                 self.store.chats_back(latest)
+            acct_id = account or self.store.meta_get("account_id") or self._owner
             new = self.store.add_messages(msgs, from_history=not live,
                                           catchup=catchup and self.platform.message_retention,
-                                          thread_history=thread_history and self.platform.message_retention)
+                                          thread_history=thread_history and self.platform.message_retention,
+                                          strict_origin=strict_origin, account_id=acct_id, origin=origin)
             if live_receipt is not None:
                 self._record_live_receipt(*live_receipt)
-            if new and self.platform.read_states:
+            if new and self._auto_settle_by_own_msg():
                 # the account's own line in the main stream: the service has the chat read up to it
                 own: Dict[str, int] = {}
                 for row in new:
@@ -2844,6 +3455,13 @@ class ConnectorApp:
             self.mark_changed("inbox", "chats")
             if live and self.agent is not None:
                 for row in new:
+                    if strict_origin:
+                        if row.get("from_history"):
+                            continue
+                        if row.get("security_state", "normal") != "normal":
+                            continue
+                        if row.get("first_origin", "live_new") not in ("", "live_new", "messaging_manual"):
+                            continue
                     try:
                         self.agent.on_message(row, epoch)  # claimed under owned(epoch) there
                     except Exception:
@@ -2968,7 +3586,12 @@ class ConnectorApp:
                 self.backend.saved_credentials = dict(creds)
                 self.creds = "present"
         try:
-            return direct()
+            done = direct()
+            if done is not None and getattr(self.backend, "forbids_account_switch", False):
+                verified = self._verify_external_identity(done.account, getattr(done, "proof", None))
+                if verified is not None:
+                    done.proof = verified
+            return done
         except BackendError as e:
             raise RPCError("没能登录：%s" % e.message)
 
@@ -3056,7 +3679,11 @@ class ConnectorApp:
             self._handoff_by = threading.current_thread()
             self._handoff = True
         try:
-            self._bind_account(done.account)
+            proof = getattr(done, "proof", None)
+            if proof is not None:
+                self._bind_account(done.account, proof=proof)
+            else:
+                self._bind_account(done.account)
             self.account = done.account  # the store is its: what is said of the account now is this one's (the name
             # kept for a start, and the adapter's word, wait for the seal: _remember_account)
         except Exception:
@@ -3167,8 +3794,52 @@ class ConnectorApp:
                 log.exception("backend logout failed")
         with self._creds_mu:  # after any write in flight; none comes after it
             try:
-                self.hub_call("connector.secrets.delete", {"contribution": self.cid})
+                clear_all = bool((params or {}).get("clear_all"))
+                bid = self._backend_id()
+                isolated = (bid == "external") or bool(getattr(self.backend, "forbids_account_switch", False))
+                vault_doc = self._cred_vault
+                if not clear_all and isolated and not (isinstance(vault_doc, dict) and isinstance(vault_doc.get("backends"), dict)):
+                    # Re-inspect stored secrets before touching them so we NEVER wipe another backend's bucket.
+                    res = self.hub_call("connector.secrets.load", {"contribution": self.cid}) or {}
+                    raw_b64 = res.get("data") if isinstance(res, dict) else None
+                    if not raw_b64:
+                        vault_doc = None
+                        self._cred_vault = None
+                    else:
+                        try:
+                            raw_obj = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                        except (ValueError, TypeError):
+                            raise RPCError("共享凭据暂时无法解析，为保护旧后端封存凭据未删除保存的登录信息，请重试或显式清除全部凭据")
+                        if not isinstance(raw_obj, dict):
+                            raise RPCError("共享凭据格式异常，为保护旧后端封存凭据未删除保存的登录信息，请重试或显式清除全部凭据")
+                        if raw_obj.get("_vault_version") == 2 and isinstance(raw_obj.get("backends"), dict):
+                            vault_doc = raw_obj
+                            self._cred_vault = raw_obj
+                        else:
+                            # Legacy bare credentials belong to larkagentx; leave them completely untouched!
+                            self._cred_vault = {
+                                "_vault_version": 2,
+                                "active_backend": "larkagentx",
+                                "backends": {"larkagentx": dict(raw_obj)},
+                            }
+                            vault_doc = self._cred_vault
+                if not clear_all and isinstance(vault_doc, dict) and isinstance(vault_doc.get("backends"), dict):
+                    remaining = {k: v for k, v in vault_doc["backends"].items() if k != bid}
+                    if remaining:
+                        if bid in vault_doc["backends"]:
+                            vault = {"_vault_version": 2, "active_backend": next(iter(remaining)), "backends": remaining}
+                            data = base64.b64encode(json.dumps(vault, ensure_ascii=False).encode("utf-8")).decode("ascii")
+                            self.hub_call("connector.secrets.save", {"contribution": self.cid, "data": data})
+                            self._cred_vault = vault
+                    else:
+                        self.hub_call("connector.secrets.delete", {"contribution": self.cid})
+                        self._cred_vault = None
+                elif clear_all or not isolated:
+                    self.hub_call("connector.secrets.delete", {"contribution": self.cid})
+                    self._cred_vault = None
             except RPCError as e:
+                if "共享凭据" in (e.args[0] if e.args else ""):
+                    raise
                 raise RPCError("退出登录时删除保存的登录信息失败（%s），请再试一次" % (e.code or "error"))
             if self.backend is not None:
                 self.backend.saved_credentials = None  # gone for good now (a failed delete keeps it, for the checks)
@@ -3241,6 +3912,10 @@ class ConnectorApp:
         backend checks it where it takes the session that sends; SendRejected else). in_thread: into root's thread or
         not at all (SendRejected where the chat has no threads). Both only for a backend that takes them (outbound
         sends, outbound.py): passed on only when given."""
+        if self._switching:
+            raise SendRejected("正在切换%s后端，这条没有发出，请稍后再试" % self.platform.name)
+        if self._is_readonly():
+            raise SendRejected("当前%s外部后端处于只读模式，禁止发送消息" % self.platform.name, status=403)
         if not self.signed_in:
             raise SendRejected("还没有登录%s" % self.platform.name)
         self._not_handing_off()
@@ -3292,6 +3967,10 @@ class ConnectorApp:
                            to_chat: bool = False) -> str:
         """A picture (checked and copied by images.take) into the chat as the user; where its text went (reply_to,
         root) when the backend can place a picture so (image_threads), else into the chat."""
+        if self._switching:
+            raise SendRejected("正在切换%s后端，这张图片没有发出，请稍后再试" % self.platform.name)
+        if self._is_readonly():
+            raise SendRejected("当前%s外部后端处于只读模式，禁止发送图片" % self.platform.name, status=403)
         if not self.signed_in:
             raise SendRejected("还没有登录%s" % self.platform.name)
         self._not_handing_off()
@@ -3299,6 +3978,9 @@ class ConnectorApp:
             raise SendRejected("%s登录已失效，请重新扫码登录" % self.platform.name)
         if not getattr(self.backend, "can_send_images", False):
             raise SendRejected("%s这里现在不能发图片" % self.platform.name)
+        if (reply_to or root) and not getattr(self.backend, "image_threads", False) and getattr(
+                self.backend, "forbids_account_switch", False):
+            raise SendRejected("当前后端不支持把图片发到指定话题或引用位置，已拒绝降级发到群主流")
         agent = self.agent
         target = root or reply_to
         gen = agent.own_send(chat_id, target, kind="IMAGE") if agent is not None else None
@@ -3348,7 +4030,7 @@ class ConnectorApp:
             # privacy exclusions (inbox_exclude_chats / _direct_chats), the service's read positions, programs' chats
             settings = (rules, triage, private, me, can_reply, self.tz, has_mute, has_avatars,
                         self.platform.name, self.platform.inbox_topics, read_reply, self._exclusions(),
-                        bool(self.platform.read_states), self._declared("inbox_bot_kind") is True)
+                        bool(self._read_states_active()), self._declared("inbox_bot_kind") is True)
             key = (store, store.snapshot_scope, epoch, store.changes, settings,
                    t.inbox_most, t.inbox_window, int(now // 60))
             cached = self._inbox_cache
@@ -4149,8 +4831,13 @@ class ConnectorApp:
         ARCHIVE_MUTE_SECONDS at most, the never read first; one not read now (no time left, offline) waits; without a
         backend at all (it could not be made) it goes as muted."""
         backend = self.backend
-        if (not groups or self.store is None or not getattr(self.platform, "archive_mutes", False)
-                or (backend is not None and not getattr(backend, "has_mute", False))):
+        fail_closed = bool(backend is not None and getattr(backend, "archive_mute_fail_closed", False))
+        if not groups or self.store is None or not getattr(self.platform, "archive_mutes", False):
+            return {}, set(), False
+        if backend is not None and not getattr(backend, "has_mute", False):
+            if fail_closed:
+                # Fail closed: never allow unverified ordinary groups into the archive when mute cannot be read.
+                return {}, set(groups), False
             return {}, set(), False
         t = self.timing
         owner = self.store.meta_get("account_id")  # (epoch: taken before the rows were read)
@@ -4191,6 +4878,11 @@ class ConnectorApp:
             return {}, set(groups), False  # another account signed in meanwhile: every group waits
         # no backend at all (it could not be made: that lasts): fail closed rather than hold the archive for ever
         waiting = {c for c in due if c not in asked} if backend is not None else set()
+        if fail_closed:
+            # Strict fail-closed gate: any group whose mute state is still unknown (muted_known=False) pauses archiving.
+            for c in groups:
+                if known.get(c, ("unknown", 0.0))[0] not in ("normal", "muted"):
+                    waiting.add(c)
         unread = set(due) - asked  # not read now: without a backend at all, muted (a stale "normal" is not trusted)
         return ({c: c in unread or known.get(c, ("unknown", 0.0))[0] != "normal" for c in groups if c not in waiting},
                 waiting, bool(asked))
@@ -4248,7 +4940,7 @@ class ConnectorApp:
 
     def _note_feed_reads(self, chats: Iterable[Chat], epoch: Optional[int]) -> None:
         """The read positions a page of the recent-chat feed said (Chat.read_position), kept (read_states)."""
-        if not self.platform.read_states or not getattr(self.backend, "read_states", False) or self.store is None:
+        if not self._read_states_active() or not getattr(self.backend, "read_states", False) or self.store is None:
             return
         states = {c.id: {"read_position": c.read_position, "last_position": c.last_position}
                   for c in chats if type(getattr(c, "read_position", None)) is int}
@@ -4267,7 +4959,7 @@ class ConnectorApp:
     def _note_done_states(self, states: Dict[str, Optional[float]], epoch: Optional[int]) -> None:
         """What chat_done_states said, kept beside the read positions: a chat in 完成 covers its lines up to when
         it went there (a time the service did not say: its newest line the store has)."""
-        if not self.platform.read_states or self.store is None or not states:
+        if not self._read_states_active() or self.store is None or not states:
             return
         notes = {}
         for cid, when in states.items():
@@ -4369,7 +5061,7 @@ class ConnectorApp:
                 ask.append(cid)
         states: Dict[str, dict] = {}
         backend = self.backend
-        if (self.platform.read_states and ask and backend is not None and getattr(backend, "read_states", False)
+        if (self._read_states_active() and ask and backend is not None and getattr(backend, "read_states", False)
                 and self.signed_in and self.link == "up"):
             ask = list(dict.fromkeys(ask))[:SETTLE_ASK_MOST]
             try:
@@ -4394,7 +5086,7 @@ class ConnectorApp:
                      if "done" in st and not st.get("unreadable")}
             if dones:
                 self._note_done_states(dones, epoch)
-        reads = store.read_states(list(chats), owner) if self.platform.read_states else {}
+        reads = store.read_states(list(chats), owner) if self._read_states_active() else {}
         groups = [c for c, chat in chats.items() if chat is not None and views.chat_kind(chat) == "group"]
         # as inbox.collect reads them
         mutes = self._inbox_mutes(store, groups) if getattr(backend, "has_mute", False) and groups else {}
@@ -4466,7 +5158,7 @@ class ConnectorApp:
         ex = self._exclusions()
         now = time.time()
         chats = store.chats_since(now - self.timing.inbox_window, self.timing.inbox_most)
-        reads = store.read_states([c["id"] for c in chats], owner) if self.platform.read_states else {}
+        reads = store.read_states([c["id"] for c in chats], owner) if self._read_states_active() else {}
         groups = [c["id"] for c in chats if views.chat_kind(c) == "group"]
         mutes = store.mutes(groups, owner) if groups else {}
         private = frozenset(_id_list(self._declared("inbox_private_dms")))

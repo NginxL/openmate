@@ -1312,6 +1312,13 @@ class AgentRunner:
         never finds one of the account before half taken; once that sign-in came, nothing is claimed or started."""
         if row.get("from_history") or views.is_system(row) or row.get("same_as"):
             return  # a copy (Feishu: a thread reply's copy in the main stream): its original is the one taken
+        if row.get("security_state", "normal") != "normal":
+            return
+        first_origin = row.get("first_origin")
+        if first_origin and first_origin not in ("live_new", "messaging_manual"):
+            return
+        if getattr(self.app.backend, "readonly_mode", False) or getattr(self.app.platform, "readonly_mode", False):
+            return
         now = time.time()
         at = row.get("at") or 0
         if (row.get("edited") is True and self.app.platform.message_retention
@@ -2038,6 +2045,10 @@ class AgentRunner:
         """Someone @-mentioned the user in a document's comment (a doc or a wiki page): the Agent always answers it in
         that comment as the user (the user's standing choice), unless it came from the user, a bot or another AI.
         epoch: the account generation it was heard in (as on_message)."""
+        if (getattr(self.app.backend, "doc_auto_reply_supported", True) is False
+                or getattr(self.app.backend, "readonly_mode", False)
+                or getattr(self.app.platform, "readonly_mode", False)):
+            return
         if not (self.enabled and self.auto_docs) or not m.id or not m.doc_url:
             return
         now = time.time()
@@ -5735,10 +5746,14 @@ class AgentRunner:
     def _check_final_request(self, chat_id: str, message_id: str, epoch: int) -> None:
         self._reject_recalled(chat_id, message_id)
         lookup = getattr(self.app.backend, "message_gone", None)
-        if lookup is not None and lookup(chat_id, message_id) is True:
-            log.info("request %s found recalled before the answer went out", message_id)
-            self.on_recalled(chat_id, message_id, epoch)
-            raise RPCError("这条请求消息已撤回，不再回复", "request_recalled")
+        if lookup is not None:
+            gone = lookup(chat_id, message_id)
+            if gone is True:
+                log.info("request %s found recalled before the answer went out", message_id)
+                self.on_recalled(chat_id, message_id, epoch)
+                raise RPCError("这条请求消息已撤回，不再回复", "request_recalled")
+            if gone is None and getattr(self.app.backend, "strict_recall_check", False):
+                raise RPCError("原消息状态暂时无法核验，已暂停回复", "recall_unverified")
         self._reject_recalled(chat_id, message_id)  # a push could have arrived while the lookup was in flight
 
     def check_auto_draft(self, chat_id: str, message_id: str, epoch: int, *, lookup: bool) -> None:

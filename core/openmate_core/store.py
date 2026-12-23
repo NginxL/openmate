@@ -203,7 +203,89 @@ _SCHEMA = [
         reply_mode TEXT NOT NULL DEFAULT 'explicit', context_mode TEXT NOT NULL DEFAULT 'since_last',
         last_at REAL NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0,
         limit_notice INTEGER NOT NULL DEFAULT 0)""",
+    # Phase 2A safety tables (independent tables so older versions can still open the store cleanly)
+    """CREATE TABLE IF NOT EXISTS account_locks (
+        backend_id TEXT PRIMARY KEY,
+        core_account_id TEXT NOT NULL,
+        hub_slot TEXT NOT NULL DEFAULT '',
+        remote_user_id TEXT NOT NULL,
+        remote_tenant_id TEXT NOT NULL DEFAULT '',
+        remote_account_id TEXT NOT NULL DEFAULT '',
+        session_fingerprint TEXT NOT NULL DEFAULT '',
+        strict_no_wipe INTEGER NOT NULL DEFAULT 1,
+        locked_at REAL NOT NULL,
+        verified_at REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS backend_sync_state (
+        backend_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        scope_type TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        watermark_pos INTEGER NOT NULL DEFAULT 0,
+        watermark_at REAL NOT NULL DEFAULT 0,
+        cursor_json TEXT NOT NULL DEFAULT '{}',
+        updated REAL NOT NULL,
+        PRIMARY KEY (backend_id, account_id, scope_type, scope_id))""",
+    """CREATE TABLE IF NOT EXISTS message_origins (
+        account_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        first_origin TEXT NOT NULL,
+        security_state TEXT NOT NULL DEFAULT 'normal',
+        client_id TEXT NOT NULL DEFAULT '',
+        first_seen_at REAL NOT NULL,
+        recalled_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (account_id, chat_id, message_id))""",
+    """CREATE TABLE IF NOT EXISTS message_handled (
+        account_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        handled_at REAL NOT NULL,
+        PRIMARY KEY (account_id, chat_id, message_id, purpose))""",
+    """CREATE TABLE IF NOT EXISTS message_tombstones (
+        account_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        marked_at REAL NOT NULL,
+        PRIMARY KEY (account_id, chat_id, message_id))""",
+    """CREATE TABLE IF NOT EXISTS search_cursors (
+        handle TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        backend_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        raw_cursor TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS search_cursors_exp ON search_cursors (expires_at)",
 ]
+
+_TOMBSTONE_STATES = frozenset((
+    "recalled",
+    "recalled_retained",
+    "deleted",
+    "dlp_blocked",
+    "decrypt_failed",
+    "ephemeral",
+    "restricted",
+))
+_VALID_ORIGINS = frozenset((
+    "live_new",
+    "history_backfill",
+    "history_catchup",
+    "edit_update",
+    "agent_echo",
+    "messaging_manual",
+    "local_placeholder",
+    "sync_copy",
+    "unconfirmed",
+))
+_RECALL_NOTICE_TEXT = "[这条消息已撤回]"
+_DELETE_NOTICE_TEXT = "[这条消息已删除]"
+_RESTRICTED_NOTICE_TEXT = "[受限消息，内容不可查看]"
 
 _MESSAGE_COLUMNS = (
     "seq, chat_id, id, position, sender_id, sender_name, mine, type, text, at, root_id, thread_id, parent_id, "
@@ -1016,23 +1098,156 @@ class Store:
     # ---- messages ----
 
     def add_messages(self, msgs: List[Message], from_history: bool, now: Optional[float] = None, *,
-                     catchup: bool = False, thread_history: bool = False) -> List[dict]:
+                     catchup: bool = False, thread_history: bool = False,
+                     strict_origin: bool = False, account_id: str = "", origin: str = "") -> List[dict]:
         """Store messages not stored yet (by chat and id). A later copy only renews the text and type when it reads
         otherwise (an edit, or a better reading by a newer version). Answers the new rows, and, for a live copy of a
         message a history read stored first, that row once (its first live delivery, claimed here: from_history
         turns 0), so a command or an @me read in by a catch-up before its push still reaches /agent. An answered row
         also has the message's placement and same_as when the backend read them, and, with a placement, the thread and
         quote of that same live reading (none of it stored: /agent keeps what it needs with its run).
-        Catch-up respects each chat's pruned boundary. Thread history can carry replies without main-stream positions."""
+        Catch-up respects each chat's pruned boundary. Thread history can carry replies without main-stream positions.
+        When strict_origin is True (external backends): local placeholders are skipped, message_origins and
+        message_tombstones are enforced, from_history never flips 1->0, and recalled/deleted tombstones are never
+        reverted by subsequent catch-up reads."""
         now = now or time.time()
         changed = set()
+
+        def _detect_send_origin(db, msg_id: str) -> str:
+            if not msg_id:
+                return ""
+            try:
+                rows = db.execute(
+                    "SELECT kind, result FROM sends WHERE state IN ('done', 'uncertain', 'sending') "
+                    "AND (json_extract(result, '$.message_ref') = ? OR json_extract(result, '$.message_id') = ?) "
+                    "LIMIT 1",
+                    (msg_id, msg_id),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+                for r in db.execute("SELECT kind, result FROM sends WHERE state IN ('done', 'uncertain', 'sending')"):
+                    try:
+                        res = json.loads(r["result"])
+                    except ValueError:
+                        continue
+                    if res.get("message_ref") == msg_id or res.get("message_id") == msg_id:
+                        rows = [r]
+                        break
+            if not rows:
+                return ""
+            return "messaging_manual" if str(rows[0]["kind"] or "") == "messaging" else "agent_echo"
+
+        def _safe_notice(sec: str) -> Tuple[str, str]:
+            """Fixed safe notice per security state: NEVER reads incoming message text/markdown/media."""
+            if sec in ("recalled", "recalled_retained"):
+                return _RECALL_NOTICE_TEXT, "SYSTEM"
+            if sec == "deleted":
+                return _DELETE_NOTICE_TEXT, "SYSTEM"
+            if sec == "dlp_blocked":
+                return "[飞书的安全策略拦下了这条消息，内容看不到]", "TEXT"
+            return _RESTRICTED_NOTICE_TEXT, "TEXT"
 
         def run(db):
             new = []
             pruned = {}
+            acct = account_id
+            if strict_origin and not acct:
+                meta_row = db.execute("SELECT value FROM meta WHERE key = 'account_id'").fetchone()
+                acct = str(meta_row[0]) if meta_row else ""
             for m in msgs:
                 if not m.id or not m.chat_id:
                     continue
+                if strict_origin and (getattr(m, "is_local_placeholder", False) or str(m.id).startswith("local:")):
+                    db.execute(
+                        "INSERT OR IGNORE INTO message_origins "
+                        "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                        "VALUES (?, ?, ?, 'local_placeholder', 'normal', ?, ?, 0)",
+                        (acct, m.chat_id, m.id, str(getattr(m, "client_id", "") or ""), now),
+                    )
+                    continue
+                sec = str(getattr(m, "security_state", "") or "normal").strip().lower()
+                if strict_origin:
+                    tomb = db.execute(
+                        "SELECT state FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                        (acct, m.chat_id, m.id),
+                    ).fetchone()
+                    orig_row = db.execute(
+                        "SELECT first_origin, security_state FROM message_origins "
+                        "WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                        (acct, m.chat_id, m.id),
+                    ).fetchone()
+                    legacy_blocked = db.execute(
+                        "SELECT type FROM messages WHERE chat_id = ? AND id = ? AND blocked = 1",
+                        (m.chat_id, m.id),
+                    ).fetchone()
+                    if (tomb is not None
+                            or (orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES)
+                            or legacy_blocked is not None):
+                        # Irreversible tombstone (including legacy blocked=1 rows): never restore text, markdown, or media.
+                        if tomb is not None:
+                            t_state = str(tomb["state"])
+                        elif orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES:
+                            t_state = str(orig_row["security_state"])
+                        else:
+                            t_state = "recalled" if str(legacy_blocked["type"] or "").upper() == "SYSTEM" else "restricted"
+                            db.execute(
+                                "INSERT OR IGNORE INTO message_tombstones "
+                                "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, 'legacy_blocked', ?)",
+                                (acct, m.chat_id, m.id, t_state, now),
+                            )
+                            db.execute(
+                                "INSERT INTO message_origins "
+                                "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                                "VALUES (?, ?, ?, 'history_backfill', ?, '', ?, ?) "
+                                "ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET "
+                                "security_state = excluded.security_state, recalled_at = excluded.recalled_at",
+                                (acct, m.chat_id, m.id, t_state, now, now),
+                            )
+                        safe_text, safe_type = _safe_notice(t_state)
+                        db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
+                        db.execute(
+                            "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
+                            "WHERE chat_id = ? AND id = ? AND (blocked = 0 OR media != '[]' OR text != ?)",
+                            (safe_text, safe_type, m.chat_id, m.id, safe_text),
+                        )
+                        continue
+                    if sec in _TOMBSTONE_STATES:
+                        safe_text, safe_type = _safe_notice(sec)
+                        pos = int(m.position)
+                        if thread_history and pos <= 0:
+                            pos = self._thread_history_position(db, m)
+                        db.execute(
+                            "INSERT OR REPLACE INTO message_tombstones "
+                            "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (acct, m.chat_id, m.id, sec, "ingest", now),
+                        )
+                        db.execute(
+                            "INSERT INTO message_origins "
+                            "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET "
+                            "security_state = excluded.security_state, recalled_at = excluded.recalled_at",
+                            (acct, m.chat_id, m.id, "history_backfill" if from_history else "live_new",
+                             sec, str(getattr(m, "client_id", "") or ""), now, now),
+                        )
+                        db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
+                        cur = db.execute(
+                            "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
+                                safe_type, safe_text, float(m.at or 0), m.root_id or "", m.thread_id or "",
+                                m.parent_id or "", 0, 0, "[]", 1, now, 1,
+                            ),
+                        )
+                        if cur.rowcount != 1:
+                            db.execute(
+                                "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
+                                "WHERE chat_id = ? AND id = ?",
+                                (safe_text, safe_type, m.chat_id, m.id),
+                            )
+                        changed.add(m.chat_id)
+                        continue
                 position = int(m.position)
                 if catchup:
                     if m.chat_id not in pruned:
@@ -1046,6 +1261,25 @@ class Store:
                 before = db.total_changes
                 if m.text and not m.text.strip():
                     m.text = ""  # spaces alone are no text: it stays one to read again
+                msg_origin = ""
+                if strict_origin:
+                    hint = str(getattr(m, "origin_hint", "") or origin or "").strip()
+                    if hint in _VALID_ORIGINS:
+                        msg_origin = hint
+                    elif m.same_as:
+                        msg_origin = "sync_copy"
+                    elif from_history:
+                        msg_origin = "history_backfill"
+                    elif m.edited is True:
+                        msg_origin = "edit_update"
+                    else:
+                        msg_origin = _detect_send_origin(db, m.id) or "live_new"
+                    eff_from_history = 1 if (
+                        from_history or msg_origin in ("history_backfill", "history_catchup", "edit_update",
+                                                       "agent_echo", "sync_copy", "local_placeholder", "unconfirmed")
+                    ) else 0
+                else:
+                    eff_from_history = int(bool(from_history))
                 cur = db.execute(
                     "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1053,7 +1287,7 @@ class Store:
                         m.chat_id, m.id, position, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
                         (m.type or "TEXT").upper(), m.text or "", float(m.at or 0), m.root_id or "", m.thread_id or "",
                         m.parent_id or "", int(bool(m.at_me)), int(bool(m.at_all)),
-                        json.dumps([x.to_dict() for x in (m.media or [])], ensure_ascii=False), int(bool(from_history)), now,
+                        json.dumps([x.to_dict() for x in (m.media or [])], ensure_ascii=False), eff_from_history, now,
                         int(bool(m.blocked)),
                     ),
                 )
@@ -1064,8 +1298,23 @@ class Store:
                     elif cur.rowcount != 1:
                         db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
                 if cur.rowcount != 1:
-                    blank = db.execute("SELECT " + _INSERT_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ? "
-                                       "AND text = ''", (m.chat_id, m.id)).fetchone() if (m.text or "").strip() else None
+                    if strict_origin:
+                        # Record legacy row's origin if missing, without flipping from_history or deleting/reinserting.
+                        ex_row = db.execute("SELECT from_history FROM messages WHERE chat_id = ? AND id = ?",
+                                            (m.chat_id, m.id)).fetchone()
+                        db.execute(
+                            "INSERT OR IGNORE INTO message_origins "
+                            "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                            "VALUES (?, ?, ?, ?, 'normal', ?, ?, 0)",
+                            (acct, m.chat_id, m.id,
+                             "history_backfill" if (ex_row and ex_row["from_history"]) else (msg_origin or "live_new"),
+                             str(getattr(m, "client_id", "") or ""), now),
+                        )
+                    blank = (
+                        None if strict_origin else
+                        (db.execute("SELECT " + _INSERT_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ? "
+                                    "AND text = ''", (m.chat_id, m.id)).fetchone() if (m.text or "").strip() else None)
+                    )
                     if blank is not None:
                         # stored with no text by an older reading: moved to the end (a new seq), so the archive's
                         # cursor, already past it, hands it over with its text now
@@ -1098,9 +1347,9 @@ class Store:
                         db.execute("UPDATE messages SET at_me = MAX(at_me, ?), at_all = MAX(at_all, ?) "
                                    "WHERE chat_id = ? AND id = ?",
                                    (int(bool(m.at_me)), int(bool(m.at_all)), m.chat_id, m.id))
-                    if not from_history and db.execute(
+                    if (not strict_origin and not from_history and db.execute(
                             "UPDATE messages SET from_history = 0 WHERE chat_id = ? AND id = ? AND from_history = 1",
-                            (m.chat_id, m.id)).rowcount == 1:
+                            (m.chat_id, m.id)).rowcount == 1):
                         r = db.execute("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ?",
                                        (m.chat_id, m.id)).fetchone()
                         if r is not None:
@@ -1108,6 +1357,14 @@ class Store:
                     if db.total_changes != before:
                         changed.add(m.chat_id)
                     continue
+                if strict_origin:
+                    db.execute(
+                        "INSERT OR IGNORE INTO message_origins "
+                        "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                        "VALUES (?, ?, ?, ?, 'normal', ?, ?, 0)",
+                        (acct, m.chat_id, m.id, msg_origin or "live_new",
+                         str(getattr(m, "client_id", "") or ""), now),
+                    )
                 changed.add(m.chat_id)
                 if (m.type or "").upper() != "SYSTEM":
                     db.execute(
@@ -1116,7 +1373,11 @@ class Store:
                         (m.chat_id, now, float(m.at or 0)),
                     )
                 r = db.execute("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE seq = ?", (cur.lastrowid,)).fetchone()
-                new.append(_live_row(r, m))
+                row = _live_row(r, m)
+                if strict_origin:
+                    row["first_origin"] = msg_origin or "live_new"
+                    row["security_state"] = "normal"
+                new.append(row)
             return new
 
         return self._tx(run, chat_ids=changed)
@@ -2003,10 +2264,12 @@ class Store:
 
         return self._tx(reserve, chat_ids=())
 
-    def wipe_account_data(self, owner: str = "") -> None:
+    def wipe_account_data(self, owner: str = "", *, forbid_wipe: bool = False) -> None:
         """Forget the chats of the account signed in before (another one signed in). Message seqs keep growing, so
         the hub's archive cursor stays valid. The send journal stays: request ids are the hub's. owner: the account
         the store is for from now on, written in the same transaction."""
+        if forbid_wipe:
+            raise RuntimeError("wipe_account_data is forbidden in strict external mode")
 
         def run(db):
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
@@ -2036,3 +2299,289 @@ class Store:
             self.snapshot_scope = (self.snapshot_scope[0] + 1, owner or self.snapshot_scope[1])
             self._wiped_runs.update(self._pruned_runs)  # pruned lately: a thread may still hold one of those too
             self._pruned_runs.clear()
+
+    # ---- Phase 2A: account locks, backend-scoped sync watermarks, origins, tombstones & search cursors ----
+
+    def clear_mutes(self) -> None:
+        """Invalidate cached group mute states (called when switching backends so stale caches cannot bypass fail-closed)."""
+        self._tx(lambda db: db.execute("DELETE FROM mutes"), count=False)
+
+    def backfill_blocked_tombstones(self, account_id: str, now: Optional[float] = None) -> int:
+        """Promote legacy blocked=1 message rows into message_tombstones so pruning never loses their block state."""
+        if not account_id:
+            return 0
+        ts = float(now if now is not None else time.time())
+
+        def run(db):
+            rows = db.execute("SELECT chat_id, id, type FROM messages WHERE blocked = 1").fetchall()
+            added = 0
+            for r in rows:
+                state = "recalled" if str(r["type"] or "").upper() == "SYSTEM" else "restricted"
+                cur = db.execute(
+                    "INSERT OR IGNORE INTO message_tombstones "
+                    "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, 'legacy_backfill', ?)",
+                    (account_id, r["chat_id"], r["id"], state, ts),
+                )
+                if cur.rowcount == 1:
+                    added += 1
+            return added
+
+        return self._tx(run, count=False)
+
+    def account_lock_get(self, backend_id: str) -> Optional[dict]:
+        r = self._one("SELECT * FROM account_locks WHERE backend_id = ?", (backend_id,))
+        return dict(r) if r else None
+
+    def account_locks_all(self) -> List[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM account_locks ORDER BY backend_id")]
+
+    def account_lock_set(
+        self,
+        backend_id: str,
+        core_account_id: str,
+        remote_user_id: str,
+        *,
+        hub_slot: str = "",
+        remote_tenant_id: str = "",
+        remote_account_id: str = "",
+        session_fingerprint: str = "",
+        strict_no_wipe: bool = True,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+
+        def run(db):
+            db.execute(
+                """INSERT INTO account_locks
+                   (backend_id, core_account_id, hub_slot, remote_user_id, remote_tenant_id,
+                    remote_account_id, session_fingerprint, strict_no_wipe, locked_at, verified_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(backend_id) DO UPDATE SET
+                     core_account_id = excluded.core_account_id,
+                     hub_slot = CASE WHEN excluded.hub_slot != '' THEN excluded.hub_slot ELSE account_locks.hub_slot END,
+                     remote_user_id = excluded.remote_user_id,
+                     remote_tenant_id = CASE WHEN excluded.remote_tenant_id != '' THEN excluded.remote_tenant_id ELSE account_locks.remote_tenant_id END,
+                     remote_account_id = CASE WHEN excluded.remote_account_id != '' THEN excluded.remote_account_id ELSE account_locks.remote_account_id END,
+                     session_fingerprint = CASE WHEN excluded.session_fingerprint != '' THEN excluded.session_fingerprint ELSE account_locks.session_fingerprint END,
+                     strict_no_wipe = excluded.strict_no_wipe,
+                     verified_at = excluded.verified_at""",
+                (
+                    backend_id, core_account_id, hub_slot or "", remote_user_id, remote_tenant_id or "",
+                    remote_account_id or "", session_fingerprint or "", int(bool(strict_no_wipe)), ts, ts,
+                ),
+            )
+
+        self._tx(run, count=False)
+
+    def account_lock_delete(self, backend_id: str) -> None:
+        self._tx(lambda db: db.execute("DELETE FROM account_locks WHERE backend_id = ?", (backend_id,)), count=False)
+
+    def sync_state_get(self, backend_id: str, account_id: str, scope_type: str, scope_id: str) -> Optional[dict]:
+        r = self._one(
+            "SELECT backend_id, account_id, scope_type, scope_id, watermark_pos, watermark_at, cursor_json, updated "
+            "FROM backend_sync_state WHERE backend_id = ? AND account_id = ? AND scope_type = ? AND scope_id = ?",
+            (backend_id, account_id, scope_type, scope_id),
+        )
+        if not r:
+            return None
+        d = dict(r)
+        try:
+            d["cursor"] = json.loads(d.pop("cursor_json") or "{}")
+        except ValueError:
+            d["cursor"] = {}
+        return d
+
+    def sync_state_set(
+        self,
+        backend_id: str,
+        account_id: str,
+        scope_type: str,
+        scope_id: str,
+        *,
+        watermark_pos: Optional[int] = None,
+        watermark_at: Optional[float] = None,
+        cursor: Optional[dict] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+
+        def run(db):
+            cur = db.execute(
+                "SELECT watermark_pos, watermark_at, cursor_json FROM backend_sync_state "
+                "WHERE backend_id = ? AND account_id = ? AND scope_type = ? AND scope_id = ?",
+                (backend_id, account_id, scope_type, scope_id),
+            ).fetchone()
+            pos = int(watermark_pos) if watermark_pos is not None else (int(cur["watermark_pos"]) if cur else 0)
+            wat = float(watermark_at) if watermark_at is not None else (float(cur["watermark_at"]) if cur else 0.0)
+            cjson = (json.dumps(cursor, ensure_ascii=False, separators=(",", ":"))
+                     if cursor is not None else (str(cur["cursor_json"]) if cur else "{}"))
+            db.execute(
+                """INSERT INTO backend_sync_state
+                   (backend_id, account_id, scope_type, scope_id, watermark_pos, watermark_at, cursor_json, updated)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(backend_id, account_id, scope_type, scope_id) DO UPDATE SET
+                     watermark_pos = excluded.watermark_pos,
+                     watermark_at = excluded.watermark_at,
+                     cursor_json = excluded.cursor_json,
+                     updated = excluded.updated""",
+                (backend_id, account_id, scope_type, scope_id, pos, wat, cjson, ts),
+            )
+
+        self._tx(run, count=False)
+
+    def sync_state_list(self, backend_id: str, account_id: str, scope_type: Optional[str] = None) -> List[dict]:
+        if scope_type is None:
+            rows = self._all(
+                "SELECT backend_id, account_id, scope_type, scope_id, watermark_pos, watermark_at, cursor_json, updated "
+                "FROM backend_sync_state WHERE backend_id = ? AND account_id = ? ORDER BY scope_type, scope_id",
+                (backend_id, account_id),
+            )
+        else:
+            rows = self._all(
+                "SELECT backend_id, account_id, scope_type, scope_id, watermark_pos, watermark_at, cursor_json, updated "
+                "FROM backend_sync_state WHERE backend_id = ? AND account_id = ? AND scope_type = ? ORDER BY scope_id",
+                (backend_id, account_id, scope_type),
+            )
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["cursor"] = json.loads(d.pop("cursor_json") or "{}")
+            except ValueError:
+                d["cursor"] = {}
+            out.append(d)
+        return out
+
+    def message_origin_get(self, account_id: str, chat_id: str, message_id: str) -> Optional[dict]:
+        r = self._one(
+            "SELECT * FROM message_origins WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+            (account_id, chat_id, message_id),
+        )
+        return dict(r) if r else None
+
+    def message_handled_claim(
+        self, account_id: str, chat_id: str, message_id: str, purpose: str, outcome: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        ts = float(now if now is not None else time.time())
+        return self._tx(
+            lambda db: db.execute(
+                "INSERT OR IGNORE INTO message_handled "
+                "(account_id, chat_id, message_id, purpose, outcome, handled_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (account_id, chat_id, message_id, purpose, outcome, ts),
+            ).rowcount == 1,
+            count=False,
+        )
+
+    def message_handled_get(self, account_id: str, chat_id: str, message_id: str, purpose: str) -> Optional[dict]:
+        r = self._one(
+            "SELECT * FROM message_handled WHERE account_id = ? AND chat_id = ? AND message_id = ? AND purpose = ?",
+            (account_id, chat_id, message_id, purpose),
+        )
+        return dict(r) if r else None
+
+    def mark_tombstone(
+        self,
+        account_id: str,
+        chat_id: str,
+        message_id: str,
+        *,
+        state: str = "recalled",
+        reason: str = "",
+        now: Optional[float] = None,
+        clear_message: bool = True,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+        sec = state if state in _TOMBSTONE_STATES else "recalled"
+        notice = _DELETE_NOTICE_TEXT if sec == "deleted" else (
+            _RESTRICTED_NOTICE_TEXT if sec in ("restricted", "decrypt_failed", "ephemeral") else _RECALL_NOTICE_TEXT
+        )
+        kind = "SYSTEM" if sec in ("recalled", "recalled_retained", "deleted") else "TEXT"
+
+        def run(db):
+            db.execute(
+                "INSERT OR REPLACE INTO message_tombstones "
+                "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (account_id, chat_id, message_id, sec, reason or "", ts),
+            )
+            db.execute(
+                "INSERT INTO message_origins "
+                "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                "VALUES (?, ?, ?, 'live_new', ?, '', ?, ?) "
+                "ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET "
+                "security_state = excluded.security_state, recalled_at = excluded.recalled_at",
+                (account_id, chat_id, message_id, sec, ts, ts),
+            )
+            if clear_message:
+                db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (chat_id, message_id))
+                db.execute(
+                    "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
+                    "WHERE chat_id = ? AND id = ?",
+                    (notice, kind, chat_id, message_id),
+                )
+
+        self._tx(run, chat_ids=(chat_id,) if clear_message else ())
+
+    def is_tombstoned(self, account_id: str, chat_id: str, message_id: str) -> Optional[dict]:
+        r = self._one(
+            "SELECT * FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+            (account_id, chat_id, message_id),
+        )
+        return dict(r) if r else None
+
+    def search_cursor_put(
+        self,
+        handle: str,
+        account_id: str,
+        backend_id: str,
+        kind: str,
+        scope_hash: str,
+        raw_cursor: str,
+        *,
+        ttl: float = 1800.0,
+        max_rows: int = 500,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+        exp = ts + float(ttl)
+
+        def run(db):
+            db.execute("DELETE FROM search_cursors WHERE expires_at <= ?", (ts,))
+            db.execute(
+                "INSERT OR REPLACE INTO search_cursors "
+                "(handle, account_id, backend_id, kind, scope_hash, raw_cursor, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (handle, account_id, backend_id, kind, scope_hash, raw_cursor, ts, exp),
+            )
+            if max_rows > 0:
+                db.execute(
+                    "DELETE FROM search_cursors WHERE handle IN ("
+                    "SELECT handle FROM search_cursors ORDER BY created_at DESC LIMIT -1 OFFSET ?)",
+                    (int(max_rows),),
+                )
+
+        self._tx(run, count=False)
+
+    def search_cursor_get(self, handle: str, *, now: Optional[float] = None) -> Optional[dict]:
+        ts = float(now if now is not None else time.time())
+        r = self._one("SELECT * FROM search_cursors WHERE handle = ? AND expires_at > ?", (handle, ts))
+        return dict(r) if r else None
+
+    def recent_active_threads(self, since: float, limit: int = 50) -> List[Tuple[str, str]]:
+        """Distinct (chat_id, root_id) threads active since timestamp, newest first."""
+        rows = self._all(
+            f"SELECT chat_id, root_id, MAX({_WHEN}) AS last_when FROM messages "
+            f"WHERE root_id != '' AND {_WHEN} >= ? "
+            "GROUP BY chat_id, root_id ORDER BY last_when DESC LIMIT ?",
+            (float(since), int(limit)),
+        )
+        return [(str(r["chat_id"]), str(r["root_id"])) for r in rows]
+
+    def recent_key_messages(self, since: float, limit: int = 50) -> List[dict]:
+        """Recent non-system messages eligible for periodic recall/edit audit."""
+        rows = self._all(
+            f"SELECT " + _MESSAGE_COLUMNS + f" FROM messages WHERE type != 'SYSTEM' AND {_WHEN} >= ? "
+            f"ORDER BY {_WHEN} DESC, seq DESC LIMIT ?",
+            (float(since), int(limit)),
+        )
+        return [_message_row(r) for r in rows]

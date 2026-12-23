@@ -11,9 +11,10 @@ a phone number or a message body, since status and logs show it.
 from __future__ import annotations
 
 import abc
+from contextlib import nullcontext
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, ContextManager, Dict, List, Optional, Tuple
 
 
 # ---- data ----
@@ -98,6 +99,16 @@ class Message:
     #: this reading could not decode the message's body (the adapter got its content undecoded): 自动代答 never answers
     #: it (a TEXT or POST reads as empty then, another kind as its placeholder). Not stored.
     unreadable: bool = False
+    #: position within a thread when provided separately from main-stream position (external backends). Not stored in messages.
+    thread_position: Optional[int] = None
+    #: independent security state: normal | recalled | recalled_retained | dlp_blocked | decrypt_failed | ephemeral | restricted | deleted
+    security_state: str = "normal"
+    #: optional origin hint for strict_origin ingestion (live_new | history_backfill | edit_update | agent_echo | messaging_manual | local_placeholder | sync_copy)
+    origin_hint: str = ""
+    #: optional client correlation id from the service for echo matching
+    client_id: str = ""
+    #: local placeholder message (e.g. local:*) that must never be stored as an official message
+    is_local_placeholder: bool = False
 
 
 @dataclass
@@ -111,6 +122,10 @@ class Chat:
     topic: bool = False
     members: int = 0
     muted: bool = False
+    #: whether muted is authoritatively known (False -> fail-closed for ordinary group archiving)
+    muted_known: bool = True
+    #: latest message id preview from the conversation list when provided
+    last_message_id: str = ""
     #: the chat's picture for Persona's Inbox (InboxThing.avatar, #10923): an https address that always names the same
     #: bytes (a changed picture gets a new one), the other person's in a dm, the group's own in a group. "" when the
     #: service says there is none, None when this Chat does not say (a backend without has_avatars, a list's row)
@@ -182,6 +197,30 @@ class LoginDone:
 
     credentials: Dict
     account: Account
+    proof: Optional["IdentityProof"] = None
+
+
+@dataclass(frozen=True)
+class IdentityProof:
+    """Authoritative account identity proof returned by an external backend before restore, takeover, or subscribe."""
+
+    user_id: str
+    tenant_id: str = ""
+    account_slot: str = ""
+    session_user_id: str = ""
+    bootstrapped: bool = False
+    display_name: str = ""
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    """Confirmed persistence outcome from ConnectorApp.ingest_checked; watermarks advance only after this succeeds."""
+
+    stored_count: int
+    new_rows: List[dict]
+    max_main_pos: int = 0
+    max_thread_pos: int = 0
+    accepted: bool = True
 
 
 class RestoreReady:
@@ -191,10 +230,11 @@ class RestoreReady:
     it go: nothing of it is kept. The core calls one of them, once."""
 
     def __init__(self, account: Account, take: Optional[Callable[[], Account]] = None,
-                 drop: Optional[Callable[[], None]] = None):
+                 drop: Optional[Callable[[], None]] = None, proof: Optional[IdentityProof] = None):
         self.account = account
         self._take = take
         self._drop = drop
+        self.proof = proof
 
     def take(self) -> Account:
         return self._take() if self._take is not None else self.account
@@ -294,6 +334,30 @@ class Backend(abc.ABC):
     #: Set by the core too: the same, saying whose they are (an account id): dropped when another account is signed
     #: in by the time they are kept (an adapter that hands history over from another thread uses it)
     on_history_for: Optional[Callable[[List["Message"], str], None]] = None
+    #: Set by the core: checked history persistence that raises on DB failure instead of swallowing exceptions.
+    on_history_checked: Optional[Callable[..., "IngestResult"]] = None
+    #: Set by the core: trigger a full three-chain reconcile when an external event stream signals resync_required.
+    on_resync_required: Optional[Callable[[str], None]] = None
+    #: Stable backend namespace identifier (e.g. "larkagentx", "external") for credential vaulting and sync watermarks.
+    backend_id: str = "default"
+    #: True when the backend must never auto-wipe local data on an account mismatch (external backends).
+    forbids_account_switch: bool = False
+    #: True when all remote write operations are disabled (e.g. Phase 2A read-only external backend).
+    readonly_mode: bool = False
+    #: Explicit override for platform.read_states (None keeps legacy platform behavior; False disables auto-settle).
+    read_states_enabled: Optional[bool] = None
+    #: Whether own main-stream messages automatically advance stored read_states during ingest.
+    auto_settle_by_own_msg: bool = True
+    #: Fail closed on group archiving when mute state is unavailable or muted_known is False.
+    archive_mute_fail_closed: bool = False
+    #: Enforce persistent message_origins, forbid from_history 1->0 flip, and irreversible recall tombstones.
+    strict_origin: bool = False
+    #: When True, message_gone() returning None pauses automatic replies instead of proceeding as not recalled.
+    strict_recall_check: bool = False
+    #: When True, core schedules the unified three-chain reconcile (main stream, active threads, state audit).
+    reconcile_provider: bool = False
+    #: False when this backend has no real-time document comment event source and must disable doc auto-reply.
+    doc_auto_reply_supported: bool = True
     #: Set by the core: call it with {user_id: "bot" | "user"} when the backend learns what someone is after it
     #: answered people_kinds (WeChat finds an official account with a person-like id later): the core keeps what it
     #: was told before for good, so this is how it changes (from any thread; it returns at once).
@@ -623,6 +687,35 @@ class Backend(abc.ABC):
         out; BackendError for an unknown outcome (never sent again). A backend with image_threads also takes
         reply_to and root, as send does."""
         raise BackendError("这个平台不支持发图片", "unsupported")
+
+    def verify_identity(self, *, for_write: bool = False) -> Optional[IdentityProof]:
+        """Verify the remote identity against the locally bound account tuple. None when not supported."""
+        return None
+
+    def reads_only(self) -> ContextManager[None]:
+        """Context manager ensuring only read-scoped access is used inside the block."""
+        return nullcontext()
+
+    def history_page(self, chat_id: str, *, before_position: Optional[int] = None,
+                     around_position: Optional[int] = None, tail: bool = False,
+                     limit: int = 100) -> Optional[dict]:
+        """Structured main-stream page for three-chain reconcile:
+        {"items": [Message], "sync_state": "ready|...", "has_older": bool, "next_older_cursor": str}."""
+        return None
+
+    def thread_history_page(self, chat_id: str, root_id: str, *, before_thread_position: Optional[int] = None,
+                            limit: int = 100) -> Optional[dict]:
+        """Structured thread page for three-chain reconcile:
+        {"root": Optional[Message], "items": [Message], "has_older": bool, "next_older_cursor": str}."""
+        return None
+
+    def active_thread_targets(self) -> List[Tuple[str, str]]:
+        """Optional extra (chat_id, root_id) pairs the backend wants included in thread reconcile."""
+        return []
+
+    def message_detail(self, chat_id: str, message_id: str) -> Optional[Message]:
+        """Fetch a single message's latest state (including recall/delete/DLP) for audit reconcile."""
+        return self.quoted_message(chat_id, message_id)
 
     def close(self) -> None:
         """The program is stopping."""
