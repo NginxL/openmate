@@ -109,14 +109,30 @@ _SENSITIVE_KEY_RE = re.compile(
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(Authorization\s*:\s*)(?:(Bearer|Basic|Digest|Token|AWS4-HMAC-SHA256)\s+[^\s,;\"'<>]+|[^\r\n]+)"
 )
-_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=:-]+", re.IGNORECASE)
 _COOKIE_HDR_RE = re.compile(r"(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+")
+_COOKIE_QUOTED_KV_RE = re.compile(r"(?i)\b((?:set-)?cookie\s*=\s*)([\"'])(?:\\.|[^\"'\\])*\2")
 _COOKIE_KV_RE = re.compile(r"(?i)\b(cookie\s*=\s*)[^\s;\"'<>]+")
+_API_HEADER_QUOTED_RE = re.compile(
+    r"(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)([\"'])(?:\\.|[^\"'\\])*\2"
+)
 _API_HEADER_RE = re.compile(r"(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)[^\s,;\"'<>]+")
-_SECRET_KV_RE = re.compile(
-    r"(?i)((?:^|[\s?&;,(\"'\[{])(?:access_?token|refresh_?token|id_?token|auth_?token|hub_?token|"
+_SECRET_KEY_ALT = (
+    r"access_?token|refresh_?token|id_?token|auth_?token|hub_?token|"
     r"token|client_?secret|secret|api_?key|auth_?key|session_?key|passwd|password|pwd|"
-    r"pass_?ticket|uin_?key|sig|signature)\s*=\s*)([^\s&;,\"'<>}\]]+)"
+    r"pass_?ticket|uin_?key|cookie|set-cookie|authorization|credential|private_?key|sig|signature"
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"(?i)((?:\\?[\"'])(?:" + _SECRET_KEY_ALT + r")(?:\\?[\"'])\s*:\s*)(\\?[\"'])([^\"'\\]*(?:\\[^\"'][^\"'\\]*)*)\2"
+)
+_QUOTED_SECRET_KV_RE = re.compile(
+    r"(?i)((?:^|[\s?&;,(\[{])(?:" + _SECRET_KEY_ALT + r")\s*[:=]\s*)([\"'])(?:\\.|[^\"'\\])*\2"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)((?:^|[\s?&;,(\"'\[{])(?:" + _SECRET_KEY_ALT + r")\s*=\s*)([^\s&;,\"'<>}\]]+)"
+)
+_XML_GENERIC_SECRET_TAG_RE = re.compile(
+    r"(?is)(<(?:" + _SECRET_KEY_ALT + r")\b[^>]*>)(.*?)(</(?:" + _SECRET_KEY_ALT + r")>)"
 )
 _URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
 _XML_ATTR_SECRET_RE = re.compile(
@@ -135,12 +151,18 @@ _PEM_KEY_RE = re.compile(
 _DATA_URI_B64_RE = re.compile(r"(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}")
 _REVOKEMSG_ID_RE = re.compile(r"<(?:newmsgid|msgid)>\s*([0-9]{1,24})\s*</(?:newmsgid|msgid)>", re.IGNORECASE)
 
+_TRUNCATION_KEYS = (
+    "truncated", "is_truncated", "bodyTruncated", "body_truncated",
+    "content_truncated", "sourceTruncated", "source_truncated", "clipped",
+)
+
 # Explicit per-source field whitelists for raw_frames persistence (deny-by-default).
 _HUB_MSG_ALLOWED_KEYS = frozenset((
     "id", "threadId", "serverId", "senderId", "direction", "type", "appMessageType",
     "body", "createdAt", "link", "mentions", "quote", "location", "summary", "recall",
-    "truncated", "bodyTruncated", "sourceTruncated",
+    *_TRUNCATION_KEYS,
 ))
+_HUB_SUMMARY_ALLOWED_KEYS = frozenset(("kind", "title", "text", "count", "items", "entries", "desc"))
 _HUB_LINK_ALLOWED_KEYS = frozenset(("title", "url", "description"))
 _HUB_MENTIONS_ALLOWED_KEYS = frozenset(("state", "self", "all", "userIds"))
 _HUB_QUOTE_ALLOWED_KEYS = frozenset(("serverId", "senderId", "senderName", "embeddedText"))
@@ -150,18 +172,19 @@ _HUB_RECALL_DATA_ALLOWED_KEYS = frozenset((
     "messageId", "threadId", "serverId", "observedAt", "replacementText", "origin",
 ))
 _NATIVE_ALLOWED_KEYS = frozenset((
-    "event", "origin", "id", "chat", "group", "sender", "mine", "type", "wire_type",
+    "event", "origin", "id", "hub_id", "local_id", "chat", "group", "sender", "mine", "type", "wire_type",
     "app_type", "text", "at", "at_me", "at_all", "mentions_known", "parent",
     "quoted_sender", "quoted_text", "quotable", "content", "recalled", "recalled_id",
-    "recalled_at", "summary", "quote", "media", "local_notice", "truncated",
+    "recalled_at", "summary", "quote", "media", "local_notice",
+    *_TRUNCATION_KEYS,
 ))
 _NATIVE_MEDIA_ALLOWED_KEYS = frozenset((
     "kind", "title", "desc", "name", "ext", "size", "width", "height", "ms", "seconds",
-    "items", "truncated", "source_truncated",
+    "items", *_TRUNCATION_KEYS,
 ))
 _RECORD_ITEM_ALLOWED_KEYS = frozenset(("type", "who", "when", "text", "title", "ext"))
 
-# Write policies: BOTH Hub and Native WeChat modes strictly enforce single-use signed confirm_scopes.
+# Write policies: BOTH Hub and Native WeChat modes strictly enforce single-use exact-card confirm_scopes.
 HUB_WRITE_POLICY = WritePolicy(
     mode="wechat_hub",
     allow_confirmed_tools=True,
@@ -173,6 +196,7 @@ HUB_WRITE_POLICY = WritePolicy(
     allow_outbound_writes=True,
     allow_inbox_writes=True,
     require_confirm_scope=True,
+    require_exact_card_binding=True,
     allowed_op_kinds=None,
 )
 
@@ -187,12 +211,27 @@ NATIVE_WRITE_POLICY = WritePolicy(
     allow_outbound_writes=True,
     allow_inbox_writes=True,
     require_confirm_scope=True,
+    require_exact_card_binding=True,
     allowed_op_kinds=None,
 )
 
 
+def _has_truncation_flag(obj: Any, _depth: int = 0) -> bool:
+    """Normalize all upstream/downstream truncation indicators across nested raw frame payloads."""
+    if _depth > 6 or not isinstance(obj, dict):
+        return False
+    for k in _TRUNCATION_KEYS:
+        if obj.get(k):
+            return True
+    for nested_k in ("msg", "media", "data"):
+        sub = obj.get(nested_k)
+        if isinstance(sub, dict) and _has_truncation_flag(sub, _depth + 1):
+            return True
+    return False
+
+
 def _sanitize_text_checked(text: Any, *, limit: int = RECALLED_TEXT_MOST) -> Tuple[str, bool]:
-    """Redact inline credentials/cookies/XML CDN secrets; returns (sanitized_text, was_truncated)."""
+    """Redact inline credentials/cookies/quoted secrets/JSON&XML tokens/short auth values; returns (text, was_truncated)."""
     s = str(text or "")
     if not s:
         return "", False
@@ -201,11 +240,16 @@ def _sanitize_text_checked(text: Any, *, limit: int = RECALLED_TEXT_MOST) -> Tup
     s = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + ((m.group(2) + " ") if m.group(2) else "") + "[REDACTED]", s)
     s = _BEARER_RE.sub(r"\1 [REDACTED]", s)
     s = _COOKIE_HDR_RE.sub(r"\1[REDACTED]", s)
+    s = _COOKIE_QUOTED_KV_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _COOKIE_KV_RE.sub(r"\1[REDACTED]", s)
+    s = _API_HEADER_QUOTED_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _API_HEADER_RE.sub(r"\1[REDACTED]", s)
     s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
     s = _XML_ATTR_SECRET_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _XML_TAG_SECRET_RE.sub(r"\1[REDACTED]\3", s)
+    s = _XML_GENERIC_SECRET_TAG_RE.sub(r"\1[REDACTED]\3", s)
+    s = _JSON_SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", s)
+    s = _QUOTED_SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _SECRET_KV_RE.sub(r"\1[REDACTED]", s)
     truncated = False
     if limit > 0 and len(s) > limit:
@@ -256,10 +300,9 @@ def _sanitize_value(
         if len(obj) > 512:
             _lossy[0] = True
         return [_sanitize_value(x, _depth=_depth + 1, _str_limit=_str_limit, _lossy=_lossy) for x in obj[:512]]
-    s, cut = _sanitize_text_checked(obj, limit=4096)
-    if cut:
-        _lossy[0] = True
-    return s
+    # Unknown non-primitive object types cannot be reliably redacted -> drop conservatively.
+    _lossy[0] = True
+    return None
 
 
 def _sanitize_hub_msg(msg: dict, lossy: List[bool]) -> dict:
@@ -279,9 +322,11 @@ def _sanitize_hub_msg(msg: dict, lossy: List[bool]) -> dict:
         elif ks == "recall" and isinstance(v, dict):
             out[ks] = _sanitize_value(v, allowed_keys=_HUB_RECALL_ALLOWED_KEYS, _depth=1, _lossy=lossy)
         elif ks == "summary" and isinstance(v, dict):
-            out[ks] = _sanitize_value(v, _depth=1, _lossy=lossy)
+            out[ks] = _sanitize_value(v, allowed_keys=_HUB_SUMMARY_ALLOWED_KEYS, _depth=1, _lossy=lossy)
         else:
-            out[ks] = _sanitize_value(v, _depth=1, _lossy=lossy)
+            cleaned = _sanitize_value(v, _depth=1, _lossy=lossy)
+            if cleaned is not None or v is None:
+                out[ks] = cleaned
     return out
 
 
@@ -468,7 +513,84 @@ SCHEMA = (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         row_count INTEGER NOT NULL DEFAULT 0,
         total_bytes INTEGER NOT NULL DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS message_id_aliases (
+        account_id TEXT NOT NULL DEFAULT '',
+        chat_id TEXT NOT NULL,
+        alias_id TEXT NOT NULL,
+        canonical_id TEXT NOT NULL,
+        PRIMARY KEY (account_id, chat_id, alias_id))""",
+    "CREATE INDEX IF NOT EXISTS message_id_aliases_canon ON message_id_aliases (account_id, chat_id, canonical_id)",
 )
+
+
+def _hub_synthetic_id(hub_id: str) -> str:
+    hid = str(hub_id or "").strip()
+    if not hid:
+        return ""
+    if hid.startswith("hub-") and len(hid) == 36:
+        return hid
+    return "hub-" + hashlib.sha256(hid.encode("utf-8")).hexdigest()[:32]
+
+
+def _event_alias_ids(ev: dict) -> List[str]:
+    """Collect all equivalent message identifiers carried by an event (server id, hub_id, local_id, hub-<hash>)."""
+    out: List[str] = []
+    for k in ("id", "server_id", "hub_id", "local_id"):
+        v = str(ev.get(k) or "").strip()
+        if v and v not in out:
+            out.append(v)
+    for k in ("hub_id", "local_id"):
+        v = str(ev.get(k) or "").strip()
+        if v:
+            syn = _hub_synthetic_id(v)
+            if syn and syn not in out:
+                out.append(syn)
+    return out
+
+
+def _read_core_strict_locks(data_dir: str) -> List[Dict[str, str]]:
+    """Fail-closed read-only inspection of openmate.db account_locks.
+
+    - Returns [] ONLY when openmate.db does not exist OR definitely has no account_locks table.
+    - Any SQLite / OS / I/O error raises BackendError('config') so callers NEVER fail-open into wiping data.
+    """
+    if not data_dir:
+        return []
+    db_path = os.path.join(data_dir, "openmate.db")
+    if not os.path.exists(db_path):
+        return []
+    conn = None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True, timeout=2.0)
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_locks'"
+        ).fetchone()
+        if tbl is None:
+            return []
+        rows = conn.execute(
+            "SELECT backend_id, core_account_id, remote_user_id, hub_slot "
+            "FROM account_locks WHERE strict_no_wipe = 1"
+        ).fetchall()
+        return [
+            {
+                "backend_id": str(r[0] or ""),
+                "account_id": str(r[1] or r[2] or ""),
+                "remote_user_id": str(r[2] or ""),
+                "hub_slot": str(r[3] or ""),
+            }
+            for r in rows if (r[1] or r[2])
+        ]
+    except Exception as e:
+        raise BackendError(
+            "无法读取核心数据库账号锁状态（%s），为保护本地数据已拒绝换号或清库" % type(e).__name__,
+            "config",
+        ) from e
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
 
 GROUP_SQL = "(id GLOB '*@chatroom*' OR id GLOB '*@im.chatroom' OR id GLOB '*@qy_g')"  # literal, as is_group
@@ -686,22 +808,68 @@ class Store:
         with self._mu:
             self._db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (key, value))
 
+    def put_if_owner(
+        self,
+        key: str,
+        value: str,
+        *,
+        expected_account: Optional[str] = None,
+        expected_gen: Optional[int] = None,
+        check_db_account: bool = True,
+    ) -> bool:
+        """Atomically write kv ONLY when (expected_account, expected_gen) matches active owner inside transaction."""
+        with self._mu:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if check_db_account:
+                    ok = self._owner_matches_locked(expected_account, expected_gen)
+                else:
+                    ok = (
+                        (expected_gen is None or int(expected_gen) == self._active_gen)
+                        and (not expected_account or not self._active_account or self._active_account == expected_account)
+                    )
+                if not ok:
+                    self._db.execute("ROLLBACK")
+                    return False
+                self._db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (key, value))
+                self._db.execute("COMMIT")
+                return True
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
     def drop(self, key: str) -> None:
         with self._mu:
             self._db.execute("DELETE FROM kv WHERE key=?", (key,))
 
-    def wipe(self, *, allow_locked: bool = False) -> None:
+    def wipe(
+        self,
+        *,
+        allow_locked: bool = False,
+        extra_lock_check: Optional[Callable[[], None]] = None,
+    ) -> None:
         with self._mu:
-            if not allow_locked:
-                lock_row = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
-                if lock_row and lock_row[0]:
-                    raise BackendError(
-                        "当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）",
-                        "config",
-                    )
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                for t in ("messages", "chats", "names", "media", "recalled_archive", "raw_frames", "tombstones"):
+                if not allow_locked:
+                    lock_row = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
+                    if lock_row and lock_row[0]:
+                        raise BackendError(
+                            "当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）",
+                            "config",
+                        )
+                    if callable(extra_lock_check):
+                        extra_lock_check()
+                    else:
+                        core_locks = _read_core_strict_locks(os.path.dirname(self.path))
+                        if core_locks:
+                            raise BackendError(
+                                "当前共享数据目录核心库已建立严格账号锁（已绑定 %s），禁止隐式换号清库"
+                                % (core_locks[0].get("account_id") or ""),
+                                "config",
+                            )
+                for t in ("messages", "chats", "names", "media", "recalled_archive",
+                          "raw_frames", "tombstones", "message_id_aliases"):
                     self._db.execute("DELETE FROM " + t)
                 self._db.execute("UPDATE raw_frames_stats SET row_count = 0, total_bytes = 0 WHERE id = 1")
                 self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'hub_stuck', 'groups_at', "
@@ -744,18 +912,94 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
 
-    def _tombstone_row_locked(self, account_id: str, chat_id: str, message_id: str) -> Optional[tuple]:
+    def _expand_alias_ids_locked(self, account_id: str, chat_id: str, candidate_ids: Sequence[str]) -> List[str]:
+        """Resolve all persisted bidirectional alias IDs (hub_id / hub-<hash> / server_id) for candidate_ids."""
         acct = str(account_id or "")
+        cid = str(chat_id or "")
+        seen: List[str] = []
+        queue: List[str] = []
+        for raw in candidate_ids:
+            s = str(raw or "").strip()
+            if s and s not in seen:
+                seen.append(s)
+                queue.append(s)
+        if not cid or not queue:
+            return seen
+        while queue:
+            cur = queue.pop(0)
+            rows = self._db.execute(
+                "SELECT alias_id, canonical_id FROM message_id_aliases "
+                "WHERE (account_id=? OR account_id='') AND chat_id=? AND (alias_id=? OR canonical_id=?)",
+                (acct, cid, cur, cur),
+            ).fetchall()
+            for a_id, c_id in rows:
+                for nxt in (str(a_id or "").strip(), str(c_id or "").strip()):
+                    if nxt and nxt not in seen:
+                        seen.append(nxt)
+                        queue.append(nxt)
+        return seen
+
+    def _record_aliases_locked(self, account_id: str, chat_id: str, ids: Sequence[str]) -> List[str]:
+        """Persist alias mappings linking all equivalent message IDs (server_id, hub_id, hub-<hash>)."""
+        acct = str(account_id or "")
+        cid = str(chat_id or "")
+        clean = list(dict.fromkeys(str(x or "").strip() for x in ids if str(x or "").strip()))
+        if not cid or len(clean) < 2:
+            return clean
+        expanded = self._expand_alias_ids_locked(acct, cid, clean)
+        # Prefer a real non-synthetic server id as canonical when available, else first key.
+        canonical = next((x for x in expanded if not x.startswith("hub-") and x.isdigit()), expanded[0])
+        for aid in expanded:
+            if aid != canonical:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO message_id_aliases (account_id, chat_id, alias_id, canonical_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (acct, cid, aid, canonical),
+                )
+        return expanded
+
+    def _tombstone_row_locked(
+        self,
+        account_id: str,
+        chat_id: str,
+        message_id: str,
+        *,
+        alias_ids: Sequence[str] = (),
+    ) -> Optional[tuple]:
+        acct = str(account_id or "")
+        cid = str(chat_id or "")
+        all_ids = self._expand_alias_ids_locked(acct, cid, [message_id, *alias_ids])
+        if not all_ids:
+            return None
+        ph = ",".join("?" * len(all_ids))
         row = self._db.execute(
-            "SELECT notice, recalled_at FROM tombstones WHERE account_id=? AND chat_id=? AND message_id=?",
-            (acct, chat_id, message_id),
+            "SELECT notice, recalled_at FROM tombstones WHERE account_id=? AND chat_id=? AND message_id IN (" + ph + ") LIMIT 1",
+            (acct, cid, *all_ids),
         ).fetchone()
         if row is not None or not acct:
             return row
         return self._db.execute(
-            "SELECT notice, recalled_at FROM tombstones WHERE account_id='' AND chat_id=? AND message_id=?",
-            (chat_id, message_id),
+            "SELECT notice, recalled_at FROM tombstones WHERE account_id='' AND chat_id=? AND message_id IN (" + ph + ") LIMIT 1",
+            (cid, *all_ids),
         ).fetchone()
+
+    def _write_tombstone_keys_locked(
+        self,
+        acct: str,
+        cid: str,
+        keys: Sequence[str],
+        notice: str,
+        rec_ts: int,
+    ) -> None:
+        for k in dict.fromkeys(str(x or "").strip() for x in keys if str(x or "").strip()):
+            self._db.execute(
+                """INSERT INTO tombstones (account_id, chat_id, message_id, notice, recalled_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET
+                     notice = CASE WHEN tombstones.notice = '' THEN excluded.notice ELSE tombstones.notice END,
+                     recalled_at = CASE WHEN tombstones.recalled_at = 0 THEN excluded.recalled_at ELSE tombstones.recalled_at END""",
+                (acct, cid, k, notice, rec_ts),
+            )
 
     def add_tombstone(
         self,
@@ -765,6 +1009,7 @@ class Store:
         account_id: str = "",
         notice: str = "[撤回了一条消息]",
         recalled_at: int = 0,
+        alias_ids: Sequence[str] = (),
         expected_account: Optional[str] = None,
         expected_gen: Optional[int] = None,
     ) -> bool:
@@ -773,31 +1018,40 @@ class Store:
             return False
         clean_notice = str(notice or "").strip() or "[撤回了一条消息]"
         rec_ts = int(recalled_at or time.time())
+        acct_used = ""
+        all_keys: List[str] = []
         with self._mu:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 if not self._owner_matches_locked(expected_account, expected_gen):
                     self._db.execute("ROLLBACK")
                     return False
-                acct = str(account_id or expected_account or self._active_account or "")
-                self._db.execute(
-                    """INSERT INTO tombstones (account_id, chat_id, message_id, notice, recalled_at)
-                       VALUES (?, ?, ?, ?, ?)
-                       ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET
-                         notice = CASE WHEN tombstones.notice = '' THEN excluded.notice ELSE tombstones.notice END,
-                         recalled_at = CASE WHEN tombstones.recalled_at = 0 THEN excluded.recalled_at ELSE tombstones.recalled_at END""",
-                    (acct, cid, mid, clean_notice, rec_ts),
-                )
+                acct_used = str(account_id or expected_account or self._active_account or "")
+                all_keys = self._record_aliases_locked(acct_used, cid, [mid, *alias_ids])
+                self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
                 self._db.execute("COMMIT")
-                return True
             except Exception:
                 self._db.execute("ROLLBACK")
                 raise
+        try:
+            from openmate_core import spill as _spill
+            for k in all_keys or [mid]:
+                _spill.invalidate_chat_spills(acct_used, cid, message_id=k)
+        except Exception:
+            pass
+        return True
 
-    def get_tombstone(self, chat_id: str, message_id: str, *, account_id: str = "") -> Optional[dict]:
+    def get_tombstone(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        account_id: str = "",
+        alias_ids: Sequence[str] = (),
+    ) -> Optional[dict]:
         with self._mu:
             acct = str(account_id or self._active_account or "")
-            row = self._tombstone_row_locked(acct, str(chat_id or ""), str(message_id or ""))
+            row = self._tombstone_row_locked(acct, str(chat_id or ""), str(message_id or ""), alias_ids=alias_ids)
         if row is None:
             return None
         return {"notice": str(row[0] or "[撤回了一条消息]"), "recalled_at": int(row[1] or 0)}
@@ -810,55 +1064,68 @@ class Store:
         account_id: str = "",
         notice: str = "[撤回了一条消息]",
         recalled_at: int = 0,
+        alias_ids: Sequence[str] = (),
         expected_account: Optional[str] = None,
         expected_gen: Optional[int] = None,
     ) -> Tuple[bool, Optional[dict], int, bool]:
-        """Atomically persist an irreversible tombstone AND rewrite any existing message row to a clean tombstone.
+        """Atomically persist an irreversible dual-key tombstone AND rewrite any matching message row to a tombstone.
 
         Returns (accepted, updated_event_or_None, position, was_delivered).
-        If the target message has not arrived yet, the tombstone is still persisted so any late arrival is tombstoned.
+        If the target message has not arrived yet, tombstones for ALL known alias keys are persisted so any late
+        arrival under either Hub local ID or WeChat server ID is blocked and tombstoned immediately.
         """
         cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
         if not cid or not mid:
             return False, None, 0, False
         clean_notice = str(notice or "").strip() or "[撤回了一条消息]"
         rec_ts = int(recalled_at or time.time())
+        acct_used = ""
+        all_keys: List[str] = []
+        result_tuple: Tuple[bool, Optional[dict], int, bool] = (True, None, 0, False)
         with self._mu:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 if not self._owner_matches_locked(expected_account, expected_gen):
                     self._db.execute("ROLLBACK")
                     return False, None, 0, False
-                acct = str(account_id or expected_account or self._active_account or "")
-                self._db.execute(
-                    """INSERT INTO tombstones (account_id, chat_id, message_id, notice, recalled_at)
-                       VALUES (?, ?, ?, ?, ?)
-                       ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET
-                         notice = CASE WHEN tombstones.notice = '' THEN excluded.notice ELSE tombstones.notice END,
-                         recalled_at = CASE WHEN tombstones.recalled_at = 0 THEN excluded.recalled_at ELSE tombstones.recalled_at END""",
-                    (acct, cid, mid, clean_notice, rec_ts),
-                )
+                acct_used = str(account_id or expected_account or self._active_account or "")
+                all_keys = self._record_aliases_locked(acct_used, cid, [mid, *alias_ids])
+                self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
+                ph = ",".join("?" * len(all_keys))
                 row = self._db.execute(
-                    "SELECT body, position, delivered, chat FROM messages WHERE id=?",
-                    (mid,),
+                    "SELECT id, body, position, delivered, chat FROM messages WHERE chat=? AND id IN (" + ph + ") LIMIT 1",
+                    (cid, *all_keys),
                 ).fetchone()
-                if row is None or str(row[3] or "") != cid:
+                if row is None:
                     self._db.execute("COMMIT")
-                    return True, None, 0, False
-                old = json.loads(row[0])
-                pos = int(row[1] or 0)
-                delivered = bool(row[2])
-                new_ev = _tombstone_event(old, notice=clean_notice, recalled_at=rec_ts)
-                if new_ev != old:
-                    self._db.execute(
-                        "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
-                        (json.dumps(new_ev, ensure_ascii=False), mid),
-                    )
-                self._db.execute("COMMIT")
-                return True, new_ev, pos, delivered
+                    result_tuple = (True, None, 0, False)
+                else:
+                    found_id = str(row[0] or mid)
+                    old = json.loads(row[1])
+                    pos = int(row[2] or 0)
+                    delivered = bool(row[3])
+                    old_aliases = _event_alias_ids(old)
+                    if old_aliases:
+                        all_keys = self._record_aliases_locked(acct_used, cid, [*all_keys, *old_aliases])
+                        self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
+                    new_ev = _tombstone_event(old, notice=clean_notice, recalled_at=rec_ts)
+                    if new_ev != old:
+                        self._db.execute(
+                            "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
+                            (json.dumps(new_ev, ensure_ascii=False), found_id),
+                        )
+                    self._db.execute("COMMIT")
+                    result_tuple = (True, new_ev, pos, delivered)
             except Exception:
                 self._db.execute("ROLLBACK")
                 raise
+        try:
+            from openmate_core import spill as _spill
+            for k in all_keys or [mid]:
+                _spill.invalidate_chat_spills(acct_used, cid, message_id=k)
+        except Exception:
+            pass
+        return result_tuple
 
     def add_message(
         self,
@@ -869,8 +1136,9 @@ class Store:
         expected_account: Optional[str] = None,
         expected_gen: Optional[int] = None,
     ) -> Tuple[bool, int]:
-        """Keep a message (once) with transactional owner-generation and tombstone enforcement; (new, position)."""
+        """Keep a message (once) with transactional owner-gen, alias recording, and dual-key tombstone enforcement."""
         mid, chat, at = str(ev.get("id") or ""), str(ev.get("chat") or ""), int(ev.get("at") or 0)
+        aliases = _event_alias_ids(ev)
         with self._mu:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -878,7 +1146,13 @@ class Store:
                     self._db.execute("ROLLBACK")
                     return False, 0
                 acct = str(expected_account or self._active_account or "")
-                tomb = self._tombstone_row_locked(acct, chat, mid)
+                expanded = self._record_aliases_locked(acct, chat, aliases)
+                tomb = self._tombstone_row_locked(acct, chat, mid, alias_ids=expanded)
+                if tomb is not None:
+                    # Complete dual-key tombstones for ALL aliases (server_id + hub_id + hub-<hash>) atomically.
+                    self._write_tombstone_keys_locked(
+                        acct, chat, expanded, str(tomb[0] or "[撤回了一条消息]"), int(tomb[1] or 0)
+                    )
                 row = self._db.execute("SELECT position FROM messages WHERE id=?", (mid,)).fetchone()
                 if row:
                     self._db.execute("COMMIT")
@@ -921,7 +1195,7 @@ class Store:
                     return False
                 if not allow_overwrite_tombstone and not ev.get("recalled"):
                     acct = str(expected_account or self._active_account or "")
-                    if self._tombstone_row_locked(acct, chat, mid) is not None:
+                    if self._tombstone_row_locked(acct, chat, mid, alias_ids=_event_alias_ids(ev)) is not None:
                         self._db.execute("ROLLBACK")
                         return False
                     cur = self._db.execute("SELECT body FROM messages WHERE id=?", (mid,)).fetchone()
@@ -933,12 +1207,56 @@ class Store:
                         if cur_ev.get("recalled"):
                             self._db.execute("ROLLBACK")
                             return False
+                acct_a = str(expected_account or self._active_account or "")
+                self._record_aliases_locked(acct_a, chat, _event_alias_ids(ev))
                 cur_u = self._db.execute(
                     "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
                     (json.dumps(ev, ensure_ascii=False), mid),
                 )
                 self._db.execute("COMMIT")
                 return (cur_u.rowcount or 0) == 1
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def bump_message_version(
+        self,
+        mid: str,
+        expected_version: int,
+        *,
+        expected_account: Optional[str] = None,
+        expected_gen: Optional[int] = None,
+    ) -> Optional[int]:
+        """Atomically increment row_version for an in-place media enrichment update; returns new version or None."""
+        with self._mu:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._owner_matches_locked(expected_account, expected_gen):
+                    self._db.execute("ROLLBACK")
+                    return None
+                row = self._db.execute(
+                    "SELECT chat, body, row_version FROM messages WHERE id=?",
+                    (mid,),
+                ).fetchone()
+                if row is None or int(row[2] or 1) != int(expected_version):
+                    self._db.execute("ROLLBACK")
+                    return None
+                chat = str(row[0] or "")
+                try:
+                    ev = json.loads(row[1])
+                except ValueError:
+                    ev = {}
+                acct = str(expected_account or self._active_account or "")
+                if ev.get("recalled") or self._tombstone_row_locked(acct, chat, mid, alias_ids=_event_alias_ids(ev)) is not None:
+                    self._db.execute("ROLLBACK")
+                    return None
+                nxt = int(expected_version) + 1
+                u = self._db.execute(
+                    "UPDATE messages SET row_version=? WHERE id=? AND row_version=?",
+                    (nxt, mid, int(expected_version)),
+                )
+                self._db.execute("COMMIT")
+                return nxt if (u.rowcount or 0) == 1 else None
             except Exception:
                 self._db.execute("ROLLBACK")
                 raise
@@ -962,7 +1280,7 @@ class Store:
                     self._db.execute("ROLLBACK")
                     return False
                 acct = str(account_id or self._active_account or "")
-                if self._tombstone_row_locked(acct, chat_id, mid) is not None:
+                if self._tombstone_row_locked(acct, chat_id, mid, alias_ids=_event_alias_ids(new_ev)) is not None:
                     self._db.execute("ROLLBACK")
                     return False
                 ra = self._db.execute(
@@ -996,8 +1314,18 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
 
-    def message_with_version(self, mid: str) -> Optional[Tuple[dict, int, int]]:
+    def message_with_version(
+        self,
+        mid: str,
+        *,
+        expected_account: Optional[str] = None,
+        expected_gen: Optional[int] = None,
+    ) -> Optional[Tuple[dict, int, int]]:
         with self._mu:
+            if (expected_account is not None or expected_gen is not None) and not self._owner_matches_locked(
+                expected_account, expected_gen
+            ):
+                return None
             row = self._db.execute("SELECT body, position, row_version FROM messages WHERE id=?", (mid,)).fetchone()
         return (json.loads(row[0]), int(row[1]), int(row[2] or 1)) if row else None
 
@@ -1261,31 +1589,35 @@ class Store:
     # ---- append-only cold archive of sanitized raw message frames (transactional dedup + hard cap) ----
 
     def _evict_raw_frames_locked(self, max_rows: int, max_bytes: int) -> int:
-        """Incrementally evict oldest raw_frames inside an active SQLite transaction while maintaining stats."""
+        """Incrementally evict ONLY the minimal oldest prefix needed to satisfy max_rows and max_bytes."""
         deleted = 0
         st = self._db.execute("SELECT row_count, total_bytes FROM raw_frames_stats WHERE id = 1").fetchone()
         rc = int(st[0] or 0) if st else 0
         tb = int(st[1] or 0) if st else 0
         while (max_rows > 0 and rc > max_rows) or (max_bytes > 0 and tb > max_bytes):
             over_rows = max(0, rc - max_rows) if max_rows > 0 else 0
-            batch_n = max(1, min(over_rows if over_rows > 0 else 64, 500))
-            victims = self._db.execute(
+            fetch_n = max(1, min(max(over_rows, 64), 500))
+            candidates = self._db.execute(
                 "SELECT seq, payload_bytes FROM raw_frames ORDER BY seq ASC LIMIT ?",
-                (batch_n,),
+                (fetch_n,),
             ).fetchall()
-            if not victims:
+            if not candidates:
                 rc, tb = 0, 0
                 break
-            seqs = [int(v[0]) for v in victims]
-            freed_b = sum(int(v[1] or 0) for v in victims)
+            seqs: List[int] = []
+            for seq_val, pbytes_val in candidates:
+                if not ((max_rows > 0 and rc > max_rows) or (max_bytes > 0 and tb > max_bytes)):
+                    break
+                seqs.append(int(seq_val))
+                rc = max(0, rc - 1)
+                tb = max(0, tb - int(pbytes_val or 0))
+            if not seqs:
+                break
             self._db.execute(
                 "DELETE FROM raw_frames WHERE seq IN (%s)" % ",".join("?" * len(seqs)),
                 seqs,
             )
-            gone = len(seqs)
-            deleted += gone
-            rc = max(0, rc - gone)
-            tb = max(0, tb - freed_b)
+            deleted += len(seqs)
         self._db.execute(
             "INSERT OR REPLACE INTO raw_frames_stats (id, row_count, total_bytes) VALUES (1, ?, ?)",
             (rc, tb),
@@ -1312,7 +1644,9 @@ class Store:
         mid = str(message_id or "")
         if not cid or not mid:
             return 0
+        raw_truncated = _has_truncation_flag(payload) if isinstance(payload, dict) else False
         clean, was_lossy = sanitize_frame_checked(payload, source=src)
+        was_lossy = bool(was_lossy or raw_truncated or _has_truncation_flag(clean))
         encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
         enc_bytes = len(encoded.encode("utf-8"))
         if enc_bytes > RAW_FRAME_JSON_MOST:
@@ -1407,7 +1741,7 @@ class Store:
                     "message_id": str(mid),
                     "received_at": float(r_at or 0.0),
                     "payload": payload if isinstance(payload, dict) else {},
-                    "lossy": bool(lossy) or (isinstance(payload, dict) and bool(payload.get("truncated"))),
+                    "lossy": bool(lossy) or (isinstance(payload, dict) and _has_truncation_flag(payload)),
                 }
             if len(rows) < step:
                 break
@@ -1493,7 +1827,7 @@ def parse_raw_frame(
     Returns a dict of normalized display fields (type, text, parent, quoted_sender, quoted_text,
     content, quotable) or None when the frame carries no displayable update (e.g. a recall frame).
     """
-    if not isinstance(payload, dict) or payload.get("truncated"):
+    if not isinstance(payload, dict) or _has_truncation_flag(payload):
         return None
     if source == "hub" and isinstance(payload.get("msg"), dict):
         ex_media = (existing or {}).get("media")
@@ -1643,15 +1977,25 @@ def reproject_messages(
                 else:
                     stats["unchanged"] += 1
                 continue
+            frame_lossy = bool(fr.get("lossy")) or _has_truncation_flag(fr.get("payload")) or _has_truncation_flag(patch)
+            old_text = str(old.get("text") or "")
+            old_has_complete_text = bool(old_text) and not _is_placeholder_text(old_text)
             new = dict(old)
             for field in ("type", "text", "content", "quotable"):
                 if field in patch and patch[field] is not None:
                     new[field] = patch[field]
-            # Preserve existing quote payloads: never wipe non-empty quote fields with empty strings.
+            # Preserve existing non-empty quote payloads: NEVER wipe or downgrade non-empty quote fields.
             for qfield in ("parent", "quoted_sender", "quoted_text"):
+                old_q = str(old.get(qfield) or "")
                 if qfield in patch and patch[qfield] is not None:
                     val = str(patch[qfield])
-                    if val or not str(old.get(qfield) or ""):
+                    if old_q:
+                        # Never overwrite an existing non-empty quote with empty, shorter, or lossy values.
+                        if (not val) or frame_lossy or len(val) < len(old_q):
+                            new[qfield] = old_q
+                        else:
+                            new[qfield] = val
+                    else:
                         new[qfield] = val
             # Preserve local SYSTEM notices (e.g. "处理中...") against being flipped back to TEXT.
             if _is_local_notice_row(old) and str(new.get("type") or "") != "SYSTEM":
@@ -1663,14 +2007,24 @@ def reproject_messages(
                     rendered = wm.render(new, st)
                     if rendered:
                         new["text"] = rendered
-            # Information-completeness guard: never let a lossy/truncated frame overwrite longer valid text.
-            old_text = str(old.get("text") or "")
+            # Information-completeness guard:
+            # - Lossy/truncated frames NEVER overwrite existing complete non-placeholder text.
+            # - Non-lossy frames NEVER downgrade existing complete text to empty/placeholder, and default
+            #   reprojection NEVER replaces longer valid text with shorter text.
             new_text = str(new.get("text") or "")
-            if fr.get("lossy") and old_text and not _is_placeholder_text(old_text) and len(new_text) < len(old_text):
-                stats["skipped_lossy"] += 1
-                continue
+            if old_has_complete_text:
+                if frame_lossy:
+                    stats["skipped_lossy"] += 1
+                    continue
+                if _is_placeholder_text(new_text) or (not callable(parser) and len(new_text) < len(old_text)):
+                    new["text"] = old_text
+                    if len(str(new.get("content") or "")) < len(str(old.get("content") or "")):
+                        new["content"] = old.get("content", "")
             if new == old:
-                stats["unchanged"] += 1
+                if frame_lossy:
+                    stats["skipped_lossy"] += 1
+                else:
+                    stats["unchanged"] += 1
                 continue
             # Atomic optimistic writeback: rejects concurrent recall/tombstone, version change, or owner switch.
             committed = store.compare_and_replace_reprojected(
@@ -1684,7 +2038,11 @@ def reproject_messages(
                 continue
             stats["updated"] += 1
             if callable(on_updated):
-                on_updated(new, pos)
+                new_ver = row_ver + 1
+                try:
+                    on_updated(new, pos, new_ver)  # type: ignore[misc]
+                except TypeError:
+                    on_updated(new, pos)
         except Exception:
             stats["errors"] += 1
             log.warning("reproject_messages isolated error on message %s", mid, exc_info=True)
@@ -1757,9 +2115,17 @@ class WeChatBackend(Backend):
         self._closed = False
         self._groups_full_at = 0.0  # the last time the contacts' group list was read (this run)
         self._ready_for: Optional[Native] = None  # the program that has the sign-in (restored or just signed in)
+        self._login_in_progress = False  # freezes production writes while a QR sign-in candidate is active
+        self._login_native: Optional[Native] = None  # isolated candidate native process during QR sign-in
         # pictures, voice notes, videos and files, fetched into data/media (see media.py)
-        self.fetcher = wm.Fetcher(media_dir, self.store.db, self._media_call, self._media_fetched,
-                                  voice_cmd=voice_cmd)
+        self.fetcher = wm.Fetcher(
+            media_dir,
+            self.store.db,
+            self._media_call,
+            self._media_fetched,
+            voice_cmd=voice_cmd,
+            owner_check=self._is_active_owner,
+        )
         self._pruned_at = 0.0
         self._retention_pruned_at = 0.0
         self._last_sync_at = 0.0
@@ -1782,9 +2148,33 @@ class WeChatBackend(Backend):
         n = self._ready_for
         return str((getattr(n, "account", "") if n is not None else "") or self.store.get("hub_account") or "")
 
+    def _is_active_owner(self, owner: str, auth_gen: Optional[int]) -> bool:
+        """Verify that (owner, auth_gen) still matches the active signed-in session and store owner."""
+        with self._auth_mu:
+            if self._signed_out:
+                return False
+            if auth_gen is not None and int(auth_gen) != self._auth_generation:
+                return False
+            if owner:
+                cur_me = self.me or self.store.get("account")
+                if cur_me and cur_me != owner:
+                    return False
+                act_acct, act_gen = self.store.active_owner()
+                if act_acct and act_acct != owner:
+                    return False
+                if auth_gen is not None and act_gen != int(auth_gen):
+                    return False
+            return True
+
     @property
     def forbids_account_switch(self) -> bool:  # type: ignore[override]
-        return bool(self.hub_url) or bool(self._strict_locked_account())
+        if self.hub_url:
+            return True
+        try:
+            return bool(self._strict_locked_account())
+        except BackendError:
+            # Fail-closed: if core account_locks cannot be queried, NEVER allow implicit account switch or wipe.
+            return True
 
     @property
     def supports_client_id(self) -> bool:  # type: ignore[override]
@@ -1794,38 +2184,12 @@ class WeChatBackend(Backend):
         return HUB_WRITE_POLICY if self.hub_url else NATIVE_WRITE_POLICY
 
     def _core_strict_locks(self) -> List[Dict[str, str]]:
-        """Read-only inspection of openmate.db account_locks in the same data_dir so even standalone native
-        re-instantiation cannot implicitly wipe a shared directory that previously established a strict lock."""
-        db_path = os.path.join(self._data_dir, "openmate.db")
-        if not os.path.isfile(db_path):
-            return []
-        conn = None
-        try:
-            conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True, timeout=2.0)
-            rows = conn.execute(
-                "SELECT backend_id, core_account_id, remote_user_id, hub_slot "
-                "FROM account_locks WHERE strict_no_wipe = 1"
-            ).fetchall()
-            return [
-                {
-                    "backend_id": str(r[0] or ""),
-                    "account_id": str(r[1] or r[2] or ""),
-                    "remote_user_id": str(r[2] or ""),
-                    "hub_slot": str(r[3] or ""),
-                }
-                for r in rows if (r[1] or r[2])
-            ]
-        except sqlite3.Error:
-            return []
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
+        """Fail-closed read-only inspection of openmate.db account_locks in the same data_dir."""
+        return _read_core_strict_locks(self._data_dir)
 
     def _strict_locked_account(self) -> str:
-        """Return the strictly locked account_id in this shared data directory ('' if never strictly locked)."""
+        """Return the strictly locked account_id in this shared data directory ('' if never strictly locked).
+        Raises BackendError('config') fail-closed if openmate.db lock inspection fails."""
         local = self.store.strict_lock_info()
         if local and local.get("account_id"):
             return str(local["account_id"])
@@ -1844,7 +2208,8 @@ class WeChatBackend(Backend):
         return ""
 
     def verify_identity(self, *, for_write: bool = False) -> Optional[IdentityProof]:
-        """Authoritative account proof for core's four-tuple account_locks check (Hub mode only)."""
+        """Authoritative account proof for core's four-tuple account_locks check (Hub mode only).
+        Strictly trusts the detail endpoint's returned slot id (never falls back to list-selected slot)."""
         if not self.hub_url:
             return None
         n = self._ready_for
@@ -1853,13 +2218,14 @@ class WeChatBackend(Backend):
         r = self._call(n, "account_check", 10)
         own = str(r.get("own_username") or "")
         auth = bool(r.get("authenticated"))
-        slot = str(r.get("hub_account") or getattr(n, "account", "") or self.store.get("hub_account") or "")
+        slot = str(r.get("hub_account") or "").strip()
+        slot_ok = bool(slot) and not bool(r.get("slot_mismatch"))
         return IdentityProof(
             user_id=own,
             tenant_id="",
             account_slot=slot,
             session_user_id=own,
-            bootstrapped=bool(auth and own),
+            bootstrapped=bool(auth and own and slot_ok),
             display_name=self.me_name or own,
         )
 
@@ -1983,7 +2349,10 @@ class WeChatBackend(Backend):
         except NativeError as e:
             if e.kind in ("expired", "signed_out"):
                 raise CredentialsExpired(EXPIRED if e.kind == "expired" else "微信还没登录")
-            raise BackendError(e.message, {"input": "rejected", "unsupported": "unsupported"}.get(e.kind, "unknown"))
+            raise BackendError(
+                e.message,
+                {"input": "rejected", "unsupported": "unsupported", "config": "config"}.get(e.kind, "unknown"),
+            )
 
     def _persist(self, state: Dict[str, Any], epoch: Optional[int] = None) -> bool:
         """The program renewed the sign-in: seal it before it is used (not one from before a sign-out)."""
@@ -2020,24 +2389,117 @@ class WeChatBackend(Backend):
 
     def close(self) -> None:
         self._closed = True
+        self._login_in_progress = False
         self.fetcher.close()
+        ln = self._login_native
+        self._login_native = None
+        if ln is not None:
+            try:
+                ln.close()
+            except Exception:
+                pass
         n = self._native
         if n is not None:
             n.close()
         self.store.close()
 
+    @staticmethod
+    def _destroy_native_candidate(cand: Optional[Native]) -> None:
+        """Immediately log out and terminate a rejected native login candidate so its session can never send."""
+        if cand is None:
+            return
+        try:
+            if cand.alive():
+                try:
+                    cand.call("logout", timeout=5)
+                except Exception:
+                    pass
+        finally:
+            try:
+                cand.close()
+            except Exception:
+                pass
+
     # ---------------------------------------------------------------- sign-in
 
     def login_start(self) -> LoginQR:
-        n = self._link(restore=False, wait=5.0)  # a sign-in step answers the hub within 10 s
-        self._begin_sign_in(n)
-        device = self._device or (self._state or {}).get("device")  # the same computer as before, when known
-        r = self._call(n, "login_start", 9, device=device)
+        if self.hub_url:
+            n = self._link(restore=False, wait=5.0)
+            self._begin_sign_in(n)
+            device = self._device or (self._state or {}).get("device")
+            r = self._call(n, "login_start", 9, device=device)
+            self._keep_device(r.get("device"))
+            return LoginQR(url=str(r.get("qr") or ""), state="qr")
+        if self._closed:
+            raise BackendError("扩展正在关闭", "unreachable")
+        # Freeze production writes while QR login is active.
+        # If a live production session already exists, isolate QR login on a dedicated candidate process so
+        # production _native/_ready_for/_state remain untouched on rejection; otherwise bind to a fresh unready process.
+        with self._mu:
+            prev_cand = self._login_native
+            self._login_native = None
+            has_live_prod = bool(self._native is not None and self._native.alive() and self._ready_for is self._native)
+            self._login_in_progress = True
+        if prev_cand is not None and prev_cand is not self._native:
+            self._destroy_native_candidate(prev_cand)
+        if has_live_prod:
+            cand = Native(self._path(5.0), self._persist)
+            cand.epoch = -1  # candidate never seals rotated credentials until formally adopted
+            try:
+                cand.start()
+            except NativeGone as e:
+                self._destroy_native_candidate(cand)
+                with self._mu:
+                    self._login_in_progress = False
+                raise BackendError(e.message, "unreachable")
+            except NativeError as e:
+                self._destroy_native_candidate(cand)
+                with self._mu:
+                    self._login_in_progress = False
+                raise BackendError(e.message, "config")
+            except OSError as e:
+                self._destroy_native_candidate(cand)
+                with self._mu:
+                    self._login_in_progress = False
+                raise BackendError("微信组件启动不了：%s" % e, "config")
+        else:
+            try:
+                cand = self._link(restore=False, wait=5.0)
+            except Exception:
+                with self._mu:
+                    self._login_in_progress = False
+                raise
+            with self._mu:
+                if self._ready_for is cand:
+                    self._ready_for = None
+            self._begin_sign_in(cand)
+        try:
+            device = self._device or (self._state or {}).get("device")
+            r = self._call(cand, "login_start", 9, device=device)
+        except Exception:
+            self._destroy_native_candidate(cand)
+            with self._mu:
+                if self._native is cand:
+                    self._native = None
+                if self._ready_for is cand:
+                    self._ready_for = None
+                if self._login_native is cand:
+                    self._login_native = None
+                self._login_in_progress = False
+            raise
         self._keep_device(r.get("device"))
+        with self._mu:
+            self._login_native = cand
         return LoginQR(url=str(r.get("qr") or ""), state="qr")
 
     def login_poll(self, state: str) -> str:
-        n = self._link(restore=False, wait=1.0)
+        if self.hub_url:
+            n = self._link(restore=False, wait=1.0)
+        else:
+            with self._mu:
+                n = self._login_native
+            if n is None or not n.alive():
+                return "expired"
         try:
             r = n.call("login_poll", timeout=9)
         except NativeGone as e:
@@ -2053,16 +2515,137 @@ class WeChatBackend(Backend):
         return {"pending": "waiting", "cancelled": "expired", "rejected": "expired"}.get(s, s)
 
     def login_finish(self, state: str) -> LoginDone:
-        n = self._link(restore=False, wait=1.0)
-        r = self._call(n, "login_finish", 9)
+        if self.hub_url:
+            n = self._link(restore=False, wait=1.0)
+            r = self._call(n, "login_finish", 9)
+            st = r.get("state")
+            if not isinstance(st, dict):
+                raise BackendError("登录完成了，但没有拿到登录信息", "unknown")
+            acct = self._adopt(r.get("account") or {})
+            self._state = st
+            self._keep_device(st.get("device"))
+            self._mark_ready(n)
+            return LoginDone(credentials={"v": 1, "state": st}, account=acct)
+
+        with self._mu:
+            cand = self._login_native
+        if cand is None or not cand.alive():
+            with self._mu:
+                self._login_native = None
+                self._login_in_progress = False
+            raise BackendError("没有进行中的扫码登录", "unknown")
+
+        try:
+            locked_acct = self._strict_locked_account()
+            call_kw: Dict[str, Any] = {}
+            if locked_acct:
+                call_kw["expected_account"] = locked_acct
+            r = self._call(cand, "login_finish", 9, **call_kw)
+        except Exception:
+            self._destroy_native_candidate(cand)
+            with self._mu:
+                if self._login_native is cand:
+                    self._login_native = None
+                self._login_in_progress = False
+            raise
+
         st = r.get("state")
         if not isinstance(st, dict):
+            self._destroy_native_candidate(cand)
+            with self._mu:
+                if self._login_native is cand:
+                    self._login_native = None
+                self._login_in_progress = False
             raise BackendError("登录完成了，但没有拿到登录信息", "unknown")
-        self._state = st
+
+        raw_acct = r.get("account") or {}
+        uid = str(raw_acct.get("id") or "")
+        uname = str(raw_acct.get("name") or uid)
+        if locked_acct and uid and uid != locked_acct:
+            # Strict account lock refused conflicting account B: immediately destroy candidate native B session
+            # without ever exposing B as production _native/_ready_for/_state!
+            self._destroy_native_candidate(cand)
+            with self._mu:
+                if self._native is cand:
+                    self._native = None
+                if self._ready_for is cand:
+                    self._ready_for = None
+                if self._login_native is cand:
+                    self._login_native = None
+                self._login_in_progress = False
+            raise BackendError(
+                "当前共享数据目录已建立严格账号锁（已绑定 %s），禁止切换到 %s；已终止冲突原生会话"
+                % (locked_acct, uid),
+                "config",
+            )
+
         self._keep_device(st.get("device"))
-        self._mark_ready(n)
-        acct = self._adopt(r.get("account") or {})
-        return LoginDone(credentials={"v": 1, "state": st}, account=acct)
+        committed = [False]
+
+        def take() -> Account:
+            with self._mu:
+                if self._closed:
+                    self._destroy_native_candidate(cand)
+                    if self._login_native is cand:
+                        self._login_native = None
+                    self._login_in_progress = False
+                    raise BackendError("扩展正在关闭", "unreachable")
+                prev_link = self._native
+                prev_ready = self._ready_for
+                prev_state = self._state
+            with self._auth_mu:
+                prev_me, prev_me_name, prev_signed_out = self.me, self.me_name, self._signed_out
+            try:
+                adopted = self._adopt(raw_acct)
+                self._begin_sign_in(cand)
+                with self._mu:
+                    self._state = st
+                    self._native = cand
+                    self._ready_for = cand
+                    if self._login_native is cand:
+                        self._login_native = None
+                    self._login_in_progress = False
+                committed[0] = True
+            except Exception:
+                with self._mu:
+                    if self._native is cand:
+                        self._native = prev_link
+                    if self._ready_for is cand:
+                        self._ready_for = prev_ready
+                    self._state = prev_state
+                    if self._login_native is cand:
+                        self._login_native = None
+                    self._login_in_progress = False
+                with self._auth_mu:
+                    self.me, self.me_name, self._signed_out = prev_me, prev_me_name, prev_signed_out
+                self._destroy_native_candidate(cand)
+                raise
+            if prev_link is not None and prev_link is not cand:
+                try:
+                    prev_link.close()
+                except Exception:
+                    pass
+            return adopted
+
+        def drop() -> None:
+            if committed[0]:
+                return
+            self._destroy_native_candidate(cand)
+            with self._mu:
+                if self._native is cand:
+                    self._native = None
+                if self._ready_for is cand:
+                    self._ready_for = None
+                if self._login_native is cand:
+                    self._login_native = None
+                self._login_in_progress = False
+
+        return LoginDone(
+            credentials={"v": 1, "state": st},
+            account=Account(id=uid, name=uname),
+            take=take,
+            drop=drop,
+        )
 
     @property
     def signs_in_elsewhere(self) -> bool:  # type: ignore[override]
@@ -2101,8 +2684,19 @@ class WeChatBackend(Backend):
         raw_acct = r.get("account") or {}
         uid = str(raw_acct.get("id") or "")
         uname = str(raw_acct.get("name") or uid)
-        hub_slot = str(raw_acct.get("hub_account") or getattr(cand, "account", "") or "")
+        # Authoritative slot MUST come from the account detail response (never fall back to list-selected slot).
+        hub_slot = str(raw_acct.get("hub_account") or "").strip()
+        list_slot = str(getattr(cand, "account", "") or "").strip()
         locked_slot = self._strict_locked_slot()
+        if not hub_slot:
+            cand.close()
+            raise BackendError("AgentWechat 账号详情缺少槽位标识，已拒绝登录", "config")
+        if list_slot and hub_slot != list_slot:
+            cand.close()
+            raise BackendError(
+                "AgentWechat 账号详情槽位与预选槽位不一致（列表 %s，详情 %s），已拒绝登录" % (list_slot, hub_slot),
+                "config",
+            )
         if (known and known != {uid}) or (locked_acct and uid != locked_acct):
             cand.close()
             raise BackendError(OTHER_ACCOUNT, "config")
@@ -2118,20 +2712,26 @@ class WeChatBackend(Backend):
             tenant_id="",
             account_slot=hub_slot,
             session_user_id=uid,
-            bootstrapped=bool(uid),
+            bootstrapped=bool(uid and hub_slot),
             display_name=uname,
         )
         committed = [False]
 
         def take() -> Account:
             prev_link: Optional[Any] = None
+            prev_ready: Optional[Any] = None
             with self._mu:
                 if self._closed:
                     cand.close()
                     raise BackendError("扩展正在关闭", "unreachable")
                 prev_link = self._native
+                prev_ready = self._ready_for
                 self._native = cand
                 self._ready_for = None
+            with self._auth_mu:
+                prev_signed_out = self._signed_out
+                prev_me = self.me
+                prev_me_name = self.me_name
             try:
                 self._begin_sign_in(cand)
                 adopted = self._adopt(raw_acct, hub_slot=hub_slot)
@@ -2142,8 +2742,11 @@ class WeChatBackend(Backend):
                 with self._mu:
                     if self._native is cand:
                         self._native = prev_link
-                    if self._ready_for is cand:
-                        self._ready_for = None
+                    self._ready_for = prev_ready
+                with self._auth_mu:
+                    self._signed_out = prev_signed_out
+                    self.me = prev_me
+                    self.me_name = prev_me_name
                 cand.close()
                 raise
             if prev_link is not None and prev_link is not cand:
@@ -2300,21 +2903,28 @@ class WeChatBackend(Backend):
             n.expect = next(iter(known))
         r = self._call(n, "restore", 15)
         acct = r.get("account") or {}
-        if known and known != {str(acct.get("id") or "")}:
-            # another WeChat account is signed in there now: never taken by itself (it would wipe this one's data
-            # here, and send as it); signing out here and in again takes it. Nothing of this link is kept
+        hub_slot = str(acct.get("hub_account") or "").strip()
+        locked_slot = self._strict_locked_slot()
+        if (known and known != {str(acct.get("id") or "")}) or (not hub_slot) or (locked_slot and hub_slot != locked_slot):
+            # another WeChat account or mismatched/missing slot: never taken, nothing of this link is kept
             with self._mu:
                 if self._native is n:
                     self._native = None
                     self._ready_for = None
             n.close()
+            if not hub_slot or (locked_slot and hub_slot != locked_slot):
+                raise BackendError(
+                    "AgentWechat 账号槽位缺失或与已锁定槽位不一致（已锁定 %s，当前 %s），已拒绝接管"
+                    % (locked_slot or "无", hub_slot or "无"),
+                    "config",
+                )
             raise BackendError(OTHER_ACCOUNT, "config")
         with self._auth_mu:
             if self._signed_out or self._auth_epoch != epoch:
                 raise CredentialsExpired("已在这里退出登录，请重新登录")  # signed out while this waited
             self._mark_ready(n)
-        account = self._adopt(acct, hub_slot=str(acct.get("hub_account") or ""))
-        self.store.put("hub_account", str(acct.get("hub_account") or ""))
+        account = self._adopt(acct, hub_slot=hub_slot)
+        self.store.put("hub_account", hub_slot)
         self._after_restore()
         return account
 
@@ -2332,12 +2942,22 @@ class WeChatBackend(Backend):
             if self.hub_url and me and stored_acct not in ("", me):
                 raise BackendError(OTHER_ACCOUNT, "config")  # never switched in place through the hub
             if me and stored_acct not in ("", me):
-                # Pure native legacy directory with NO strict lock anywhere: preserve legacy wipe behavior,
-                # advancing auth_generation first so in-flight writes of the old account are dropped atomically.
+                # Pure native legacy directory with NO strict lock anywhere: serialize local + core strict-lock
+                # verification INSIDE Store.wipe()'s BEGIN IMMEDIATE transaction to prevent cross-DB race conditions.
+                def _recheck_core_lock() -> None:
+                    locks = self._core_strict_locks()
+                    for row in locks:
+                        cid = row.get("account_id") or ""
+                        if cid and cid != me:
+                            raise BackendError(
+                                "当前共享数据目录核心库已建立严格账号锁（已绑定 %s），禁止隐式换号清库" % cid,
+                                "config",
+                            )
+
+                self.store.wipe(extra_lock_check=_recheck_core_lock)  # fail-closed before mutating owner/fetcher!
                 self._auth_generation += 1
                 self.store.set_active_owner(me, self._auth_generation)
                 self.fetcher.reset()  # its fetches queued or running keep nothing
-                self.store.wipe()  # another account: none of the previous one's messages or names
                 self.fetcher.clear_files()
             else:
                 self._auth_generation += 1
@@ -2359,8 +2979,14 @@ class WeChatBackend(Backend):
             self.store.set_active_owner("", self._auth_generation)
             if n is not None:
                 n.epoch = -1
+        self.fetcher.reset()
         with self._mu:
             self._ready_for = None  # nothing in flight sends or reads as the account after this
+            self._login_in_progress = False
+            ln = self._login_native
+            self._login_native = None
+        if ln is not None and ln is not n:
+            self._destroy_native_candidate(ln)
         with self._mu:
             if self.hub_url and self._native is n:
                 self._native = None  # the hub link closes below: a send waiting in it never goes
@@ -2458,10 +3084,17 @@ class WeChatBackend(Backend):
                 elif kind == "cursor":
                     if not held and auth_gen == self._auth_generation:
                         cur_val = str(ev.get("cursor") or "")
-                        self.store.put(self._cursor_key(), cur_val)
-                        self._last_sync_at = time.time()
-                        if self.hub_url and hasattr(n, "ack_cursor"):
-                            n.ack_cursor(cur_val)
+                        saved_ok = self.store.put_if_owner(
+                            self._cursor_key(),
+                            cur_val,
+                            expected_account=me or None,
+                            expected_gen=auth_gen,
+                            check_db_account=False,
+                        )
+                        if saved_ok:
+                            self._last_sync_at = time.time()
+                            if self.hub_url and hasattr(n, "ack_cursor"):
+                                n.ack_cursor(cur_val)
                 elif kind == "stuck":  # the event that keeps failing after the cursor (or none any more)
                     self.store.put(STUCK_KEY, str(ev.get("stuck") or ""))
                 elif kind == "link":
@@ -2608,7 +3241,7 @@ class WeChatBackend(Backend):
         mid, chat = str(ev.get("id") or ""), str(ev.get("chat") or "")
         raw_frame = ev.pop("_raw_frame", None)
         inline = ev.pop("inline", None)  # a voice note's SILK or a picture's thumbnail: a file, never in the database
-        if not mid or not chat:
+        if not chat:
             return True
         if not isinstance(ev.get("media"), dict):
             ev.pop("media", None)
@@ -2617,6 +3250,22 @@ class WeChatBackend(Backend):
         if me and self.store.get("account") not in ("", me):
             return True  # read for another account than this store's now (signed in again meanwhile): not kept
         owner = me or self.me or self.store.get("account")
+        # Native recall notification (wire_type=10002 / recalled_id) MUST be processed BEFORE checking whether the
+        # notification's own id is empty (native revokemsg notifications may carry server_id="" with recalled_id set!).
+        native_target = self._native_recall_target(ev)
+        if native_target and (not mid or native_target != mid):
+            if self._retention_days > 0 and not mid:
+                try:
+                    self.store.append_raw_frame(
+                        "native", chat, "recall:" + native_target, ev,
+                        account_id=owner, expected_account=me or None, expected_gen=auth_gen,
+                    )
+                except Exception:
+                    log.debug("failed to append native empty-id recall frame", exc_info=True)
+            self._last_sync_at = time.time()
+            self._handle_native_recall(chat, native_target, ev, me, auth_gen=auth_gen)
+        if not mid:
+            return True
         # Cold-archive whitelist-sanitized raw frame (append-only, transactional owner check + hard cap) when retention > 0.
         if self._retention_days > 0:
             try:
@@ -2633,11 +3282,7 @@ class WeChatBackend(Backend):
             except Exception:
                 log.debug("failed to append WeChat raw frame", exc_info=True)
         self._last_sync_at = time.time()
-        # Native recall notification carrying a target message id (wire_type=10002 + recalled_id or revokemsg XML):
-        # archive original (if present) and persist irreversible tombstone even when recall arrives early.
-        native_target = self._native_recall_target(ev)
-        if native_target and native_target != mid:
-            self._handle_native_recall(chat, native_target, ev, me, auth_gen=auth_gen)
+        aliases = _event_alias_ids(ev)
         seen = self.store.seen(mid)
         is_recall_ev = bool(ev.get("recalled")) or (
             bool(ev.get("update")) and str(ev.get("type") or "") == "SYSTEM" and "撤回" in str(ev.get("text") or "")
@@ -2646,31 +3291,40 @@ class WeChatBackend(Backend):
             notice = str(ev.get("text") or "[撤回了一条消息]")
             rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
             if seen is None:
-                # Early recall (Hub message.recalled before original arrived): persist irreversible tombstone now!
-                self.fetcher.forget(mid)
-                accepted, _, _, _ = self.store.tombstone_message(
+                # Early recall (Hub message.recalled before original arrived): persist irreversible dual-key tombstone now!
+                for ak in aliases or [mid]:
+                    self.fetcher.forget(ak)
+                accepted, existing_ev, existing_pos, was_del = self.store.tombstone_message(
                     chat, mid, account_id=owner, notice=notice, recalled_at=rec_at,
-                    expected_account=me or None, expected_gen=auth_gen,
+                    alias_ids=aliases, expected_account=me or None, expected_gen=auth_gen,
                 )
                 if accepted:
-                    tomb_ev = _tombstone_event(ev, notice=notice, recalled_at=rec_at)
+                    tomb_ev = existing_ev if existing_ev is not None else _tombstone_event(ev, notice=notice, recalled_at=rec_at)
+                    tpos = existing_pos if existing_ev is not None else int(ev.get("at") or rec_at) * 1000
                     try:
-                        self._to_history([self._message(tomb_ev, int(ev.get("at") or rec_at) * 1000)], owner)
+                        self._to_history([self._message(tomb_ev, tpos, in_place_projection=True)], owner)
                     except Exception:
                         log.debug("could not push early hub recall tombstone to core", exc_info=True)
                 return True
-        # Check whether an early tombstone already exists for this message id: never let late original revive it!
-        existing_tomb = self.store.get_tombstone(chat, mid, account_id=owner)
+        # Check whether an early tombstone already exists under ANY equivalent ID (server_id, hub_id, hub-<hash>).
+        existing_tomb = self.store.get_tombstone(chat, mid, account_id=owner, alias_ids=aliases)
         if existing_tomb is not None:
             if not is_recall_ev:
                 self._archive_recalled_original(ev, int(ev.get("at") or 0) * 1000,
                                                 recalled_at=existing_tomb["recalled_at"],
                                                 me=owner, auth_gen=auth_gen)
-            self.fetcher.forget(mid)
+            # Complete dual-key tombstones for ALL aliases (including the newly revealed server_id) atomically.
+            self.store.add_tombstone(
+                chat, mid, account_id=owner, notice=existing_tomb["notice"],
+                recalled_at=existing_tomb["recalled_at"], alias_ids=aliases,
+                expected_account=me or None, expected_gen=auth_gen,
+            )
+            for ak in aliases or [mid]:
+                self.fetcher.forget(ak)
             ev = _tombstone_event(ev, notice=existing_tomb["notice"], recalled_at=existing_tomb["recalled_at"])
             inline = None
         if inline and isinstance(ev.get("media"), dict) and seen is None and existing_tomb is None:
-            self.fetcher.keep_inline(mid, ev["media"], str(inline))
+            self.fetcher.keep_inline(mid, ev["media"], str(inline), owner=owner, auth_gen=auth_gen)
         if ev.get("update") and seen is None:
             return True  # a non-recall update of a message never kept here
         if seen is not None and (ev.get("hub_id") or ev.get("update")):
@@ -2686,7 +3340,7 @@ class WeChatBackend(Backend):
         try:
             taken = self._keep_and_hand_over(ev, seen, on_message, me, auth_gen=auth_gen)
             if taken and isinstance(ev.get("media"), dict) and not ev.get("recalled") and existing_tomb is None:
-                self.fetcher.want(mid, ev["media"])  # once the core has it: the new text reaches it as an update
+                self.fetcher.want(mid, ev["media"], owner=owner, auth_gen=auth_gen)
             return taken
         finally:
             if new_group:  # made or joined just now: kept by now, its name is read in the background
@@ -2700,6 +3354,7 @@ class WeChatBackend(Backend):
         old, pos = got
         owner = me or self.me or self.store.get("account")
         chat = str(old.get("chat") or ev.get("chat") or "")
+        aliases = list(dict.fromkeys([*_event_alias_ids(old), *_event_alias_ids(ev)]))
         if ev.get("update"):
             is_recall = bool(ev.get("recalled")) or (
                 str(ev.get("type") or "") == "SYSTEM" and "撤回" in str(ev.get("text") or "")
@@ -2708,19 +3363,20 @@ class WeChatBackend(Backend):
                 rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
                 notice = str(ev.get("text") or "[撤回了一条消息]")
                 self._archive_recalled_original(old, pos, recalled_at=rec_at, me=owner, auth_gen=auth_gen)
-                self.fetcher.forget(mid)
+                for ak in aliases or [mid]:
+                    self.fetcher.forget(ak)
                 accepted, new_ev, tpos, was_del = self.store.tombstone_message(
                     chat, mid, account_id=owner, notice=notice, recalled_at=rec_at,
-                    expected_account=me or None, expected_gen=auth_gen,
+                    alias_ids=aliases, expected_account=me or None, expected_gen=auth_gen,
                 )
                 if accepted and new_ev is not None and was_del:
                     try:
-                        self._to_history([self._message(new_ev, tpos)], owner)
+                        self._to_history([self._message(new_ev, tpos, in_place_projection=True)], owner)
                     except Exception:
                         log.exception("the core did not take a WeChat message's recall notice")
                 return
         # Non-recall update or hub_id enrichment: NEVER overwrite an already-tombstoned message.
-        if old.get("recalled") or self.store.get_tombstone(chat, mid, account_id=owner) is not None:
+        if old.get("recalled") or self.store.get_tombstone(chat, mid, account_id=owner, alias_ids=aliases) is not None:
             return
         new = dict(old)
         if ev.get("hub_id") and not old.get("hub_id"):
@@ -2779,7 +3435,14 @@ class WeChatBackend(Backend):
         self.store.mark_delivered(mid, expected_account=me or None, expected_gen=auth_gen)
         return True
 
-    def _message(self, ev: dict, pos: int, *, in_place_projection: bool = False) -> Message:
+    def _message(
+        self,
+        ev: dict,
+        pos: int,
+        *,
+        in_place_projection: bool = False,
+        projection_version: int = 0,
+    ) -> Message:
         chat = str(ev.get("chat") or "")
         sender = str(ev.get("sender") or "")
         mine = bool(ev.get("mine"))
@@ -2806,6 +3469,7 @@ class WeChatBackend(Backend):
             client_id="" if recalled else str(ev.get("client_id") or ""),
             in_place_projection=in_place_projection,
             tombstone_notice=text if recalled else "",
+            projection_version=int(projection_version or 0),
         )
 
     # ---------------------------------------------------------------- reads
@@ -2835,7 +3499,11 @@ class WeChatBackend(Backend):
     def history(self, chat_id: str, before_position: Optional[int] = None, limit: int = 50) -> List[Message]:
         if self._foreign_store():
             return []
-        return [self._message(ev, pos) for ev, pos in self.store.messages(chat_id, before_position, limit)]
+        # History backfill MUST update existing blank-text media rows in place (never DELETE+INSERT advancing seq).
+        return [
+            self._message(ev, pos, in_place_projection=True)
+            for ev, pos in self.store.messages(chat_id, before_position, limit)
+        ]
 
     def recent_chats(self, limit: int) -> List[Chat]:
         if self._foreign_store():
@@ -3248,29 +3916,73 @@ class WeChatBackend(Backend):
                 raise CredentialsExpired(EXPIRED) from e
             raise
 
-    def _media_fetched(self, mid: str) -> None:
-        """A message's media was fetched (or could not be): update display text strictly in-place so archive seq,
-        handled marks, and tombstones are NEVER disturbed."""
-        got = self.store.message(mid)
-        if got is None or (self.on_projection_update is None and self.on_history is None):
+    def _media_fetched(
+        self,
+        mid: str,
+        *,
+        owner: str = "",
+        auth_gen: Optional[int] = None,
+    ) -> None:
+        """A message's media was fetched (or could not be): snapshot (owner, auth_gen) BEFORE reading the message,
+        bump monotonic local row_version atomically, and push strictly in-place so archive seq, handled marks,
+        tombstones, and newer projections are NEVER disturbed or attributed to another account."""
+        if self.on_projection_update is None and self.on_history is None and self.on_history_for is None:
             return
-        ev, pos = got
-        if ev.get("recalled") or self.store.is_recalled(str(ev.get("chat") or ""), mid):
+        with self._auth_mu:
+            if self._signed_out:
+                return
+            snap_gen = self._auth_generation if auth_gen is None else int(auth_gen)
+            snap_owner = str(owner or self.me or self.store.get("account") or "").strip()
+            if snap_gen != self._auth_generation:
+                return
+            if owner and self.me and self.me != owner:
+                return
+        got = self.store.message_with_version(
+            mid,
+            expected_account=snap_owner or None,
+            expected_gen=snap_gen,
+        )
+        if got is None:
+            return
+        ev, pos, row_ver = got
+        chat = str(ev.get("chat") or "")
+        if ev.get("recalled") or self.store.is_recalled(chat, mid, account_id=snap_owner):
             return
         if not (self.store.seen(mid) or (0, False))[1]:
             return  # not handed over yet: the hand-over reads the new text itself
-        msg = self._message(ev, pos, in_place_projection=True)
-        owner = self.store.get("account") or self.me
+        new_ver = self.store.bump_message_version(
+            mid,
+            row_ver,
+            expected_account=snap_owner or None,
+            expected_gen=snap_gen,
+        )
+        if new_ver is None:
+            return  # concurrent account switch, recall, or newer version won the race
+        if not self._is_active_owner(snap_owner, snap_gen):
+            return
+        msg = self._message(ev, pos, in_place_projection=True, projection_version=new_ver)
         try:
-            self._to_projection([msg], owner)
+            self._to_projection([msg], snap_owner, auth_gen=snap_gen)
         except Exception:
             log.exception("the core did not take a WeChat message's new text")
 
-    def _to_projection(self, msgs: List[Message], owner: str = "") -> None:
-        """Deliver in-place projection / media-enrichment updates without altering core archive seq."""
+    def _to_projection(
+        self,
+        msgs: List[Message],
+        owner: str = "",
+        *,
+        auth_gen: Optional[int] = None,
+        expected_versions: Optional[Dict[Tuple[str, str], int]] = None,
+    ) -> None:
+        """Deliver in-place projection / media-enrichment updates with strict (owner, auth_gen) & version guards."""
+        if not self._is_active_owner(owner, auth_gen):
+            return
         cb = getattr(self, "on_projection_update", None)
         if cb is not None:
-            cb(msgs, owner)
+            try:
+                cb(msgs, owner, auth_gen=auth_gen, expected_versions=expected_versions)
+            except TypeError:
+                cb(msgs, owner)
         else:
             self._to_history(msgs, owner)
 
@@ -3283,10 +3995,13 @@ class WeChatBackend(Backend):
 
     def _media_upkeep(self) -> None:
         """At each connect: fetches left half-done by a restart go on; local copies past their days go (once a day)."""
+        with self._auth_mu:
+            owner = self.me or self.store.get("account")
+            auth_gen = self._auth_generation
         for mid in self.fetcher.pending():
             got = self.store.message(mid)
             if got is not None and isinstance(self._media_of(got[0]), dict):
-                self.fetcher.want(mid, self._media_of(got[0]), force=True)
+                self.fetcher.want(mid, self._media_of(got[0]), force=True, owner=owner, auth_gen=auth_gen)
         self._media_prune_due()
 
     def _effective_retention_days(self, retention_days: Optional[int] = None) -> int:
@@ -3405,14 +4120,20 @@ class WeChatBackend(Backend):
         cutoff = self.retention_cutoff(now=now)
         eff_since = max(float(since), cutoff) if since is not None else cutoff
 
-        def _push(updated_ev: dict, pos: int) -> None:
+        def _push(updated_ev: dict, pos: int, new_ver: int = 0) -> None:
             if not push_to_core:
+                return
+            if not self._is_active_owner(owner, auth_gen):
                 return
             mid = str(updated_ev.get("id") or "")
             if not (self.store.seen(mid) or (0, False))[1]:
                 return
             try:
-                self._to_projection([self._message(updated_ev, pos, in_place_projection=True)], owner)
+                self._to_projection(
+                    [self._message(updated_ev, pos, in_place_projection=True, projection_version=new_ver)],
+                    owner,
+                    auth_gen=auth_gen,
+                )
             except Exception:
                 log.exception("the core did not take a reprojected WeChat message")
 
@@ -3579,15 +4300,21 @@ class WeChatBackend(Backend):
         not been done (or again). BackendError(not_found) for a message not kept here."""
         if self._foreign_store():
             raise BackendError(OTHER_ACCOUNT, "not_found")
-        got = self.store.message(mid)
+        with self._auth_mu:
+            snap_owner = self.me or self.store.get("account")
+            snap_gen = self._auth_generation
+        got = self.store.message_with_version(mid, expected_account=snap_owner or None, expected_gen=snap_gen)
         if got is None:
             raise BackendError("这里没有这条微信消息：%s" % mid, "not_found")
-        ev, pos = got
+        ev, pos, _ = got
+        chat = str(ev.get("chat") or "")
+        if ev.get("recalled") or self.store.is_recalled(chat, mid, account_id=snap_owner):
+            return ev, None, self._message(ev, pos).text
         m = self._media_of(ev)
         if isinstance(m, dict) and m.get("kind") in wm.KINDS:
             st = self.fetcher.state(mid)
             if st is None or again or st["state"] == "pending" or st.get("missing_files"):
-                self.fetcher.want(mid, m, force=again)
+                self.fetcher.want(mid, m, force=again, owner=snap_owner, auth_gen=snap_gen)
                 self.fetcher.wait(mid, wait)
         return ev, self.fetcher.state(mid), self._message(ev, pos).text
 
@@ -3674,11 +4401,17 @@ class WeChatBackend(Backend):
         raises SendRejected."""
         if not text.strip():
             raise SendRejected("消息内容是空的")
+        if self._login_in_progress:
+            raise SendRejected("正在进行微信扫码登录，暂禁发送消息", status=409, code="LOGIN_IN_PROGRESS")
         with self._auth_mu:
             epoch, me = self._auth_epoch, self.me  # the sign-in this send belongs to
             self._check_expected_user(expected_user)
         idem_key = ("om-" + str(client_id).strip()) if str(client_id or "").strip() else ("om-" + uuid.uuid4().hex)
         params: Dict[str, Any] = {"chat": chat_id, "text": text, "key": idem_key}
+        if not self.hub_url:
+            eff_exp = str(expected_user or me or "").strip()
+            if eff_exp:
+                params["expected_user"] = eff_exp
         got = self.store.message(reply_to) if reply_to else None
         if got is not None and got[0].get("chat") == chat_id:
             ev = got[0]
@@ -3704,10 +4437,14 @@ class WeChatBackend(Backend):
         except BackendError as e:
             log.info("a send was refused before it went out (link_not_ready %s)", e.kind)
             raise SendRejected("微信组件没准备好，没有发送：%s" % e.message)
-        if self.hub_url and self._ready_for is not n:
-            # AgentWechat's account was not taken (not yet, or another one is signed in there): nothing goes out
+        if self._login_in_progress:
+            raise SendRejected("正在进行微信扫码登录，暂禁发送消息", status=409, code="LOGIN_IN_PROGRESS")
+        if self._ready_for is not n:
+            # Both Hub and Native sessions MUST be formally verified and adopted before any message may go out.
             log.info("a send was refused before it went out (account_not_confirmed)")
-            raise SendRejected("AgentWechat 的微信号还没确认，没有发送")
+            raise SendRejected(
+                "AgentWechat 的微信号还没确认，没有发送" if self.hub_url else "微信原生登录会话未就绪或已失效，没有发送"
+            )
         unsure = ""
         with self._auth_mu:
             if self._signed_out or self._auth_epoch != epoch or self.me != me:
@@ -3728,7 +4465,9 @@ class WeChatBackend(Backend):
                 raise SendRejected("没有发送：%s" % e.message)  # refused before anything was transmitted
             raise UncertainWriteError("发送结果不确定（%s），不会自动重发" % e.message, code=str(e.kind or "NATIVE_ERR").upper())
         status = r.get("status")
-        if unsure and status in ("rejected", "not_sent"):
+        http_st = int(r.get("http_status") or 0)
+        definite_http = http_st in (0, 400, 401, 403, 404, 405, 409, 410, 413, 415, 422)
+        if unsure and status in ("rejected", "not_sent") and definite_http:
             self.store.drop(unsure)  # surely not sent
         if status == "sent":
             mid = str(r.get("message_id") or "")
@@ -3746,12 +4485,12 @@ class WeChatBackend(Backend):
                 except Exception:
                     log.exception("a sent WeChat message could not be kept here (it went out)")
             return mid
-        if status in ("rejected", "not_sent"):
-            raise SendRejected(str(r.get("message") or "微信没有接受这条消息"), status=int(r.get("http_status") or 0))
+        if status in ("rejected", "not_sent") and definite_http:
+            raise SendRejected(str(r.get("message") or "微信没有接受这条消息"), status=http_st)
         raise UncertainWriteError(
             "发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"),
-            status=int(r.get("http_status") or 0),
-            code=str(r.get("code") or "UNCERTAIN"),
+            status=http_st,
+            code=str(r.get("code") or ("HTTP_%d" % http_st if http_st else "UNCERTAIN")),
         )
 
     @property
@@ -3791,9 +4530,11 @@ class WeChatBackend(Backend):
                 raise SendRejected("没有发送：%s" % e.message)
             raise UncertainWriteError("图片发送结果不确定（%s），不会自动重发" % e.message, code=str(e.kind or "NATIVE_ERR").upper())
         status = r.get("status")
-        if status in ("rejected", "not_sent"):
+        http_st = int(r.get("http_status") or 0)
+        definite_http = http_st in (0, 400, 401, 403, 404, 405, 409, 410, 413, 415, 422)
+        if status in ("rejected", "not_sent") and definite_http:
             self.store.drop(unsure)
-            raise SendRejected(str(r.get("message") or "微信没有接受这张图片"), status=int(r.get("http_status") or 0))
+            raise SendRejected(str(r.get("message") or "微信没有接受这张图片"), status=http_st)
         if status == "sent":
             mid = str(r.get("message_id") or "")
             if mid:
@@ -3804,8 +4545,8 @@ class WeChatBackend(Backend):
             return mid
         raise UncertainWriteError(
             "图片发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"),
-            status=int(r.get("http_status") or 0),
-            code=str(r.get("code") or "UNCERTAIN"),
+            status=http_st,
+            code=str(r.get("code") or ("HTTP_%d" % http_st if http_st else "UNCERTAIN")),
         )
 
     def _keep_own_send(self, chat_id: str, mid: str, text: str, params: Dict[str, Any], sent_at: int = 0,

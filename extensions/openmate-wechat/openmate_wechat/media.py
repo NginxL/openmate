@@ -158,7 +158,11 @@ def record_text(media: dict, *, full: bool = False) -> str:
         lines.append("……还有 %d 条" % (len(items) - RECORD_LINES))
     if not items and media.get("desc"):
         lines.append(str(media.get("desc")))
-    source_cut = bool(media.get("truncated") or media.get("source_truncated"))
+    source_cut = any(
+        bool(media.get(k))
+        for k in ("truncated", "source_truncated", "is_truncated", "bodyTruncated",
+                  "body_truncated", "content_truncated", "clipped")
+    )
     if source_cut:
         lines.append("（注：源合并转发数据本身已被上游截断，以上为上游提供的全部内容）")
     text = "\n".join(lines)
@@ -480,15 +484,17 @@ class Fetcher:
     """Fetches media into `root` with the program, one message at a time per worker; tells `done(id)` after each."""
 
     def __init__(self, root: str, db_call: Callable[..., Any], call: Callable[..., dict],
-                 done: Callable[[str], None], voice_cmd: str = ""):
+                 done: Callable[..., None], voice_cmd: str = "",
+                 owner_check: Optional[Callable[[str, Optional[int]], bool]] = None):
         self.root = root
         self._db = db_call  # (sql, args, fetch) → rows: the backend's store, under its lock
         self._call = call  # (op, timeout, **params) → answer; raises NativeError-like (kind, message)
         self._done = done
+        self._owner_check = owner_check
         self.voice_cmd = (voice_cmd or "").strip()
         self._mu = threading.Lock()
         self._cv = threading.Condition(self._mu)
-        self._queue: List[Tuple[str, dict]] = []
+        self._queue: List[Tuple[str, dict, str, Optional[int]]] = []
         self._busy: set = set()
         self._workers = 0  # running workers, counted under the lock (one leaving can't strand a new request)
         self._closed = False
@@ -542,9 +548,20 @@ class Fetcher:
     def path(self, mid: str, suffix: str) -> str:
         return os.path.join(self.root, safe_name(mid, "m") + suffix)
 
+    def _owner_ok(self, owner: str, auth_gen: Optional[int]) -> bool:
+        if self._owner_check is None or (not owner and auth_gen is None):
+            return True
+        try:
+            return bool(self._owner_check(owner, auth_gen))
+        except Exception:
+            return False
+
     # ---- inline data (the event's "inline"): kept as a file, never in the database
 
-    def keep_inline(self, mid: str, media: dict, data_b64: str) -> None:
+    def keep_inline(self, mid: str, media: dict, data_b64: str, *, owner: str = "",
+                    auth_gen: Optional[int] = None) -> None:
+        if not self._owner_ok(owner, auth_gen):
+            return
         try:
             data = base64.b64decode(data_b64, validate=True)
         except (ValueError, TypeError):
@@ -556,6 +573,8 @@ class Fetcher:
             name = self.path(mid, "-inline." + sniff(data)[0])
         else:
             return
+        if not self._owner_ok(owner, auth_gen):
+            return
         try:
             with open(name, "wb") as f:
                 f.write(data)
@@ -564,13 +583,18 @@ class Fetcher:
 
     # ---- the queue
 
-    def want(self, mid: str, media: dict, force: bool = False) -> None:
-        """Fetch this message's media (again when force), in the background."""
+    def want(self, mid: str, media: dict, force: bool = False, *, owner: str = "",
+             auth_gen: Optional[int] = None) -> None:
+        """Fetch this message's media (again when force), in the background, strictly bound to (owner, auth_gen)."""
         if not mid or not isinstance(media, dict) or media.get("kind") not in KINDS:
+            return
+        if not self._owner_ok(owner, auth_gen):
             return
         # read, mark pending and queue in one go: a clean-up in between cannot turn a queued request into "gone"
         with self._cv:
             if self._closed or mid in self._recalled or mid in self._busy or any(q[0] == mid for q in self._queue):
+                return
+            if not self._owner_ok(owner, auth_gen):
                 return
             st = self.state(mid)
             if st is not None and not force and st["state"] in ("done", "failed", "gone") and not st.get("missing_files"):
@@ -579,7 +603,7 @@ class Fetcher:
                 if st and st.get("missing_files"):
                     st = self._stored_state(mid)  # keep the expected paths for the worker even if a copy is missing
                 self._set(mid, "pending", (st or {}).get("files") or {}, "")
-            self._queue.append((mid, media))
+            self._queue.append((mid, media, str(owner or ""), auth_gen))
             self._cv.notify()
             if self._workers < WORKERS:
                 self._workers += 1
@@ -651,19 +675,29 @@ class Fetcher:
                 if self._closed:
                     self._workers -= 1
                     return
-                mid, media = self._queue.pop(0)
+                mid, media, owner, auth_gen = self._queue.pop(0)
                 self._busy.add(mid)
                 epoch = self._epoch
             stale = False
             before = {}
             try:
+                if not self._owner_ok(owner, auth_gen):
+                    stale = True
+                    continue
                 before = (self._stored_state(mid) or {}).get("files") or {}
                 for gone in self.make_room():
                     self._tell(gone)
+                if not self._owner_ok(owner, auth_gen):
+                    stale = True
+                    continue
                 files, note, retry_video = self.fetch(mid, media)
                 # the check and the write under one lock: reset() (before the wipe of another account) waits for it
                 with self._cv:
-                    stale = epoch != self._epoch or mid in self._recalled
+                    stale = (
+                        epoch != self._epoch
+                        or mid in self._recalled
+                        or not self._owner_ok(owner, auth_gen)
+                    )
                     if not stale:
                         # what this fetch got, over what is still on disk from before (a cover fetched again while
                         # the video failed keeps the video)
@@ -683,7 +717,11 @@ class Fetcher:
             except Exception as e:  # noqa: BLE001
                 log.exception("fetching a WeChat message's media failed")
                 with self._cv:
-                    stale = epoch != self._epoch or mid in self._recalled
+                    stale = (
+                        epoch != self._epoch
+                        or mid in self._recalled
+                        or not self._owner_ok(owner, auth_gen)
+                    )
                     if not stale and not self._still_there(before):
                         transcript = {"transcript": before["transcript"]} if "transcript" in before else {}
                         self._set(mid, "failed", transcript, "下载出错：%s" % type(e).__name__)
@@ -692,11 +730,17 @@ class Fetcher:
                     self._busy.discard(mid)
                 with self._finished:
                     self._finished.notify_all()
-            if not stale:
-                self._tell(mid)
+            if not stale and self._owner_ok(owner, auth_gen):
+                self._tell(mid, owner=owner, auth_gen=auth_gen)
 
-    def _tell(self, mid: str) -> None:
+    def _tell(self, mid: str, *, owner: str = "", auth_gen: Optional[int] = None) -> None:
         try:
+            if owner or auth_gen is not None:
+                try:
+                    self._done(mid, owner=owner, auth_gen=auth_gen)
+                    return
+                except TypeError:
+                    pass
             self._done(mid)
         except Exception:
             log.exception("the new text of a WeChat media message could not be passed on")

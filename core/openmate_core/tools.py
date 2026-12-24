@@ -337,10 +337,26 @@ def _chats_read(app, a: dict) -> str:
     return "\n".join(lines)
 
 
+def _current_auth_gen(app) -> Optional[int]:
+    backend = getattr(app, "backend", None)
+    if backend is None or not hasattr(backend, "_auth_generation"):
+        return None
+    try:
+        return int(getattr(backend, "_auth_generation"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _messages(app, a: dict) -> str:
-    epoch = app.account_epoch()  # one account's store: another's sign-in while it reads (or asks the service) ends it
-    out = _messages_read(app, a, epoch)
-    if epoch != app.account_epoch():
+    # Snapshot account identity, epoch, and backend auth_generation BEFORE reading any messages
+    # so an account switch mid-read or mid-spill never attributes/leaks account A's data under B.
+    epoch = app.account_epoch()
+    snap_acct = _current_account_id(app)
+    snap_gen = _current_auth_gen(app)
+    out = _messages_read(app, a, epoch, snap_acct=snap_acct, snap_gen=snap_gen)
+    if (epoch != app.account_epoch()
+            or (snap_acct and _current_account_id(app) != snap_acct)
+            or (snap_gen is not None and _current_auth_gen(app) != snap_gen)):
         raise RPCError("刚换了%s账号，请重新读这个会话" % app.platform.name)
     return out
 
@@ -365,15 +381,25 @@ def _format_messages_output(
     head: str,
     chat_id: str = "",
     footer: str = "",
+    account_id: Optional[str] = None,
+    epoch: Optional[int] = None,
+    auth_gen: Optional[int] = None,
 ) -> str:
     """Format rows and automatically spill oversized listings to an account-isolated 0600 file with a <=40-line outline."""
+    snap_acct = _current_account_id(app) if account_id is None else str(account_id).strip()
+    snap_epoch = app.account_epoch() if epoch is None else int(epoch)
+    snap_gen = _current_auth_gen(app) if auth_gen is None else auth_gen
     safe_title = spill._one_line_strict(title_line, 240)
     safe_head = spill._one_line_strict(head, 120)
     safe_footer = spill._one_line_strict(footer, 200) if footer else ""
     lines: List[str] = [safe_title]
     entries: List[Dict[str, Any]] = []
+    mids: List[str] = []
     cur_line = 2  # safe_title is strictly 1 physical LF line
     for r in rows:
+        mid = str(r.get("id") or "").strip()
+        if mid:
+            mids.append(mid)
         block = _row_line(app, r, me)
         span = block.count("\n") + 1
         lines.append(block)
@@ -391,6 +417,25 @@ def _format_messages_output(
     if safe_footer:
         lines.append(safe_footer)
     full = "\n".join(lines)
+    store = getattr(app, "store", None)
+    rec_epoch = (
+        store.chat_recall_epoch(snap_acct, chat_id)
+        if (store is not None and chat_id and hasattr(store, "chat_recall_epoch"))
+        else 0
+    )
+
+    def _verify_after_spill(_path: str) -> None:
+        # Re-verify owner/generation BEFORE returning the spill reference; on switch, spill_if_large deletes the file.
+        if (app.account_epoch() != snap_epoch
+                or (snap_acct and _current_account_id(app) != snap_acct)
+                or (snap_gen is not None and _current_auth_gen(app) != snap_gen)):
+            raise RPCError("刚换了%s账号，已销毁临时文件，请重新读这个会话" % app.platform.name)
+        if store is not None and chat_id:
+            if hasattr(store, "chat_recall_epoch") and store.chat_recall_epoch(snap_acct, chat_id) != rec_epoch:
+                raise RPCError("读取期间会话内有消息被撤回，已销毁临时文件，请重新读取", "forbidden")
+            if mids and hasattr(store, "any_tombstoned") and store.any_tombstoned(snap_acct, chat_id, mids):
+                raise RPCError("读取期间有消息被撤回，已销毁临时文件，请重新读取", "forbidden")
+
     return spill.spill_if_large(
         full,
         header=safe_head,
@@ -398,14 +443,17 @@ def _format_messages_output(
         item_count=len(rows),
         footer=safe_footer,
         tz=app.tz,
-        account_id=_current_account_id(app),
+        account_id=snap_acct,
         chat_id=chat_id,
+        message_ids=mids,
+        recall_epoch=rec_epoch,
         tool_name=app.cid + "_messages",
+        on_spilled=_verify_after_spill,
     )
 
 
-def _read_spill_page(app, chat_id: str, a: dict) -> str:
-    """Controlled remote/local line-range reader bound strictly to current account and chat_id."""
+def _read_spill_page(app, chat_id: str, a: dict, *, account_id: Optional[str] = None) -> str:
+    """Controlled remote/local line-range reader bound strictly to current account, chat_id, TTL, and recall state."""
     sid = str(a.get("spill_id") or "").strip()
     try:
         start_line = int(a.get("start_line") or 1)
@@ -419,7 +467,34 @@ def _read_spill_page(app, chat_id: str, a: dict) -> str:
         raise RPCError("line_count 必须是正整数")
     if line_count < 1:
         raise RPCError("line_count 必须 >= 1")
-    acct_id = _current_account_id(app)
+    raw_off = a.get("line_offset") if a.get("line_offset") is not None else a.get("char_offset")
+    try:
+        line_offset = int(raw_off or 0)
+    except (TypeError, ValueError):
+        raise RPCError("line_offset 必须是非负整数")
+    if line_offset < 0:
+        raise RPCError("line_offset 必须 >= 0")
+    acct_id = _current_account_id(app) if account_id is None else str(account_id).strip()
+
+    def _check_not_recalled(meta: Dict[str, Any]) -> Optional[str]:
+        store = getattr(app, "store", None)
+        backend = getattr(app, "backend", None)
+        mids = [str(x).strip() for x in (meta.get("message_ids") or []) if str(x or "").strip()]
+        meta_epoch = int(meta.get("recall_epoch") or 0)
+        if store is not None:
+            if hasattr(store, "chat_recall_epoch"):
+                cur_epoch = store.chat_recall_epoch(acct_id, chat_id)
+                if cur_epoch > meta_epoch:
+                    return "该落盘副本生成后会话内已有消息被撤回，副本已自动失效并销毁"
+            if mids and hasattr(store, "any_tombstoned") and store.any_tombstoned(acct_id, chat_id, mids):
+                return "该落盘副本包含已撤回消息，副本已自动失效并销毁"
+        bstore = getattr(backend, "store", None) if backend is not None else None
+        if bstore is not None and mids and hasattr(bstore, "is_recalled"):
+            for mid in mids:
+                if bstore.is_recalled(chat_id, mid, account_id=acct_id):
+                    return "该落盘副本包含已撤回消息，副本已自动失效并销毁"
+        return None
+
     try:
         page = spill.read_spill_lines(
             sid,
@@ -427,6 +502,8 @@ def _read_spill_page(app, chat_id: str, a: dict) -> str:
             chat_id=chat_id,
             start_line=start_line,
             line_count=line_count,
+            line_offset=line_offset,
+            check_valid=_check_not_recalled,
         )
     except ValueError as e:
         raise RPCError(str(e), "invalid_params")
@@ -437,13 +514,20 @@ def _read_spill_page(app, chat_id: str, a: dict) -> str:
     except OSError as e:
         raise RPCError("读取落盘分段失败：%s" % (e.strerror or type(e).__name__))
 
-    header = "落盘分段读取（chat=%s，spill_id=%s，第 L%d-L%d 行 / 共 %d 行）：" % (
-        chat_id, page["spill_id"], page["start_line"], page["end_line"], page["total_lines"]
+    off_note = "，行内偏移 +%d" % page["line_offset"] if page.get("line_offset") else ""
+    header = "落盘分段读取（chat=%s，spill_id=%s，第 L%d-L%d 行%s / 共 %d 行）：" % (
+        chat_id, page["spill_id"], page["start_line"], page["end_line"], off_note, page["total_lines"]
     )
     if not page["text"]:
         return header + "\n（已超过文件末尾，没有更多行）"
     out = [header, page["text"]]
-    if page["next_start_line"] is not None:
+    if page.get("next_line_offset") is not None and page["next_start_line"] is not None:
+        out.append(
+            "单行较长，请续读同一行：%s_messages(chat=%r, spill_id=%r, start_line=%d, line_offset=%d, line_count=%d)"
+            % (app.cid, chat_id, page["spill_id"], page["next_start_line"], page["next_line_offset"],
+               min(line_count, spill.SPILL_PAGE_MAX_LINES))
+        )
+    elif page["next_start_line"] is not None:
         out.append(
             "下一段：%s_messages(chat=%r, spill_id=%r, start_line=%d, line_count=%d)"
             % (app.cid, chat_id, page["spill_id"], page["next_start_line"], min(line_count, spill.SPILL_PAGE_MAX_LINES))
@@ -451,14 +535,15 @@ def _read_spill_page(app, chat_id: str, a: dict) -> str:
     return "\n".join(out)
 
 
-def _messages_read(app, a: dict, epoch: int) -> str:
+def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None, snap_gen: Optional[int] = None) -> str:
     _require_store(app)
     # Hard server-side isolation: generic agent tools NEVER read recalled_archive.
     if "recalled_only" in a or "include_recalled" in a or "recalled_archive" in a:
         raise RPCError("通用消息工具不提供已撤回消息原文查询", "forbidden")
     chat_id = _need(a, "chat", "会话 id")
+    acct_id = _current_account_id(app) if snap_acct is None else str(snap_acct).strip()
     if str(a.get("spill_id") or "").strip():
-        return _read_spill_page(app, chat_id, a)
+        return _read_spill_page(app, chat_id, a, account_id=acct_id)
     limit = _limit(a, 20, 50)
     before = str(a.get("before") or "").strip()
     before_pos: Optional[int] = None
@@ -497,11 +582,19 @@ def _messages_read(app, a: dict, epoch: int) -> str:
         head += "，" + _filter_words(app, since, until, a.get("query"))
         if not rows:
             return head + "：看了 %d 条，没有符合的消息%s" % (scanned, "；" + more if more else "")
-        return _format_messages_output(app, head + "：%d 条，从旧到新：" % len(rows), rows, me, head=head, chat_id=chat_id, footer=more)
+        return _format_messages_output(
+            app, head + "：%d 条，从旧到新：" % len(rows), rows, me,
+            head=head, chat_id=chat_id, footer=more,
+            account_id=acct_id, epoch=epoch, auth_gen=snap_gen,
+        )
     if not rows:
         return head + "：没有更多消息"
     footer = "更早的消息：before=%s" % rows[0]["position"] if (not thread and len(rows) >= limit) else ""
-    return _format_messages_output(app, head + "，%d 条，从旧到新：" % len(rows), rows, me, head=head, chat_id=chat_id, footer=footer)
+    return _format_messages_output(
+        app, head + "，%d 条，从旧到新：" % len(rows), rows, me,
+        head=head, chat_id=chat_id, footer=footer,
+        account_id=acct_id, epoch=epoch, auth_gen=snap_gen,
+    )
 
 
 def _row_line(app, r: dict, me: str) -> str:

@@ -28,7 +28,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .textutil import clip, local_stamp
 
@@ -299,12 +299,113 @@ def _write_0600_exclusive(path: str, raw: bytes) -> None:
     os.close(fd)
 
 
+def remove_spill_file(path: str) -> None:
+    """Immediately delete a spill file and its bound metadata sidecar."""
+    if not path:
+        return
+    _unlink_quiet(path)
+    _unlink_quiet(_meta_path_for(path))
+
+
+def invalidate_chat_spills(
+    account_id: str,
+    chat_id: str,
+    *,
+    message_id: str = "",
+    spill_dir: Optional[str] = None,
+) -> int:
+    """Immediately delete any spill files belonging to (account_id, chat_id) affected by a recall/tombstone.
+
+    When message_id is specified and a spill file explicitly recorded its covered message_ids, only spill files
+    covering that message_id are removed; spill files without a message_ids list for that chat are invalidated
+    conservatively. Returns the count of invalidated spill files.
+    """
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return 0
+    acct = str(account_id or "").strip()
+    mid = str(message_id or "").strip()
+    top = _existing_spill_root(spill_dir)
+    if not top:
+        return 0
+    uid = _owner_uid()
+    dirs = [os.path.join(top, _account_subdir_name(acct))] if acct else _scan_spill_dirs(top)
+    if acct and top not in dirs:
+        dirs.append(top)
+    removed = 0
+    for cand_dir in dirs:
+        try:
+            dst = os.lstat(cand_dir)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(dst.st_mode) or stat.S_ISLNK(dst.st_mode) or (uid is not None and dst.st_uid != uid):
+            continue
+        try:
+            names = os.listdir(cand_dir)
+        except OSError:
+            continue
+        for name in names:
+            if not (name.startswith("msg-") and name.endswith(".meta")):
+                continue
+            mp = os.path.join(cand_dir, name)
+            tp = mp[:-5] + ".txt"
+            try:
+                mst = os.lstat(mp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(mst.st_mode) or stat.S_ISLNK(mst.st_mode) or (uid is not None and mst.st_uid != uid):
+                continue
+            try:
+                with open(mp, "r", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            b_acct = str(meta.get("account_id") or "").strip()
+            b_chat = str(meta.get("chat_id") or "").strip()
+            if b_chat != cid:
+                continue
+            if acct and b_acct and b_acct != acct:
+                continue
+            mids = meta.get("message_ids")
+            if mid and isinstance(mids, list) and mids:
+                if mid not in [str(x) for x in mids]:
+                    continue
+            _unlink_quiet(tp)
+            _unlink_quiet(mp)
+            removed += 1
+    return removed
+
+
+def _slice_utf8_prefix(text: str, max_bytes: int) -> str:
+    """Return the longest non-empty character prefix of text whose UTF-8 encoding is <= max_bytes."""
+    if not text:
+        return ""
+    if max_bytes <= 0:
+        return text[:1]
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    lo, hi = 1, len(text)
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if len(text[:mid].encode("utf-8")) <= max_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return text[:best]
+
+
 def write_spill_file(
     content: str,
     *,
     spill_dir: Optional[str] = None,
     account_id: str = "",
     chat_id: str = "",
+    message_ids: Sequence[str] = (),
+    recall_epoch: int = 0,
     ttl: float = SPILL_TTL_SECONDS,
     max_bytes: int = SPILL_MAX_BYTES,
     max_files: int = SPILL_MAX_FILES,
@@ -322,6 +423,7 @@ def write_spill_file(
         raise OSError("spill payload (%d bytes) exceeds quota (%d bytes)" % (len(raw), int(max_bytes)))
     ts = int(time.time())
     total_lines = len(split_lf_lines(content))
+    mids = list(dict.fromkeys(str(m).strip() for m in (message_ids or ()) if str(m or "").strip()))
     for _ in range(16):
         spill_id = "msg-%d-%s" % (ts, os.urandom(8).hex())
         path = os.path.join(directory, spill_id + ".txt")
@@ -333,9 +435,12 @@ def write_spill_file(
             "spill_id": spill_id,
             "account_id": acct,
             "chat_id": str(chat_id or "").strip(),
+            "message_ids": mids,
+            "recall_epoch": int(recall_epoch or 0),
             "total_lines": total_lines,
             "total_bytes": len(raw),
             "created_at": time.time(),
+            "ttl": float(ttl),
         }
         meta_path = _meta_path_for(path)
         try:
@@ -368,10 +473,15 @@ def read_spill_lines(
     chat_id: str,
     start_line: int = 1,
     line_count: int = SPILL_PAGE_DEFAULT_LINES,
+    line_offset: int = 0,
     spill_dir: Optional[str] = None,
     max_bytes: int = SPILL_PAGE_MAX_BYTES,
+    ttl: float = SPILL_TTL_SECONDS,
+    now: Optional[float] = None,
+    check_valid: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
 ) -> Dict[str, Any]:
-    """Bounded, account- and chat-scoped physical LF line reader for remote/cross-machine tool calls."""
+    """Bounded, account- and chat-scoped physical LF line reader with intra-line continuation,
+    strict TTL expiry cleanup, and server-side recall invalidation."""
     sid = str(spill_id or "").strip()
     if not _SPILL_ID_RE.fullmatch(sid):
         raise ValueError("spill_id 格式不正确")
@@ -393,6 +503,7 @@ def read_spill_lines(
 
     txt_path = ""
     meta_path = ""
+    tst = None
     for cand_dir in candidates:
         try:
             dst = os.lstat(cand_dir)
@@ -403,21 +514,21 @@ def read_spill_lines(
         tp = os.path.join(cand_dir, sid + ".txt")
         mp = os.path.join(cand_dir, sid + ".meta")
         try:
-            tst = os.lstat(tp)
-            mst = os.lstat(mp)
+            t_st = os.lstat(tp)
+            m_st = os.lstat(mp)
         except OSError:
             continue
-        if (stat.S_ISREG(tst.st_mode) and not stat.S_ISLNK(tst.st_mode)
-                and stat.S_ISREG(mst.st_mode) and not stat.S_ISLNK(mst.st_mode)
-                and (uid is None or (tst.st_uid == uid and mst.st_uid == uid))):
-            txt_path, meta_path = tp, mp
+        if (stat.S_ISREG(t_st.st_mode) and not stat.S_ISLNK(t_st.st_mode)
+                and stat.S_ISREG(m_st.st_mode) and not stat.S_ISLNK(m_st.st_mode)
+                and (uid is None or (t_st.st_uid == uid and m_st.st_uid == uid))):
+            txt_path, meta_path, tst = tp, mp, t_st
             break
 
-    if not txt_path:
+    if not txt_path or tst is None:
         raise FileNotFoundError("找不到该落盘文件（可能已过期或属于其他账号）")
 
     try:
-        with open(meta_path, encoding="utf-8") as mf:
+        with open(meta_path, "r", encoding="utf-8") as mf:
             meta = json.load(mf)
     except (OSError, ValueError):
         raise PermissionError("落盘元数据损坏，已拒绝读取")
@@ -430,52 +541,114 @@ def read_spill_lines(
     if not bound_chat or bound_chat != cid:
         raise PermissionError("该落盘文件不属于当前会话")
 
-    with open(txt_path, encoding="utf-8") as tf:
+    # Enforce strict TTL expiry on every read (do not rely solely on periodic background sweep).
+    ts = time.time() if now is None else float(now)
+    meta_ttl = float(meta.get("ttl") or 0.0)
+    eff_ttl = float(ttl)
+    if eff_ttl > 0 and meta_ttl > 0:
+        eff_ttl = min(eff_ttl, meta_ttl)
+    elif meta_ttl > 0:
+        eff_ttl = meta_ttl
+    if eff_ttl > 0:
+        created_at = float(meta.get("created_at") or 0.0)
+        ref_time = min(created_at, float(tst.st_mtime)) if created_at > 0 else float(tst.st_mtime)
+        if ts - ref_time > eff_ttl:
+            _unlink_quiet(txt_path)
+            _unlink_quiet(meta_path)
+            raise FileNotFoundError("落盘文件已过期并已清理")
+
+    # Server-side recall/tombstone validation: immediately delete & refuse if any covered message was recalled.
+    if callable(check_valid):
+        deny_reason = check_valid(dict(meta))
+        if deny_reason:
+            _unlink_quiet(txt_path)
+            _unlink_quiet(meta_path)
+            raise PermissionError(str(deny_reason))
+
+    # newline="" disables universal newline translation so bare '\r' stays intact and physical LF lines match outline.
+    with open(txt_path, "r", encoding="utf-8", newline="") as tf:
         raw_text = tf.read()
     all_lines = split_lf_lines(raw_text)
     total = len(all_lines)
     start = max(1, int(start_line or 1))
     count = max(1, min(int(line_count or SPILL_PAGE_DEFAULT_LINES), SPILL_PAGE_MAX_LINES))
+    offset = max(0, int(line_offset or 0))
     if start > total:
         return {
             "spill_id": sid,
             "start_line": start,
             "end_line": start - 1,
             "total_lines": total,
+            "line_offset": offset,
+            "next_line_offset": None,
             "truncated": False,
             "next_start_line": None,
+            "text": "",
+        }
+    if offset > 0 and offset >= len(all_lines[start - 1]):
+        next_after = (start + 1) if start < total else None
+        return {
+            "spill_id": sid,
+            "start_line": start,
+            "end_line": start,
+            "total_lines": total,
+            "line_offset": offset,
+            "next_line_offset": None,
+            "truncated": next_after is not None,
+            "next_start_line": next_after,
             "text": "",
         }
 
     selected: List[str] = []
     used_bytes = 0
-    budget = max(512, int(max_bytes or SPILL_PAGE_MAX_BYTES))
+    budget = max(256, int(max_bytes or SPILL_PAGE_MAX_BYTES))
     byte_cut = False
     end_idx = start - 1
+    next_start: Optional[int] = None
+    next_line_offset: Optional[int] = None
+
     for line_no in range(start, min(total, start + count - 1) + 1):
-        line_str = all_lines[line_no - 1]
-        formatted = "L%d: %s" % (line_no, line_str)
+        full_line = all_lines[line_no - 1]
+        cur_off = offset if (line_no == start and offset > 0) else 0
+        line_str = full_line[cur_off:] if cur_off > 0 else full_line
+        prefix = "L%d: " % line_no
+        formatted = prefix + line_str
         line_b = len(formatted.encode("utf-8")) + 1
         if selected and used_bytes + line_b > budget:
             byte_cut = True
+            next_start = line_no
+            next_line_offset = None
             break
         if not selected and line_b > budget:
-            # Always make forward progress on a single oversized line, clipped safely to budget.
-            raw_b = formatted.encode("utf-8")[: max(128, budget - 64)]
-            formatted = raw_b.decode("utf-8", "ignore") + "…（单行过长已截断）"
+            # Lossless intra-line continuation: emit the maximum UTF-8 character slice within budget.
+            avail_b = max(64, budget - len(prefix.encode("utf-8")) - 1)
+            chunk = _slice_utf8_prefix(line_str, avail_b)
+            selected.append(prefix + chunk)
+            end_idx = line_no
             byte_cut = True
+            nxt_off = cur_off + len(chunk)
+            if nxt_off < len(full_line):
+                next_start = line_no
+                next_line_offset = nxt_off
+            else:
+                next_start = (line_no + 1) if line_no < total else None
+                next_line_offset = None
+            break
         selected.append(formatted)
         used_bytes += line_b
         end_idx = line_no
-        if byte_cut:
-            break
 
-    next_start = (end_idx + 1) if end_idx < total else None
+    if not byte_cut:
+        next_start = (end_idx + 1) if end_idx < total else None
+        next_line_offset = None
+
     return {
         "spill_id": sid,
         "start_line": start,
         "end_line": end_idx,
         "total_lines": total,
+        "line_offset": offset,
+        "next_line_offset": next_line_offset,
         "truncated": byte_cut or (next_start is not None),
         "next_start_line": next_start,
         "text": "\n".join(selected),
@@ -665,9 +838,13 @@ def spill_if_large(
     spill_dir: Optional[str] = None,
     account_id: str = "",
     chat_id: str = "",
+    message_ids: Sequence[str] = (),
+    recall_epoch: int = 0,
     tool_name: str = "",
+    ttl: float = SPILL_TTL_SECONDS,
     max_bytes: int = SPILL_MAX_BYTES,
     max_files: int = SPILL_MAX_FILES,
+    on_spilled: Optional[Callable[[str], None]] = None,
 ) -> str:
     """Return text verbatim when UTF-8 size <= threshold_bytes; otherwise spill to a 0600 file and return outline."""
     raw_bytes = len(text.encode("utf-8"))
@@ -678,9 +855,18 @@ def spill_if_large(
         spill_dir=spill_dir,
         account_id=account_id,
         chat_id=chat_id,
+        message_ids=message_ids,
+        recall_epoch=recall_epoch,
+        ttl=ttl,
         max_bytes=max_bytes,
         max_files=max_files,
     )
+    if callable(on_spilled):
+        try:
+            on_spilled(path)
+        except BaseException:
+            remove_spill_file(path)
+            raise
     sid = spill_id_from_path(path)
     all_lines = split_lf_lines(text)
     total_lines = len(all_lines)

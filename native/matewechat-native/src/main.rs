@@ -327,9 +327,29 @@ fn account_name(app: &App, client: &NativeClient, own: &str) -> String {
     }
 }
 
-fn op_login_finish(app: &App) -> Result<Value> {
+fn check_expected_account(actual: &str, expected: Option<&str>) -> Result<()> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if actual.trim() != exp {
+            return Err(err("config", "当前微信账号与已锁定目标账号不一致，已拒绝"));
+        }
+    }
+    Ok(())
+}
+
+fn check_send_expected_user(actual: &str, expected: Option<&str>) -> Result<()> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if actual.trim() != exp {
+            return Err(err("rejected", "当前微信原生会话账号与目标账号不一致，拒绝发送"));
+        }
+    }
+    Ok(())
+}
+
+fn op_login_finish(app: &App, p: &Value) -> Result<Value> {
     let login = app.login.lock().map_err(|_| anyhow!("lock"))?.take().ok_or_else(|| err("input", "没有进行中的扫码登录"))?;
     let state = login.state.lock().map_err(|_| anyhow!("lock"))?.take().ok_or_else(|| err("input", "还没有在手机上确认"))?;
+    let expected = p.get("expected_account").and_then(Value::as_str);
+    check_expected_account(&state.own_username, expected)?;
     let first = serde_json::to_value(&state)?;
     let own = app.adopt(state)?;
     if let Ok(mut l) = app.persist.latest.lock() {
@@ -649,6 +669,11 @@ fn op_send(app: &App, p: &Value) -> Result<Value> {
     }
     let client = app.client()?;
     let own = app.own();
+    if let Err(e) = check_send_expected_user(&own, p.get("expected_user").and_then(Value::as_str)) {
+        let (status, why) = send_outcome(&e);
+        log(&format!("send {status}: {why}"));
+        return Ok(json!({"status": status, "message": why}));
+    }
     let intended: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None); // the text this send registered
     let sent_at = std::cell::Cell::new(0u32); // when this send was made (the time the receipt belongs to)
     let attempt = (|| -> Result<(String, Option<String>)> {
@@ -1232,7 +1257,7 @@ fn handle(app: Arc<App>, req: Value) {
         "hello" => Ok(json!({"protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION")})),
         "login_start" => op_login_start(&app, &req),
         "login_poll" => op_login_poll(&app),
-        "login_finish" => op_login_finish(&app),
+        "login_finish" => op_login_finish(&app, &req),
         "restore" => op_restore(&app, &req),
         "listen" => op_listen(app.clone(), &req),
         "stop" => {
@@ -1301,4 +1326,28 @@ fn main() -> Result<()> {
     // stdin closed: the extension is going away
     app.stop_listening(None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_account_guard_rejects_mismatch_before_adopt() {
+        assert!(check_expected_account("wxid_A", None).is_ok());
+        assert!(check_expected_account("wxid_A", Some("")).is_ok());
+        assert!(check_expected_account("wxid_A", Some("wxid_A")).is_ok());
+        let err = check_expected_account("wxid_B", Some("wxid_A")).unwrap_err();
+        assert_eq!(kind_of(&err), "config");
+    }
+
+    #[test]
+    fn send_expected_user_guard_rejects_wrong_session_account() {
+        assert!(check_send_expected_user("wxid_A", None).is_ok());
+        assert!(check_send_expected_user("wxid_A", Some("")).is_ok());
+        assert!(check_send_expected_user("wxid_A", Some("wxid_A")).is_ok());
+        let err = check_send_expected_user("wxid_B", Some("wxid_A")).unwrap_err();
+        let (status, _) = send_outcome(&err);
+        assert_eq!(status, "rejected");
+    }
 }

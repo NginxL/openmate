@@ -153,14 +153,17 @@ class SafetyFoundationUpgradeTest(_HubHarnessBase):
         self.assertTrue(wait_until(lambda: h.app.store.message("wxid_friend", m["serverId"]) is not None))
 
         args = {"chat": "wxid_friend", "text": "重要转账确认"}
-        toolmod.describe(h.app, {"name": "matewechat_send", "args": args})
+        card = toolmod.describe(h.app, {"name": "matewechat_send", "args": args})
 
         self.hub.send_outcome = "needs_review"
         req_id = "req-nr-1"
         op_key = "action:" + req_id
         expected_cid = deterministic_client_id("wxid_me", op_key, 0)
         with self.assertRaises(RPCError) as ctx:
-            toolmod.do(h.app, {"name": "matewechat_send", "args": args, "request_id": req_id})
+            toolmod.do(h.app, {
+                "name": "matewechat_send", "args": args, "request_id": req_id,
+                "confirm_id": card["confirm_id"],
+            })
         self.assertEqual(ctx.exception.code, "uncertain")
 
         posts = self.send_posts()
@@ -219,11 +222,14 @@ class SafetyFoundationUpgradeTest(_HubHarnessBase):
 
         h = self.make_harness()
         args = {"user": "wxid_friend", "text": "私聊超时不重发"}
-        toolmod.describe(h.app, {"name": "matewechat_send_dm", "args": args})
+        card_dm = toolmod.describe(h.app, {"name": "matewechat_send_dm", "args": args})
         self.hub.send_outcome = "silent"
         req_id = "req-dm-timeout-1"
         with self.assertRaises(RPCError) as ctx:
-            toolmod.do(h.app, {"name": "matewechat_send_dm", "args": args, "request_id": req_id})
+            toolmod.do(h.app, {
+                "name": "matewechat_send_dm", "args": args, "request_id": req_id,
+                "confirm_id": card_dm["confirm_id"],
+            })
         self.assertEqual(ctx.exception.code, "uncertain")
 
         op_key = "action:" + req_id
@@ -250,34 +256,47 @@ class SafetyFoundationUpgradeTest(_HubHarnessBase):
         self.assertEqual(e_miss.exception.code, "confirm_scope_missing")
         self.assertEqual(len(self.send_posts()), 0)
 
-        # 2. Describe once -> do succeeds once.
+        # 2. Describe once -> missing confirm_id is strictly refused; exact confirm_id succeeds once.
         card = toolmod.describe(h.app, {"name": "matewechat_send", "args": args})
         self.assertIn("确认发送内容", card["summary"])
-        res = toolmod.do(h.app, {"name": "matewechat_send", "args": args, "request_id": "req-once-1"})
+        with self.assertRaises(RPCError) as e_nocid:
+            toolmod.do(h.app, {"name": "matewechat_send", "args": args, "request_id": "req-no-cid"})
+        self.assertEqual(e_nocid.exception.code, "confirm_scope_missing")
+        res = toolmod.do(h.app, {
+            "name": "matewechat_send", "args": args, "request_id": "req-once-1",
+            "confirm_id": card["confirm_id"],
+        })
         self.assertTrue(res.get("message_ref"))
         self.assertEqual(len(self.send_posts()), 1)
 
         # 3. Replaying same card with a DIFFERENT request_id -> refused with confirm_scope_consumed.
         with self.assertRaises(RPCError) as e_replay:
-            toolmod.do(h.app, {"name": "matewechat_send", "args": args, "request_id": "req-once-2"})
+            toolmod.do(h.app, {
+                "name": "matewechat_send", "args": args, "request_id": "req-once-2",
+                "confirm_id": card["confirm_id"],
+            })
         self.assertEqual(e_replay.exception.code, "confirm_scope_consumed")
         self.assertEqual(len(self.send_posts()), 1)
 
-        # 4. Modified text after describe -> refused with confirm_scope_missing.
-        toolmod.describe(h.app, {"name": "matewechat_send", "args": args})
+        # 4. Modified text after describe -> refused with confirm_scope_mismatch on that card.
+        card2 = toolmod.describe(h.app, {"name": "matewechat_send", "args": args})
         with self.assertRaises(RPCError) as e_tamper:
             toolmod.do(h.app, {
                 "name": "matewechat_send",
                 "args": {"chat": "wxid_friend", "text": "篡改后的内容"},
                 "request_id": "req-tamper",
+                "confirm_id": card2["confirm_id"],
             })
-        self.assertEqual(e_tamper.exception.code, "confirm_scope_missing")
+        self.assertEqual(e_tamper.exception.code, "confirm_scope_mismatch")
         self.assertEqual(len(self.send_posts()), 1)
 
         # 5. Bumped backend_gen invalidates previously described card.
         h.app.store.meta_set("backend_gen", "9")
         with self.assertRaises(RPCError) as e_gen:
-            toolmod.do(h.app, {"name": "matewechat_send", "args": args, "request_id": "req-stale-gen"})
+            toolmod.do(h.app, {
+                "name": "matewechat_send", "args": args, "request_id": "req-stale-gen",
+                "confirm_id": card2["confirm_id"],
+            })
         self.assertEqual(e_gen.exception.code, "confirm_scope_mismatch")
         self.assertEqual(len(self.send_posts()), 1)
 

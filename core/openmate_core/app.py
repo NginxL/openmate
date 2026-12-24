@@ -863,6 +863,8 @@ class ConnectorApp:
                 raise BackendError("外部服务会话账号与缓存身份不一致，已拒绝接管", "config")
             if acct.id and proof.user_id != acct.id:
                 raise BackendError("外部服务身份核验不一致，已拒绝接管", "config")
+            if bool(getattr(self.backend, "hub_url", "")) and not str(proof.account_slot or "").strip():
+                raise BackendError("外部服务未返回有效账号槽位，已拒绝接管", "config")
         target_uid = (proof.user_id if proof is not None and proof.user_id else "") or acct.id
         if not target_uid:
             raise BackendError("外部服务缺少账号 ID，已拒绝接管", "config")
@@ -1043,16 +1045,34 @@ class ConnectorApp:
             if not self.closing.is_set():
                 log.exception("the adapter's history could not be kept")
 
-    def _projection_update_from_backend(self, msgs: list, account: str = "") -> None:
-        """In-place reprojection / media-text enrichment update: never changes archive seq, handled marks, or origins."""
+    def _projection_update_from_backend(
+        self,
+        msgs: list,
+        account: str = "",
+        *,
+        auth_gen: Optional[int] = None,
+        expected_versions: Optional[Dict[Tuple[str, str], int]] = None,
+    ) -> None:
+        """In-place reprojection / media-text enrichment update: never changes archive seq, handled marks, or origins.
+        Strictly validates (account, auth_gen) under the owner lock and passes version guards to core store."""
         if self.store is None or not msgs:
             return
         try:
             with self.owned(None, account=account) as ok:
                 if not ok:
                     return
-                acct_id = account or self.store.meta_get("account_id") or self._owner
-                updated = self.store.reproject_messages_in_place(list(msgs), account_id=acct_id)
+                if auth_gen is not None and self.backend is not None and hasattr(self.backend, "_auth_generation"):
+                    if int(getattr(self.backend, "_auth_generation")) != int(auth_gen):
+                        return
+                cur_acct = self.store.meta_get("account_id") or self._owner
+                if account and cur_acct and cur_acct != account:
+                    return
+                acct_id = account or cur_acct
+                updated = self.store.reproject_messages_in_place(
+                    list(msgs),
+                    account_id=acct_id,
+                    expected_versions=expected_versions,
+                )
             if updated:
                 self.mark_changed("inbox", "chats")
         except Exception:
@@ -3837,11 +3857,34 @@ class ConnectorApp:
                 return self._qr_prompt(qr.url, p.login_hint_expired)
             if status != "confirmed":
                 return self._qr_prompt(flow["url"], p.login_hint)
+            done = None
             try:
                 done = self.backend.login_finish(flow["state"])
+                strict_locks = (
+                    self.store.strict_account_locks()
+                    if (self.store is not None and hasattr(self.store, "strict_account_locks"))
+                    else []
+                )
+                if getattr(self.backend, "forbids_account_switch", False) or strict_locks:
+                    verified = self._verify_external_identity(done.account, getattr(done, "proof", None))
+                    if verified is not None:
+                        done.proof = verified
             except BackendError as e:
+                if done is not None and callable(getattr(done, "drop", None)):
+                    try:
+                        done.drop()
+                    except Exception:
+                        log.exception("could not drop refused QR login candidate")
                 self._login = None
                 raise RPCError("登录没有完成：%s" % e.message)
+            except Exception:
+                if done is not None and callable(getattr(done, "drop", None)):
+                    try:
+                        done.drop()
+                    except Exception:
+                        log.exception("could not drop failed QR login candidate")
+                self._login = None
+                raise
             return self._signed_in(done)
 
     def _signed_in(self, done) -> dict:
@@ -4298,9 +4341,11 @@ class ConnectorApp:
                 log.info("a %s write was refused, nothing went out%s", op_kind, " (HTTP %d)" % status if status else "")
                 raise RPCError("没有发出去：%s" % e.message, code or "rejected")
             except RPCError as e:
+                err_code = str(getattr(e, "code", "") or "RPC_ERROR")
+                j_st = "uncertain" if err_code == "uncertain" else "failed_definite"
                 self.store.write_journal_finish(
-                    op_key, part_index, "failed_definite",
-                    error_code=str(getattr(e, "code", "") or "RPC_ERROR"),
+                    op_key, part_index, j_st,
+                    error_code=err_code,
                     result={"error": e.args[0] if e.args else "出错了"},
                     mirror_legacy_key=mkey,
                 )

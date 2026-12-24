@@ -113,6 +113,8 @@ class Message:
     in_place_projection: bool = False
     #: Optional platform-specific safe notice text for tombstone states (e.g. WeChat "[撤回了一条消息]")
     tombstone_notice: str = ""
+    #: Optional monotonic source projection version (e.g. WeChat local row_version) to reject out-of-order stale updates
+    projection_version: int = 0
 
 
 @dataclass
@@ -358,7 +360,7 @@ class Backend(abc.ABC):
     #: Set by the core: checked history persistence that raises on DB failure instead of swallowing exceptions.
     on_history_checked: Optional[Callable[..., "IngestResult"]] = None
     #: Set by the core: in-place reprojection / media enrichment update that preserves archive seq, handled, and tombstones.
-    on_projection_update: Optional[Callable[[List["Message"], str], None]] = None
+    on_projection_update: Optional[Callable[..., None]] = None
     #: Set by the core: trigger a full three-chain reconcile when an external event stream signals resync_required.
     on_resync_required: Optional[Callable[[str], None]] = None
     #: Stable backend namespace identifier (e.g. "larkagentx", "external") for credential vaulting and sync watermarks.

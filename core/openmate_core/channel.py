@@ -263,17 +263,22 @@ class ChannelBridge:
                 return app.send_once(key, "channel", _never)
             gone_to = ""  # the chat what of this ref went out already went to: the rest goes there or nowhere
             if pictures:
-                # the text and each picture once each (their own keys and journal parts): a ref sent again sends only what did not go
-                keys = _picture_keys(self.id, ref, pictures)
+                # Each picture is keyed strictly by its content sha256 + occurrence index within this ref:
+                # NEVER fall back to positional part_index lookup, which would mis-reuse picture A's receipt for B.
+                pic_specs = _picture_specs(self.id, ref, pictures)
                 sent = []
-                for p_idx, pkey in enumerate(keys, 1):
+                for pkey, psha, pocc in pic_specs:
                     srow = app.store.send_get(pkey)
                     if srow is None and hasattr(app.store, "write_journal_get"):
-                        wjp = app.store.write_journal_get(key, p_idx)
-                        if wjp is not None and wjp["state"] == "confirmed":
-                            srow = {"state": "done", "result": dict(wjp.get("result") or {})}
-                        elif wjp is not None and wjp["state"] in ("uncertain", "pending"):
-                            srow = {"state": "uncertain", "result": dict(wjp.get("result") or {})}
+                        wjp = app.store.write_journal_get(pkey, 0)
+                        if wjp is not None:
+                            wres = dict(wjp.get("result") or {})
+                            wsha = str(wres.get("sha256") or "")
+                            if not wsha or wsha == psha:
+                                if wjp["state"] == "confirmed":
+                                    srow = {"state": "done", "result": wres}
+                                elif wjp["state"] in ("uncertain", "pending"):
+                                    srow = {"state": "uncertain", "result": wres}
                     sent.append(srow)
                 if all(r is not None and r["state"] == "done" for r in sent) and (done is not None or not text.strip()):
                     return _answer(done["result"] if done is not None else sent[0]["result"])
@@ -309,10 +314,10 @@ class ChannelBridge:
                 res = done["result"] if done is not None else \
                     self._deliver(chat, key, text, where, "Persona 渠道把%s以你的身份发到" % what, epoch, owner)
                 self._track(epoch, res, ref, kind)
-            for p_idx, (data, pkey) in enumerate(zip(pictures, _picture_keys(self.id, ref, pictures)), 1):
+            for data, (pkey, psha, pocc) in zip(pictures, _picture_specs(self.id, ref, pictures)):
                 if where == MAIN and res and res.get("message_ref"):
                     where = self._under(chat, str(res["message_ref"]))  # a topic group: in the first part's topic
-                got = self._deliver_picture(chat, key, p_idx, pkey, data, where,
+                got = self._deliver_picture(chat, pkey, psha, pocc, data, where,
                                             "Persona 渠道把%s里的一张图片以你的身份发到" % what, epoch, owner)
                 self._track(epoch, got, ref, "answer" if kind == "ask" else kind)  # (the question is its text)
                 res = res or got
@@ -364,14 +369,15 @@ class ChannelBridge:
             return {"reply_to": first, "root": "", "to_chat": False}  # (a group switched to topics: a quote goes in)
         return MAIN
 
-    def _deliver_picture(self, chat: str, op_key: str, part_index: int, pkey: str, data: bytes, where: dict,
+    def _deliver_picture(self, chat: str, pkey: str, pic_sha: str, occurrence: int, data: bytes, where: dict,
                          summary: str, epoch: int, owner: str) -> dict:
-        """A picture into chat as the user, where its text went, once per (op_key, part_index) via write_journal
-        with deterministic client_id, only while the account of epoch and owner is the one signed in."""
+        """A picture into chat as the user, where its text went, keyed strictly by content sha256 + occurrence
+        (pkey, part_index=0) via write_journal with deterministic client_id, never by positional index."""
         app = self.app
         path, sha = images.keep(data, app.data_dir)
+        eff_sha = sha or pic_sha
         req_digest = write_gate.canonical_digest({
-            "op": "channel_image", "chat": chat, "sha256": sha, "part": int(part_index),
+            "op": "channel_image", "chat": chat, "sha256": eff_sha, "occurrence": int(occurrence),
             "reply_to": where["reply_to"] or "", "root": where["root"] or "", "to_chat": bool(where["to_chat"]),
         })
 
@@ -386,11 +392,11 @@ class ChannelBridge:
             app.record_sent(chat, "[图片]", str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                             setting="channel",
                             summary=summary + views.where(app.platform.name, app.store.get_chat(chat), chat))
-            return {"text": "已发送", "message_ref": mid, "chat": chat, "owner": owner, "at": at}
+            return {"text": "已发送", "message_ref": mid, "chat": chat, "owner": owner, "at": at, "sha256": eff_sha}
 
         if hasattr(app, "journaled_write"):
             return app.journaled_write(
-                op_key, part_index, "send_image", "channel", go,
+                pkey, 0, "send_image", "channel", go,
                 chat_id=chat, target_id=where["reply_to"] or where["root"] or "",
                 request_digest=req_digest,
                 mirror_legacy_key=pkey, legacy_kind="channel", gate_checked=True,
@@ -925,17 +931,26 @@ class _NoLock:
 _NO_LOCK = _NoLock()
 
 
+def _picture_specs(channel: str, ref: str, pictures: List[bytes]) -> List[Tuple[str, str, int]]:
+    """Stable per-picture journal specs: (key, full_sha256, occurrence_index) keyed strictly by content digest
+    and occurrence count within this ref (never positional index)."""
+    seen: Dict[str, int] = {}
+    out: List[Tuple[str, str, int]] = []
+    for data in pictures:
+        full_sha = hashlib.sha256(data).hexdigest()
+        short_sha = full_sha[:32]
+        occ = seen.get(full_sha, 0) + 1
+        seen[full_sha] = occ
+        pkey = "channel-picture:%s:%s.%d:%s" % (channel, short_sha, occ, ref)
+        out.append((pkey, full_sha, occ))
+    return out
+
+
 def _picture_keys(channel: str, ref: str, pictures: List[bytes]) -> List[str]:
     """The send journal's keys of a channel.send's pictures: each by its bytes and which time those bytes come in it
     (Persona may give a ref's pictures again in another order, or with one it could not fetch before; the same
     picture twice is two), in a namespace of its own, apart from every text's ("channel:<id>:<ref>")."""
-    seen: Dict[str, int] = {}
-    out = []
-    for data in pictures:
-        sha = hashlib.sha256(data).hexdigest()[:32]
-        seen[sha] = seen.get(sha, 0) + 1
-        out.append("channel-picture:%s:%s.%d:%s" % (channel, sha, seen[sha], ref))
-    return out
+    return [spec[0] for spec in _picture_specs(channel, ref, pictures)]
 
 
 def _never() -> dict:

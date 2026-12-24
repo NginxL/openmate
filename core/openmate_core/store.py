@@ -503,6 +503,8 @@ class Store:
             msg_cols = {r[1] for r in self._db.execute("PRAGMA table_info(messages)").fetchall()}
             if msg_cols and "row_version" not in msg_cols:
                 self._db.execute("ALTER TABLE messages ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1")
+            if msg_cols and "projection_version" not in msg_cols:
+                self._db.execute("ALTER TABLE messages ADD COLUMN projection_version INTEGER NOT NULL DEFAULT 0")
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 # a new store; an older one's version is _migrate's to set (with what it marks), never set over here
                 self._db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
@@ -1244,7 +1246,7 @@ class Store:
                 # Only an outgoing (mine=True) event on the same account & chat carrying a real non-synthetic server ID
                 # may converge pending/uncertain -> confirmed.
                 if (mine and wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
-                        and acct and not _is_synthetic_message_id(mid_s)
+                        and acct and chat_id and not _is_synthetic_message_id(mid_s)
                         and (not str(wj_row["chat_id"] or "") or str(wj_row["chat_id"]) == chat_id)):
                     # Passive echo reconciliation: converge pending/uncertain -> confirmed in BOTH write_journal
                     # and legacy sends within the same transaction, without triggering any new action.
@@ -1339,6 +1341,7 @@ class Store:
         def run(db):
             new = []
             pruned = {}
+            recalled_for_spill: List[Tuple[str, str, str]] = []
             acct = account_id
             if not acct:
                 meta_row = db.execute("SELECT value FROM meta WHERE key = 'account_id'").fetchone()
@@ -1410,9 +1413,13 @@ class Store:
                     if existing_msg is not None:
                         db.execute(
                             "UPDATE messages SET text = ?, type = ?, media = '[]', parent_id = '', "
+                            "root_id = CASE WHEN root_id = '' THEN ? ELSE root_id END, "
+                            "thread_id = CASE WHEN thread_id = '' THEN ? ELSE thread_id END, "
                             "blocked = 1, at_me = 0, at_all = 0, row_version = row_version + 1 "
-                            "WHERE chat_id = ? AND id = ? AND (blocked = 0 OR media != '[]' OR text != ? OR parent_id != '')",
-                            (safe_text, safe_type, m.chat_id, m.id, safe_text),
+                            "WHERE chat_id = ? AND id = ? AND (blocked = 0 OR media != '[]' OR text != ? OR parent_id != '' "
+                            "OR (root_id = '' AND ? != '') OR (thread_id = '' AND ? != ''))",
+                            (safe_text, safe_type, m.root_id or "", m.thread_id or "",
+                             m.chat_id, m.id, safe_text, m.root_id or "", m.thread_id or ""),
                         )
                     elif not strict_origin:
                         pos = int(m.position)
@@ -1421,7 +1428,8 @@ class Store:
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (
                                 m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
-                                safe_type, safe_text, float(m.at or 0), "", "", "", 0, 0, "[]", 1, now, 1,
+                                safe_type, safe_text, float(m.at or 0), m.root_id or "", m.thread_id or "", "",
+                                0, 0, "[]", 1, now, 1,
                             ),
                         )
                         changed.add(m.chat_id)
@@ -1436,6 +1444,8 @@ class Store:
                         "(account_id, chat_id, message_id, state, reason, marked_at, notice) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (acct, m.chat_id, m.id, sec, "ingest", now, custom_notice),
                     )
+                    self._bump_recall_epoch_locked(db, acct, m.chat_id)
+                    recalled_for_spill.append((acct, m.chat_id, m.id))
                     if strict_origin:
                         db.execute(
                             "INSERT INTO message_origins "
@@ -1452,15 +1462,18 @@ class Store:
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
-                            safe_type, safe_text, float(m.at or 0), "", "", "", 0, 0, "[]", 1, now, 1,
+                            safe_type, safe_text, float(m.at or 0), m.root_id or "", m.thread_id or "", "",
+                            0, 0, "[]", 1, now, 1,
                         ),
                     )
                     if cur.rowcount != 1:
                         db.execute(
                             "UPDATE messages SET text = ?, type = ?, media = '[]', parent_id = '', "
+                            "root_id = CASE WHEN root_id = '' THEN ? ELSE root_id END, "
+                            "thread_id = CASE WHEN thread_id = '' THEN ? ELSE thread_id END, "
                             "blocked = 1, at_me = 0, at_all = 0, row_version = row_version + 1 "
                             "WHERE chat_id = ? AND id = ?",
-                            (safe_text, safe_type, m.chat_id, m.id),
+                            (safe_text, safe_type, m.root_id or "", m.thread_id or "", m.chat_id, m.id),
                         )
                     changed.add(m.chat_id)
                     continue
@@ -1679,9 +1692,17 @@ class Store:
                     if getattr(m, "client_id", ""):
                         row["client_id"] = str(m.client_id)
                 new.append(row)
-            return new
+            return new, recalled_for_spill
 
-        return self._tx(run, chat_ids=changed)
+        res_rows, recalled_items = self._tx(run, chat_ids=changed)
+        if recalled_items:
+            from . import spill as _spill
+            for r_acct, r_chat, r_mid in recalled_items:
+                try:
+                    _spill.invalidate_chat_spills(r_acct, r_chat, message_id=r_mid)
+                except Exception:
+                    pass
+        return res_rows
 
     def reproject_messages_in_place(
         self,
@@ -1696,6 +1717,7 @@ class Store:
         - NEVER deletes or reinserts rows -> archive seq, from_history, message_origins, and handled marks never move.
         - NEVER overwrites tombstoned, recalled, blocked, or stale-version rows.
         - NEVER downgrades an existing local SYSTEM notice (e.g. "处理中...") back to TEXT.
+        - Rejects out-of-order / late older non-tombstone projections via monotonic projection_version and expected_versions.
         - Preserves existing non-empty parent_id when the reprojected message has an empty parent_id.
         """
         items = list(msgs)
@@ -1725,7 +1747,8 @@ class Store:
                 if orig_sec is not None and str(orig_sec["security_state"]) in _TOMBSTONE_STATES:
                     continue
                 cur = db.execute(
-                    "SELECT type, text, parent_id, mine, blocked, row_version FROM messages WHERE chat_id = ? AND id = ?",
+                    "SELECT type, text, parent_id, mine, blocked, row_version, projection_version "
+                    "FROM messages WHERE chat_id = ? AND id = ?",
                     (m.chat_id, m.id),
                 ).fetchone()
                 if cur is None:
@@ -1736,10 +1759,14 @@ class Store:
                 cur_text = str(cur["text"] or "")
                 cur_parent = str(cur["parent_id"] or "")
                 cur_ver = int(cur["row_version"] or 1)
+                cur_pver = int(cur["projection_version"] or 0)
+                m_pver = int(getattr(m, "projection_version", 0) or 0)
                 if expected_versions is not None:
                     exp_v = expected_versions.get((m.chat_id, m.id))
                     if exp_v is not None and int(exp_v) != cur_ver:
                         continue
+                if m_pver > 0 and m_pver <= cur_pver:
+                    continue
                 if cur_type == "SYSTEM" and "撤回" in cur_text:
                     continue
                 new_type = (m.type or "TEXT").upper()
@@ -1749,11 +1776,20 @@ class Store:
                 new_text = m.text if (m.text or "").strip() else cur_text
                 new_parent = str(m.parent_id or "").strip() or cur_parent
                 if new_text == cur_text and new_type == cur_type and new_parent == cur_parent:
+                    if m_pver > cur_pver:
+                        db.execute(
+                            "UPDATE messages SET projection_version = ? "
+                            "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ? AND projection_version < ?",
+                            (m_pver, m.chat_id, m.id, cur_ver, m_pver),
+                        )
                     continue
+                next_pver = m_pver if m_pver > cur_pver else cur_pver
                 res = db.execute(
-                    "UPDATE messages SET text = ?, type = ?, parent_id = ?, row_version = row_version + 1 "
-                    "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ?",
-                    (new_text, new_type, new_parent, m.chat_id, m.id, cur_ver),
+                    "UPDATE messages SET text = ?, type = ?, parent_id = ?, row_version = row_version + 1, "
+                    "projection_version = ? "
+                    "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ? "
+                    "AND (? = 0 OR projection_version < ?)",
+                    (new_text, new_type, new_parent, next_pver, m.chat_id, m.id, cur_ver, m_pver, m_pver),
                 )
                 if res.rowcount == 1:
                     updated += 1
@@ -2959,6 +2995,53 @@ class Store:
         )
         return dict(r) if r else None
 
+    @staticmethod
+    def _recall_epoch_key(account_id: str, chat_id: str) -> str:
+        return "recall_epoch:%s:%s" % (str(account_id or "").strip(), str(chat_id or "").strip())
+
+    def _bump_recall_epoch_locked(self, db, account_id: str, chat_id: str) -> int:
+        key = self._recall_epoch_key(account_id, chat_id)
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        cur = 0
+        if row is not None and row[0]:
+            try:
+                cur = int(row[0])
+            except ValueError:
+                cur = 0
+        nxt = cur + 1
+        db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, str(nxt)))
+        return nxt
+
+    def chat_recall_epoch(self, account_id: str, chat_id: str) -> int:
+        """Monotonic per-(account, chat) recall epoch incremented on every tombstone/recall."""
+        raw = self.meta_get(self._recall_epoch_key(account_id, chat_id))
+        try:
+            return int(raw) if raw else 0
+        except ValueError:
+            return 0
+
+    def any_tombstoned(self, account_id: str, chat_id: str, message_ids: Iterable[str]) -> bool:
+        """True if any of message_ids in chat_id is tombstoned or blocked (recalled/deleted/restricted)."""
+        mids = [str(m).strip() for m in message_ids if str(m or "").strip()]
+        if not mids or not chat_id:
+            return False
+        acct = str(account_id or "").strip()
+        for off in range(0, len(mids), 200):
+            chunk = mids[off:off + 200]
+            ph = ",".join("?" * len(chunk))
+            if self._one(
+                "SELECT 1 FROM message_tombstones WHERE (account_id = ? OR account_id = '') "
+                "AND chat_id = ? AND message_id IN (" + ph + ") LIMIT 1",
+                (acct, chat_id, *chunk),
+            ) is not None:
+                return True
+            if self._one(
+                "SELECT 1 FROM messages WHERE chat_id = ? AND blocked = 1 AND id IN (" + ph + ") LIMIT 1",
+                (chat_id, *chunk),
+            ) is not None:
+                return True
+        return False
+
     def mark_tombstone(
         self,
         account_id: str,
@@ -2985,6 +3068,7 @@ class Store:
                 "(account_id, chat_id, message_id, state, reason, marked_at, notice) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (account_id, chat_id, message_id, sec, reason or "", ts, custom),
             )
+            self._bump_recall_epoch_locked(db, account_id, chat_id)
             db.execute(
                 "INSERT INTO message_origins "
                 "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
@@ -3003,6 +3087,11 @@ class Store:
                 )
 
         self._tx(run, chat_ids=(chat_id,) if clear_message else ())
+        from . import spill as _spill
+        try:
+            _spill.invalidate_chat_spills(account_id, chat_id, message_id=message_id)
+        except Exception:
+            pass
 
     def is_tombstoned(self, account_id: str, chat_id: str, message_id: str) -> Optional[dict]:
         r = self._one(
@@ -3476,6 +3565,7 @@ class Store:
         policy_mode: str = "",
         request_id: str,
         card_id: str = "",
+        require_exact_card: bool = False,
         now: Optional[float] = None,
     ) -> Tuple[str, Optional[dict], List[str]]:
         """Atomically verify and consume one confirmation card bound to card_id / request_id.
@@ -3580,7 +3670,11 @@ class Store:
                             return "mismatch", dict(r), reasons
                         return "expired", dict(r), []
 
-            # 2. Atomically claim one unconsumed, unexpired card matching the exact scope tuple (FIFO).
+            # Strict exact-card binding mode: NEVER fall back to stealing an unrelated card by args_digest alone!
+            if require_exact_card:
+                return "missing", None, []
+
+            # 2. Legacy host fallback (require_exact_card=False): atomically claim one unconsumed, unexpired card matching scope.
             unconsumed_mismatch: List[str] = []
             any_unconsumed_mismatch = False
             any_consumed_matching = False

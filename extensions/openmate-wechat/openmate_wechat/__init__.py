@@ -118,10 +118,32 @@ def media_tools(app) -> Dict:
         backend = app.backend
         if backend is None or not app.signed_in or not hasattr(backend, "fetch_media"):
             raise RPCError("微信还没登录")
+
+        def _cur_acct() -> str:
+            acct = getattr(app, "account", None)
+            return str(
+                (getattr(acct, "id", "") if acct is not None else "")
+                or getattr(app, "_owner", "")
+                or (app.store.meta_get("account_id") if getattr(app, "store", None) is not None else "")
+                or ""
+            ).strip()
+
+        def _cur_epoch():
+            fn = getattr(app, "account_epoch", None)
+            return fn() if callable(fn) else None
+
+        # Snapshot initial (account_id, epoch, auth_gen) BEFORE fetching media to prevent cross-account spill leakage.
+        snap_epoch = _cur_epoch()
+        snap_acct = _cur_acct()
+        snap_gen = int(getattr(backend, "_auth_generation")) if hasattr(backend, "_auth_generation") else None
         try:
             ev, st, text = backend.fetch_media(mid, again=bool(a.get("again")))
         except BackendError as e:
             raise RPCError(e.message)
+        if ((snap_epoch is not None and _cur_epoch() != snap_epoch)
+                or (snap_acct and _cur_acct() != snap_acct)
+                or (snap_gen is not None and int(getattr(backend, "_auth_generation", -1)) != snap_gen)):
+            raise RPCError("刚换了微信账号，请重新读取这条消息")
         m = ev.get("media")
         if not isinstance(m, dict):
             kind = str(ev.get("type") or "")
@@ -133,21 +155,39 @@ def media_tools(app) -> Dict:
             lines.append("还在下载，稍后再查一次。")
         from openmate_core import spill
 
-        acct = getattr(app, "account", None)
-        acct_id = str(
-            (getattr(acct, "id", "") if acct is not None else "")
-            or getattr(app, "_owner", "")
-            or (app.store.meta_get("account_id") if getattr(app, "store", None) is not None else "")
-            or ""
-        ).strip()
         chat_id = str(ev.get("chat") or "").strip()
+        store = getattr(app, "store", None)
+        rec_epoch = (
+            store.chat_recall_epoch(snap_acct, chat_id)
+            if (store is not None and chat_id and hasattr(store, "chat_recall_epoch"))
+            else 0
+        )
+
+        def _verify_after_spill(_path: str) -> None:
+            if ((snap_epoch is not None and _cur_epoch() != snap_epoch)
+                    or (snap_acct and _cur_acct() != snap_acct)
+                    or (snap_gen is not None and int(getattr(backend, "_auth_generation", -1)) != snap_gen)):
+                raise RPCError("刚换了微信账号，已销毁临时文件，请重新读取")
+            if store is not None and chat_id:
+                if hasattr(store, "chat_recall_epoch") and store.chat_recall_epoch(snap_acct, chat_id) != rec_epoch:
+                    raise RPCError("读取期间会话内有消息被撤回，已销毁临时文件", "forbidden")
+                if hasattr(store, "any_tombstoned") and store.any_tombstoned(snap_acct, chat_id, (mid,)):
+                    raise RPCError("这条消息已被撤回，已销毁临时文件", "forbidden")
+            bstore = getattr(backend, "store", None)
+            if bstore is not None and chat_id and hasattr(bstore, "is_recalled") and bstore.is_recalled(
+                    chat_id, mid, account_id=snap_acct):
+                raise RPCError("这条消息已被撤回，已销毁临时文件", "forbidden")
+
         return spill.spill_if_large(
             "\n".join(lines),
             header="微信媒体消息（id=%s）" % mid,
             tz=getattr(app, "tz", None),
-            account_id=acct_id,
+            account_id=snap_acct,
             chat_id=chat_id,
+            message_ids=(mid,),
+            recall_epoch=rec_epoch,
             tool_name=CONNECTOR_ID + "_messages",
+            on_spilled=_verify_after_spill,
         )
 
     return {MEDIA_TOOL: (schema, run)}

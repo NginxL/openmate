@@ -752,6 +752,66 @@ class ExternalBackendContractTest(unittest.TestCase):
         self.assertEqual(dlp.security_state, "dlp_blocked")
         self.assertNotIn("机密", dlp.text)
 
+    # 5b. Baseline regression test for feishu-thread-tombstone (#21):
+    # First-time history sync of a recalled thread reply MUST preserve root_id/thread_id while clearing
+    # body/parent/media so thread_messages() returns the recall notice (100% consistent with origin/main).
+    def test_feishu_thread_tombstone_preserves_root_and_thread_id(self):
+        b = self._make_backend()
+        app = self._make_app(b)
+        self.addCleanup(app.store.close)
+        done = b.login_direct()
+        app._bind_account(done.account)
+        app._remember_account(done.account)
+
+        root_msg = normalize_message({
+            "id": "ROOT_T1", "chat_id": "C_THREAD", "sender_id": "U1", "position": 10,
+            "type": "TEXT", "text": "话题根消息", "at": 1700000100,
+        }, bound_user_id="7098135078504611868")
+        recalled_reply = normalize_message({
+            "id": "REPLY_REC_1", "chat_id": "C_THREAD", "sender_id": "U2", "position": -1,
+            "root_id": "ROOT_T1", "thread_id": "ROOT_T1", "parent_id": "ROOT_T1",
+            "thread_position": 2, "thread_message_type": "reply", "placement": "thread",
+            "type": "TEXT", "text": "已撤回的话题回复原文",
+            "media": [{"kind": "image", "resource_key": "sec_k"}],
+            "at": 1700000120, "recalled": True,
+        }, bound_user_id="7098135078504611868")
+        app.store.add_messages([root_msg], from_history=True, strict_origin=True, account_id=app.account.id)
+        app.store.add_messages(
+            [recalled_reply], from_history=True, thread_history=True,
+            strict_origin=True, account_id=app.account.id,
+        )
+
+        # Verify stored tombstone row clears text/parent_id/media while strictly keeping root_id & thread_id
+        stored = app.store.message("C_THREAD", "REPLY_REC_1")
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["text"], "[这条消息已撤回]")
+        self.assertEqual(stored["parent_id"], "")
+        self.assertEqual(stored["media"], [])
+        self.assertTrue(stored["blocked"])
+        self.assertEqual(stored["root_id"], "ROOT_T1")
+        self.assertEqual(stored["thread_id"], "ROOT_T1")
+
+        # Verify thread_messages() still returns both the root and the recalled reply notice
+        trows = app.store.thread_messages("C_THREAD", "ROOT_T1", 50)
+        self.assertEqual([r["id"] for r in trows], ["ROOT_T1", "REPLY_REC_1"])
+        self.assertEqual(trows[1]["text"], "[这条消息已撤回]")
+
+        # Subsequent stale un-recalled catch-up copy must NEVER revive text/media/parent or drop root_id
+        late_copy = normalize_message({
+            "id": "REPLY_REC_1", "chat_id": "C_THREAD", "sender_id": "U2", "position": -1,
+            "root_id": "ROOT_T1", "thread_id": "ROOT_T1", "parent_id": "ROOT_T1",
+            "thread_position": 2, "thread_message_type": "reply", "placement": "thread",
+            "type": "TEXT", "text": "企图复活的正文", "at": 1700000120, "recalled": False,
+        }, bound_user_id="7098135078504611868")
+        app.store.add_messages(
+            [late_copy], from_history=True, thread_history=True,
+            strict_origin=True, account_id=app.account.id,
+        )
+        trows2 = app.store.thread_messages("C_THREAD", "ROOT_T1", 50)
+        self.assertEqual([r["id"] for r in trows2], ["ROOT_T1", "REPLY_REC_1"])
+        self.assertEqual(trows2[1]["text"], "[这条消息已撤回]")
+        self.assertEqual(trows2[1]["parent_id"], "")
+
     # 6. Bidirectional lx1: & ext1: media refs + file 403 never downgrades
     def test_media_refs_bidirectional_and_file_403_no_downgrade(self):
         self.srv.media_blobs[("image", "img_key_1")] = ("image/png", b"\x89PNG\r\n\x1a\nDATA")

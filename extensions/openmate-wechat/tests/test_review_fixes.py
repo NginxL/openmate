@@ -677,7 +677,8 @@ class P1AndP2FixesTest(_ReviewBase):
         m = self.hub.message("wxid_chan", "开启渠道会话")
         self.assertTrue(wait_until(lambda: h.app.store.message("wxid_chan", m["serverId"]) is not None, timeout=8))
 
-        # 1. Channel text + image send records write_journal parts 0 and 1 with deterministic Idempotency-Keys.
+        # 1. Channel text + image send records write_journal under stable content-hash keys with deterministic Idempotency-Keys.
+        from openmate_core.channel import _picture_keys
         img_b64 = base64.b64encode(PNG).decode("ascii")
         res = h.app.channel.send({
             "ref": "chan-ref-1", "kind": "answer", "text": "渠道文本",
@@ -685,8 +686,9 @@ class P1AndP2FixesTest(_ReviewBase):
         })
         self.assertTrue(res.get("message_id"))
         op_key = "channel:matewechat:chan-ref-1"
+        img_op_key = _picture_keys("matewechat", "chan-ref-1", [PNG])[0]
         p0 = h.app.store.write_journal_get(op_key, 0)
-        p1 = h.app.store.write_journal_get(op_key, 1)
+        p1 = h.app.store.write_journal_get(img_op_key, 0)
         self.assertEqual((p0["state"], p0["op_kind"]), ("confirmed", "send_text"))
         self.assertEqual((p1["state"], p1["op_kind"]), ("confirmed", "send_image"))
         posts = self.send_posts()
@@ -706,12 +708,11 @@ class P1AndP2FixesTest(_ReviewBase):
         self.assertEqual(len(self.send_posts()), 4)
 
         # Prune sends older than 30 days in the future: BOTH uncertain entries MUST survive!
-        from openmate_core.channel import _picture_keys
         h.app.store.sends_prune(time.time() + 45 * 86400)
         self.assertEqual(h.app.store.send_get("channel:matewechat:chan-ref-crash")["state"], "uncertain")
         img_pkey = _picture_keys("matewechat", "chan-img-crash", [PNG])[0]
         self.assertEqual(h.app.store.send_get(img_pkey)["state"], "uncertain")
-        self.assertEqual(h.app.store.write_journal_get("channel:matewechat:chan-img-crash", 1)["state"], "uncertain")
+        self.assertEqual(h.app.store.write_journal_get(img_pkey, 0)["state"], "uncertain")
 
         # Replaying BOTH refs after 45d prune + Hub recovery -> ZERO resends!
         self.hub.send_http_status = 0

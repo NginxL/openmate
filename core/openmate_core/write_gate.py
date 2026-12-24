@@ -79,6 +79,7 @@ class WritePolicy:
     allow_outbound_writes: bool = True
     allow_inbox_writes: bool = True
     require_confirm_scope: bool = False
+    require_exact_card_binding: bool = False
     allowed_op_kinds: Optional[FrozenSet[str]] = None  # None means unrestricted (legacy)
 
 
@@ -441,6 +442,7 @@ class WriteGate:
         dig = args_digest(tool_name, args)
         cid = str(card_id or "").strip()
         strict = bool(policy.require_confirm_scope or cid)
+        exact_card = bool(getattr(policy, "require_exact_card_binding", False))
         status, _, reasons = store.confirm_scope_claim(
             tool_name,
             dig,
@@ -452,6 +454,7 @@ class WriteGate:
             policy_mode=sc.policy_mode,
             request_id=request_id,
             card_id=cid,
+            require_exact_card=exact_card,
             now=ts,
         )
         if status == "ok":

@@ -345,7 +345,19 @@ fn element<'a>(doc: &'a roxmltree::Document<'a>, name: &str) -> Option<roxmltree
 /// open only these files, and never go to the hub or a log.
 pub fn media_info(message_type: i32, body: &str) -> Option<Value> {
     let body = body.trim();
-    if body.is_empty() || body.len() > 256 * 1024 {
+    let max_body = if message_type == 49 { RECORD_XML_PARSE_MAX } else { 256 * 1024 };
+    if body.is_empty() {
+        return None;
+    }
+    if body.len() > max_body {
+        if message_type == 49 && body.contains("<type>19</type>") {
+            let (items, _) = scan_oversized_record_items(body);
+            let mut o = serde_json::Map::new();
+            o.insert("kind".into(), "record".into());
+            o.insert("items".into(), Value::Array(items));
+            o.insert("truncated".into(), Value::Bool(true));
+            return Some(Value::Object(o));
+        }
         return None;
     }
     let doc = roxmltree::Document::parse(body).ok()?;
@@ -407,8 +419,13 @@ pub fn media_info(message_type: i32, body: &str) -> Option<Value> {
                     o.insert("kind".into(), "record".into());
                     put(&mut o, "title", xml_text(app, &["title"]).filter(|t| !t.is_empty()));
                     put(&mut o, "desc", xml_text(app, &["des"]).filter(|t| !t.is_empty()));
-                    let items = xml_text(app, &["recorditem"]).map(|r| record_items(&r)).unwrap_or_default();
+                    let (items, truncated) = xml_text(app, &["recorditem"])
+                        .map(|r| record_items_checked(&r))
+                        .unwrap_or_else(|| (vec![], false));
                     o.insert("items".into(), Value::Array(items));
+                    if truncated {
+                        o.insert("truncated".into(), Value::Bool(true));
+                    }
                 }
                 _ => return None,
             }
@@ -428,33 +445,104 @@ pub fn inline_media(message_type: i32, data: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// A forwarded chat record's lines (`<recordinfo><datalist><dataitem datatype=…>`), at most 200, nested records
-/// as their title.
-pub fn record_items(record: &str) -> Vec<Value> {
+const RECORD_XML_PARSE_MAX: usize = 4 * 1024 * 1024; // 4 MiB full-DOM parse bound
+const RECORD_MAX_ITEMS: usize = 200;
+const RECORD_ITEMS_TEXT_BUDGET: usize = 512 * 1024; // 512 KiB extracted JSON budget
+
+fn extract_record_item(item: roxmltree::Node) -> (Value, usize) {
+    let get = |k: &str| xml_text(item, &[k]).filter(|t| !t.is_empty());
+    let kind = item.attribute("datatype").unwrap_or("").to_owned();
+    let mut o = serde_json::Map::new();
+    let mut bytes = kind.len() + 16;
+    o.insert("type".into(), kind.into());
+    for (out_key, xml_key) in [
+        ("who", "sourcename"),
+        ("when", "sourcetime"),
+        ("text", "datadesc"),
+        ("title", "datatitle"),
+        ("ext", "datafmt"),
+    ] {
+        if let Some(val) = get(xml_key) {
+            bytes += val.len() + out_key.len() + 6;
+            o.insert(out_key.into(), Value::String(val));
+        }
+    }
+    (Value::Object(o), bytes)
+}
+
+/// Extract prefix `<dataitem>…</dataitem>` slices when a merged forward XML exceeds `RECORD_XML_PARSE_MAX`.
+fn scan_oversized_record_items(record: &str) -> (Vec<Value>, bool) {
+    let mut out = vec![];
+    let mut used_bytes = 0usize;
+    let mut rest = record;
+    while let Some(start) = rest.find("<dataitem") {
+        let from_start = &rest[start..];
+        let Some(end_rel) = from_start.find("</dataitem>") else {
+            break;
+        };
+        let end = end_rel + "</dataitem>".len();
+        let slice = &from_start[..end];
+        rest = &from_start[end..];
+        if slice.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(doc) = roxmltree::Document::parse(slice) else {
+            continue;
+        };
+        let node = doc.root_element();
+        if node.tag_name().name() != "dataitem" {
+            continue;
+        }
+        let (val, item_bytes) = extract_record_item(node);
+        if out.len() >= RECORD_MAX_ITEMS || (!out.is_empty() && used_bytes + item_bytes > RECORD_ITEMS_TEXT_BUDGET) {
+            return (out, true);
+        }
+        used_bytes += item_bytes;
+        out.push(val);
+    }
+    (out, true)
+}
+
+/// A forwarded chat record's lines (`<recordinfo><datalist><dataitem datatype=…>`), keeping parsed entries up to
+/// bounded item/byte limits and returning `(items, truncated)` so oversized forwards are never silently dropped.
+pub fn record_items_checked(record: &str) -> (Vec<Value>, bool) {
     let record = record.trim();
-    if record.is_empty() || record.len() > 256 * 1024 {
-        return vec![];
+    if record.is_empty() {
+        return (vec![], false);
+    }
+    if record.len() > RECORD_XML_PARSE_MAX {
+        return scan_oversized_record_items(record);
     }
     let Ok(doc) = roxmltree::Document::parse(record) else {
-        return vec![];
+        return (vec![], false);
     };
     let Some(list) = element(&doc, "datalist") else {
-        return vec![];
+        return (vec![], false);
     };
     let mut out = vec![];
-    for item in list.children().filter(|n| n.is_element() && n.tag_name().name() == "dataitem").take(200) {
-        let get = |k: &str| xml_text(item, &[k]).filter(|t| !t.is_empty());
-        let kind = item.attribute("datatype").unwrap_or("").to_owned();
-        let mut o = serde_json::Map::new();
-        o.insert("type".into(), kind.into());
-        put(&mut o, "who", get("sourcename"));
-        put(&mut o, "when", get("sourcetime"));
-        put(&mut o, "text", get("datadesc"));
-        put(&mut o, "title", get("datatitle"));
-        put(&mut o, "ext", get("datafmt"));
-        out.push(Value::Object(o));
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+    for item in list.children().filter(|n| n.is_element() && n.tag_name().name() == "dataitem") {
+        if out.len() >= RECORD_MAX_ITEMS {
+            truncated = true;
+            break;
+        }
+        let (val, item_bytes) = extract_record_item(item);
+        if !out.is_empty() && used_bytes + item_bytes > RECORD_ITEMS_TEXT_BUDGET {
+            truncated = true;
+            break;
+        }
+        used_bytes += item_bytes;
+        out.push(val);
     }
-    out
+    (out, truncated)
+}
+
+/// A forwarded chat record's lines (`<recordinfo><datalist><dataitem datatype=…>`), at most 200, nested records
+/// as their title.
+#[allow(dead_code)]
+pub fn record_items(record: &str) -> Vec<Value> {
+    record_items_checked(record).0
 }
 
 /// Extract the recalled target message server id from a wire_type=10002 `<revokemsg>` XML body.
@@ -974,5 +1062,80 @@ mod tests {
         let (e3, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 10002, malformed, None), "wxid_me", "live");
         assert!(e3.get("recalled_id").is_none());
         assert_eq!(e3["content"], "");
+    }
+
+    #[test]
+    fn recall_10002_with_empty_server_id_still_emits_recalled_id() {
+        let xml = "<sysmsg type=\"revokemsg\"><revokemsg><session>wxid_bob</session><newmsgid>9900112233</newmsgid></revokemsg></sysmsg>";
+        let r = Raw {
+            chat: "wxid_bob",
+            from: "wxid_bob",
+            outgoing: false,
+            server_id: "",
+            message_type: 10002,
+            content: xml,
+            created_at: 1_700_000_000,
+            msgsource: None,
+        };
+        let (e, q) = normalize(&r, "wxid_me", "live");
+        assert_eq!(e["id"], "");
+        assert_eq!(e["wire_type"], 10002);
+        assert_eq!(e["recalled_id"], "9900112233");
+        assert!(q.is_none());
+    }
+
+    #[test]
+    fn oversized_chat_record_over_256kib_preserves_items_and_marks_truncated() {
+        // 1) >256 KiB XML (e.g. 30 entries x 10 KiB = ~300 KiB): no longer returns empty list!
+        let big_line = "长内容".repeat(1200); // ~10.8 KiB UTF-8 each
+        let mut inner = String::from("<recordinfo><title>超长合并转发</title><datalist>");
+        for i in 0..30 {
+            inner.push_str(&format!(
+                "<dataitem datatype=\"1\" dataid=\"d{i}\"><sourcename>Bob</sourcename><datadesc>第{i}条-{big_line}</datadesc></dataitem>"
+            ));
+        }
+        inner.push_str("</datalist></recordinfo>");
+        assert!(inner.len() > 256 * 1024, "test payload must exceed legacy 256 KiB limit");
+        let xml = format!(
+            "<msg><appmsg><title>超长合并转发</title><type>19</type><recorditem><![CDATA[{inner}]]></recorditem></appmsg></msg>"
+        );
+        let (e, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 49, &xml, None), "wxid_me", "live");
+        let m = &e["media"];
+        assert_eq!(m["kind"], "record");
+        let items = m["items"].as_array().unwrap();
+        assert_eq!(items.len(), 30);
+        assert!(m.get("truncated").is_none());
+
+        // 2) >200 items: retains first 200 items AND sets media.truncated = true.
+        let mut many = String::from("<recordinfo><title>超多条</title><datalist>");
+        for i in 0..205 {
+            many.push_str(&format!(
+                "<dataitem datatype=\"1\" dataid=\"m{i}\"><sourcename>Ann</sourcename><datadesc>消息{i}</datadesc></dataitem>"
+            ));
+        }
+        many.push_str("</datalist></recordinfo>");
+        let xml_many = format!(
+            "<msg><appmsg><title>超多条</title><type>19</type><recorditem><![CDATA[{many}]]></recorditem></appmsg></msg>"
+        );
+        let m_many = media_info(49, &xml_many).unwrap();
+        assert_eq!(m_many["items"].as_array().unwrap().len(), 200);
+        assert_eq!(m_many["truncated"], Value::Bool(true));
+
+        // 3) Exceeding 512 KiB extracted budget: retains parsed prefix AND sets media.truncated = true.
+        let huge_line = "B".repeat(20_000);
+        let mut huge = String::from("<recordinfo><title>超字节预算</title><datalist>");
+        for i in 0..40 {
+            huge.push_str(&format!(
+                "<dataitem datatype=\"1\" dataid=\"h{i}\"><sourcename>Caro</sourcename><datadesc>{huge_line}</datadesc></dataitem>"
+            ));
+        }
+        huge.push_str("</datalist></recordinfo>");
+        let xml_huge = format!(
+            "<msg><appmsg><title>超字节预算</title><type>19</type><recorditem><![CDATA[{huge}]]></recorditem></appmsg></msg>"
+        );
+        let m_huge = media_info(49, &xml_huge).unwrap();
+        let huge_items = m_huge["items"].as_array().unwrap();
+        assert!(!huge_items.is_empty() && huge_items.len() < 40);
+        assert_eq!(m_huge["truncated"], Value::Bool(true));
     }
 }
