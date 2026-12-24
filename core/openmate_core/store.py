@@ -7,6 +7,7 @@ crash leaves either the old or the new row, never half of one.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,7 +18,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .backend import Chat, Message
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
+
+from .backend import BackendError, Chat, Message
 
 SCHEMA_VERSION = 2  # 2: messages.blocked
 REACTION_UPDATES_MOST = 20000  # reaction_updates rows kept (the archive reads them soon after they come)
@@ -310,6 +316,73 @@ _SCHEMA = [
 _WRITE_JOURNAL_NS = uuid.uuid5(uuid.NAMESPACE_URL, "https://openmate.local/write-journal/v1")
 WRITE_JOURNAL_STATES = frozenset(("pending", "uncertain", "confirmed", "failed_definite", "rejected"))
 _WRITE_JOURNAL_FINAL_LOCK = frozenset(("uncertain", "confirmed"))
+
+
+_CROSS_DB_GUARD_MU = threading.Lock()
+_CROSS_DB_DIR_LOCKS: Dict[str, threading.RLock] = {}
+_CROSS_DB_TLS = threading.local()
+_ACCOUNT_LOCK_FILENAME = ".openmate-account-lock.lck"
+
+
+def _norm_lock_dir(data_dir: str) -> str:
+    raw = str(data_dir or "").strip()
+    if not raw or raw == ":memory:":
+        return ""
+    try:
+        return os.path.realpath(os.path.abspath(raw))
+    except OSError:
+        return os.path.abspath(raw)
+
+
+@contextlib.contextmanager
+def cross_db_lock(data_dir: str):
+    """Serialize cross-DB account-lock creation (openmate.db) and account wipe (wechat.db) until commit.
+
+    Uses a per-directory reentrant thread lock paired with a POSIX advisory file lock (fcntl.flock) on a 0600
+    lock file inside data_dir so independent threads AND separate processes strictly follow the same lock order.
+    """
+    key = _norm_lock_dir(data_dir)
+    if not key:
+        yield
+        return
+    with _CROSS_DB_GUARD_MU:
+        tlock = _CROSS_DB_DIR_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _CROSS_DB_DIR_LOCKS[key] = tlock
+    depths = getattr(_CROSS_DB_TLS, "depths", None)
+    if depths is None:
+        depths = {}
+        _CROSS_DB_TLS.depths = depths
+    tlock.acquire()
+    depth = int(depths.get(key, 0))
+    depths[key] = depth + 1
+    fd: Optional[int] = None
+    try:
+        if depth == 0 and _fcntl is not None and os.path.isdir(key):
+            lock_path = os.path.join(key, _ACCOUNT_LOCK_FILENAME)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if depth <= 0:
+            depths.pop(key, None)
+        else:
+            depths[key] = depth
+        tlock.release()
 
 
 def _is_synthetic_message_id(mid: str) -> bool:
@@ -1233,21 +1306,29 @@ class Store:
 
         def _detect_send_origin(db, msg_id: str, client_id: str = "", acct: str = "", chat_id: str = "",
                                 *, mine: bool = True) -> str:
+            # Non-outgoing messages can NEVER confirm our write_journal or be classified as our own send echo.
+            if not mine:
+                return ""
             # Check unified write_journal first (covers confirmed, uncertain, pending; reconciles uncertain echo by client_id).
             wj_row = None
             cid_s = str(client_id or "").strip()
             mid_s = str(msg_id or "").strip()
-            if cid_s:
+            acct_s = str(acct or "").strip()
+            chat_s = str(chat_id or "").strip()
+            if cid_s and acct_s:
                 wj_row = db.execute(
-                    "SELECT op_key, part_index, source, state, chat_id, result_message_id, result_json FROM write_journal "
-                    "WHERE account_id = ? AND client_id = ? AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
-                    (acct, cid_s),
+                    "SELECT op_key, part_index, source, state, account_id, chat_id, result_message_id, result_json "
+                    "FROM write_journal "
+                    "WHERE account_id = ? AND client_id = ? AND (chat_id = '' OR chat_id = ?) "
+                    "AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
+                    (acct_s, cid_s, chat_s),
                 ).fetchone()
                 # Only an outgoing (mine=True) event on the same account & chat carrying a real non-synthetic server ID
                 # may converge pending/uncertain -> confirmed.
-                if (mine and wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
-                        and acct and chat_id and not _is_synthetic_message_id(mid_s)
-                        and (not str(wj_row["chat_id"] or "") or str(wj_row["chat_id"]) == chat_id)):
+                if (wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
+                        and acct_s and chat_s and str(wj_row["account_id"] or "") == acct_s
+                        and not _is_synthetic_message_id(mid_s)
+                        and (not str(wj_row["chat_id"] or "") or str(wj_row["chat_id"]) == chat_s)):
                     # Passive echo reconciliation: converge pending/uncertain -> confirmed in BOTH write_journal
                     # and legacy sends within the same transaction, without triggering any new action.
                     try:
@@ -1262,56 +1343,61 @@ class Store:
                     else:
                         merged["message_ref"] = mid_s
                         merged.setdefault("text", "已发送")
-                    if chat_id:
-                        merged.setdefault("chat", chat_id)
-                        merged.setdefault("chat_id", chat_id)
+                    if chat_s:
+                        merged.setdefault("chat", chat_s)
+                        merged.setdefault("chat_id", chat_s)
                     rjson = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
-                    db.execute(
+                    upd = db.execute(
                         "UPDATE write_journal SET state = 'confirmed', result_message_id = ?, "
                         "chat_id = CASE WHEN chat_id = '' THEN ? ELSE chat_id END, "
                         "result_json = ?, updated_at = ? "
-                        "WHERE op_key = ? AND part_index = ? AND state IN ('pending', 'uncertain')",
-                        (mid_s, chat_id, rjson, now, wj_row["op_key"], int(wj_row["part_index"])),
+                        "WHERE op_key = ? AND part_index = ? AND account_id = ? "
+                        "AND (chat_id = '' OR chat_id = ?) AND state IN ('pending', 'uncertain')",
+                        (mid_s, chat_s, rjson, now, wj_row["op_key"], int(wj_row["part_index"]), acct_s, chat_s),
                     )
-                    legacy_row = db.execute(
-                        "SELECT result FROM sends WHERE key = ? AND state IN ('uncertain', 'sending')",
-                        (wj_row["op_key"],),
-                    ).fetchone()
-                    if legacy_row is not None:
-                        try:
-                            lres = json.loads(legacy_row["result"] or "{}")
-                            if not isinstance(lres, dict):
+                    if (upd.rowcount or 0) == 1:
+                        legacy_row = db.execute(
+                            "SELECT result FROM sends WHERE key = ? AND state IN ('uncertain', 'sending')",
+                            (wj_row["op_key"],),
+                        ).fetchone()
+                        if legacy_row is not None:
+                            try:
+                                lres = json.loads(legacy_row["result"] or "{}")
+                                if not isinstance(lres, dict):
+                                    lres = {}
+                            except ValueError:
                                 lres = {}
-                        except ValueError:
-                            lres = {}
-                        lres.pop("error", None)
-                        if str(wj_row["source"] or "") == "messaging_ui":
-                            lres["message_id"] = mid_s
-                        else:
-                            lres["message_ref"] = mid_s
-                            lres.setdefault("text", "已发送")
-                        if chat_id:
-                            lres.setdefault("chat", chat_id)
-                        db.execute(
-                            "UPDATE sends SET state = 'done', result = ?, updated = ? "
-                            "WHERE key = ? AND state IN ('uncertain', 'sending')",
-                            (json.dumps(lres, ensure_ascii=False, separators=(",", ":")), now, wj_row["op_key"]),
-                        )
-            if wj_row is None and mid_s:
+                            lres.pop("error", None)
+                            if str(wj_row["source"] or "") == "messaging_ui":
+                                lres["message_id"] = mid_s
+                            else:
+                                lres["message_ref"] = mid_s
+                                lres.setdefault("text", "已发送")
+                            if chat_s:
+                                lres.setdefault("chat", chat_s)
+                            db.execute(
+                                "UPDATE sends SET state = 'done', result = ?, updated = ? "
+                                "WHERE key = ? AND state IN ('uncertain', 'sending')",
+                                (json.dumps(lres, ensure_ascii=False, separators=(",", ":")), now, wj_row["op_key"]),
+                            )
+            if wj_row is None and mid_s and acct_s:
                 wj_row = db.execute(
-                    "SELECT op_key, part_index, source, state FROM write_journal "
-                    "WHERE account_id = ? AND result_message_id = ? AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
-                    (acct, mid_s),
+                    "SELECT op_key, part_index, source, state, account_id, chat_id FROM write_journal "
+                    "WHERE account_id = ? AND result_message_id = ? AND (chat_id = '' OR chat_id = ?) "
+                    "AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
+                    (acct_s, mid_s, chat_s),
                 ).fetchone()
             if wj_row is not None:
-                return "messaging_manual" if str(wj_row["source"] or "") == "messaging_ui" else "agent_echo"
+                wj_chat = str(wj_row["chat_id"] or "")
+                if (not wj_chat or not chat_s or wj_chat == chat_s) and str(wj_row["account_id"] or "") == acct_s:
+                    return "messaging_manual" if str(wj_row["source"] or "") == "messaging_ui" else "agent_echo"
             if not mid_s:
                 return ""
             try:
                 rows = db.execute(
                     "SELECT kind, result FROM sends WHERE state IN ('done', 'uncertain', 'sending') "
                     "AND (json_extract(result, '$.message_ref') = ? OR json_extract(result, '$.message_id') = ?) "
-                    "LIMIT 1",
+                    "LIMIT 5",
                     (mid_s, mid_s),
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -1322,11 +1408,17 @@ class Store:
                     except ValueError:
                         continue
                     if res.get("message_ref") == mid_s or res.get("message_id") == mid_s:
-                        rows = [r]
-                        break
-            if not rows:
-                return ""
-            return "messaging_manual" if str(rows[0]["kind"] or "") == "messaging" else "agent_echo"
+                        rows.append(r)
+            for r in rows:
+                try:
+                    res = json.loads(r["result"] or "{}")
+                except ValueError:
+                    res = {}
+                r_chat = str(res.get("chat") or res.get("chat_id") or "").strip() if isinstance(res, dict) else ""
+                if r_chat and chat_s and r_chat != chat_s:
+                    continue
+                return "messaging_manual" if str(r["kind"] or "") == "messaging" else "agent_echo"
+            return ""
 
         def _safe_notice(sec: str, custom_notice: str = "") -> Tuple[str, str]:
             """Fixed safe notice per security state: NEVER reads incoming message text/markdown/media."""
@@ -1534,6 +1626,7 @@ class Store:
                         db.execute("INSERT OR REPLACE INTO seen (key, at) VALUES (?, ?)", (edit_key, now))
                     elif db.execute("SELECT 1 FROM seen WHERE key = ?", (edit_key,)).fetchone():
                         continue
+                m_pver = int(getattr(m, "projection_version", 0) or 0)
                 cur = db.execute(
                     "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1545,12 +1638,12 @@ class Store:
                         int(bool(m.blocked)),
                     ),
                 )
-                if (m.text or "").strip() or m.blocked:  # a reading with words says whether it has formatting now
+                if cur.rowcount == 1 and m_pver > 0:
+                    db.execute("UPDATE messages SET projection_version = ? WHERE seq = ?", (m_pver, cur.lastrowid))
+                if cur.rowcount == 1 and ((m.text or "").strip() or m.blocked):
                     if m.markdown and not m.blocked:
                         db.execute("INSERT INTO markdown (chat_id, id, text) VALUES (?, ?, ?) ON CONFLICT(chat_id, id) "
                                    "DO UPDATE SET text = excluded.text", (m.chat_id, m.id, m.markdown))
-                    elif cur.rowcount != 1:
-                        db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
                 if cur.rowcount != 1:
                     if strict_origin:
                         # Record legacy row's origin if missing, without flipping from_history or deleting/reinserting.
@@ -1583,8 +1676,27 @@ class Store:
                                 (cid_val, cid_val, acct, m.chat_id, m.id),
                             )
                     in_place = bool(getattr(m, "in_place_projection", False))
+                    cur_row = db.execute(
+                        "SELECT type, text, mine, blocked, row_version, projection_version "
+                        "FROM messages WHERE chat_id = ? AND id = ?",
+                        (m.chat_id, m.id),
+                    ).fetchone()
+                    cur_pver = int(cur_row["projection_version"] or 0) if cur_row is not None else 0
+                    cur_ver = int(cur_row["row_version"] or 1) if cur_row is not None else 1
+                    # Monotonic source version guard: reject stale history/reprojection snapshots from reverting newer
+                    # projected text in core while strictly preserving archive seq.
+                    stale_snapshot = (not m.blocked) and (
+                        (m_pver > 0 and cur_pver > 0 and m_pver <= cur_pver)
+                        or (m_pver == 0 and cur_pver > 0 and (from_history or in_place))
+                    )
+                    if not stale_snapshot and ((m.text or "").strip() or m.blocked):
+                        if m.markdown and not m.blocked:
+                            db.execute("INSERT INTO markdown (chat_id, id, text) VALUES (?, ?, ?) ON CONFLICT(chat_id, id) "
+                                       "DO UPDATE SET text = excluded.text", (m.chat_id, m.id, m.markdown))
+                        else:
+                            db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
                     blank = (
-                        None if (strict_origin or in_place) else
+                        None if (strict_origin or in_place or cur_pver > 0 or stale_snapshot) else
                         (db.execute("SELECT " + _INSERT_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ? "
                                     "AND text = ''", (m.chat_id, m.id)).fetchone() if (m.text or "").strip() else None)
                     )
@@ -1601,16 +1713,12 @@ class Store:
                                    "row_version = row_version + 1 "
                                    "WHERE chat_id = ? AND id = ? AND (text != ? OR blocked = 0)",
                                    (m.text or "", m.text or "", m.text or "", kind, m.chat_id, m.id, m.text or ""))
-                    elif m.text and not (m.keep_text and blank is None):
+                    elif not stale_snapshot and m.text and not (m.keep_text and blank is None):
                         # (a reading that says less than one before keeps the stored text: blank is None here means it
                         # has one)
                         # a blocked message stays so (a later reading that is not the note, a decode failure's
                         # placeholder, never brings it to the archive); only a recall's notice replaces its note.
                         # Never downgrade an existing local SYSTEM notice (e.g. "处理中...") back to TEXT.
-                        cur_row = db.execute(
-                            "SELECT type, text, mine, blocked FROM messages WHERE chat_id = ? AND id = ?",
-                            (m.chat_id, m.id),
-                        ).fetchone()
                         if cur_row is not None:
                             cur_type = str(cur_row["type"] or "").upper()
                             cur_blocked = int(cur_row["blocked"] or 0)
@@ -1620,12 +1728,30 @@ class Store:
                                     in_place or bool(cur_row["mine"]) or "撤回" in str(cur_row["text"] or "")):
                                 pass
                             else:
-                                db.execute(
-                                    "UPDATE messages SET text = ?, type = ?, row_version = row_version + 1 "
+                                next_pver = max(cur_pver, m_pver)
+                                upd = db.execute(
+                                    "UPDATE messages SET text = ?, type = ?, row_version = row_version + 1, "
+                                    "projection_version = MAX(projection_version, ?) "
                                     "WHERE chat_id = ? AND id = ? AND (text != ? OR type != ?) "
-                                    "AND (blocked = 0 OR ? = 'SYSTEM')",
-                                    (m.text, kind, m.chat_id, m.id, m.text, kind, kind),
+                                    "AND (blocked = 0 OR ? = 'SYSTEM') "
+                                    "AND row_version = ? AND (? = 0 OR projection_version < ?)",
+                                    (m.text, kind, next_pver, m.chat_id, m.id, m.text, kind, kind,
+                                     cur_ver, m_pver, m_pver),
                                 )
+                                if (upd.rowcount or 0) == 0 and m_pver > cur_pver:
+                                    db.execute(
+                                        "UPDATE messages SET projection_version = ? "
+                                        "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ? "
+                                        "AND projection_version < ?",
+                                        (m_pver, m.chat_id, m.id, cur_ver, m_pver),
+                                    )
+                    elif not stale_snapshot and m_pver > cur_pver and cur_row is not None and not int(cur_row["blocked"] or 0):
+                        db.execute(
+                            "UPDATE messages SET projection_version = ? "
+                            "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ? "
+                            "AND projection_version < ?",
+                            (m_pver, m.chat_id, m.id, cur_ver, m_pver),
+                        )
                     if (m.type or "").upper() == "POST" and m.text and not m.blocked:
                         # a rich text's pictures as this reading has them (an earlier one may have had none, an edit
                         # others): they are its words' (Feishu)
@@ -1766,6 +1892,8 @@ class Store:
                     if exp_v is not None and int(exp_v) != cur_ver:
                         continue
                 if m_pver > 0 and m_pver <= cur_pver:
+                    continue
+                if m_pver == 0 and cur_pver > 0 and expected_versions is None:
                     continue
                 if cur_type == "SYSTEM" and "撤回" in cur_text:
                     continue
@@ -2819,29 +2947,69 @@ class Store:
         now: Optional[float] = None,
     ) -> None:
         ts = float(now if now is not None else time.time())
+        new_core = str(core_account_id or "").strip()
+        new_remote = str(remote_user_id or "").strip()
+        new_slot = str(hub_slot or "").strip()
+        new_tenant = str(remote_tenant_id or "").strip()
+        new_rem_acct = str(remote_account_id or "").strip()
+        lock_dir = os.path.dirname(os.path.abspath(self.path)) if (self.path and self.path != ":memory:") else ""
 
         def run(db):
+            cur = db.execute(
+                "SELECT core_account_id, remote_user_id, hub_slot, remote_tenant_id, strict_no_wipe "
+                "FROM account_locks WHERE backend_id = ?",
+                (backend_id,),
+            ).fetchone()
+            if cur is not None:
+                cur_slot = str(cur["hub_slot"] or "").strip()
+                if cur_slot and new_slot and cur_slot != new_slot:
+                    raise BackendError(
+                        "核心库已锁定账号槽位（%s），禁止覆盖为不同槽位（%s）" % (cur_slot, new_slot),
+                        "config",
+                    )
+                if int(cur["strict_no_wipe"] or 0) == 1:
+                    cur_core = str(cur["core_account_id"] or "").strip()
+                    if cur_core and new_core and cur_core != new_core:
+                        raise BackendError(
+                            "核心库已建立严格账号锁（已绑定 %s），禁止覆盖为 %s" % (cur_core, new_core),
+                            "config",
+                        )
+                    cur_remote = str(cur["remote_user_id"] or "").strip()
+                    if cur_remote and new_remote and cur_remote != new_remote:
+                        raise BackendError(
+                            "核心库已建立严格远端账号锁（已绑定 %s），禁止覆盖为 %s" % (cur_remote, new_remote),
+                            "config",
+                        )
+                    cur_tenant = str(cur["remote_tenant_id"] or "").strip()
+                    if cur_tenant and new_tenant and cur_tenant != new_tenant:
+                        raise BackendError(
+                            "核心库已锁定租户（%s），禁止覆盖为不同租户（%s）" % (cur_tenant, new_tenant),
+                            "config",
+                        )
             db.execute(
                 """INSERT INTO account_locks
                    (backend_id, core_account_id, hub_slot, remote_user_id, remote_tenant_id,
                     remote_account_id, session_fingerprint, strict_no_wipe, locked_at, verified_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(backend_id) DO UPDATE SET
-                     core_account_id = excluded.core_account_id,
-                     hub_slot = CASE WHEN excluded.hub_slot != '' THEN excluded.hub_slot ELSE account_locks.hub_slot END,
-                     remote_user_id = excluded.remote_user_id,
-                     remote_tenant_id = CASE WHEN excluded.remote_tenant_id != '' THEN excluded.remote_tenant_id ELSE account_locks.remote_tenant_id END,
-                     remote_account_id = CASE WHEN excluded.remote_account_id != '' THEN excluded.remote_account_id ELSE account_locks.remote_account_id END,
+                     core_account_id = CASE WHEN account_locks.core_account_id != '' AND account_locks.strict_no_wipe = 1
+                                            THEN account_locks.core_account_id ELSE excluded.core_account_id END,
+                     hub_slot = CASE WHEN account_locks.hub_slot != '' THEN account_locks.hub_slot ELSE excluded.hub_slot END,
+                     remote_user_id = CASE WHEN account_locks.remote_user_id != '' AND account_locks.strict_no_wipe = 1
+                                           THEN account_locks.remote_user_id ELSE excluded.remote_user_id END,
+                     remote_tenant_id = CASE WHEN account_locks.remote_tenant_id != '' THEN account_locks.remote_tenant_id ELSE excluded.remote_tenant_id END,
+                     remote_account_id = CASE WHEN account_locks.remote_account_id != '' THEN account_locks.remote_account_id ELSE excluded.remote_account_id END,
                      session_fingerprint = CASE WHEN excluded.session_fingerprint != '' THEN excluded.session_fingerprint ELSE account_locks.session_fingerprint END,
-                     strict_no_wipe = excluded.strict_no_wipe,
+                     strict_no_wipe = MAX(account_locks.strict_no_wipe, excluded.strict_no_wipe),
                      verified_at = excluded.verified_at""",
                 (
-                    backend_id, core_account_id, hub_slot or "", remote_user_id, remote_tenant_id or "",
-                    remote_account_id or "", session_fingerprint or "", int(bool(strict_no_wipe)), ts, ts,
+                    backend_id, new_core, new_slot, new_remote, new_tenant,
+                    new_rem_acct, session_fingerprint or "", int(bool(strict_no_wipe)), ts, ts,
                 ),
             )
 
-        self._tx(run, count=False)
+        with cross_db_lock(lock_dir):
+            self._tx(run, count=False)
 
     def account_lock_delete(self, backend_id: str) -> None:
         self._tx(lambda db: db.execute("DELETE FROM account_locks WHERE backend_id = ?", (backend_id,)), count=False)
@@ -3063,12 +3231,21 @@ class Store:
         kind = "SYSTEM" if sec in ("recalled", "recalled_retained", "deleted") else "TEXT"
 
         def run(db):
+            existing_tomb = db.execute(
+                "SELECT 1 FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                (account_id, chat_id, message_id),
+            ).fetchone()
+            existing_unblocked = db.execute(
+                "SELECT 1 FROM messages WHERE chat_id = ? AND id = ? AND blocked = 0",
+                (chat_id, message_id),
+            ).fetchone()
             db.execute(
                 "INSERT OR REPLACE INTO message_tombstones "
                 "(account_id, chat_id, message_id, state, reason, marked_at, notice) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (account_id, chat_id, message_id, sec, reason or "", ts, custom),
             )
-            self._bump_recall_epoch_locked(db, account_id, chat_id)
+            if existing_tomb is None or existing_unblocked is not None:
+                self._bump_recall_epoch_locked(db, account_id, chat_id)
             db.execute(
                 "INSERT INTO message_origins "
                 "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
@@ -3419,22 +3596,24 @@ class Store:
         now: Optional[float] = None,
     ) -> Optional[dict]:
         """Passively converge an 'uncertain' write_journal row to 'confirmed' on exact real echo match."""
+        acct_s = str(account_id or "").strip()
+        chat_s = str(chat_id or "").strip()
         cid = str(client_id or "").strip()
         mid = str(server_message_id or "").strip()
-        if not cid or not mid or mid.startswith("local:"):
+        if not acct_s or not chat_s or not cid or _is_synthetic_message_id(mid):
             return None
         ts = float(now if now is not None else time.time())
 
         def run(db):
             row = db.execute(
                 "SELECT * FROM write_journal WHERE account_id = ? AND client_id = ? "
-                "AND state IN ('pending', 'uncertain') LIMIT 1",
-                (str(account_id or ""), cid),
+                "AND (chat_id = '' OR chat_id = ?) AND state IN ('pending', 'uncertain') LIMIT 1",
+                (acct_s, cid, chat_s),
             ).fetchone()
             if row is None:
                 return None
             row_chat = str(row["chat_id"] or "")
-            if row_chat and chat_id and row_chat != chat_id:
+            if row_chat and row_chat != chat_s:
                 return None
             try:
                 merged = json.loads(row["result_json"] or "{}")

@@ -45,6 +45,7 @@ from openmate_core.backend import (
     SendRejected,
     UncertainWriteError,
 )
+from openmate_core.store import cross_db_lock
 from openmate_core.textutil import local_stamp
 from openmate_core.write_gate import WritePolicy
 
@@ -103,30 +104,57 @@ STRICT_LOCK_KV_KEY = "strict_account_lock"
 _SENSITIVE_KEY_RE = re.compile(
     r"(?:token|cookie|authorization|password|passwd|secret|auth_?key|session_?key|"
     r"aes_?key|credential|bearer|private_?key|api_?key|cdn[a-z0-9_]*url|encrypturl|"
-    r"filekey|tpurl|pass_?ticket|uin_?key)|^(?:inline|headers)$",
+    r"filekey|tpurl|pass_?ticket|uin_?key|x-api-key|x-auth-token|x-access-token|"
+    r"proxy-authorization|set-cookie)|^(?:inline|headers|pwd|sig|signature)$",
     re.IGNORECASE,
 )
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Authorization\s*:\s*)(?:(Bearer|Basic|Digest|Token|AWS4-HMAC-SHA256)\s+[^\s,;\"'<>]+|[^\r\n]+)"
+_DIGEST_AUTH_RE = re.compile(
+    r"(?i)\b((?:Proxy-)?Authorization\s*:\s*Digest|Digest)\s+"
+    r"(?:[A-Za-z0-9_-]+\s*=\s*(?:\\?\"(?:\\\\\\.|\\\\.|\\[^\"\r\n]|[^\"\\\r\n])*\\?\"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)(?:\s*,\s*)?)+"
 )
-_BEARER_RE = re.compile(r"\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=:-]+", re.IGNORECASE)
+_AWS4_AUTH_RE = re.compile(
+    r"(?i)\b((?:Proxy-)?Authorization\s*:\s*AWS4-HMAC-SHA256|AWS4-HMAC-SHA256)\s+"
+    r"(?:[A-Za-z0-9_-]+\s*=\s*[^\s,;}\]]+(?:\s*,\s*)?)+"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:Proxy-)?Authorization\s*:\s*)"
+    r"(?:(Bearer|Basic|Token|Digest|AWS4-HMAC-SHA256)\s+(?:\[REDACTED\]|[^\s,;\"'<>}\]]+)|[^\r\n]+)"
+)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=:-]+", re.IGNORECASE)
 _COOKIE_HDR_RE = re.compile(r"(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+")
-_COOKIE_QUOTED_KV_RE = re.compile(r"(?i)\b((?:set-)?cookie\s*=\s*)([\"'])(?:\\.|[^\"'\\])*\2")
+_COOKIE_DQ_KV_RE = re.compile(r'(?i)\b((?:set-)?cookie\s*=\s*)"(?:\\.|[^"\\])*"')
+_COOKIE_SQ_KV_RE = re.compile(r"(?i)\b((?:set-)?cookie\s*=\s*)'(?:\\.|[^'\\])*'")
 _COOKIE_KV_RE = re.compile(r"(?i)\b(cookie\s*=\s*)[^\s;\"'<>]+")
-_API_HEADER_QUOTED_RE = re.compile(
-    r"(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)([\"'])(?:\\.|[^\"'\\])*\2"
+_API_HEADER_DQ_RE = re.compile(
+    r'(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)"(?:\\.|[^"\\])*"'
+)
+_API_HEADER_SQ_RE = re.compile(
+    r"(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)'(?:\\.|[^'\\])*'"
 )
 _API_HEADER_RE = re.compile(r"(?im)\b((?:x-api-key|x-auth-token|x-access-token|api-key)\s*[:=]\s*)[^\s,;\"'<>]+")
 _SECRET_KEY_ALT = (
     r"access_?token|refresh_?token|id_?token|auth_?token|hub_?token|"
     r"token|client_?secret|secret|api_?key|auth_?key|session_?key|passwd|password|pwd|"
-    r"pass_?ticket|uin_?key|cookie|set-cookie|authorization|credential|private_?key|sig|signature"
+    r"pass_?ticket|uin_?key|cookie|set-cookie|authorization|proxy-authorization|credential|"
+    r"private_?key|sig|signature"
 )
-_JSON_SECRET_KV_RE = re.compile(
-    r"(?i)((?:\\?[\"'])(?:" + _SECRET_KEY_ALT + r")(?:\\?[\"'])\s*:\s*)(\\?[\"'])([^\"'\\]*(?:\\[^\"'][^\"'\\]*)*)\2"
+_JSON_SECRET_ESC_DQ_RE = re.compile(
+    r'(?i)(\\"(?:' + _SECRET_KEY_ALT + r')\\"\s*:\s*)\\"(?:\\\\\\"|\\\\\\\\|\\[^"]|[^"\\])*\\"'
 )
-_QUOTED_SECRET_KV_RE = re.compile(
-    r"(?i)((?:^|[\s?&;,(\[{])(?:" + _SECRET_KEY_ALT + r")\s*[:=]\s*)([\"'])(?:\\.|[^\"'\\])*\2"
+_JSON_SECRET_ESC_SQ_RE = re.compile(
+    r"(?i)(\\'(?:" + _SECRET_KEY_ALT + r")\\'\s*:\s*)\\'(?:\\\\\\'|\\\\\\\\|\\[^']|[^'\\])*\\'"
+)
+_JSON_SECRET_DQ_RE = re.compile(
+    r'(?i)("(?:(?:' + _SECRET_KEY_ALT + r'))"\s*:\s*)"(?:\\.|[^"\\])*"'
+)
+_JSON_SECRET_SQ_RE = re.compile(
+    r"(?i)('(?:(?:" + _SECRET_KEY_ALT + r"))'\s*:\s*)'(?:\\.|[^'\\])*'"
+)
+_QUOTED_SECRET_DQ_RE = re.compile(
+    r'(?i)((?:^|[\s?&;,(\[{])(?:' + _SECRET_KEY_ALT + r')\s*[:=]\s*)"(?:\\.|[^"\\])*"'
+)
+_QUOTED_SECRET_SQ_RE = re.compile(
+    r"(?i)((?:^|[\s?&;,(\[{])(?:" + _SECRET_KEY_ALT + r")\s*[:=]\s*)'(?:\\.|[^'\\])*'"
 )
 _SECRET_KV_RE = re.compile(
     r"(?i)((?:^|[\s?&;,(\"'\[{])(?:" + _SECRET_KEY_ALT + r")\s*=\s*)([^\s&;,\"'<>}\]]+)"
@@ -223,33 +251,128 @@ def _has_truncation_flag(obj: Any, _depth: int = 0) -> bool:
     for k in _TRUNCATION_KEYS:
         if obj.get(k):
             return True
-    for nested_k in ("msg", "media", "data"):
+    for nested_k in ("msg", "media", "data", "quote", "summary"):
         sub = obj.get(nested_k)
         if isinstance(sub, dict) and _has_truncation_flag(sub, _depth + 1):
             return True
     return False
 
 
-def _sanitize_text_checked(text: Any, *, limit: int = RECALLED_TEXT_MOST) -> Tuple[str, bool]:
-    """Redact inline credentials/cookies/quoted secrets/JSON&XML tokens/short auth values; returns (text, was_truncated)."""
+_EMBEDDED_JSON_MAX_DEPTH = 6
+_EMBEDDED_JSON_MAX_PROBES = 64
+
+
+def _redact_json_object(obj: Any, _depth: int) -> Tuple[Any, bool]:
+    """Recursively redact sensitive keys and nested string/JSON values inside parsed JSON objects/arrays."""
+    if _depth > _EMBEDDED_JSON_MAX_DEPTH:
+        return "[REDACTED_DEEP_JSON]", True
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        changed = False
+        for k, v in obj.items():
+            ks = str(k)
+            if _SENSITIVE_KEY_RE.search(ks):
+                # Drop or redact sensitive keys completely (nested headers/creds/tokens never survive).
+                out[ks] = "[REDACTED]"
+                changed = True
+                continue
+            nv, ch = _redact_json_object(v, _depth + 1)
+            if ch:
+                changed = True
+            out[ks] = nv
+        return out, changed
+    if isinstance(obj, list):
+        out_list = []
+        changed = False
+        for item in obj:
+            nv, ch = _redact_json_object(item, _depth + 1)
+            if ch:
+                changed = True
+            out_list.append(nv)
+        return out_list, changed
+    if isinstance(obj, str):
+        red, _ = _sanitize_text_checked(obj, limit=0, _json_depth=_depth)
+        return red, (red != obj)
+    return obj, False
+
+
+def _redact_embedded_json_strings(s: str, *, _depth: int = 0) -> str:
+    """Detect and recursively redact JSON objects/arrays embedded inside strings (whole string or inline fragments)."""
+    if _depth >= _EMBEDDED_JSON_MAX_DEPTH or ("{" not in s and "[" not in s):
+        return s
+    dec = json.JSONDecoder()
+    parts: List[str] = []
+    out_pos = 0
+    scan_pos = 0
+    probes = 0
+    n = len(s)
+    while scan_pos < n and probes < _EMBEDDED_JSON_MAX_PROBES:
+        i_obj = s.find("{", scan_pos)
+        i_arr = s.find("[", scan_pos)
+        if i_obj == -1 and i_arr == -1:
+            break
+        idx = i_obj if (i_arr == -1 or (i_obj != -1 and i_obj < i_arr)) else i_arr
+        probes += 1
+        try:
+            parsed, end = dec.raw_decode(s, idx)
+        except ValueError:
+            scan_pos = idx + 1
+            continue
+        if isinstance(parsed, (dict, list)):
+            cleaned, changed = _redact_json_object(parsed, _depth + 1)
+            if changed:
+                if idx > out_pos:
+                    parts.append(s[out_pos:idx])
+                parts.append(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")))
+                out_pos = end
+                scan_pos = end
+                continue
+            scan_pos = end
+            continue
+        scan_pos = idx + 1
+    if not parts:
+        return s
+    if out_pos < n:
+        parts.append(s[out_pos:])
+    return "".join(parts)
+
+
+def _sanitize_text_checked(
+    text: Any,
+    *,
+    limit: int = RECALLED_TEXT_MOST,
+    _json_depth: int = 0,
+) -> Tuple[str, bool]:
+    """Redact inline credentials/cookies/Digest headers/mixed&escaped quotes/embedded JSON/XML tokens; returns (text, was_truncated)."""
     s = str(text or "")
     if not s:
         return "", False
+    # 1. Recursively parse and redact embedded JSON objects/arrays first (handles arbitrarily nested escaped JSON).
+    s = _redact_embedded_json_strings(s, _depth=_json_depth)
+    # 2. Apply comprehensive regex redaction for non-JSON, malformed/partial JSON, mixed/escaped quotes, & HTTP headers.
     s = _PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", s)
     s = _DATA_URI_B64_RE.sub("[REDACTED_DATA_URI]", s)
+    s = _DIGEST_AUTH_RE.sub(r"\1 [REDACTED]", s)
+    s = _AWS4_AUTH_RE.sub(r"\1 [REDACTED]", s)
     s = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + ((m.group(2) + " ") if m.group(2) else "") + "[REDACTED]", s)
     s = _BEARER_RE.sub(r"\1 [REDACTED]", s)
     s = _COOKIE_HDR_RE.sub(r"\1[REDACTED]", s)
-    s = _COOKIE_QUOTED_KV_RE.sub(r"\1\2[REDACTED]\2", s)
+    s = _COOKIE_DQ_KV_RE.sub(r'\1"[REDACTED]"', s)
+    s = _COOKIE_SQ_KV_RE.sub(r"\1'[REDACTED]'", s)
     s = _COOKIE_KV_RE.sub(r"\1[REDACTED]", s)
-    s = _API_HEADER_QUOTED_RE.sub(r"\1\2[REDACTED]\2", s)
+    s = _API_HEADER_DQ_RE.sub(r'\1"[REDACTED]"', s)
+    s = _API_HEADER_SQ_RE.sub(r"\1'[REDACTED]'", s)
     s = _API_HEADER_RE.sub(r"\1[REDACTED]", s)
     s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
     s = _XML_ATTR_SECRET_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _XML_TAG_SECRET_RE.sub(r"\1[REDACTED]\3", s)
     s = _XML_GENERIC_SECRET_TAG_RE.sub(r"\1[REDACTED]\3", s)
-    s = _JSON_SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", s)
-    s = _QUOTED_SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", s)
+    s = _JSON_SECRET_ESC_DQ_RE.sub(r'\1\"[REDACTED]\"', s)
+    s = _JSON_SECRET_ESC_SQ_RE.sub(r"\1\'[REDACTED]\'", s)
+    s = _JSON_SECRET_DQ_RE.sub(r'\1"[REDACTED]"', s)
+    s = _JSON_SECRET_SQ_RE.sub(r"\1'[REDACTED]'", s)
+    s = _QUOTED_SECRET_DQ_RE.sub(r'\1"[REDACTED]"', s)
+    s = _QUOTED_SECRET_SQ_RE.sub(r"\1'[REDACTED]'", s)
     s = _SECRET_KV_RE.sub(r"\1[REDACTED]", s)
     truncated = False
     if limit > 0 and len(s) > limit:
@@ -291,7 +414,10 @@ def _sanitize_value(
                 continue
             if allowed_keys is not None and ks not in allowed_keys:
                 continue
-            out[ks] = _sanitize_value(v, _depth=_depth + 1, _str_limit=_str_limit, _lossy=_lossy)
+            cleaned = _sanitize_value(v, _depth=_depth + 1, _str_limit=_str_limit, _lossy=_lossy)
+            if cleaned is None and v is not None:
+                continue  # drop values that cannot be safely redacted
+            out[ks] = cleaned
             if len(out) >= 256:
                 _lossy[0] = True
                 break
@@ -548,6 +674,59 @@ def _event_alias_ids(ev: dict) -> List[str]:
     return out
 
 
+def _open_core_db_locked_for_wipe(data_dir: str) -> Tuple[Optional[sqlite3.Connection], List[Dict[str, str]]]:
+    """Acquire an IMMEDIATE SQLite write lock on openmate.db and hold it open until the caller finishes wiping wechat.db.
+
+    Must be called under cross_db_lock(data_dir) so CoreStore.account_lock_set() and Store.wipe() strictly follow
+    the same cross-DB lock order (cross_db_lock -> openmate.db -> wechat.db). Holding BEGIN IMMEDIATE on openmate.db
+    also blocks any independent raw sqlite3 writer from inserting a strict lock between inspection and wipe commit.
+    Fail-closed on ANY error.
+    """
+    if not data_dir:
+        return None, []
+    db_path = os.path.join(data_dir, "openmate.db")
+    if not os.path.exists(db_path):
+        return None, []
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_locks'"
+        ).fetchone()
+        if tbl is None:
+            return conn, []
+        rows = conn.execute(
+            "SELECT backend_id, core_account_id, remote_user_id, hub_slot "
+            "FROM account_locks WHERE strict_no_wipe = 1"
+        ).fetchall()
+        locks = [
+            {
+                "backend_id": str(r[0] or ""),
+                "account_id": str(r[1] or r[2] or ""),
+                "remote_user_id": str(r[2] or ""),
+                "hub_slot": str(r[3] or ""),
+            }
+            for r in rows if (r[1] or r[2])
+        ]
+        return conn, locks
+    except Exception as e:
+        if conn is not None:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        raise BackendError(
+            "无法读取或锁定核心数据库账号锁状态（%s），为保护本地数据已拒绝换号或清库" % type(e).__name__,
+            "config",
+        ) from e
+
+
 def _read_core_strict_locks(data_dir: str) -> List[Dict[str, str]]:
     """Fail-closed read-only inspection of openmate.db account_locks.
 
@@ -760,30 +939,50 @@ class Store:
 
     def set_strict_lock(self, account_id: str, hub_slot: str = "") -> None:
         acct = str(account_id or "").strip()
+        new_slot = str(hub_slot or "").strip()
         if not acct:
             return
         with self._mu:
-            cur_raw = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
-            prev = {}
-            if cur_raw and cur_raw[0]:
-                try:
-                    prev = json.loads(cur_raw[0])
-                except ValueError:
-                    prev = {}
-            if isinstance(prev, dict) and prev.get("account_id") and prev["account_id"] != acct:
-                raise BackendError(
-                    "当前共享数据目录已建立严格账号锁（已绑定 %s），禁止切换到 %s" % (prev["account_id"], acct),
-                    "config",
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_raw = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
+                prev = {}
+                if cur_raw and cur_raw[0]:
+                    try:
+                        prev = json.loads(cur_raw[0])
+                    except ValueError:
+                        prev = {}
+                if isinstance(prev, dict):
+                    prev_acct = str(prev.get("account_id") or "").strip()
+                    if prev_acct and prev_acct != acct:
+                        raise BackendError(
+                            "当前共享数据目录已建立严格账号锁（已绑定 %s），禁止切换到 %s" % (prev_acct, acct),
+                            "config",
+                        )
+                    prev_slot = str(prev.get("hub_slot") or "").strip()
+                    if prev_slot and new_slot and prev_slot != new_slot:
+                        raise BackendError(
+                            "当前共享数据目录已锁定槽位（%s），禁止覆盖为不同槽位（%s）" % (prev_slot, new_slot),
+                            "config",
+                        )
+                    eff_slot = prev_slot or new_slot
+                    locked_at = float(prev.get("locked_at") or 0) or time.time()
+                else:
+                    eff_slot = new_slot
+                    locked_at = time.time()
+                doc = {
+                    "account_id": acct,
+                    "hub_slot": eff_slot,
+                    "locked_at": locked_at,
+                }
+                self._db.execute(
+                    "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                    (STRICT_LOCK_KV_KEY, json.dumps(doc, ensure_ascii=False, separators=(",", ":"))),
                 )
-            doc = {
-                "account_id": acct,
-                "hub_slot": str(hub_slot or (prev.get("hub_slot") if isinstance(prev, dict) else "") or ""),
-                "locked_at": float((prev.get("locked_at") if isinstance(prev, dict) else 0) or time.time()),
-            }
-            self._db.execute(
-                "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
-                (STRICT_LOCK_KV_KEY, json.dumps(doc, ensure_ascii=False, separators=(",", ":"))),
-            )
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
 
     def close(self) -> None:
         with self._mu:
@@ -848,41 +1047,65 @@ class Store:
         allow_locked: bool = False,
         extra_lock_check: Optional[Callable[[], None]] = None,
     ) -> None:
-        with self._mu:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                if not allow_locked:
-                    lock_row = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
-                    if lock_row and lock_row[0]:
+        data_dir = os.path.dirname(os.path.abspath(self.path)) if (self.path and self.path != ":memory:") else ""
+
+        def _do_wipe_wechat() -> None:
+            with self._mu:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    if not allow_locked:
+                        lock_row = self._db.execute("SELECT value FROM kv WHERE key=?", (STRICT_LOCK_KV_KEY,)).fetchone()
+                        if lock_row and lock_row[0]:
+                            raise BackendError(
+                                "当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）",
+                                "config",
+                            )
+                    for t in ("messages", "chats", "names", "media", "recalled_archive",
+                              "raw_frames", "tombstones", "message_id_aliases"):
+                        self._db.execute("DELETE FROM " + t)
+                    self._db.execute("UPDATE raw_frames_stats SET row_count = 0, total_bytes = 0 WHERE id = 1")
+                    self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'hub_stuck', 'groups_at', "
+                                     "'catalog_cursor', "
+                                     "'catalog_after', "
+                                     "'catalog_stuck') "
+                                     "OR key LIKE 'acked:%' OR key LIKE 'hub_unsure:%' "
+                                     "OR key LIKE 'read:%' OR key LIKE 'biz:%' OR key LIKE 'person:%' "
+                                     "OR key LIKE 'gone:%' OR key LIKE 'member_at:%' OR key LIKE 'answered:%'")
+                    self._db.execute("COMMIT")
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    raise
+
+        if allow_locked:
+            _do_wipe_wechat()
+        else:
+            # Strict cross-DB lock order: cross_db_lock(data_dir) -> openmate.db BEGIN IMMEDIATE -> wechat.db COMMIT.
+            # Holding openmate.db's IMMEDIATE transaction open until wechat.db COMMIT completes makes it impossible for
+            # any concurrent CoreStore.account_lock_set() or raw sqlite3 writer to slip in an account lock mid-wipe.
+            with cross_db_lock(data_dir):
+                core_conn: Optional[sqlite3.Connection] = None
+                try:
+                    core_conn, core_locks = _open_core_db_locked_for_wipe(data_dir)
+                    if core_locks:
                         raise BackendError(
-                            "当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）",
+                            "当前共享数据目录核心库已建立严格账号锁（已绑定 %s），禁止隐式换号清库"
+                            % (core_locks[0].get("account_id") or ""),
                             "config",
                         )
                     if callable(extra_lock_check):
                         extra_lock_check()
-                    else:
-                        core_locks = _read_core_strict_locks(os.path.dirname(self.path))
-                        if core_locks:
-                            raise BackendError(
-                                "当前共享数据目录核心库已建立严格账号锁（已绑定 %s），禁止隐式换号清库"
-                                % (core_locks[0].get("account_id") or ""),
-                                "config",
-                            )
-                for t in ("messages", "chats", "names", "media", "recalled_archive",
-                          "raw_frames", "tombstones", "message_id_aliases"):
-                    self._db.execute("DELETE FROM " + t)
-                self._db.execute("UPDATE raw_frames_stats SET row_count = 0, total_bytes = 0 WHERE id = 1")
-                self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'hub_stuck', 'groups_at', "
-                                 "'catalog_cursor', "
-                                 "'catalog_after', "
-                                 "'catalog_stuck') "
-                                 "OR key LIKE 'acked:%' OR key LIKE 'hub_unsure:%' "
-                                 "OR key LIKE 'read:%' OR key LIKE 'biz:%' OR key LIKE 'person:%' "
-                                 "OR key LIKE 'gone:%' OR key LIKE 'member_at:%' OR key LIKE 'answered:%'")
-                self._db.execute("COMMIT")
-            except Exception:
-                self._db.execute("ROLLBACK")
-                raise
+                    _do_wipe_wechat()
+                finally:
+                    if core_conn is not None:
+                        try:
+                            if core_conn.in_transaction:
+                                core_conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        try:
+                            core_conn.close()
+                        except sqlite3.Error:
+                            pass
         BUSINESS.clear()
         PERSONS.clear()
 
@@ -1056,6 +1279,135 @@ class Store:
             return None
         return {"notice": str(row[0] or "[撤回了一条消息]"), "recalled_at": int(row[1] or 0)}
 
+    def alias_ids_for(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        account_id: str = "",
+        alias_ids: Sequence[str] = (),
+    ) -> List[str]:
+        """Return all known equivalent IDs (server_id, hub_id, synthetic hub-<hash>) for (chat_id, message_id)."""
+        cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
+        if not cid or not mid:
+            return []
+        with self._mu:
+            acct = str(account_id or self._active_account or "")
+            return self._expand_alias_ids_locked(acct, cid, [mid, *alias_ids])
+
+    def existing_message_ids(self, chat_id: str, candidate_ids: Sequence[str]) -> List[str]:
+        """Return subset of candidate_ids that actually exist as rows in messages for chat_id."""
+        cid = str(chat_id or "").strip()
+        keys = list(dict.fromkeys(str(x or "").strip() for x in candidate_ids if str(x or "").strip()))
+        if not cid or not keys:
+            return []
+        ph = ",".join("?" * len(keys))
+        with self._mu:
+            rows = self._db.execute(
+                "SELECT id FROM messages WHERE chat=? AND id IN (" + ph + ")",
+                (cid, *keys),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+
+    def messages_by_aliases(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        account_id: str = "",
+        alias_ids: Sequence[str] = (),
+    ) -> List[Tuple[dict, int]]:
+        """Fetch all stored message rows matching any alias of (chat_id, message_id) (synthetic + official server ID)."""
+        cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
+        if not cid or not mid:
+            return []
+        with self._mu:
+            acct = str(account_id or self._active_account or "")
+            keys = self._expand_alias_ids_locked(acct, cid, [mid, *alias_ids])
+            if not keys:
+                return []
+            ph = ",".join("?" * len(keys))
+            rows = self._db.execute(
+                "SELECT body, position FROM messages WHERE chat=? AND id IN (" + ph + ")",
+                (cid, *keys),
+            ).fetchall()
+        return [(json.loads(b), int(p or 0)) for b, p in rows]
+
+    def tombstone_all_messages(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        account_id: str = "",
+        notice: str = "[撤回了一条消息]",
+        recalled_at: int = 0,
+        alias_ids: Sequence[str] = (),
+        expected_account: Optional[str] = None,
+        expected_gen: Optional[int] = None,
+    ) -> Tuple[bool, List[Tuple[dict, int, bool]], List[str]]:
+        """Atomically persist dual-key tombstones AND sanitize ALL existing rows matching any alias (synthetic + official).
+
+        Never uses LIMIT 1: iterates to a fixed point across message_id_aliases and stored rows so both local synthetic
+        ID rows and official server ID rows are scrubbed in the same SQLite transaction.
+        Returns (accepted, [(sanitized_ev, position, was_delivered), ...], all_alias_keys).
+        """
+        cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
+        if not cid or not mid:
+            return False, [], []
+        clean_notice = str(notice or "").strip() or "[撤回了一条消息]"
+        rec_ts = int(recalled_at or time.time())
+        acct_used = ""
+        all_keys: List[str] = []
+        sanitized_rows: List[Tuple[dict, int, bool]] = []
+        with self._mu:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._owner_matches_locked(expected_account, expected_gen):
+                    self._db.execute("ROLLBACK")
+                    return False, [], []
+                acct_used = str(account_id or expected_account or self._active_account or "")
+                all_keys = self._record_aliases_locked(acct_used, cid, [mid, *alias_ids])
+                found_rows: Dict[str, Tuple[dict, int, bool]] = {}
+                while all_keys:
+                    ph = ",".join("?" * len(all_keys))
+                    rows = self._db.execute(
+                        "SELECT id, body, position, delivered FROM messages WHERE chat=? AND id IN (" + ph + ")",
+                        (cid, *all_keys),
+                    ).fetchall()
+                    discovered: List[str] = []
+                    for r in rows:
+                        fid = str(r[0] or "")
+                        if not fid or fid in found_rows:
+                            continue
+                        old_ev = json.loads(r[1])
+                        found_rows[fid] = (old_ev, int(r[2] or 0), bool(r[3]))
+                        for ak in _event_alias_ids(old_ev):
+                            if ak and ak not in all_keys and ak not in discovered:
+                                discovered.append(ak)
+                    if not discovered:
+                        break
+                    all_keys = self._record_aliases_locked(acct_used, cid, [*all_keys, *discovered])
+                self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
+                for fid, (old_ev, pos, delivered) in found_rows.items():
+                    new_ev = _tombstone_event(old_ev, notice=clean_notice, recalled_at=rec_ts)
+                    if new_ev != old_ev:
+                        self._db.execute(
+                            "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
+                            (json.dumps(new_ev, ensure_ascii=False), fid),
+                        )
+                    sanitized_rows.append((new_ev, pos, delivered))
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+        try:
+            from openmate_core import spill as _spill
+            for k in all_keys or [mid]:
+                _spill.invalidate_chat_spills(acct_used, cid, message_id=k)
+        except Exception:
+            pass
+        return True, sanitized_rows, all_keys
+
     def tombstone_message(
         self,
         chat_id: str,
@@ -1068,64 +1420,23 @@ class Store:
         expected_account: Optional[str] = None,
         expected_gen: Optional[int] = None,
     ) -> Tuple[bool, Optional[dict], int, bool]:
-        """Atomically persist an irreversible dual-key tombstone AND rewrite any matching message row to a tombstone.
-
-        Returns (accepted, updated_event_or_None, position, was_delivered).
-        If the target message has not arrived yet, tombstones for ALL known alias keys are persisted so any late
-        arrival under either Hub local ID or WeChat server ID is blocked and tombstoned immediately.
-        """
-        cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
-        if not cid or not mid:
+        """Backward-compatible wrapper over tombstone_all_messages() that still scrubs ALL alias rows atomically."""
+        accepted, rows, _ = self.tombstone_all_messages(
+            chat_id,
+            message_id,
+            account_id=account_id,
+            notice=notice,
+            recalled_at=recalled_at,
+            alias_ids=alias_ids,
+            expected_account=expected_account,
+            expected_gen=expected_gen,
+        )
+        if not accepted:
             return False, None, 0, False
-        clean_notice = str(notice or "").strip() or "[撤回了一条消息]"
-        rec_ts = int(recalled_at or time.time())
-        acct_used = ""
-        all_keys: List[str] = []
-        result_tuple: Tuple[bool, Optional[dict], int, bool] = (True, None, 0, False)
-        with self._mu:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                if not self._owner_matches_locked(expected_account, expected_gen):
-                    self._db.execute("ROLLBACK")
-                    return False, None, 0, False
-                acct_used = str(account_id or expected_account or self._active_account or "")
-                all_keys = self._record_aliases_locked(acct_used, cid, [mid, *alias_ids])
-                self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
-                ph = ",".join("?" * len(all_keys))
-                row = self._db.execute(
-                    "SELECT id, body, position, delivered, chat FROM messages WHERE chat=? AND id IN (" + ph + ") LIMIT 1",
-                    (cid, *all_keys),
-                ).fetchone()
-                if row is None:
-                    self._db.execute("COMMIT")
-                    result_tuple = (True, None, 0, False)
-                else:
-                    found_id = str(row[0] or mid)
-                    old = json.loads(row[1])
-                    pos = int(row[2] or 0)
-                    delivered = bool(row[3])
-                    old_aliases = _event_alias_ids(old)
-                    if old_aliases:
-                        all_keys = self._record_aliases_locked(acct_used, cid, [*all_keys, *old_aliases])
-                        self._write_tombstone_keys_locked(acct_used, cid, all_keys, clean_notice, rec_ts)
-                    new_ev = _tombstone_event(old, notice=clean_notice, recalled_at=rec_ts)
-                    if new_ev != old:
-                        self._db.execute(
-                            "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
-                            (json.dumps(new_ev, ensure_ascii=False), found_id),
-                        )
-                    self._db.execute("COMMIT")
-                    result_tuple = (True, new_ev, pos, delivered)
-            except Exception:
-                self._db.execute("ROLLBACK")
-                raise
-        try:
-            from openmate_core import spill as _spill
-            for k in all_keys or [mid]:
-                _spill.invalidate_chat_spills(acct_used, cid, message_id=k)
-        except Exception:
-            pass
-        return result_tuple
+        if not rows:
+            return True, None, 0, False
+        first_ev, first_pos, first_del = rows[0]
+        return True, first_ev, first_pos, first_del
 
     def add_message(
         self,
@@ -1149,10 +1460,28 @@ class Store:
                 expanded = self._record_aliases_locked(acct, chat, aliases)
                 tomb = self._tombstone_row_locked(acct, chat, mid, alias_ids=expanded)
                 if tomb is not None:
+                    t_notice = str(tomb[0] or "[撤回了一条消息]")
+                    t_ts = int(tomb[1] or 0)
                     # Complete dual-key tombstones for ALL aliases (server_id + hub_id + hub-<hash>) atomically.
-                    self._write_tombstone_keys_locked(
-                        acct, chat, expanded, str(tomb[0] or "[撤回了一条消息]"), int(tomb[1] or 0)
-                    )
+                    self._write_tombstone_keys_locked(acct, chat, expanded, t_notice, t_ts)
+                    # Also scrub any already-stored sibling alias rows in the same transaction.
+                    if expanded:
+                        ph = ",".join("?" * len(expanded))
+                        sibs = self._db.execute(
+                            "SELECT id, body FROM messages WHERE chat=? AND id IN (" + ph + ")",
+                            (chat, *expanded),
+                        ).fetchall()
+                        for sid, sbody in sibs:
+                            try:
+                                sev = json.loads(sbody)
+                            except ValueError:
+                                continue
+                            new_sev = _tombstone_event(sev, notice=t_notice, recalled_at=t_ts)
+                            if new_sev != sev:
+                                self._db.execute(
+                                    "UPDATE messages SET body=?, row_version=row_version+1 WHERE id=?",
+                                    (json.dumps(new_sev, ensure_ascii=False), str(sid)),
+                                )
                 row = self._db.execute("SELECT position FROM messages WHERE id=?", (mid,)).fetchone()
                 if row:
                     self._db.execute("COMMIT")
@@ -1334,8 +1663,8 @@ class Store:
             row = self._db.execute("SELECT body, position FROM messages WHERE id=?", (mid,)).fetchone()
         return (json.loads(row[0]), row[1]) if row else None
 
-    def messages(self, chat: str, before: Optional[int], limit: int) -> List[Tuple[dict, int]]:
-        q = "SELECT body, position FROM messages WHERE chat=? AND delivered=1"  # a live one only once the core has it
+    def messages_with_version(self, chat: str, before: Optional[int], limit: int) -> List[Tuple[dict, int, int]]:
+        q = "SELECT body, position, row_version FROM messages WHERE chat=? AND delivered=1"
         args: List[Any] = [chat]
         if before is not None:
             q += " AND position < ?"
@@ -1344,7 +1673,10 @@ class Store:
         args.append(max(1, min(limit, 200)))
         with self._mu:
             rows = self._db.execute(q, args).fetchall()
-        return [(json.loads(b), p) for b, p in reversed(rows)]
+        return [(json.loads(b), int(p), int(v or 1)) for b, p, v in reversed(rows)]
+
+    def messages(self, chat: str, before: Optional[int], limit: int) -> List[Tuple[dict, int]]:
+        return [(ev, pos) for ev, pos, _ in self.messages_with_version(chat, before, limit)]
 
     def chats(self, limit: int) -> List[Tuple[str, str, int]]:
         with self._mu:
@@ -1921,6 +2253,38 @@ def _is_placeholder_text(text: str) -> bool:
     return (not s) or (s.startswith("[") and s.endswith("]") and len(s) <= 32)
 
 
+def _merge_quote_atomic(old: dict, patch: dict, *, frame_lossy: bool) -> Tuple[str, str, str]:
+    """Atomically merge (parent, quoted_sender, quoted_text) as a single indivisible unit.
+
+    Never splices fields across conflicting quote identities (e.g. sender A paired with sender B's text).
+    """
+    old_p = str(old.get("parent") or "").strip()
+    old_s = str(old.get("quoted_sender") or "").strip()
+    old_t = str(old.get("quoted_text") or "").strip()
+    old_q = (old_p, old_s, old_t)
+    if not any(k in patch and patch[k] is not None for k in ("parent", "quoted_sender", "quoted_text")):
+        return old_q
+    new_p = str(patch.get("parent") or "").strip()
+    new_s = str(patch.get("quoted_sender") or "").strip()
+    new_t = str(patch.get("quoted_text") or "").strip()
+    new_q = (new_p, new_s, new_t)
+    if not any(new_q):
+        return old_q
+    if not any(old_q):
+        return old_q if frame_lossy else new_q
+    # Both old and patch have quote info: reject any identity conflict by keeping the entire original quote intact.
+    if old_p and new_p and old_p != new_p:
+        return old_q
+    if old_s and new_s and old_s != new_s:
+        return old_q
+    if frame_lossy:
+        return old_q
+    # Same quote identity: adopt the whole patch quote ONLY if it does not lose or shorten any existing non-empty field.
+    if (old_p and not new_p) or (old_s and not new_s) or (old_t and len(new_t) < len(old_t)):
+        return old_q
+    return new_q
+
+
 def reproject_messages(
     store: Store,
     *,
@@ -1984,19 +2348,15 @@ def reproject_messages(
             for field in ("type", "text", "content", "quotable"):
                 if field in patch and patch[field] is not None:
                     new[field] = patch[field]
-            # Preserve existing non-empty quote payloads: NEVER wipe or downgrade non-empty quote fields.
-            for qfield in ("parent", "quoted_sender", "quoted_text"):
-                old_q = str(old.get(qfield) or "")
-                if qfield in patch and patch[qfield] is not None:
-                    val = str(patch[qfield])
-                    if old_q:
-                        # Never overwrite an existing non-empty quote with empty, shorter, or lossy values.
-                        if (not val) or frame_lossy or len(val) < len(old_q):
-                            new[qfield] = old_q
-                        else:
-                            new[qfield] = val
-                    else:
-                        new[qfield] = val
+            # Atomically merge quote tuple (parent, quoted_sender, quoted_text) as one indivisible unit:
+            # NEVER mix fields by length across conflicting quote identities.
+            q_parent, q_sender, q_text = _merge_quote_atomic(old, patch, frame_lossy=frame_lossy)
+            if q_parent or "parent" in old or "parent" in patch:
+                new["parent"] = q_parent
+            if q_sender or "quoted_sender" in old or "quoted_sender" in patch:
+                new["quoted_sender"] = q_sender
+            if q_text or "quoted_text" in old or "quoted_text" in patch:
+                new["quoted_text"] = q_text
             # Preserve local SYSTEM notices (e.g. "处理中...") against being flipped back to TEXT.
             if _is_local_notice_row(old) and str(new.get("type") or "") != "SYSTEM":
                 new["type"] = "SYSTEM"
@@ -2062,6 +2422,9 @@ class WeChatBackend(Backend):
     supports_recalled_archive = False
     # Backend owns independent retention stores (recalled_archive + raw_frames) pruned at startup & periodically.
     has_retention_store = True
+    # QR sign-in freeze timeout bounds: auto-release candidate & unfreeze production sends on expiry or idle poll stop.
+    QR_LOGIN_TIMEOUT = 300.0
+    QR_POLL_IDLE_TIMEOUT = 45.0
 
     def __init__(self, native_path: Any, data_dir: str, ack_text: str = "", voice_cmd: str = "", hub_url: str = "",
                  retention_days: Optional[int] = None):
@@ -2116,7 +2479,12 @@ class WeChatBackend(Backend):
         self._groups_full_at = 0.0  # the last time the contacts' group list was read (this run)
         self._ready_for: Optional[Native] = None  # the program that has the sign-in (restored or just signed in)
         self._login_in_progress = False  # freezes production writes while a QR sign-in candidate is active
+        self._login_qr_gen = 0  # independent monotonic QR attempt generation (prevents stale timers unfreezing new QR)
         self._login_native: Optional[Native] = None  # isolated candidate native process during QR sign-in
+        self._login_staged_state: Optional[dict] = None  # candidate-only in-memory staged credentials (never persisted early)
+        self._login_staged_device: Optional[dict] = None  # candidate-only in-memory staged device
+        self._login_timer: Optional[threading.Timer] = None
+        self._login_deadline: float = 0.0
         # pictures, voice notes, videos and files, fetched into data/media (see media.py)
         self.fetcher = wm.Fetcher(
             media_dir,
@@ -2126,6 +2494,9 @@ class WeChatBackend(Backend):
             voice_cmd=voice_cmd,
             owner_check=self._is_active_owner,
         )
+        init_acct = self.store.get("account")
+        if init_acct:
+            self.fetcher.set_owner(init_acct, self._auth_generation, signed_out=False)
         self._pruned_at = 0.0
         self._retention_pruned_at = 0.0
         self._last_sync_at = 0.0
@@ -2198,12 +2569,27 @@ class WeChatBackend(Backend):
                 return str(row["account_id"])
         return ""
 
+    def _strict_locked_slots(self) -> set:
+        """Collect all non-empty locked hub slots from BOTH wechat.db and openmate.db (fail-closed on DB errors)."""
+        slots = set()
+        local = self.store.strict_lock_info()
+        if local and str(local.get("hub_slot") or "").strip():
+            slots.add(str(local["hub_slot"]).strip())
+        for row in self._core_strict_locks():
+            hs = str(row.get("hub_slot") or "").strip()
+            if hs:
+                slots.add(hs)
+        return slots
+
     def _strict_locked_slot(self) -> str:
         local = self.store.strict_lock_info()
         if local and local.get("hub_slot"):
             return str(local["hub_slot"])
         for row in self._core_strict_locks():
             if row.get("backend_id") == "hub" and row.get("hub_slot"):
+                return str(row["hub_slot"])
+        for row in self._core_strict_locks():
+            if row.get("hub_slot"):
                 return str(row["hub_slot"])
         return ""
 
@@ -2237,6 +2623,33 @@ class WeChatBackend(Backend):
             raise BackendError("没有找到微信组件 matewechat-native", "config")
         return p
 
+    @staticmethod
+    def _set_native_persist(n: Any, cb: Callable[[Dict[str, Any], int], bool], epoch: int) -> None:
+        if hasattr(n, "adopt_persist"):
+            n.adopt_persist(cb, epoch)
+        else:
+            n.on_persist = cb
+            n.epoch = int(epoch)
+
+    def _verify_native_restored_account(self, raw_acct: Any) -> str:
+        """Verify that a restored native session's real account matches strict dual-DB locks and active owner."""
+        acct = raw_acct if isinstance(raw_acct, dict) else {}
+        uid = str(acct.get("id") or "").strip()
+        locked_acct = self._strict_locked_account()
+        if locked_acct and (not uid or uid != locked_acct):
+            raise BackendError(
+                "当前共享数据目录已建立严格账号锁（已绑定 %s），原生恢复账号（%s）不一致，已拒绝接管"
+                % (locked_acct, uid or "未知"),
+                "config",
+            )
+        expected_acct = str(self.me or self.store.get("account") or self.core_account or "").strip()
+        if expected_acct and (not uid or uid != expected_acct):
+            raise BackendError(
+                "原生恢复出的微信号（%s）与当前已绑定账号（%s）不一致，已拒绝接管" % (uid or "未知", expected_acct),
+                "config",
+            )
+        return uid
+
     def _link(self, restore: bool = True, wait: float = 30.0) -> Native:
         if self._closed:
             raise BackendError("扩展正在关闭", "unreachable")  # nothing starts a link after close
@@ -2250,15 +2663,50 @@ class WeChatBackend(Backend):
             n = self._native
             if n is not None and n.alive():
                 if restore and self._ready_for is not n and self._state is not None:
-                    self._call(n, "restore", 20, state=self._state)  # started for a QR: give it the sign-in first
+                    staged: List[Dict[str, Any]] = []
+                    self._set_native_persist(
+                        n,
+                        lambda st, _ep=0: (staged.append(dict(st)) is None) if isinstance(st, dict) else True,
+                        -1,
+                    )
+                    try:
+                        r = self._call(n, "restore", 20, state=self._state)
+                        self._verify_native_restored_account(r.get("account"))
+                    except Exception:
+                        self._destroy_native_candidate(n)
+                        if self._native is n:
+                            self._native = None
+                        if self._ready_for is n:
+                            self._ready_for = None
+                        raise
+                    with self._auth_mu:
+                        if self._signed_out:
+                            self._destroy_native_candidate(n)
+                            if self._native is n:
+                                self._native = None
+                            raise CredentialsExpired(EXPIRED)
+                        cur_ep = self._auth_epoch
+                    self._set_native_persist(n, self._persist, cur_ep)
                     self._ready_for = n
+                    if staged:
+                        self._persist(staged[-1], cur_ep)
                 self._hub_ready(n, restore)
                 return n
             if self.hub_url and restore:
                 # Never spawn or retain an unverified HubLink when restore=True (no confirmed account yet).
                 raise BackendError("AgentWechat 的微信号还没确认", "unreachable")
-            n = self._hub_link() if self.hub_url else Native(self._path(wait), self._persist)
-            n.epoch = -1 if self._signed_out else self._auth_epoch
+            staged_new: List[Dict[str, Any]] = []
+            if self.hub_url:
+                n = self._hub_link()
+                n.epoch = -1 if self._signed_out else self._auth_epoch
+            else:
+                def _stage_only(st: Dict[str, Any], _ep: int = 0) -> bool:
+                    if isinstance(st, dict) and st:
+                        staged_new.append(dict(st))
+                    return True
+
+                n = Native(self._path(wait), _stage_only)
+                n.epoch = -1
             try:
                 n.start()
             except NativeGone as e:
@@ -2267,14 +2715,26 @@ class WeChatBackend(Backend):
                 raise BackendError(e.message, "config")
             except OSError as e:
                 raise BackendError("微信组件启动不了：%s" % e, "config")
-            if restore and self._state is not None:  # a restarted program knows nothing: give it the sign-in again
+            if not self.hub_url and restore and self._state is not None:  # restarted program: verify identity first!
                 try:
-                    self._call(n, "restore", 20, state=self._state)
-                except BackendError:
-                    n.close()
+                    r = self._call(n, "restore", 20, state=self._state)
+                    self._verify_native_restored_account(r.get("account"))
+                except Exception:
+                    self._destroy_native_candidate(n)
                     raise
+                with self._auth_mu:
+                    if self._signed_out:
+                        self._destroy_native_candidate(n)
+                        raise CredentialsExpired(EXPIRED)
+                    cur_ep = self._auth_epoch
+                self._set_native_persist(n, self._persist, cur_ep)
+                self._native = n
+                self._ready_for = n
+                if staged_new:
+                    self._persist(staged_new[-1], cur_ep)
+                return n
             self._native = n  # only now: a program that could not take the sign-in is never reused
-            self._ready_for = n if (restore and self._state is not None) else None
+            self._ready_for = None
             self._hub_ready(n, restore)
             return n
 
@@ -2355,12 +2815,27 @@ class WeChatBackend(Backend):
             )
 
     def _persist(self, state: Dict[str, Any], epoch: Optional[int] = None) -> bool:
-        """The program renewed the sign-in: seal it before it is used (not one from before a sign-out)."""
+        """The program renewed the sign-in: seal it before it is used (not one from before a sign-out or a conflicting account)."""
         creds = {"v": 1, "state": state}
         with self._auth_mu:
-            if self._signed_out or (epoch is not None and epoch != self._auth_epoch):
-                log.info("a WeChat sign-in renewed before signing out is not kept")
+            if self._signed_out or (epoch is not None and (epoch < 0 or epoch != self._auth_epoch)):
+                log.info("a WeChat sign-in renewed before signing out or from unverified candidate is not kept")
                 return False
+            # Defense-in-depth: never persist rotated credentials whose embedded account conflicts with strict lock.
+            if isinstance(state, dict):
+                cand_uid = str(state.get("own_username") or state.get("username") or "").strip()
+                if cand_uid:
+                    try:
+                        locked = self._strict_locked_account()
+                    except BackendError:
+                        log.warning("cannot verify strict lock during persist: refusing credential save fail-closed")
+                        return False
+                    if locked and cand_uid != locked:
+                        log.warning("refused saving rotated WeChat credentials for %s (strict lock: %s)", cand_uid, locked)
+                        return False
+                    if self.me and cand_uid != self.me:
+                        log.warning("refused saving rotated WeChat credentials for %s (active owner: %s)", cand_uid, self.me)
+                        return False
             ok = False
             if self.on_credentials_sync is not None:
                 ok = bool(self.on_credentials_sync(creds))
@@ -2389,15 +2864,8 @@ class WeChatBackend(Backend):
 
     def close(self) -> None:
         self._closed = True
-        self._login_in_progress = False
+        self._release_qr_candidate(None, reason="close")
         self.fetcher.close()
-        ln = self._login_native
-        self._login_native = None
-        if ln is not None:
-            try:
-                ln.close()
-            except Exception:
-                pass
         n = self._native
         if n is not None:
             n.close()
@@ -2420,6 +2888,72 @@ class WeChatBackend(Backend):
             except Exception:
                 pass
 
+    def _parse_qr_gen(self, state: str) -> Optional[int]:
+        s = str(state or "").strip()
+        if s.startswith("qr:"):
+            tail = s[3:]
+            if tail.isdigit():
+                return int(tail)
+        return None
+
+    def _arm_qr_timer_locked(self, qr_gen: int) -> None:
+        """Schedule/refresh the auto-release timeout for qr_gen (caller holds self._mu)."""
+        old_timer = self._login_timer
+        self._login_timer = None
+        if old_timer is not None:
+            try:
+                old_timer.cancel()
+            except Exception:
+                pass
+        if self._closed or not self._login_in_progress or self._login_qr_gen != qr_gen:
+            return
+        remaining_abs = self._login_deadline - time.monotonic()
+        if remaining_abs <= 0:
+            delay = 0.001
+        else:
+            idle_t = max(0.01, float(self.QR_POLL_IDLE_TIMEOUT))
+            delay = min(remaining_abs, idle_t)
+        timer = threading.Timer(delay, self._release_qr_candidate, args=(qr_gen,), kwargs={"reason": "timeout"})
+        timer.daemon = True
+        self._login_timer = timer
+        timer.start()
+
+    def _release_qr_candidate(self, qr_gen: Optional[int] = None, *, reason: str = "") -> bool:
+        """Atomically destroy the QR candidate, discard all staged state, and unfreeze sends ONLY if qr_gen matches.
+
+        Stale timers/callbacks from an older qr_gen NEVER unfreeze or tear down a newer QR attempt.
+        """
+        with self._mu:
+            if qr_gen is not None and int(qr_gen) != self._login_qr_gen:
+                return False
+            cand = self._login_native
+            timer = self._login_timer
+            had_active = bool(self._login_in_progress or cand is not None or timer is not None)
+            self._login_native = None
+            self._login_timer = None
+            self._login_staged_state = None
+            self._login_staged_device = None
+            self._login_deadline = 0.0
+            self._login_in_progress = False
+            destroy_cand = cand is not None and cand is not self._ready_for
+            if destroy_cand and self._native is cand:
+                self._native = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        if destroy_cand:
+            self._destroy_native_candidate(cand)
+        if had_active and reason:
+            log.info("WeChat QR login candidate released (gen=%s, reason=%s)", qr_gen, reason)
+        return had_active
+
+    def login_cancel(self, state: str = "") -> None:
+        """Explicitly cancel an in-progress QR login attempt and immediately unfreeze verified production sends."""
+        req_gen = self._parse_qr_gen(state)
+        self._release_qr_candidate(req_gen, reason="cancelled")
+
     # ---------------------------------------------------------------- sign-in
 
     def login_start(self) -> LoginQR:
@@ -2432,87 +2966,155 @@ class WeChatBackend(Backend):
             return LoginQR(url=str(r.get("qr") or ""), state="qr")
         if self._closed:
             raise BackendError("扩展正在关闭", "unreachable")
-        # Freeze production writes while QR login is active.
-        # If a live production session already exists, isolate QR login on a dedicated candidate process so
-        # production _native/_ready_for/_state remain untouched on rejection; otherwise bind to a fresh unready process.
+        # ALWAYS isolate native QR candidate credentials via _candidate_persist (in-memory staging only):
+        # regardless of whether a live production session exists, candidate renewals NEVER touch core secrets,
+        # _state, or saved_credentials until identity & dual-DB locks pass AND take() commits.
+        try:
+            locked_acct = self._strict_locked_account()
+        except BackendError:
+            locked_acct = "__strict_lock_error__"  # fail-closed: keep strict candidate isolation
         with self._mu:
+            self._login_qr_gen += 1
+            qr_gen = self._login_qr_gen
             prev_cand = self._login_native
-            self._login_native = None
+            prev_timer = self._login_timer
             has_live_prod = bool(self._native is not None and self._native.alive() and self._ready_for is self._native)
+            self._login_native = None
+            self._login_timer = None
+            self._login_staged_state = None
+            self._login_staged_device = None
+            self._login_deadline = time.monotonic() + max(0.01, float(self.QR_LOGIN_TIMEOUT))
             self._login_in_progress = True
-        if prev_cand is not None and prev_cand is not self._native:
-            self._destroy_native_candidate(prev_cand)
-        if has_live_prod:
-            cand = Native(self._path(5.0), self._persist)
-            cand.epoch = -1  # candidate never seals rotated credentials until formally adopted
+            destroy_prev = prev_cand is not None and prev_cand is not self._ready_for
+            if destroy_prev and self._native is prev_cand:
+                self._native = None
+        if prev_timer is not None:
             try:
-                cand.start()
-            except NativeGone as e:
-                self._destroy_native_candidate(cand)
-                with self._mu:
-                    self._login_in_progress = False
-                raise BackendError(e.message, "unreachable")
-            except NativeError as e:
-                self._destroy_native_candidate(cand)
-                with self._mu:
-                    self._login_in_progress = False
-                raise BackendError(e.message, "config")
-            except OSError as e:
-                self._destroy_native_candidate(cand)
-                with self._mu:
-                    self._login_in_progress = False
-                raise BackendError("微信组件启动不了：%s" % e, "config")
-        else:
-            try:
-                cand = self._link(restore=False, wait=5.0)
+                prev_timer.cancel()
             except Exception:
-                with self._mu:
-                    self._login_in_progress = False
-                raise
+                pass
+        if destroy_prev:
+            self._destroy_native_candidate(prev_cand)
+
+        cand_ref: List[Optional[Native]] = [None]
+
+        def _candidate_persist(st: Dict[str, Any], _ep: int = 0) -> bool:
+            # Strict candidate isolation: ONLY stage in candidate memory; NEVER touch core secrets, _state, or disk!
             with self._mu:
-                if self._ready_for is cand:
+                if self._login_qr_gen != qr_gen or (self._login_native is not None and self._login_native is not cand_ref[0]):
+                    return False
+                if isinstance(st, dict) and st:
+                    self._login_staged_state = dict(st)
+            return True
+
+        cand = Native(self._path(5.0), _candidate_persist)
+        cand.epoch = -1  # candidate never seals rotated credentials until formally adopted in take()
+        cand_ref[0] = cand
+        try:
+            cand.start()
+        except NativeGone as e:
+            self._destroy_native_candidate(cand)
+            self._release_qr_candidate(qr_gen, reason="start_gone")
+            raise BackendError(e.message, "unreachable")
+        except NativeError as e:
+            self._destroy_native_candidate(cand)
+            self._release_qr_candidate(qr_gen, reason="start_error")
+            raise BackendError(e.message, "config")
+        except OSError as e:
+            self._destroy_native_candidate(cand)
+            self._release_qr_candidate(qr_gen, reason="start_os_error")
+            raise BackendError("微信组件启动不了：%s" % e, "config")
+        with self._mu:
+            if self._login_qr_gen != qr_gen or self._closed:
+                stale_start = True
+            else:
+                self._login_native = cand
+                if not has_live_prod:
+                    # Keep unready candidate visible on _native (with _ready_for=None and _candidate_persist active)
+                    # so no live production session is disturbed while legacy test hooks still see the process.
+                    self._native = cand
                     self._ready_for = None
+                stale_start = False
+        if stale_start:
+            self._destroy_native_candidate(cand)
+            raise BackendError("扫码登录已被取消或替换", "unreachable")
+        if not has_live_prod and not locked_acct:
+            # Unlocked legacy flow with no active production session: user's QR sign-in ends prior sign-out flag,
+            # while cand.on_persist remains _candidate_persist so early daemon persist events stay strictly isolated!
             self._begin_sign_in(cand)
         try:
             device = self._device or (self._state or {}).get("device")
             r = self._call(cand, "login_start", 9, device=device)
         except Exception:
-            self._destroy_native_candidate(cand)
-            with self._mu:
-                if self._native is cand:
-                    self._native = None
-                if self._ready_for is cand:
-                    self._ready_for = None
-                if self._login_native is cand:
-                    self._login_native = None
-                self._login_in_progress = False
+            self._release_qr_candidate(qr_gen, reason="login_start_failed")
             raise
-        self._keep_device(r.get("device"))
+        raw_dev = r.get("device")
+        if not locked_acct:
+            self._keep_device(raw_dev)
         with self._mu:
-            self._login_native = cand
-        return LoginQR(url=str(r.get("qr") or ""), state="qr")
+            if self._login_qr_gen != qr_gen or self._login_native is not cand:
+                stale_after = True
+            else:
+                if isinstance(raw_dev, dict) and raw_dev:
+                    self._login_staged_device = dict(raw_dev)
+                self._arm_qr_timer_locked(qr_gen)
+                stale_after = False
+        if stale_after:
+            self._destroy_native_candidate(cand)
+            raise BackendError("扫码登录已被取消或替换", "unreachable")
+        return LoginQR(url=str(r.get("qr") or ""), state="qr:%d" % qr_gen)
 
     def login_poll(self, state: str) -> str:
         if self.hub_url:
             n = self._link(restore=False, wait=1.0)
+            cur_gen: Optional[int] = None
         else:
+            req_gen = self._parse_qr_gen(state)
             with self._mu:
+                cur_gen = self._login_qr_gen
+                if req_gen is not None and req_gen != cur_gen:
+                    return "expired"  # stale poll from an older QR attempt: never touch current QR
                 n = self._login_native
-            if n is None or not n.alive():
+                expired_deadline = bool(self._login_deadline > 0 and time.monotonic() >= self._login_deadline)
+            if expired_deadline or n is None or not n.alive():
+                self._release_qr_candidate(cur_gen, reason="poll_expired_or_gone")
                 return "expired"
         try:
             r = n.call("login_poll", timeout=9)
         except NativeGone as e:
+            if not self.hub_url:
+                self._release_qr_candidate(cur_gen, reason="poll_gone")
             raise BackendError(e.message, "unreachable")
         except NativeError as e:
             if e.kind == "input":  # the program lost this attempt (restarted): a new QR
+                if not self.hub_url:
+                    self._release_qr_candidate(cur_gen, reason="poll_input_lost")
                 return "expired"
             if e.kind == "login":  # this attempt failed for a reason the user can act on (the same LAN): say it
+                if not self.hub_url:
+                    self._release_qr_candidate(cur_gen, reason="poll_login_rejected")
                 log.warning("WeChat sign-in attempt failed: %s", e.message)
                 raise BackendError(e.message, "login")
             raise BackendError(e.message, "unknown")
         s = str(r.get("status") or "pending")
-        return {"pending": "waiting", "cancelled": "expired", "rejected": "expired"}.get(s, s)
+        mapped = {"pending": "waiting", "cancelled": "expired", "rejected": "expired"}.get(s, s)
+        if not self.hub_url:
+            if mapped == "expired":
+                self._release_qr_candidate(cur_gen, reason="poll_" + s)
+            else:
+                with self._mu:
+                    if self._login_qr_gen == cur_gen and self._login_native is n:
+                        if self._login_deadline > 0 and time.monotonic() >= self._login_deadline:
+                            expired_now = True
+                        else:
+                            self._arm_qr_timer_locked(cur_gen)
+                            expired_now = False
+                    else:
+                        expired_now = False
+                if expired_now:
+                    self._release_qr_candidate(cur_gen, reason="poll_deadline")
+                    return "expired"
+        return mapped
 
     def login_finish(self, state: str) -> LoginDone:
         if self.hub_url:
@@ -2527,12 +3129,14 @@ class WeChatBackend(Backend):
             self._mark_ready(n)
             return LoginDone(credentials={"v": 1, "state": st}, account=acct)
 
+        req_gen = self._parse_qr_gen(state)
         with self._mu:
+            cur_gen = self._login_qr_gen
+            if req_gen is not None and req_gen != cur_gen:
+                raise BackendError("该扫码登录已过期或已被新的扫码替换", "unknown")
             cand = self._login_native
         if cand is None or not cand.alive():
-            with self._mu:
-                self._login_native = None
-                self._login_in_progress = False
+            self._release_qr_candidate(cur_gen, reason="finish_missing_candidate")
             raise BackendError("没有进行中的扫码登录", "unknown")
 
         try:
@@ -2542,68 +3146,74 @@ class WeChatBackend(Backend):
                 call_kw["expected_account"] = locked_acct
             r = self._call(cand, "login_finish", 9, **call_kw)
         except Exception:
-            self._destroy_native_candidate(cand)
-            with self._mu:
-                if self._login_native is cand:
-                    self._login_native = None
-                self._login_in_progress = False
+            self._release_qr_candidate(cur_gen, reason="finish_call_error")
             raise
+
+        with self._mu:
+            staged_state = dict(self._login_staged_state) if isinstance(self._login_staged_state, dict) else None
+            staged_device = dict(self._login_staged_device) if isinstance(self._login_staged_device, dict) else None
 
         st = r.get("state")
         if not isinstance(st, dict):
-            self._destroy_native_candidate(cand)
-            with self._mu:
-                if self._login_native is cand:
-                    self._login_native = None
-                self._login_in_progress = False
-            raise BackendError("登录完成了，但没有拿到登录信息", "unknown")
+            if isinstance(staged_state, dict) and staged_state:
+                st = staged_state
+            else:
+                self._release_qr_candidate(cur_gen, reason="finish_missing_state")
+                raise BackendError("登录完成了，但没有拿到登录信息", "unknown")
 
         raw_acct = r.get("account") or {}
-        uid = str(raw_acct.get("id") or "")
+        uid = str(raw_acct.get("id") or "").strip()
         uname = str(raw_acct.get("name") or uid)
-        if locked_acct and uid and uid != locked_acct:
+        if locked_acct and (not uid or uid != locked_acct):
             # Strict account lock refused conflicting account B: immediately destroy candidate native B session
-            # without ever exposing B as production _native/_ready_for/_state!
-            self._destroy_native_candidate(cand)
-            with self._mu:
-                if self._native is cand:
-                    self._native = None
-                if self._ready_for is cand:
-                    self._ready_for = None
-                if self._login_native is cand:
-                    self._login_native = None
-                self._login_in_progress = False
+            # and discard ALL candidate staged credentials/device with zero persistence!
+            self._release_qr_candidate(cur_gen, reason="lock_rejected")
             raise BackendError(
                 "当前共享数据目录已建立严格账号锁（已绑定 %s），禁止切换到 %s；已终止冲突原生会话"
-                % (locked_acct, uid),
+                % (locked_acct, uid or "未知"),
                 "config",
             )
 
-        self._keep_device(st.get("device"))
         committed = [False]
 
         def take() -> Account:
             with self._mu:
-                if self._closed:
-                    self._destroy_native_candidate(cand)
-                    if self._login_native is cand:
-                        self._login_native = None
-                    self._login_in_progress = False
-                    raise BackendError("扩展正在关闭", "unreachable")
-                prev_link = self._native
-                prev_ready = self._ready_for
-                prev_state = self._state
+                if self._closed or self._login_qr_gen != cur_gen or self._login_native is not cand:
+                    stale_take = True
+                else:
+                    stale_take = False
+                    prev_link = self._native
+                    prev_ready = self._ready_for
+                    prev_state = self._state
+                    timer = self._login_timer
+                    self._login_timer = None
+            if stale_take:
+                self._destroy_native_candidate(cand)
+                raise BackendError("扫码登录已失效或扩展正在关闭", "unreachable")
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
             with self._auth_mu:
                 prev_me, prev_me_name, prev_signed_out = self.me, self.me_name, self._signed_out
             try:
                 adopted = self._adopt(raw_acct)
-                self._begin_sign_in(cand)
+                with self._auth_mu:
+                    self._signed_out = False
+                    cur_ep = self._auth_epoch
+                self._set_native_persist(cand, self._persist, cur_ep)
+                dev_to_save = st.get("device") or staged_device
+                self._keep_device(dev_to_save)
                 with self._mu:
                     self._state = st
                     self._native = cand
                     self._ready_for = cand
                     if self._login_native is cand:
                         self._login_native = None
+                    self._login_staged_state = None
+                    self._login_staged_device = None
+                    self._login_deadline = 0.0
                     self._login_in_progress = False
                 committed[0] = True
             except Exception:
@@ -2613,12 +3223,9 @@ class WeChatBackend(Backend):
                     if self._ready_for is cand:
                         self._ready_for = prev_ready
                     self._state = prev_state
-                    if self._login_native is cand:
-                        self._login_native = None
-                    self._login_in_progress = False
                 with self._auth_mu:
                     self.me, self.me_name, self._signed_out = prev_me, prev_me_name, prev_signed_out
-                self._destroy_native_candidate(cand)
+                self._release_qr_candidate(cur_gen, reason="take_failed")
                 raise
             if prev_link is not None and prev_link is not cand:
                 try:
@@ -2630,15 +3237,9 @@ class WeChatBackend(Backend):
         def drop() -> None:
             if committed[0]:
                 return
-            self._destroy_native_candidate(cand)
-            with self._mu:
-                if self._native is cand:
-                    self._native = None
-                if self._ready_for is cand:
-                    self._ready_for = None
-                if self._login_native is cand:
-                    self._login_native = None
-                self._login_in_progress = False
+            released = self._release_qr_candidate(cur_gen, reason="dropped")
+            if not released:
+                self._destroy_native_candidate(cand)
 
         return LoginDone(
             credentials={"v": 1, "state": st},
@@ -2650,6 +3251,44 @@ class WeChatBackend(Backend):
     @property
     def signs_in_elsewhere(self) -> bool:  # type: ignore[override]
         return bool(self.hub_url)
+
+    def _verify_hub_identity_and_slot(
+        self,
+        cand: Any,
+        raw_acct: dict,
+        known: set,
+    ) -> Tuple[str, str, str]:
+        """Shared dual-DB account & slot lock verification used by BOTH manual login and automatic restore.
+
+        Always trusts ONLY the authoritative slot returned by the account detail endpoint (never falls back to list slot).
+        Closes cand and raises BackendError('config') on any mismatch or missing slot.
+        """
+        uid = str(raw_acct.get("id") or "").strip()
+        uname = str(raw_acct.get("name") or uid)
+        hub_slot = str(raw_acct.get("hub_account") or "").strip()
+        list_slot = str(getattr(cand, "account", "") or "").strip()
+        locked_acct = self._strict_locked_account()
+        locked_slots = self._strict_locked_slots()
+        if not hub_slot:
+            cand.close()
+            raise BackendError("AgentWechat 账号详情缺少槽位标识，已拒绝接管", "config")
+        if list_slot and hub_slot != list_slot:
+            cand.close()
+            raise BackendError(
+                "AgentWechat 账号详情槽位与预选槽位不一致（列表 %s，详情 %s），已拒绝接管" % (list_slot, hub_slot),
+                "config",
+            )
+        if (known and known != {uid}) or (locked_acct and uid != locked_acct):
+            cand.close()
+            raise BackendError(OTHER_ACCOUNT, "config")
+        if len(locked_slots) > 1 or (locked_slots and hub_slot not in locked_slots):
+            cand.close()
+            raise BackendError(
+                "AgentWechat 账号槽位与已锁定槽位不一致（已锁定 %s，当前 %s），已拒绝接管"
+                % (",".join(sorted(locked_slots)), hub_slot),
+                "config",
+            )
+        return uid, uname, hub_slot
 
     def prepare_login_direct(self) -> Optional[LoginDone]:
         """Two-phase direct login for Hub mode: probes a fresh candidate link without marking ready,
@@ -2682,30 +3321,7 @@ class WeChatBackend(Backend):
             cand.close()
             raise
         raw_acct = r.get("account") or {}
-        uid = str(raw_acct.get("id") or "")
-        uname = str(raw_acct.get("name") or uid)
-        # Authoritative slot MUST come from the account detail response (never fall back to list-selected slot).
-        hub_slot = str(raw_acct.get("hub_account") or "").strip()
-        list_slot = str(getattr(cand, "account", "") or "").strip()
-        locked_slot = self._strict_locked_slot()
-        if not hub_slot:
-            cand.close()
-            raise BackendError("AgentWechat 账号详情缺少槽位标识，已拒绝登录", "config")
-        if list_slot and hub_slot != list_slot:
-            cand.close()
-            raise BackendError(
-                "AgentWechat 账号详情槽位与预选槽位不一致（列表 %s，详情 %s），已拒绝登录" % (list_slot, hub_slot),
-                "config",
-            )
-        if (known and known != {uid}) or (locked_acct and uid != locked_acct):
-            cand.close()
-            raise BackendError(OTHER_ACCOUNT, "config")
-        if locked_slot and hub_slot != locked_slot:
-            cand.close()
-            raise BackendError(
-                "AgentWechat 账号槽位与已锁定槽位不一致（已锁定 %s，当前 %s），已拒绝登录" % (locked_slot, hub_slot),
-                "config",
-            )
+        uid, uname, hub_slot = self._verify_hub_identity_and_slot(cand, raw_acct, known)
         acct_preview = Account(id=uid, name=uname)
         proof = IdentityProof(
             user_id=uid,
@@ -2791,9 +3407,115 @@ class WeChatBackend(Backend):
             raise
 
     def prepare_restore(self, credentials: Dict) -> RestoreReady:
-        """Two-step restore for Hub mode so core's account_locks check runs BEFORE anything is adopted locally."""
+        """Two-step restore for BOTH Hub and Native modes: probes an isolated candidate and enforces full dual-DB
+        account & slot lock checks BEFORE adopting, marking ready, or persisting any credentials/device/slot."""
         if not self.hub_url:
-            return super().prepare_restore(credentials)
+            st = credentials.get("state") if isinstance(credentials, dict) else None
+            if not isinstance(st, dict):
+                raise CredentialsExpired(EXPIRED)
+            with self._auth_mu:
+                if self._signed_out:
+                    raise CredentialsExpired(EXPIRED)
+                epoch = self._auth_epoch
+            staged_rest: List[Dict[str, Any]] = []
+
+            def _cand_restore_persist(s: Dict[str, Any], _ep: int = 0) -> bool:
+                if isinstance(s, dict) and s:
+                    staged_rest.append(dict(s))
+                return True
+
+            with self._mu:
+                has_live_prod = bool(self._native is not None and self._native.alive() and self._ready_for is self._native)
+            if has_live_prod:
+                cand = Native(self._path(30.0), _cand_restore_persist)
+                cand.epoch = -1
+                try:
+                    cand.start()
+                except NativeGone as e:
+                    raise BackendError(e.message, "unreachable")
+                except NativeError as e:
+                    raise BackendError(e.message, "config")
+                except OSError as e:
+                    raise BackendError("微信组件启动不了：%s" % e, "config")
+            else:
+                cand = self._link(restore=False)
+                self._set_native_persist(cand, _cand_restore_persist, -1)
+            with self._auth_mu:
+                if self._signed_out or self._auth_epoch != epoch:
+                    raise CredentialsExpired(EXPIRED)
+            try:
+                r = self._call(cand, "restore", 20, state=st)
+                raw_acct = r.get("account") or {}
+                uid = str(raw_acct.get("id") or "").strip()
+                uname = str(raw_acct.get("name") or uid)
+                locked_acct = self._strict_locked_account()
+                if locked_acct and (not uid or uid != locked_acct):
+                    raise BackendError(
+                        "当前共享数据目录已建立严格账号锁（已绑定 %s），禁止恢复为 %s" % (locked_acct, uid or "未知"),
+                        "config",
+                    )
+            except Exception:
+                with self._mu:
+                    if self._native is cand and self._ready_for is not cand:
+                        self._native = None
+                self._destroy_native_candidate(cand)
+                raise
+
+            committed_n = [False]
+
+            def take_native() -> Account:
+                with self._auth_mu:
+                    if self._signed_out or self._auth_epoch != epoch:
+                        self._destroy_native_candidate(cand)
+                        raise CredentialsExpired(EXPIRED)
+                with self._mu:
+                    if self._closed:
+                        self._destroy_native_candidate(cand)
+                        raise BackendError("扩展正在关闭", "unreachable")
+                    prev_link = self._native
+                    prev_ready = self._ready_for
+                    prev_state = self._state
+                try:
+                    adopted = self._adopt(raw_acct)
+                    with self._auth_mu:
+                        if self._signed_out or self._auth_epoch != epoch:
+                            raise CredentialsExpired(EXPIRED)
+                        cur_ep = self._auth_epoch
+                    self._set_native_persist(cand, self._persist, cur_ep)
+                    self._keep_device(st.get("device"))
+                    with self._mu:
+                        self._state = st
+                        self._native = cand
+                        self._ready_for = cand
+                    committed_n[0] = True
+                    if staged_rest:
+                        self._persist(staged_rest[-1], cur_ep)
+                    self._after_restore()
+                except Exception:
+                    with self._mu:
+                        if self._native is cand:
+                            self._native = prev_link
+                        if self._ready_for is cand:
+                            self._ready_for = prev_ready
+                        self._state = prev_state
+                    self._destroy_native_candidate(cand)
+                    raise
+                if prev_link is not None and prev_link is not cand:
+                    try:
+                        prev_link.close()
+                    except Exception:
+                        pass
+                return adopted
+
+            def drop_native() -> None:
+                if committed_n[0]:
+                    return
+                self._destroy_native_candidate(cand)
+
+            return RestoreReady(Account(id=uid, name=uname), take=take_native, drop=drop_native)
+
+        if self._closed:
+            raise BackendError("扩展正在关闭", "unreachable")
         c = credentials if isinstance(credentials, dict) else {}
         st = c.get("state") if isinstance(c.get("state"), dict) else {}
         sealed = [str(x) for x in (c.get("account"), st.get("own_username"), st.get("username")) if x]
@@ -2803,79 +3525,106 @@ class WeChatBackend(Backend):
             epoch = self._auth_epoch
         self._sealed = [x for x in sealed if x]
         known = self._known_accounts()
+        locked_acct = self._strict_locked_account()
+        if locked_acct:
+            known.add(locked_acct)
         if len(known) > 1:
             raise BackendError(OTHER_ACCOUNT, "config")
-        n = self._link(restore=False)
+        cand = self._hub_link()
+        cand.epoch = -1 if self._signed_out else epoch
+        try:
+            cand.start()
+        except NativeGone as e:
+            raise BackendError(e.message, "unreachable")
+        except NativeError as e:
+            raise BackendError(e.message, "config")
+        except OSError as e:
+            raise BackendError("微信组件启动不了：%s" % e, "config")
         if len(known) == 1:
-            n.expect = next(iter(known))
-        r = self._call(n, "restore", 15)
+            cand.expect = next(iter(known))
+        try:
+            r = self._call(cand, "restore", 15)
+        except Exception:
+            cand.close()
+            raise
         raw_acct = r.get("account") or {}
-        uid = str(raw_acct.get("id") or "")
-        uname = str(raw_acct.get("name") or uid)
-        hub_slot = str(raw_acct.get("hub_account") or getattr(n, "account", "") or "")
-        if known and known != {uid}:
-            with self._mu:
-                if self._native is n:
-                    self._native = None
-                    self._ready_for = None
-            n.close()
-            raise BackendError(OTHER_ACCOUNT, "config")
+        uid, uname, hub_slot = self._verify_hub_identity_and_slot(cand, raw_acct, known)
         acct_preview = Account(id=uid, name=uname)
         proof = IdentityProof(
             user_id=uid,
             tenant_id="",
             account_slot=hub_slot,
             session_user_id=uid,
-            bootstrapped=bool(uid),
+            bootstrapped=bool(uid and hub_slot),
             display_name=uname,
         )
+        committed_h = [False]
 
         def take() -> Account:
             with self._auth_mu:
                 if self._signed_out or self._auth_epoch != epoch:
+                    cand.close()
                     raise CredentialsExpired("已在这里退出登录，请重新登录")
-                self._mark_ready(n)
-            adopted = self._adopt(raw_acct, hub_slot=hub_slot)
-            self.store.put("hub_account", hub_slot)
-            self._after_restore()
+            with self._mu:
+                if self._closed:
+                    cand.close()
+                    raise BackendError("扩展正在关闭", "unreachable")
+                prev_link = self._native
+                prev_ready = self._ready_for
+                self._native = cand
+                self._ready_for = None
+            with self._auth_mu:
+                prev_me, prev_me_name, prev_signed_out = self.me, self.me_name, self._signed_out
+            try:
+                adopted = self._adopt(raw_acct, hub_slot=hub_slot)
+                with self._auth_mu:
+                    if self._signed_out or self._auth_epoch != epoch:
+                        raise CredentialsExpired("已在这里退出登录，请重新登录")
+                    self._mark_ready(cand)
+                self.store.put("hub_account", hub_slot)
+                committed_h[0] = True
+                self._after_restore()
+            except Exception:
+                with self._mu:
+                    if self._native is cand:
+                        self._native = prev_link
+                    self._ready_for = prev_ready
+                with self._auth_mu:
+                    self.me, self.me_name, self._signed_out = prev_me, prev_me_name, prev_signed_out
+                cand.close()
+                raise
+            if prev_link is not None and prev_link is not cand:
+                try:
+                    prev_link.close()
+                except Exception:
+                    pass
             return adopted
 
         def drop() -> None:
+            if committed_h[0]:
+                return
             with self._mu:
-                if self._native is n:
+                if self._native is cand:
                     self._native = None
+                if self._ready_for is cand:
                     self._ready_for = None
-            n.close()
+            try:
+                cand.close()
+            except Exception:
+                pass
 
         return RestoreReady(acct_preview, take=take, drop=drop, proof=proof)
 
     def restore(self, credentials: Dict) -> Account:
-        if self.hub_url:
-            c = credentials if isinstance(credentials, dict) else {}
-            st = c.get("state") if isinstance(c.get("state"), dict) else {}
-            sealed = [str(x) for x in (c.get("account"), st.get("own_username"), st.get("username")) if x]
-            return self._restore_hub(sealed)
-        st = credentials.get("state") if isinstance(credentials, dict) else None
-        if not isinstance(st, dict):
-            raise CredentialsExpired(EXPIRED)
-        with self._auth_mu:
-            if self._signed_out:
-                raise CredentialsExpired(EXPIRED)  # signed out here: saved credentials read before do not count
-            epoch = self._auth_epoch  # a sign-out while this waits ends it: it never opens sealing again
-        self._state = st
-        self._keep_device(st.get("device"))
-        n = self._link(restore=False)
-        if not self._begin_sign_in(n, epoch):
-            raise CredentialsExpired(EXPIRED)
-        r = self._call(n, "restore", 20, state=st)
-        with self._auth_mu:
-            if self._auth_epoch != epoch:
-                self._state = None
-                raise CredentialsExpired(EXPIRED)
-        self._mark_ready(n)
-        account = self._adopt(r.get("account") or {})
-        self._after_restore()
-        return account
+        ready = self.prepare_restore(credentials)
+        try:
+            return ready.take()
+        except Exception:
+            try:
+                ready.drop()
+            except Exception:
+                pass
+            raise
 
     def _after_restore(self) -> None:
         # official accounts learnt before (perhaps after the core was told "user" for them)
@@ -2888,50 +3637,24 @@ class WeChatBackend(Backend):
                 log.exception("a group gone could not be handed to the core")
 
     def _restore_hub(self, sealed: Optional[List[str]] = None) -> Account:
-        """Whatever was saved (a QR sign-in's, from before the hub, or the hub's): the hub's account, as it is now.
-        Not signed in there: the link waits for it (not "expired": signing in again is done in AgentWechat)."""
-        with self._auth_mu:
-            if self._signed_out:
-                raise CredentialsExpired("已在这里退出登录，请重新登录")
-            epoch = self._auth_epoch
-        self._sealed = [x for x in sealed or [] if x]  # a sign-in here later checks against them too
-        known = self._known_accounts()
-        if len(known) > 1:
-            raise BackendError(OTHER_ACCOUNT, "config")  # known to disagree: the hub is not even asked
-        n = self._link(restore=False)
-        if len(known) == 1:
-            n.expect = next(iter(known))
-        r = self._call(n, "restore", 15)
-        acct = r.get("account") or {}
-        hub_slot = str(acct.get("hub_account") or "").strip()
-        locked_slot = self._strict_locked_slot()
-        if (known and known != {str(acct.get("id") or "")}) or (not hub_slot) or (locked_slot and hub_slot != locked_slot):
-            # another WeChat account or mismatched/missing slot: never taken, nothing of this link is kept
-            with self._mu:
-                if self._native is n:
-                    self._native = None
-                    self._ready_for = None
-            n.close()
-            if not hub_slot or (locked_slot and hub_slot != locked_slot):
-                raise BackendError(
-                    "AgentWechat 账号槽位缺失或与已锁定槽位不一致（已锁定 %s，当前 %s），已拒绝接管"
-                    % (locked_slot or "无", hub_slot or "无"),
-                    "config",
-                )
-            raise BackendError(OTHER_ACCOUNT, "config")
-        with self._auth_mu:
-            if self._signed_out or self._auth_epoch != epoch:
-                raise CredentialsExpired("已在这里退出登录，请重新登录")  # signed out while this waited
-            self._mark_ready(n)
-        account = self._adopt(acct, hub_slot=hub_slot)
-        self.store.put("hub_account", hub_slot)
-        self._after_restore()
-        return account
+        """Backward-compatible helper delegating to the unified two-phase prepare_restore()."""
+        creds = {"v": 1, "hub": True, "account": sealed[0] if sealed else ""} if sealed else {}
+        ready = self.prepare_restore(creds)
+        try:
+            return ready.take()
+        except Exception:
+            try:
+                ready.drop()
+            except Exception:
+                pass
+            raise
 
     def _adopt(self, account: dict, *, hub_slot: str = "") -> Account:
         me = str(account.get("id") or "")
-        with self._auth_mu:  # synchronized with Store._mu via set_active_owner: never crosses account boundary
+        slot_val = str(hub_slot or "").strip()
+        with self._auth_mu:  # strict one-way lock order: _auth_mu -> cross_db_lock -> _clean_mu -> fetcher._cv -> store._mu
             locked_acct = self._strict_locked_account()
+            locked_slots = self._strict_locked_slots()
             stored_acct = self.store.get("account")
             if locked_acct and me and me != locked_acct:
                 raise BackendError(
@@ -2939,33 +3662,31 @@ class WeChatBackend(Backend):
                     "请换用独立数据目录或执行显式迁移" % locked_acct,
                     "config",
                 )
+            if slot_val and locked_slots and slot_val not in locked_slots:
+                raise BackendError(
+                    "当前共享数据目录已锁定槽位（%s），禁止切换到不同槽位（%s）"
+                    % (",".join(sorted(locked_slots)), slot_val),
+                    "config",
+                )
             if self.hub_url and me and stored_acct not in ("", me):
                 raise BackendError(OTHER_ACCOUNT, "config")  # never switched in place through the hub
             if me and stored_acct not in ("", me):
-                # Pure native legacy directory with NO strict lock anywhere: serialize local + core strict-lock
-                # verification INSIDE Store.wipe()'s BEGIN IMMEDIATE transaction to prevent cross-DB race conditions.
-                def _recheck_core_lock() -> None:
-                    locks = self._core_strict_locks()
-                    for row in locks:
-                        cid = row.get("account_id") or ""
-                        if cid and cid != me:
-                            raise BackendError(
-                                "当前共享数据目录核心库已建立严格账号锁（已绑定 %s），禁止隐式换号清库" % cid,
-                                "config",
-                            )
-
-                self.store.wipe(extra_lock_check=_recheck_core_lock)  # fail-closed before mutating owner/fetcher!
+                # Pure native legacy directory with NO strict lock anywhere: Store.wipe() holds cross_db_lock AND
+                # openmate.db BEGIN IMMEDIATE until wechat.db COMMIT completes.
+                self.store.wipe()  # fail-closed before mutating owner/fetcher!
                 self._auth_generation += 1
                 self.store.set_active_owner(me, self._auth_generation)
-                self.fetcher.reset()  # its fetches queued or running keep nothing
+                self.fetcher.set_owner(me, self._auth_generation, signed_out=False, reset=True)
                 self.fetcher.clear_files()
             else:
                 self._auth_generation += 1
-                self.store.set_active_owner(me or stored_acct, self._auth_generation)
+                eff_owner = me or stored_acct
+                self.store.set_active_owner(eff_owner, self._auth_generation)
+                self.fetcher.set_owner(eff_owner, self._auth_generation, signed_out=False, reset=False)
             if me:
-                self.store.put("account", me)
                 if self.hub_url:
-                    self.store.set_strict_lock(me, hub_slot=hub_slot or self.store.get("hub_account"))
+                    self.store.set_strict_lock(me, hub_slot=slot_val or self.store.get("hub_account"))
+                self.store.put("account", me)
             self.me, self.me_name = me, str(account.get("name") or me)
         return Account(id=me, name=self.me_name)
 
@@ -2977,17 +3698,12 @@ class WeChatBackend(Backend):
             self._signed_out = True
             self._state = None
             self.store.set_active_owner("", self._auth_generation)
+            self.fetcher.set_owner("", self._auth_generation, signed_out=True, reset=True)
             if n is not None:
                 n.epoch = -1
-        self.fetcher.reset()
+        self._release_qr_candidate(None, reason="logout")
         with self._mu:
             self._ready_for = None  # nothing in flight sends or reads as the account after this
-            self._login_in_progress = False
-            ln = self._login_native
-            self._login_native = None
-        if ln is not None and ln is not n:
-            self._destroy_native_candidate(ln)
-        with self._mu:
             if self.hub_url and self._native is n:
                 self._native = None  # the hub link closes below: a send waiting in it never goes
         if n is not None and n.alive():
@@ -3066,10 +3782,22 @@ class WeChatBackend(Backend):
                         chat = str(ev.get("chat") or "")
                         mid = recalled_target or str(ev.get("id") or "")
                         if chat and mid:
-                            try:
-                                on_recalled(chat, mid)
-                            except Exception as e:
-                                log.warning("a pushed recall was not taken (%s)", type(e).__name__)
+                            ev_aliases = (
+                                _event_alias_ids(ev)
+                                if (not recalled_target or recalled_target == str(ev.get("id") or ""))
+                                else []
+                            )
+                            raw_aliases = self.store.alias_ids_for(chat, mid, account_id=me, alias_ids=ev_aliases)
+                            existing_aliases = self.store.existing_message_ids(chat, raw_aliases)
+                            notify_ids: List[str] = [mid]
+                            for ak in existing_aliases:
+                                if ak and ak not in notify_ids:
+                                    notify_ids.append(ak)
+                            for nid in notify_ids:
+                                try:
+                                    on_recalled(chat, nid)
+                                except Exception as e:
+                                    log.warning("a pushed recall was not taken (%s)", type(e).__name__)
                 elif kind == "recalled":
                     chat = str(ev.get("chat") or "")
                     target_mid = str(ev.get("recalled_id") or ev.get("message_id") or ev.get("target_id") or ev.get("id") or "")
@@ -3077,10 +3805,17 @@ class WeChatBackend(Backend):
                             not me or self.store.get("account") in ("", me)):
                         self._handle_native_recall(chat, target_mid, ev, me, auth_gen=auth_gen)
                         if on_recalled is not None and gen == self._gen:
-                            try:
-                                on_recalled(chat, target_mid)
-                            except Exception as e:
-                                log.warning("a native recall was not taken (%s)", type(e).__name__)
+                            raw_aliases = self.store.alias_ids_for(chat, target_mid, account_id=me)
+                            existing_aliases = self.store.existing_message_ids(chat, raw_aliases)
+                            notify_ids = [target_mid]
+                            for ak in existing_aliases:
+                                if ak and ak not in notify_ids:
+                                    notify_ids.append(ak)
+                            for nid in notify_ids:
+                                try:
+                                    on_recalled(chat, nid)
+                                except Exception as e:
+                                    log.warning("a native recall was not taken (%s)", type(e).__name__)
                 elif kind == "cursor":
                     if not held and auth_gen == self._auth_generation:
                         cur_val = str(ev.get("cursor") or "")
@@ -3179,6 +3914,44 @@ class WeChatBackend(Backend):
             expected_gen=auth_gen,
         )
 
+    def _sync_tombstones_to_core(
+        self,
+        chat: str,
+        sanitized_rows: List[Tuple[dict, int, bool]],
+        fallback_mid: str,
+        notice: str,
+        rec_at: int,
+        owner: str,
+        *,
+        fallback_ev: Optional[dict] = None,
+    ) -> None:
+        """Push EVERY sanitized alias row (synthetic + official server ID) to core, or an early tombstone if none existed."""
+        to_push = [
+            self._message(t_ev, t_pos, in_place_projection=True)
+            for t_ev, t_pos, was_del in sanitized_rows
+            if was_del
+        ]
+        if to_push:
+            try:
+                self._to_history(to_push, owner)
+            except Exception:
+                log.exception("the core did not take recalled WeChat message notice(s)")
+            return
+        if not sanitized_rows:
+            base = (
+                dict(fallback_ev)
+                if isinstance(fallback_ev, dict)
+                else {"id": fallback_mid, "chat": chat, "at": rec_at, "sender": "", "mine": False}
+            )
+            base["id"] = fallback_mid
+            base["chat"] = chat
+            tomb_ev = _tombstone_event(base, notice=notice, recalled_at=rec_at)
+            tpos = int(base.get("at") or rec_at) * 1000
+            try:
+                self._to_history([self._message(tomb_ev, tpos, in_place_projection=True)], owner)
+            except Exception:
+                log.debug("could not push early recall tombstone to core", exc_info=True)
+
     def _handle_native_recall(
         self,
         chat: str,
@@ -3188,45 +3961,36 @@ class WeChatBackend(Backend):
         *,
         auth_gen: Optional[int] = None,
     ) -> None:
-        """Archive the original (if already present) and ALWAYS persist an irreversible tombstone — even if the
-        recall arrives before the original message."""
+        """Archive the original (if already present) and ALWAYS persist irreversible tombstones across ALL aliases,
+        forgetting local media ONLY after (account, auth_gen) ownership is atomically verified."""
         rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
-        notice = str(ev.get("replacement_text") or "[撤回了一条消息]")
+        notice = str(ev.get("replacement_text") or ev.get("text") or "[撤回了一条消息]")
+        if "撤回" not in notice:
+            notice = "[撤回了一条消息]"
         owner = me or self.me or self.store.get("account")
-        got = self.store.message(target_mid)
-        if got is not None:
-            old, pos = got
+        # Only attach event aliases when the event itself IS the target message (same-id recall);
+        # never mix a separate 10002 notification's own server id into the recalled target's aliases.
+        ev_id = str(ev.get("id") or "").strip()
+        extra_aliases = _event_alias_ids(ev) if (ev_id == target_mid) else []
+        for old, pos in self.store.messages_by_aliases(chat, target_mid, account_id=owner, alias_ids=extra_aliases):
             if str(old.get("chat") or "") == chat:
                 self._archive_recalled_original(old, pos, recalled_at=rec_at, me=owner, auth_gen=auth_gen)
-        # Always forget any pending/stored media for this target message (even if original arrives late).
-        self.fetcher.forget(target_mid)
-        accepted, new_ev, pos, was_delivered = self.store.tombstone_message(
+        accepted, sanitized_rows, all_keys = self.store.tombstone_all_messages(
             chat,
             target_mid,
             account_id=owner,
             notice=notice,
             recalled_at=rec_at,
+            alias_ids=extra_aliases,
             expected_account=me or None,
             expected_gen=auth_gen,
         )
         if not accepted:
             return
-        if new_ev is not None and was_delivered:
-            try:
-                self._to_history([self._message(new_ev, pos)], owner)
-            except Exception:
-                log.exception("the core did not take a recalled WeChat message notice")
-        elif new_ev is None:
-            # Recall arrived before original: still push a tombstone notice to core so core persists message_tombstones.
-            tomb_ev = _tombstone_event(
-                {"id": target_mid, "chat": chat, "at": rec_at, "sender": "", "mine": False},
-                notice=notice,
-                recalled_at=rec_at,
-            )
-            try:
-                self._to_history([self._message(tomb_ev, rec_at * 1000)], owner)
-            except Exception:
-                log.debug("could not push early recall tombstone to core", exc_info=True)
+        # Forget local media ONLY after (account_id, auth_gen) ownership verification succeeded.
+        for ak in all_keys or [target_mid]:
+            self.fetcher.forget(ak, owner=owner, auth_gen=auth_gen)
+        self._sync_tombstones_to_core(chat, sanitized_rows, target_mid, notice, rec_at, owner)
 
     def _on_event(
         self,
@@ -3250,20 +4014,29 @@ class WeChatBackend(Backend):
         if me and self.store.get("account") not in ("", me):
             return True  # read for another account than this store's now (signed in again meanwhile): not kept
         owner = me or self.me or self.store.get("account")
-        # Native recall notification (wire_type=10002 / recalled_id) MUST be processed BEFORE checking whether the
-        # notification's own id is empty (native revokemsg notifications may carry server_id="" with recalled_id set!).
+        # Native recall notification (wire_type=10002 / recalled_id) MUST ALWAYS sanitize the recalled target —
+        # whether the notification's own id is empty, different from recalled_id, OR equal to recalled_id (same-id).
         native_target = self._native_recall_target(ev)
-        if native_target and (not mid or native_target != mid):
-            if self._retention_days > 0 and not mid:
+        if native_target:
+            if self._retention_days > 0 and (not mid or native_target == mid):
                 try:
-                    self.store.append_raw_frame(
-                        "native", chat, "recall:" + native_target, ev,
-                        account_id=owner, expected_account=me or None, expected_gen=auth_gen,
-                    )
+                    frame_mid = mid or ("recall:" + native_target)
+                    if isinstance(raw_frame, dict) and raw_frame.get("source"):
+                        self.store.append_raw_frame(
+                            str(raw_frame["source"]), chat, frame_mid, raw_frame,
+                            account_id=owner, expected_account=me or None, expected_gen=auth_gen,
+                        )
+                    else:
+                        self.store.append_raw_frame(
+                            "native", chat, frame_mid, ev,
+                            account_id=owner, expected_account=me or None, expected_gen=auth_gen,
+                        )
                 except Exception:
-                    log.debug("failed to append native empty-id recall frame", exc_info=True)
+                    log.debug("failed to append native recall frame", exc_info=True)
             self._last_sync_at = time.time()
             self._handle_native_recall(chat, native_target, ev, me, auth_gen=auth_gen)
+            if not mid or native_target == mid:
+                return True
         if not mid:
             return True
         # Cold-archive whitelist-sanitized raw frame (append-only, transactional owner check + hard cap) when retention > 0.
@@ -3291,20 +4064,21 @@ class WeChatBackend(Backend):
             notice = str(ev.get("text") or "[撤回了一条消息]")
             rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
             if seen is None:
-                # Early recall (Hub message.recalled before original arrived): persist irreversible dual-key tombstone now!
-                for ak in aliases or [mid]:
-                    self.fetcher.forget(ak)
-                accepted, existing_ev, existing_pos, was_del = self.store.tombstone_message(
+                # Early recall or alias-only recall (e.g. stored under synthetic hub-* id, recalled under server_id):
+                # archive any alias-matched originals, atomically tombstone ALL alias rows, and ONLY then forget media.
+                for old_a, pos_a in self.store.messages_by_aliases(chat, mid, account_id=owner, alias_ids=aliases):
+                    if str(old_a.get("chat") or "") == chat:
+                        self._archive_recalled_original(old_a, pos_a, recalled_at=rec_at, me=owner, auth_gen=auth_gen)
+                accepted, sanitized_rows, all_keys = self.store.tombstone_all_messages(
                     chat, mid, account_id=owner, notice=notice, recalled_at=rec_at,
                     alias_ids=aliases, expected_account=me or None, expected_gen=auth_gen,
                 )
                 if accepted:
-                    tomb_ev = existing_ev if existing_ev is not None else _tombstone_event(ev, notice=notice, recalled_at=rec_at)
-                    tpos = existing_pos if existing_ev is not None else int(ev.get("at") or rec_at) * 1000
-                    try:
-                        self._to_history([self._message(tomb_ev, tpos, in_place_projection=True)], owner)
-                    except Exception:
-                        log.debug("could not push early hub recall tombstone to core", exc_info=True)
+                    for ak in all_keys or aliases or [mid]:
+                        self.fetcher.forget(ak, owner=owner, auth_gen=auth_gen)
+                    self._sync_tombstones_to_core(
+                        chat, sanitized_rows, mid, notice, rec_at, owner, fallback_ev=ev,
+                    )
                 return True
         # Check whether an early tombstone already exists under ANY equivalent ID (server_id, hub_id, hub-<hash>).
         existing_tomb = self.store.get_tombstone(chat, mid, account_id=owner, alias_ids=aliases)
@@ -3313,16 +4087,19 @@ class WeChatBackend(Backend):
                 self._archive_recalled_original(ev, int(ev.get("at") or 0) * 1000,
                                                 recalled_at=existing_tomb["recalled_at"],
                                                 me=owner, auth_gen=auth_gen)
-            # Complete dual-key tombstones for ALL aliases (including the newly revealed server_id) atomically.
-            self.store.add_tombstone(
-                chat, mid, account_id=owner, notice=existing_tomb["notice"],
-                recalled_at=existing_tomb["recalled_at"], alias_ids=aliases,
-                expected_account=me or None, expected_gen=auth_gen,
-            )
-            for ak in aliases or [mid]:
-                self.fetcher.forget(ak)
             ev = _tombstone_event(ev, notice=existing_tomb["notice"], recalled_at=existing_tomb["recalled_at"])
             inline = None
+            if seen is not None or ev.get("update"):
+                # Complete dual-key tombstones for ALL aliases atomically when add_message() won't insert a new row.
+                added_tomb = self.store.add_tombstone(
+                    chat, mid, account_id=owner, notice=existing_tomb["notice"],
+                    recalled_at=existing_tomb["recalled_at"], alias_ids=aliases,
+                    expected_account=me or None, expected_gen=auth_gen,
+                )
+                if not added_tomb:
+                    return True  # stale owner/generation rejected: never touch active account's media
+                for ak in aliases or [mid]:
+                    self.fetcher.forget(ak, owner=owner, auth_gen=auth_gen)
         if inline and isinstance(ev.get("media"), dict) and seen is None and existing_tomb is None:
             self.fetcher.keep_inline(mid, ev["media"], str(inline), owner=owner, auth_gen=auth_gen)
         if ev.get("update") and seen is None:
@@ -3339,6 +4116,18 @@ class WeChatBackend(Backend):
         new_group = is_group(chat) and self.store.chat(chat) is None
         try:
             taken = self._keep_and_hand_over(ev, seen, on_message, me, auth_gen=auth_gen)
+            if existing_tomb is not None and seen is None:
+                # add_message() already committed both the tombstoned message row and all alias tombstones atomically;
+                # now forget any local media and invalidate any spills under the newly revealed aliases.
+                if self._is_active_owner(owner, auth_gen):
+                    for ak in aliases or [mid]:
+                        self.fetcher.forget(ak, owner=owner, auth_gen=auth_gen)
+                    try:
+                        from openmate_core import spill as _spill
+                        for ak in aliases or [mid]:
+                            _spill.invalidate_chat_spills(owner, chat, message_id=ak)
+                    except Exception:
+                        pass
             if taken and isinstance(ev.get("media"), dict) and not ev.get("recalled") and existing_tomb is None:
                 self.fetcher.want(mid, ev["media"], owner=owner, auth_gen=auth_gen)
             return taken
@@ -3362,18 +4151,18 @@ class WeChatBackend(Backend):
             if is_recall:
                 rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
                 notice = str(ev.get("text") or "[撤回了一条消息]")
-                self._archive_recalled_original(old, pos, recalled_at=rec_at, me=owner, auth_gen=auth_gen)
-                for ak in aliases or [mid]:
-                    self.fetcher.forget(ak)
-                accepted, new_ev, tpos, was_del = self.store.tombstone_message(
+                for old_a, pos_a in self.store.messages_by_aliases(chat, mid, account_id=owner, alias_ids=aliases):
+                    if str(old_a.get("chat") or "") == chat:
+                        self._archive_recalled_original(old_a, pos_a, recalled_at=rec_at, me=owner, auth_gen=auth_gen)
+                accepted, sanitized_rows, all_keys = self.store.tombstone_all_messages(
                     chat, mid, account_id=owner, notice=notice, recalled_at=rec_at,
                     alias_ids=aliases, expected_account=me or None, expected_gen=auth_gen,
                 )
-                if accepted and new_ev is not None and was_del:
-                    try:
-                        self._to_history([self._message(new_ev, tpos, in_place_projection=True)], owner)
-                    except Exception:
-                        log.exception("the core did not take a WeChat message's recall notice")
+                if not accepted:
+                    return
+                for ak in all_keys or aliases or [mid]:
+                    self.fetcher.forget(ak, owner=owner, auth_gen=auth_gen)
+                self._sync_tombstones_to_core(chat, sanitized_rows, mid, notice, rec_at, owner)
                 return
         # Non-recall update or hub_id enrichment: NEVER overwrite an already-tombstoned message.
         if old.get("recalled") or self.store.get_tombstone(chat, mid, account_id=owner, alias_ids=aliases) is not None:
@@ -3385,17 +4174,25 @@ class WeChatBackend(Backend):
             if isinstance(ev.get("media"), dict) and isinstance(om, dict) and not om.get("hub"):
                 new["media"] = ev["media"]  # kept from the program: fetched through the hub from now on
                 new["native_media"] = om  # and through the program again if the hub is left
+        removed_media = False
         if ev.get("update"):
             new.update(type=ev.get("type") or old.get("type"), text=str(ev.get("text") or ""), quotable=False)
             if new.pop("media", None) is not None:
-                self.fetcher.forget(mid)
+                removed_media = True
         if new == old:
             return
         if not self.store.replace(mid, new, expected_account=me or None, expected_gen=auth_gen):
             return
+        if removed_media:
+            self.fetcher.forget(mid, owner=owner, auth_gen=auth_gen)
         if ev.get("update") and (self.store.seen(mid) or (0, False))[1]:
+            got_v = self.store.message_with_version(mid)
+            new_ver = got_v[2] if got_v is not None else 0
             try:
-                self._to_history([self._message(new, pos)], owner)  # the core renews the text it keeps
+                self._to_history(
+                    [self._message(new, pos, in_place_projection=True, projection_version=new_ver)],
+                    owner,
+                )  # the core renews the text it keeps
             except Exception:
                 log.exception("the core did not take a WeChat message's new text")
 
@@ -3415,7 +4212,7 @@ class WeChatBackend(Backend):
             new, pos = self.store.add_message(ev, expected_account=me or None, expected_gen=auth_gen)
             if new and (self.on_history is not None or self.on_history_for is not None):
                 try:
-                    self._to_history([self._message(ev, pos)], me)
+                    self._to_history([self._message(ev, pos, projection_version=1)], me)
                 except Exception:
                     log.exception("the core did not keep a caught-up WeChat message")
             return True
@@ -3423,12 +4220,15 @@ class WeChatBackend(Backend):
         # kept first (not yet handed over: history() leaves it out), so a reply right away finds what it quotes
         if seen:
             pos = seen[0]
+            got_v = self.store.message_with_version(mid)
+            row_ver = got_v[2] if got_v is not None else 1
         else:
             inserted, pos = self.store.add_message(ev, delivered=False, expected_account=me or None, expected_gen=auth_gen)
             if not inserted and pos == 0:
                 return True  # stale owner/generation rejected atomically inside SQLite transaction
+            row_ver = 1
         try:
-            on_message(self._message(ev, pos))
+            on_message(self._message(ev, pos, projection_version=row_ver))
         except Exception:
             log.exception("a WeChat message could not be handled; it will come again")
             return False
@@ -3480,7 +4280,20 @@ class WeChatBackend(Backend):
         names, kinds, groups, done states, media), and nothing but a sign-in's own requests goes through a link."""
         own = self.store.get("account")
         theirs = {x for x in [self.core_account] + self._saved_ids() if x}
-        return bool(own and theirs and theirs != {own})
+        if own and theirs and theirs != {own}:
+            return True
+        try:
+            locked = self._strict_locked_account()
+        except BackendError:
+            return True  # fail-closed when core lock cannot be inspected
+        if locked:
+            if own and own != locked:
+                return True
+            if self.me and self.me != locked:
+                return True
+            if theirs and theirs != {locked}:
+                return True
+        return False
 
     def message_gone(self, chat_id: str, message_id: str) -> Optional[bool]:
         # Use the signed-in link without waiting for a link to start or holding its lock during the request.
@@ -3499,10 +4312,11 @@ class WeChatBackend(Backend):
     def history(self, chat_id: str, before_position: Optional[int] = None, limit: int = 50) -> List[Message]:
         if self._foreign_store():
             return []
-        # History backfill MUST update existing blank-text media rows in place (never DELETE+INSERT advancing seq).
+        # History backfill carries each row's monotonic source row_version and updates strictly in place so late
+        # older history snapshots can NEVER revert newer projected text in core or alter archive seq.
         return [
-            self._message(ev, pos, in_place_projection=True)
-            for ev, pos in self.store.messages(chat_id, before_position, limit)
+            self._message(ev, pos, in_place_projection=True, projection_version=row_ver)
+            for ev, pos, row_ver in self.store.messages_with_version(chat_id, before_position, limit)
         ]
 
     def recent_chats(self, limit: int) -> List[Chat]:

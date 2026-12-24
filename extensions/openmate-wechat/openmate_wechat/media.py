@@ -169,6 +169,8 @@ def record_text(media: dict, *, full: bool = False) -> str:
     if full:
         if len(text) > RECORD_FULL_CHARS:
             notice = "\n（注：单条合并转发超过 %d 字节上限，尾部已截断）" % RECORD_FULL_CHARS
+            if source_cut:
+                notice = "\n（注：源合并转发数据本身已被上游截断，且超过 %d 字节上限，尾部已截断）" % RECORD_FULL_CHARS
             return text[: max(1, RECORD_FULL_CHARS - len(notice))] + notice
         return text
     return text if len(text) <= RECORD_CHARS else text[: RECORD_CHARS - 1] + "…"
@@ -500,6 +502,9 @@ class Fetcher:
         self._closed = False
         self._finished = threading.Condition(threading.Lock())
         self._epoch = 0  # an account's fetches: another account signed in drops them (reset)
+        self._active_owner: str = ""
+        self._active_auth_gen: Optional[int] = None
+        self._active_signed_out: bool = False
         self._recalled: set = set()  # messages recalled: their media is never fetched or served again
         self._room_at = 0.0
         self._clean_mu = threading.Lock()  # one clean-up at a time (by age, by room): measured and done together
@@ -549,12 +554,43 @@ class Fetcher:
         return os.path.join(self.root, safe_name(mid, "m") + suffix)
 
     def _owner_ok(self, owner: str, auth_gen: Optional[int]) -> bool:
+        """Lock-free / external pre-check: MUST NEVER be called while holding self._cv (prevents AB-BA deadlock)."""
         if self._owner_check is None or (not owner and auth_gen is None):
             return True
         try:
             return bool(self._owner_check(owner, auth_gen))
         except Exception:
             return False
+
+    def _owner_matches_locked(self, owner: str, auth_gen: Optional[int]) -> bool:
+        """Pure in-memory owner/generation verification under self._cv (strict one-way lock order, zero callbacks)."""
+        if not owner and auth_gen is None:
+            return True
+        if self._active_signed_out:
+            return False
+        if self._active_auth_gen is not None and auth_gen is not None and int(auth_gen) != self._active_auth_gen:
+            return False
+        if owner and self._active_owner and self._active_owner != owner:
+            return False
+        return True
+
+    def set_owner(
+        self,
+        owner: str,
+        auth_gen: int,
+        *,
+        signed_out: bool = False,
+        reset: bool = False,
+    ) -> None:
+        """Update active account ownership and generation under self._cv (strict order: backend._auth_mu -> fetcher._cv)."""
+        with self._cv:
+            self._active_owner = str(owner or "")
+            self._active_auth_gen = int(auth_gen)
+            self._active_signed_out = bool(signed_out)
+            if reset:
+                self._epoch += 1
+                self._queue.clear()
+                self._recalled.clear()
 
     # ---- inline data (the event's "inline"): kept as a file, never in the database
 
@@ -591,10 +627,11 @@ class Fetcher:
         if not self._owner_ok(owner, auth_gen):
             return
         # read, mark pending and queue in one go: a clean-up in between cannot turn a queued request into "gone"
+        # NEVER call external self._owner_ok while holding self._cv (strict lock order: _auth_mu -> _cv -> store._mu).
         with self._cv:
             if self._closed or mid in self._recalled or mid in self._busy or any(q[0] == mid for q in self._queue):
                 return
-            if not self._owner_ok(owner, auth_gen):
+            if not self._owner_matches_locked(owner, auth_gen):
                 return
             st = self.state(mid)
             if st is not None and not force and st["state"] in ("done", "failed", "gone") and not st.get("missing_files"):
@@ -630,21 +667,29 @@ class Fetcher:
             self._queue.clear()
             self._cv.notify_all()
 
-    def forget(self, mid: str) -> None:
-        """A message recalled: its media is not served any more. A queued fetch is dropped, one running now keeps
-        nothing, the copies and the record go."""
+    def forget(self, mid: str, *, owner: str = "", auth_gen: Optional[int] = None) -> bool:
+        """A message recalled: its media is not served any more, strictly gated by (owner, auth_gen).
+        A stale recall from a previous account/generation NEVER deletes the active account's same-ID media."""
+        if not mid:
+            return False
+        if not self._owner_ok(owner, auth_gen):
+            return False
         with self._cv:
+            if not self._owner_matches_locked(owner, auth_gen):
+                return False
             self._recalled.add(mid)
             self._queue[:] = [q for q in self._queue if q[0] != mid]
             st = self._stored_state(mid)
             self._db("DELETE FROM media WHERE id=?", (mid,), False)
         self._remove(mid, (st or {}).get("files"))
+        return True
 
     def reset(self) -> None:
-        """Another account signed in: its queued fetches are dropped, and one running now keeps nothing."""
+        """Another account signed in: its queued fetches and recall set are dropped, and one running now keeps nothing."""
         with self._cv:
             self._epoch += 1
             self._queue.clear()
+            self._recalled.clear()
 
     def clear_files(self) -> None:
         """Try to clear the previous account's files while preserving the managed media link."""
@@ -691,12 +736,15 @@ class Fetcher:
                     stale = True
                     continue
                 files, note, retry_video = self.fetch(mid, media)
-                # the check and the write under one lock: reset() (before the wipe of another account) waits for it
+                # Pre-check external owner callback OUTSIDE self._cv (never hold _cv while calling _owner_ok).
+                owner_ext_ok = self._owner_ok(owner, auth_gen)
+                # the check and the write under one lock: reset()/set_owner() waits for it without deadlock
                 with self._cv:
                     stale = (
-                        epoch != self._epoch
+                        not owner_ext_ok
+                        or epoch != self._epoch
                         or mid in self._recalled
-                        or not self._owner_ok(owner, auth_gen)
+                        or not self._owner_matches_locked(owner, auth_gen)
                     )
                     if not stale:
                         # what this fetch got, over what is still on disk from before (a cover fetched again while
@@ -716,11 +764,13 @@ class Fetcher:
                     self._remove(mid, files)  # another account signed in meanwhile: nothing of this one's kept
             except Exception as e:  # noqa: BLE001
                 log.exception("fetching a WeChat message's media failed")
+                owner_ext_ok = self._owner_ok(owner, auth_gen)
                 with self._cv:
                     stale = (
-                        epoch != self._epoch
+                        not owner_ext_ok
+                        or epoch != self._epoch
                         or mid in self._recalled
-                        or not self._owner_ok(owner, auth_gen)
+                        or not self._owner_matches_locked(owner, auth_gen)
                     )
                     if not stale and not self._still_there(before):
                         transcript = {"transcript": before["transcript"]} if "transcript" in before else {}

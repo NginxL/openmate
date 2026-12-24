@@ -104,7 +104,19 @@ fn xml_text<'a>(node: roxmltree::Node<'a, 'a>, path: &[&str]) -> Option<String> 
 
 /// An app message (type 49): (OpenMate type, text, quoted server id, quoted sender, quoted text).
 fn app_message(content: &str) -> (&'static str, String, String, String, String) {
-    let Ok(doc) = roxmltree::Document::parse(content.trim()) else {
+    let trimmed = content.trim();
+    if trimmed.len() > RECORD_XML_PARSE_MAX {
+        if is_appmsg_type_19(trimmed) {
+            let title = extract_appmsg_header_tag(trimmed, "title").unwrap_or_default();
+            return ("CARD", format!("[聊天记录] {title}"), String::new(), String::new(), String::new());
+        }
+        return ("CARD", "[卡片消息]".into(), String::new(), String::new(), String::new());
+    }
+    let Ok(doc) = roxmltree::Document::parse(trimmed) else {
+        if is_appmsg_type_19(trimmed) {
+            let title = extract_appmsg_header_tag(trimmed, "title").unwrap_or_default();
+            return ("CARD", format!("[聊天记录] {title}"), String::new(), String::new(), String::new());
+        }
         return ("CARD", "[卡片消息]".into(), String::new(), String::new(), String::new());
     };
     let root = doc.root_element();
@@ -350,18 +362,21 @@ pub fn media_info(message_type: i32, body: &str) -> Option<Value> {
         return None;
     }
     if body.len() > max_body {
-        if message_type == 49 && body.contains("<type>19</type>") {
-            let (items, _) = scan_oversized_record_items(body);
-            let mut o = serde_json::Map::new();
-            o.insert("kind".into(), "record".into());
-            o.insert("items".into(), Value::Array(items));
-            o.insert("truncated".into(), Value::Bool(true));
-            return Some(Value::Object(o));
+        if message_type == 49 && is_appmsg_type_19(body) {
+            return Some(build_oversized_record_media(body));
         }
         return None;
     }
-    let doc = roxmltree::Document::parse(body).ok()?;
-    if doc.descendants().count() > 20_000 {
+    let Ok(doc) = roxmltree::Document::parse(body) else {
+        if message_type == 49 && is_appmsg_type_19(body) {
+            return Some(build_oversized_record_media(body));
+        }
+        return None;
+    };
+    if doc.descendants().count() > XML_MAX_NODES {
+        if message_type == 49 && is_appmsg_type_19(body) {
+            return Some(build_oversized_record_media(body));
+        }
         return None;
     }
     let mut o = serde_json::Map::new();
@@ -446,7 +461,126 @@ pub fn inline_media(message_type: i32, data: &[u8]) -> Option<&[u8]> {
 }
 
 const RECORD_XML_PARSE_MAX: usize = 4 * 1024 * 1024; // 4 MiB full-DOM parse bound
+const XML_MAX_NODES: usize = 20_000;
 const RECORD_MAX_ITEMS: usize = 200;
+const APPMSG_HEADER_SCAN_MAX: usize = 64 * 1024;
+
+fn trim_xml_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{3000}')
+}
+
+/// Strip surrounding whitespace and an optional `<![CDATA[...]]>` wrapper (with inner whitespace).
+fn unwrap_xml_text_value(raw: &str) -> String {
+    let t = trim_xml_ws(raw);
+    if let Some(rest) = t.strip_prefix("<![CDATA[") {
+        if let Some(inner) = rest.strip_suffix("]]>") {
+            return trim_xml_ws(inner).to_owned();
+        }
+    }
+    t.to_owned()
+}
+
+/// Bounded scan for `<tag ...>value</tag>` within `slice`, supporting attributes, whitespace, newlines, and CDATA.
+fn find_tag_value(slice: &str, tag: &str) -> Option<String> {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut rest = slice;
+    while let Some(pos) = rest.find(&open_pat) {
+        let after_name = &rest[pos + open_pat.len()..];
+        let mut chars = after_name.chars();
+        let Some(next_ch) = chars.next() else {
+            return None;
+        };
+        if next_ch != '>' && !next_ch.is_ascii_whitespace() && next_ch != '/' {
+            rest = after_name;
+            continue;
+        }
+        let Some(gt_rel) = after_name.find('>') else {
+            return None;
+        };
+        let open_tail = &after_name[..gt_rel];
+        let body_start = &after_name[gt_rel + 1..];
+        if open_tail.trim_end().ends_with('/') {
+            rest = body_start;
+            continue;
+        }
+        let Some(close_rel) = body_start.find(&close_pat) else {
+            return None;
+        };
+        return Some(unwrap_xml_text_value(&body_start[..close_rel]));
+    }
+    None
+}
+
+/// Extract an `<appmsg>` child tag outside `<recorditem>...</recorditem>` with bounded header/footer windows.
+fn extract_appmsg_header_tag(body: &str, tag: &str) -> Option<String> {
+    let app_start = body.find("<appmsg")?;
+    let app = &body[app_start..];
+    if let Some(ri_start) = app.find("<recorditem") {
+        let head = &app[..ri_start.min(APPMSG_HEADER_SCAN_MAX)];
+        if let Some(v) = find_tag_value(head, tag) {
+            return Some(v);
+        }
+        if let Some(ri_end_rel) = app[ri_start..].rfind("</recorditem>") {
+            let tail_start = ri_start + ri_end_rel + "</recorditem>".len();
+            let tail = &app[tail_start..];
+            let bounded_tail = &tail[..tail.len().min(APPMSG_HEADER_SCAN_MAX)];
+            return find_tag_value(bounded_tail, tag);
+        }
+        return None;
+    }
+    let bounded = &app[..app.len().min(APPMSG_HEADER_SCAN_MAX)];
+    find_tag_value(bounded, tag)
+}
+
+/// Bounded detection of `<appmsg><type>19</type>` tolerant of whitespace, newlines, attributes, and `<![CDATA[19]]>`.
+/// Ignores any `<type>` tags nested inside `<recorditem>...</recorditem>`.
+fn is_appmsg_type_19(body: &str) -> bool {
+    extract_appmsg_header_tag(body, "type").as_deref() == Some("19")
+}
+
+/// Single-pass XML entity unescape for bounded escaped `<dataitem>` slices inside `<recorditem>`.
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';') {
+            if semi <= 10 {
+                let ent = &after[1..semi];
+                let decoded = match ent {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn build_oversized_record_media(body: &str) -> Value {
+    let (items, _) = scan_oversized_record_items(body);
+    let mut o = serde_json::Map::new();
+    o.insert("kind".into(), "record".into());
+    put(&mut o, "title", extract_appmsg_header_tag(body, "title").filter(|t| !t.is_empty()));
+    put(&mut o, "desc", extract_appmsg_header_tag(body, "des").filter(|t| !t.is_empty()));
+    o.insert("items".into(), Value::Array(items));
+    o.insert("truncated".into(), Value::Bool(true));
+    Value::Object(o)
+}
 const RECORD_ITEMS_TEXT_BUDGET: usize = 512 * 1024; // 512 KiB extracted JSON budget
 
 fn extract_record_item(item: roxmltree::Node) -> (Value, usize) {
@@ -470,7 +604,8 @@ fn extract_record_item(item: roxmltree::Node) -> (Value, usize) {
     (Value::Object(o), bytes)
 }
 
-/// Extract prefix `<dataitem>…</dataitem>` slices when a merged forward XML exceeds `RECORD_XML_PARSE_MAX`.
+/// Extract prefix `<dataitem>…</dataitem>` slices when a merged forward XML exceeds `RECORD_XML_PARSE_MAX` or `XML_MAX_NODES`.
+/// Supports both unescaped CDATA `<dataitem>` blocks and XML-escaped `&lt;dataitem&gt;` blocks.
 fn scan_oversized_record_items(record: &str) -> (Vec<Value>, bool) {
     let mut out = vec![];
     let mut used_bytes = 0usize;
@@ -500,11 +635,43 @@ fn scan_oversized_record_items(record: &str) -> (Vec<Value>, bool) {
         used_bytes += item_bytes;
         out.push(val);
     }
+    if out.is_empty() && record.contains("&lt;dataitem") {
+        let mut erest = record;
+        while let Some(start) = erest.find("&lt;dataitem") {
+            let from_start = &erest[start..];
+            let Some(end_rel) = from_start.find("&lt;/dataitem&gt;") else {
+                break;
+            };
+            let end = end_rel + "&lt;/dataitem&gt;".len();
+            let raw_slice = &from_start[..end];
+            erest = &from_start[end..];
+            if raw_slice.len() > 512 * 1024 {
+                continue;
+            }
+            let decoded = unescape_xml_entities(raw_slice);
+            if decoded.len() > 256 * 1024 {
+                continue;
+            }
+            let Ok(doc) = roxmltree::Document::parse(&decoded) else {
+                continue;
+            };
+            let node = doc.root_element();
+            if node.tag_name().name() != "dataitem" {
+                continue;
+            }
+            let (val, item_bytes) = extract_record_item(node);
+            if out.len() >= RECORD_MAX_ITEMS || (!out.is_empty() && used_bytes + item_bytes > RECORD_ITEMS_TEXT_BUDGET) {
+                return (out, true);
+            }
+            used_bytes += item_bytes;
+            out.push(val);
+        }
+    }
     (out, true)
 }
 
 /// A forwarded chat record's lines (`<recordinfo><datalist><dataitem datatype=…>`), keeping parsed entries up to
-/// bounded item/byte limits and returning `(items, truncated)` so oversized forwards are never silently dropped.
+/// bounded item/byte/node limits and returning `(items, truncated)` so oversized forwards are never silently dropped.
 pub fn record_items_checked(record: &str) -> (Vec<Value>, bool) {
     let record = record.trim();
     if record.is_empty() {
@@ -514,8 +681,14 @@ pub fn record_items_checked(record: &str) -> (Vec<Value>, bool) {
         return scan_oversized_record_items(record);
     }
     let Ok(doc) = roxmltree::Document::parse(record) else {
+        if record.contains("<dataitem") || record.contains("&lt;dataitem") {
+            return scan_oversized_record_items(record);
+        }
         return (vec![], false);
     };
+    if doc.descendants().count() > XML_MAX_NODES {
+        return scan_oversized_record_items(record);
+    }
     let Some(list) = element(&doc, "datalist") else {
         return (vec![], false);
     };
@@ -1137,5 +1310,63 @@ mod tests {
         let huge_items = m_huge["items"].as_array().unwrap();
         assert!(!huge_items.is_empty() && huge_items.len() < 40);
         assert_eq!(m_huge["truncated"], Value::Bool(true));
+    }
+
+    #[test]
+    fn oversized_forward_handles_whitespace_newlines_cdata_and_node_limit() {
+        let item_xml = "<dataitem datatype=\"1\"><sourcename>Alice</sourcename><sourcetime>2026-12-24 10:00</sourcetime><datadesc>hello</datadesc></dataitem>";
+        let filler = "x".repeat(RECORD_XML_PARSE_MAX + 1024);
+
+        // 1) >4 MiB with whitespace + newlines around <type>19</type> and CDATA recorditem
+        let ws_xml = format!(
+            "<msg><appmsg><title>超长转发</title><type>\n  19 \t\n</type><recorditem><![CDATA[<recordinfo><datalist>{item_xml}</datalist><pad>{filler}</pad></recordinfo>]]></recorditem></appmsg></msg>"
+        );
+        let m1 = media_info(49, &ws_xml).expect("oversized whitespace <type> 19 must be recognized");
+        assert_eq!(m1["kind"], "record");
+        assert_eq!(m1["title"], "超长转发");
+        assert_eq!(m1["truncated"], Value::Bool(true));
+        assert_eq!(m1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(m1["items"][0]["who"], "Alice");
+        assert_eq!(m1["items"][0]["text"], "hello");
+
+        // 2) >4 MiB with <![CDATA[19]]> wrapped <type> and XML-escaped <recorditem>
+        let esc_item = item_xml.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let cdata_xml = format!(
+            "<msg><appmsg><title><![CDATA[CDATA转发]]></title><type>\n <![CDATA[ 19 ]]>\n</type><recorditem>&lt;recordinfo&gt;&lt;datalist&gt;{esc_item}&lt;/datalist&gt;&lt;pad&gt;{filler}&lt;/pad&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>"
+        );
+        let m2 = media_info(49, &cdata_xml).expect("oversized CDATA <type> 19 must be recognized");
+        assert_eq!(m2["kind"], "record");
+        assert_eq!(m2["title"], "CDATA转发");
+        assert_eq!(m2["truncated"], Value::Bool(true));
+        assert_eq!(m2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(m2["items"][0]["who"], "Alice");
+        let (norm_ev, _) = normalize(&raw("wxid_alice", "wxid_alice", false, 49, &cdata_xml, None), "wxid_me", "live");
+        assert_eq!(norm_ev["type"], "CARD");
+        assert_eq!(norm_ev["text"], "[聊天记录] CDATA转发");
+        assert_eq!(norm_ev["media"]["truncated"], Value::Bool(true));
+
+        // 3) <=4 MiB but >20,000 XML nodes hits node limit and STILL emits truncated: true instead of dropping to None
+        let many_items = "<dataitem datatype=\"1\"><sourcename>Bob</sourcename><datadesc>hi</datadesc></dataitem>".repeat(5_500);
+        let node_heavy_record = format!("<recordinfo><datalist>{many_items}</datalist></recordinfo>");
+        assert!(node_heavy_record.len() < RECORD_XML_PARSE_MAX);
+        let (rec_items, rec_trunc) = record_items_checked(&node_heavy_record);
+        assert!(rec_trunc, "record_items_checked must flag truncated when node count exceeds XML_MAX_NODES");
+        assert!(!rec_items.is_empty());
+        assert!(rec_items.len() <= RECORD_MAX_ITEMS);
+
+        let node_heavy_outer = format!(
+            "<msg><appmsg><title>多节点转发</title><type><![CDATA[19]]></type><recorditem>{node_heavy_record}</recorditem></appmsg></msg>"
+        );
+        assert!(node_heavy_outer.len() < RECORD_XML_PARSE_MAX);
+        let m3 = media_info(49, &node_heavy_outer).expect("node-limit forward must emit truncated record, not None");
+        assert_eq!(m3["kind"], "record");
+        assert_eq!(m3["truncated"], Value::Bool(true));
+        assert!(!m3["items"].as_array().unwrap().is_empty());
+
+        // 4) Non-19 oversized XML with nested <type>19</type> inside <recorditem> must NOT be misclassified as type 19
+        let non19 = format!(
+            "<msg><appmsg><title>普通链接</title><type>5</type><recorditem><![CDATA[<type>19</type>{filler}]]></recorditem></appmsg></msg>"
+        );
+        assert!(media_info(49, &non19).is_none());
     }
 }

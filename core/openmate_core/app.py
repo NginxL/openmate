@@ -1018,6 +1018,33 @@ class ConnectorApp:
                 return False  # a sign-in is being sealed: tried again after it (or dropped when it moved gen on)
             if seq <= self._creds_sealed_seq:
                 return True  # newer ones are sealed already
+            if self.store is not None and isinstance(creds, dict):
+                strict_locks = (
+                    self.store.strict_account_locks()
+                    if hasattr(self.store, "strict_account_locks")
+                    else []
+                )
+                forbid = bool(self.backend is not None and getattr(self.backend, "forbids_account_switch", False))
+                if strict_locks or forbid:
+                    st = creds.get("state") if isinstance(creds.get("state"), dict) else {}
+                    cand_ids = {
+                        str(x).strip()
+                        for x in (creds.get("account"), st.get("own_username"), st.get("username"))
+                        if str(x or "").strip()
+                    }
+                    locked_ids = {
+                        str(r.get("core_account_id") or "").strip()
+                        for r in strict_locks if str(r.get("core_account_id") or "").strip()
+                    } | {
+                        str(r.get("remote_user_id") or "").strip()
+                        for r in strict_locks if str(r.get("remote_user_id") or "").strip()
+                    }
+                    existing_acct = str(self.store.meta_get("account_id") or "").strip()
+                    if existing_acct:
+                        locked_ids.add(existing_acct)
+                    if cand_ids and locked_ids and not cand_ids.issubset(locked_ids):
+                        log.warning("rotated credentials conflict with strict account lock: not saved")
+                        return False
             try:
                 self._save_credentials(creds)
             except RPCError as e:
@@ -1556,7 +1583,12 @@ class ConnectorApp:
                                 self._set_link(gen, "expired", CredentialsExpired().message)
                                 return
                             proof = getattr(ready, "proof", None)
-                            if getattr(self.backend, "forbids_account_switch", False):
+                            strict_locks = (
+                                self.store.strict_account_locks()
+                                if (self.store is not None and hasattr(self.store, "strict_account_locks"))
+                                else []
+                            )
+                            if getattr(self.backend, "forbids_account_switch", False) or strict_locks:
                                 try:
                                     proof = self._verify_external_identity(ready.account, proof)
                                 except BackendError as e:
@@ -1568,7 +1600,17 @@ class ConnectorApp:
                                         marker = None
                                         return
                                     raise
-                            acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
+                            try:
+                                acct = ready.take()  # the adapter's from now on (BackendError: its session moved on)
+                            except BackendError as e:
+                                self._drop_restore(ready)
+                                if e.kind == "config":
+                                    log.warning("restore adoption refused by config/lock check: %s", e.message)
+                                    self._set_link(gen, "error", e.message)
+                                    self._recheck_over(marker)
+                                    marker = None
+                                    return
+                                raise
                             if proof is not None:
                                 self._bind_account(acct, proof=proof)  # a sign-in stopped half-way may have left another account's store
                             else:
@@ -3843,6 +3885,13 @@ class ConnectorApp:
                 try:
                     qr = self._login_start(renew=True)
                 except BackendError as e2:
+                    self._login = None
+                    cancel = getattr(self.backend, "login_cancel", None)
+                    if callable(cancel):
+                        try:
+                            cancel(flow["state"])
+                        except Exception:
+                            pass
                     raise RPCError("扫码没成功（%s），换新二维码时出错：%s" % (e.message, e2.message))
                 self._login = {"state": qr.state, "url": qr.url}
                 return self._qr_prompt(qr.url, p.login_hint, "上次扫码没成功：%s。请按提示再扫一次" % e.message)
@@ -3852,6 +3901,13 @@ class ConnectorApp:
                 try:
                     qr = self._login_start(renew=True)
                 except BackendError as e:
+                    self._login = None
+                    cancel = getattr(self.backend, "login_cancel", None)
+                    if callable(cancel):
+                        try:
+                            cancel(flow["state"])
+                        except Exception:
+                            pass
                     raise RPCError("二维码过期了，换新的时出错：%s" % e.message)
                 self._login = {"state": qr.state, "url": qr.url}
                 return self._qr_prompt(qr.url, p.login_hint_expired)

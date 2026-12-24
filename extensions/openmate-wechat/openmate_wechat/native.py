@@ -79,6 +79,12 @@ class Native:
         p = self._proc
         return p is not None and p.poll() is None and not self._gone
 
+    def adopt_persist(self, on_persist: Callable[[Dict[str, Any], int], bool], epoch: int) -> None:
+        """Atomically switch persist callback and auth epoch once a candidate session is verified and adopted."""
+        with self._mu:
+            self.on_persist = on_persist
+            self.epoch = int(epoch)
+
     def start(self) -> None:
         with self._mu:
             if self.alive():
@@ -194,7 +200,9 @@ class Native:
                             pass
                     continue
                 if msg.get("event") == "persist":
-                    msg["_epoch"] = self.epoch
+                    with self._mu:
+                        msg["_epoch"] = self.epoch
+                        msg["_on_persist"] = self.on_persist
                     self._persist_q.put(msg)
                     continue
                 with self._mu:
@@ -246,8 +254,9 @@ class Native:
             if msg is None:
                 return
             ok = False
+            cb = msg.get("_on_persist") or self.on_persist
             try:
-                ok = bool(self.on_persist(msg.get("state") or {}, int(msg.get("_epoch", 0))))
+                ok = bool(cb(msg.get("state") or {}, int(msg.get("_epoch", 0))))
             except Exception:
                 log.exception("sealing the rotated WeChat sign-in failed")
             if proc is not self._proc:

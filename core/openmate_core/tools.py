@@ -48,10 +48,11 @@ def _messages_tool(app, c: str, p: str) -> dict:
         "spill_id": {"type": "string", "description": "可选：超长结果落盘后返回的 spill_id（仅限当前账号和当前 chat），用于跨机按行分段读取"},
         "start_line": {"type": "integer", "minimum": 1, "description": "可选：配合 spill_id 使用，从第几物理行开始读（从 1 开始）"},
         "line_count": {"type": "integer", "minimum": 1, "maximum": 200, "description": "可选：配合 spill_id 使用，一次最多读多少行（默认 80，上限 200）"},
+        "line_offset": {"type": "integer", "minimum": 0, "default": 0, "description": "可选：配合 spill_id 使用，超长单行按字符偏移续读（从 0 开始，默认 0）"},
     }
     desc = ("读一个%s会话的消息，从旧到新，每页最多 50 条；用返回的 before 往前翻。给 thread 只看一个话题。"
             "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。"
-            "结果超长落盘后，可传 spill_id + start_line + line_count 按物理行分段读取（仅限同一账号与同一会话，跨机通用）。" % (p, p))
+            "结果超长落盘后，可传 spill_id + start_line + line_count（超长单行可配合 line_offset 按字符偏移续读）按物理行分段读取（仅限同一账号与同一会话，跨机通用）。" % (p, p))
     return {"name": c + "_messages", "description": desc, "input_schema": _obj(props, ["chat"])}
 
 
@@ -372,6 +373,11 @@ def _current_account_id(app) -> str:
     ).strip()
 
 
+def _is_sanitized_tombstone_row(r: dict) -> bool:
+    """True when a fetched row was already sanitized as a safe recalled/blocked notice with no body/media/quote."""
+    return bool(r.get("blocked")) and not (r.get("media") or []) and not str(r.get("parent_id") or "").strip()
+
+
 def _format_messages_output(
     app,
     title_line: str,
@@ -384,6 +390,7 @@ def _format_messages_output(
     account_id: Optional[str] = None,
     epoch: Optional[int] = None,
     auth_gen: Optional[int] = None,
+    recall_epoch: Optional[int] = None,
 ) -> str:
     """Format rows and automatically spill oversized listings to an account-isolated 0600 file with a <=40-line outline."""
     snap_acct = _current_account_id(app) if account_id is None else str(account_id).strip()
@@ -392,14 +399,28 @@ def _format_messages_output(
     safe_title = spill._one_line_strict(title_line, 240)
     safe_head = spill._one_line_strict(head, 120)
     safe_footer = spill._one_line_strict(footer, 200) if footer else ""
+    store = getattr(app, "store", None)
+    rec_epoch = (
+        int(recall_epoch)
+        if recall_epoch is not None
+        else (
+            store.chat_recall_epoch(snap_acct, chat_id)
+            if (store is not None and chat_id and hasattr(store, "chat_recall_epoch"))
+            else 0
+        )
+    )
     lines: List[str] = [safe_title]
     entries: List[Dict[str, Any]] = []
-    mids: List[str] = []
+    tracked_mids: List[str] = []
+    sanitized_mids: List[str] = []
     cur_line = 2  # safe_title is strictly 1 physical LF line
     for r in rows:
         mid = str(r.get("id") or "").strip()
         if mid:
-            mids.append(mid)
+            if _is_sanitized_tombstone_row(r):
+                sanitized_mids.append(mid)
+            else:
+                tracked_mids.append(mid)
         block = _row_line(app, r, me)
         span = block.count("\n") + 1
         lines.append(block)
@@ -417,12 +438,6 @@ def _format_messages_output(
     if safe_footer:
         lines.append(safe_footer)
     full = "\n".join(lines)
-    store = getattr(app, "store", None)
-    rec_epoch = (
-        store.chat_recall_epoch(snap_acct, chat_id)
-        if (store is not None and chat_id and hasattr(store, "chat_recall_epoch"))
-        else 0
-    )
 
     def _verify_after_spill(_path: str) -> None:
         # Re-verify owner/generation BEFORE returning the spill reference; on switch, spill_if_large deletes the file.
@@ -433,8 +448,14 @@ def _format_messages_output(
         if store is not None and chat_id:
             if hasattr(store, "chat_recall_epoch") and store.chat_recall_epoch(snap_acct, chat_id) != rec_epoch:
                 raise RPCError("读取期间会话内有消息被撤回，已销毁临时文件，请重新读取", "forbidden")
-            if mids and hasattr(store, "any_tombstoned") and store.any_tombstoned(snap_acct, chat_id, mids):
+            if tracked_mids and hasattr(store, "any_tombstoned") and store.any_tombstoned(snap_acct, chat_id, tracked_mids):
                 raise RPCError("读取期间有消息被撤回，已销毁临时文件，请重新读取", "forbidden")
+        backend = getattr(app, "backend", None)
+        bstore = getattr(backend, "store", None) if backend is not None else None
+        if bstore is not None and chat_id and tracked_mids and hasattr(bstore, "is_recalled"):
+            for mid in tracked_mids:
+                if bstore.is_recalled(chat_id, mid, account_id=snap_acct):
+                    raise RPCError("读取期间有消息被撤回，已销毁临时文件，请重新读取", "forbidden")
 
     return spill.spill_if_large(
         full,
@@ -445,7 +466,9 @@ def _format_messages_output(
         tz=app.tz,
         account_id=snap_acct,
         chat_id=chat_id,
-        message_ids=mids,
+        message_ids=tracked_mids,
+        sanitized_message_ids=sanitized_mids,
+        tracked_only=True,
         recall_epoch=rec_epoch,
         tool_name=app.cid + "_messages",
         on_spilled=_verify_after_spill,
@@ -468,6 +491,8 @@ def _read_spill_page(app, chat_id: str, a: dict, *, account_id: Optional[str] = 
     if line_count < 1:
         raise RPCError("line_count 必须 >= 1")
     raw_off = a.get("line_offset") if a.get("line_offset") is not None else a.get("char_offset")
+    if isinstance(raw_off, bool):
+        raise RPCError("line_offset 必须是非负整数")
     try:
         line_offset = int(raw_off or 0)
     except (TypeError, ValueError):
@@ -479,13 +504,22 @@ def _read_spill_page(app, chat_id: str, a: dict, *, account_id: Optional[str] = 
     def _check_not_recalled(meta: Dict[str, Any]) -> Optional[str]:
         store = getattr(app, "store", None)
         backend = getattr(app, "backend", None)
-        mids = [str(x).strip() for x in (meta.get("message_ids") or []) if str(x or "").strip()]
+        sanitized_set = {
+            str(x).strip() for x in (meta.get("sanitized_message_ids") or []) if str(x or "").strip()
+        }
+        tracked_only = bool(meta.get("tracked_only"))
+        mids = [
+            str(x).strip()
+            for x in (meta.get("message_ids") or [])
+            if str(x or "").strip() and str(x).strip() not in sanitized_set
+        ]
         meta_epoch = int(meta.get("recall_epoch") or 0)
         if store is not None:
             if hasattr(store, "chat_recall_epoch"):
                 cur_epoch = store.chat_recall_epoch(acct_id, chat_id)
                 if cur_epoch > meta_epoch:
-                    return "该落盘副本生成后会话内已有消息被撤回，副本已自动失效并销毁"
+                    if (not tracked_only) or bool(mids) or (not sanitized_set):
+                        return "该落盘副本生成后会话内已有消息被撤回，副本已自动失效并销毁"
             if mids and hasattr(store, "any_tombstoned") and store.any_tombstoned(acct_id, chat_id, mids):
                 return "该落盘副本包含已撤回消息，副本已自动失效并销毁"
         bstore = getattr(backend, "store", None) if backend is not None else None
@@ -568,6 +602,11 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
         app.fill_thread(chat_id, thread, epoch)
     words = [w.casefold() for w in str(a.get("query") or "").split()]
     filtered = since is not None or until is not None or bool(words)
+    snap_rec_epoch = (
+        app.store.chat_recall_epoch(acct_id, chat_id)
+        if hasattr(app.store, "chat_recall_epoch")
+        else 0
+    )
     more = ""
     if filtered:
         rows, more, scanned = _scan(app, chat_id, thread, before_pos, since, until, words, limit, epoch)
@@ -585,7 +624,7 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
         return _format_messages_output(
             app, head + "：%d 条，从旧到新：" % len(rows), rows, me,
             head=head, chat_id=chat_id, footer=more,
-            account_id=acct_id, epoch=epoch, auth_gen=snap_gen,
+            account_id=acct_id, epoch=epoch, auth_gen=snap_gen, recall_epoch=snap_rec_epoch,
         )
     if not rows:
         return head + "：没有更多消息"
@@ -593,7 +632,7 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
     return _format_messages_output(
         app, head + "，%d 条，从旧到新：" % len(rows), rows, me,
         head=head, chat_id=chat_id, footer=footer,
-        account_id=acct_id, epoch=epoch, auth_gen=snap_gen,
+        account_id=acct_id, epoch=epoch, auth_gen=snap_gen, recall_epoch=snap_rec_epoch,
     )
 
 

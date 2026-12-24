@@ -500,7 +500,10 @@ class Round2P0FixesTest(_Round2Base):
             "messageId": "hub_local_99", "threadId": "wxid_friend", "origin": "live", "direction": "incoming",
         })
         self.assertTrue(wait_until(
-            lambda: b.store.get_tombstone("wxid_friend", "77889900", account_id="wxid_me") is not None,
+            lambda: (
+                b.store.get_tombstone("wxid_friend", "77889900", account_id="wxid_me") is not None
+                and h.app.store.message("wxid_friend", "77889900") is not None
+            ),
             timeout=8,
         ))
 

@@ -369,7 +369,8 @@ def invalidate_chat_spills(
             if acct and b_acct and b_acct != acct:
                 continue
             mids = meta.get("message_ids")
-            if mid and isinstance(mids, list) and mids:
+            tracked_only = bool(meta.get("tracked_only"))
+            if mid and isinstance(mids, list) and (mids or tracked_only):
                 if mid not in [str(x) for x in mids]:
                     continue
             _unlink_quiet(tp)
@@ -405,6 +406,8 @@ def write_spill_file(
     account_id: str = "",
     chat_id: str = "",
     message_ids: Sequence[str] = (),
+    sanitized_message_ids: Sequence[str] = (),
+    tracked_only: bool = False,
     recall_epoch: int = 0,
     ttl: float = SPILL_TTL_SECONDS,
     max_bytes: int = SPILL_MAX_BYTES,
@@ -424,6 +427,7 @@ def write_spill_file(
     ts = int(time.time())
     total_lines = len(split_lf_lines(content))
     mids = list(dict.fromkeys(str(m).strip() for m in (message_ids or ()) if str(m or "").strip()))
+    san_mids = list(dict.fromkeys(str(m).strip() for m in (sanitized_message_ids or ()) if str(m or "").strip()))
     for _ in range(16):
         spill_id = "msg-%d-%s" % (ts, os.urandom(8).hex())
         path = os.path.join(directory, spill_id + ".txt")
@@ -436,6 +440,8 @@ def write_spill_file(
             "account_id": acct,
             "chat_id": str(chat_id or "").strip(),
             "message_ids": mids,
+            "sanitized_message_ids": san_mids,
+            "tracked_only": bool(tracked_only),
             "recall_epoch": int(recall_epoch or 0),
             "total_lines": total_lines,
             "total_bytes": len(raw),
@@ -839,6 +845,8 @@ def spill_if_large(
     account_id: str = "",
     chat_id: str = "",
     message_ids: Sequence[str] = (),
+    sanitized_message_ids: Sequence[str] = (),
+    tracked_only: bool = False,
     recall_epoch: int = 0,
     tool_name: str = "",
     ttl: float = SPILL_TTL_SECONDS,
@@ -856,6 +864,8 @@ def spill_if_large(
         account_id=account_id,
         chat_id=chat_id,
         message_ids=message_ids,
+        sanitized_message_ids=sanitized_message_ids,
+        tracked_only=tracked_only,
         recall_epoch=recall_epoch,
         ttl=ttl,
         max_bytes=max_bytes,
