@@ -17,7 +17,7 @@ import os
 import hashlib
 import threading
 
-from . import cards, images, modelimages, views, write_gate
+from . import cards, images, modelimages, spill, views, write_gate
 from .backend import BackendError, SendRejected, UncertainWriteError
 from . import markup
 from .store import deterministic_client_id
@@ -36,21 +36,34 @@ def _obj(props: Dict[str, Any], required: Optional[List[str]] = None) -> dict:
     return s
 
 
+def _messages_tool(app, c: str, p: str) -> dict:
+    props: Dict[str, Any] = {
+        "chat": {"type": "string", "description": "会话 id（%s_chats 或 %s_search 给出）" % (c, c)},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "条数，默认 20"},
+        "before": {"type": "string", "description": "上一页返回的 before，往前翻时用"},
+        "thread": {"type": "string", "description": "话题根消息 id，可选"},
+        "since": {"type": "string", "description": "从这个时间起，如 2026-11-12 15:49 或 2026-11-12（我的时区），可选"},
+        "until": {"type": "string", "description": "到这个时间为止，格式同 since，只写日期时含这一整天，可选"},
+        "query": {"type": "string", "description": "关键词，可选；多个词用空格隔开，要全部出现"},
+    }
+    desc = ("读一个%s会话的消息，从旧到新，每页最多 50 条；用返回的 before 往前翻。给 thread 只看一个话题。"
+            "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。" % (p, p))
+    if getattr(app.backend, "supports_recalled_archive", False):
+        props["recalled_only"] = {
+            "type": "boolean",
+            "description": "true：仅查询本地独立留底的已撤回消息原文（按会话与时间段/关键词只读查询，不进入自动代答与知识库），默认 false",
+        }
+        desc += "给 recalled_only=true 只查本机独立留底的已撤回消息（只读）。"
+    return {"name": c + "_messages", "description": desc, "input_schema": _obj(props, ["chat"])}
+
+
 def read_tools(app) -> List[dict]:
     c, p = app.cid, app.platform.name
     tools = [
         {"name": c + "_status", "description": "%s连接器的状态：是否登录、实时连接是否正常、最近收到消息的时间、本地记录了多少会话。" % p,
          "input_schema": _obj({})},
         _chats_tool(app, c, p),
-        {"name": c + "_messages", "description": "读一个%s会话的消息，从旧到新，每页最多 50 条；用返回的 before 往前翻。给 thread 只看一个话题。"
-                                         "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。" % (p, p),
-         "input_schema": _obj({"chat": {"type": "string", "description": "会话 id（%s_chats 或 %s_search 给出）" % (c, c)},
-                               "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "条数，默认 20"},
-                               "before": {"type": "string", "description": "上一页返回的 before，往前翻时用"},
-                               "thread": {"type": "string", "description": "话题根消息 id，可选"},
-                               "since": {"type": "string", "description": "从这个时间起，如 2026-11-12 15:49 或 2026-11-12（我的时区），可选"},
-                               "until": {"type": "string", "description": "到这个时间为止，格式同 since，只写日期时含这一整天，可选"},
-                               "query": {"type": "string", "description": "关键词，可选；多个词用空格隔开，要全部出现"}}, ["chat"])},
+        _messages_tool(app, c, p),
         {"name": c + "_search", "description": "在%s里搜人和群，返回用户 id（给 %s_send_dm）或群的会话 id（给 %s_send、%s_messages）。" % (p, c, c, c),
          "input_schema": _obj({"query": {"type": "string", "description": "名字或关键词"},
                                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "最多几个，默认 20"}}, ["query"])},
@@ -256,6 +269,14 @@ def _status(app, a: dict) -> str:
     if app.agent is not None:
         also = "、".join([app.agent.prefix] + list(getattr(app.agent, "aliases", None) or ()))
         lines.append("「！」请求：" + ("已开启（以 ！ 或 ! 开头，也认 %s）" % also if app.agent.enabled else "没有开启"))
+    extra_status = getattr(app.backend, "status_lines", None)
+    if callable(extra_status):
+        try:
+            for extra_line in extra_status(app.tz) or ():
+                if extra_line:
+                    lines.append(str(extra_line))
+        except Exception:
+            log.debug("backend status_lines failed", exc_info=True)
     return "\n".join(lines)
 
 
@@ -326,10 +347,110 @@ def _messages(app, a: dict) -> str:
     return out
 
 
+def _format_messages_output(
+    app,
+    title_line: str,
+    rows: List[dict],
+    me: str,
+    *,
+    head: str,
+    footer: str = "",
+) -> str:
+    """Format rows and automatically spill oversized listings to a 0600 file with a <=40-line outline."""
+    lines: List[str] = [title_line]
+    entries: List[Dict[str, Any]] = []
+    cur_line = title_line.count("\n") + 2
+    for r in rows:
+        block = _row_line(app, r, me)
+        span = block.count("\n") + 1
+        lines.append(block)
+        who = "我" if r.get("mine") else views.sender_of(r, me)
+        entries.append({
+            "start_line": cur_line,
+            "end_line": cur_line + span - 1,
+            "at": float(r.get("at") or 0.0),
+            "sender": who,
+            "topic": str(r.get("root_id") or ""),
+            "text": views.text_of(r),
+            "is_forward": "[聊天记录]" in (r.get("text") or ""),
+        })
+        cur_line += span
+    if footer:
+        lines.append(footer)
+    full = "\n".join(lines)
+    return spill.spill_if_large(
+        full,
+        header=head,
+        entries=entries,
+        item_count=len(rows),
+        footer=footer,
+        tz=app.tz,
+    )
+
+
+def _recalled_messages_read(
+    app,
+    chat: dict,
+    chat_id: str,
+    since: Optional[float],
+    until: Optional[float],
+    query: str,
+    limit: int,
+) -> str:
+    """Explicit read-only view of locally archived recalled messages (isolated from AI/inbox/KB)."""
+    backend = app.backend
+    if backend is None or not getattr(backend, "supports_recalled_archive", False):
+        raise RPCError("当前%s后端不支持撤回消息留底查询" % app.platform.name)
+    head = "%s（%s，chat=%s）已撤回消息留底" % (
+        views.chat_name(chat, chat_id),
+        "私聊" if chat.get("kind") == "dm" else "群",
+        chat_id,
+    )
+    fwords = _filter_words(app, since, until, query)
+    if fwords:
+        head += "，" + fwords
+    try:
+        items = backend.recalled_messages(chat_id, since=since, until=until, query=query, limit=limit)
+    except BackendError as e:
+        raise RPCError("查询撤回留底失败：" + e.message)
+    if not items:
+        return head + "：没有找到已撤回消息留底"
+    title = head + "：%d 条，从旧到新（独立留底，仅供人工只读查看，不参与自动代答与知识库归档）：" % len(items)
+    lines: List[str] = [title]
+    entries: List[Dict[str, Any]] = []
+    cur_line = title.count("\n") + 2
+    for item in items:
+        orig_at = float(item.get("original_at") or 0)
+        rec_at = float(item.get("recalled_at") or 0)
+        who = str(item.get("sender_name") or item.get("sender_id") or "未知")
+        text = str(item.get("original_text") or "").replace("\r", "")
+        orig_stamp = local_stamp(orig_at, app.tz) if orig_at else "时间未知"
+        rec_stamp = local_stamp(rec_at, app.tz) if rec_at else "时间未知"
+        block = "[撤回于 %s] %s %s: %s (id=%s)" % (rec_stamp, orig_stamp, who, text, item.get("message_id") or "")
+        span = block.count("\n") + 1
+        lines.append(block)
+        entries.append({
+            "start_line": cur_line,
+            "end_line": cur_line + span - 1,
+            "at": rec_at or orig_at,
+            "sender": who,
+            "topic": "",
+            "text": text,
+            "is_forward": "[聊天记录]" in text,
+        })
+        cur_line += span
+    full = "\n".join(lines)
+    return spill.spill_if_large(full, header=head, entries=entries, item_count=len(items), tz=app.tz)
+
+
 def _messages_read(app, a: dict, epoch: int) -> str:
     _require_store(app)
     chat_id = _need(a, "chat", "会话 id")
     limit = _limit(a, 20, 50)
+    recalled_raw = a.get("recalled_only")
+    if recalled_raw is not None and type(recalled_raw) is not bool:
+        raise RPCError("recalled_only 要写 true 或 false")
+    recalled_only = recalled_raw is True
     before = str(a.get("before") or "").strip()
     before_pos: Optional[int] = None
     if before:
@@ -347,10 +468,12 @@ def _messages_read(app, a: dict, epoch: int) -> str:
         if epoch != app.account_epoch():
             raise RPCError("刚换了%s账号，请重新读这个会话" % app.platform.name)
         raise RPCError("没有这个%s会话：%s" % (app.platform.name, chat_id))
+    since, until = _when(app, a.get("since"), False), _when(app, a.get("until"), True)
+    if recalled_only:
+        return _recalled_messages_read(app, chat, chat_id, since, until, str(a.get("query") or ""), limit)
     thread = str(a.get("thread") or "").strip()
     if thread and not before:  # its replies no push brought (a thread of an ordinary group): read back first
         app.fill_thread(chat_id, thread, epoch)
-    since, until = _when(app, a.get("since"), False), _when(app, a.get("until"), True)
     words = [w.casefold() for w in str(a.get("query") or "").split()]
     filtered = since is not None or until is not None or bool(words)
     more = ""
@@ -367,18 +490,11 @@ def _messages_read(app, a: dict, epoch: int) -> str:
         head += "，" + _filter_words(app, since, until, a.get("query"))
         if not rows:
             return head + "：看了 %d 条，没有符合的消息%s" % (scanned, "；" + more if more else "")
-        lines = [head + "：%d 条，从旧到新：" % len(rows)]
-        lines += [_row_line(app, r, me) for r in rows]
-        if more:
-            lines.append(more)
-        return "\n".join(lines)
+        return _format_messages_output(app, head + "：%d 条，从旧到新：" % len(rows), rows, me, head=head, footer=more)
     if not rows:
         return head + "：没有更多消息"
-    lines = [head + "，%d 条，从旧到新：" % len(rows)]
-    lines += [_row_line(app, r, me) for r in rows]
-    if not thread and len(rows) >= limit:
-        lines.append("更早的消息：before=%s" % rows[0]["position"])
-    return "\n".join(lines)
+    footer = "更早的消息：before=%s" % rows[0]["position"] if (not thread and len(rows) >= limit) else ""
+    return _format_messages_output(app, head + "，%d 条，从旧到新：" % len(rows), rows, me, head=head, footer=footer)
 
 
 def _row_line(app, r: dict, me: str) -> str:
@@ -959,7 +1075,7 @@ def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: s
         mid_s = str(mid or "").strip()
         strict_mid = bool(getattr(app.backend, "forbids_account_switch", False) or getattr(app.backend, "strict_origin", False))
         if mid_s.startswith("local:") or (strict_mid and not mid_s):
-            raise UncertainWriteError("外部服务未返回正式图片消息 ID，结果不确定，请去飞书核对，不会重发")
+            raise UncertainWriteError("外部服务未返回正式图片消息 ID，结果不确定，请去%s核对，不会重发" % app.platform.name)
         if op_key and app.store is not None and hasattr(app.store, "write_journal_finish"):
             app.store.write_journal_finish(op_key, part_index, "confirmed", result_message_id=mid_s,
                                            chat_id=chat_id, http_status=200, result={"message_ref": mid_s})
@@ -1172,7 +1288,8 @@ def do(app, params: dict) -> dict:
                 pic_in_thread = in_thread
             if ((pic_reply or pic_root or pic_in_thread)
                     and not getattr(app.backend, "image_threads", False)
-                    and not getattr(app.backend, "forbids_account_switch", False)):
+                    and not (getattr(app.backend, "strict_origin", False)
+                             or getattr(app.backend, "backend_id", "") == "external")):
                 pic_reply, pic_root, pic_in_thread, pic_to_chat = "", "", False, False
             else:
                 pic_to_chat = to_chat

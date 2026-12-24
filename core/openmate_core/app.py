@@ -1210,6 +1210,11 @@ class ConnectorApp:
             gone = self.store.prune_messages(days, now=now, stopping=self.closing.is_set)
         if gone:
             log.info("%d local message(s) older than %d day(s) deleted", gone, days)
+        if self.backend is not None and hasattr(self.backend, "prune_retention"):
+            try:
+                self.backend.prune_retention(days, now=now)
+            except Exception:
+                log.exception("pruning backend retention data failed")
         return gone
 
     def _done_loop(self) -> None:
@@ -3894,7 +3899,7 @@ class ConnectorApp:
             try:
                 clear_all = bool((params or {}).get("clear_all"))
                 bid = self._backend_id()
-                isolated = (bid == "external") or bool(getattr(self.backend, "forbids_account_switch", False))
+                isolated = (bid == "external") or bool(getattr(self.backend, "isolated_credentials", False))
                 vault_doc = self._cred_vault
                 if not clear_all and isolated and not (isinstance(vault_doc, dict) and isinstance(vault_doc.get("backends"), dict)):
                     # Re-inspect stored secrets before touching them so we NEVER wipe another backend's bucket.

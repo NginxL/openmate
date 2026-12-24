@@ -357,6 +357,10 @@ class Backend(abc.ABC):
     backend_id: str = "default"
     #: True when the backend must never auto-wipe local data on an account mismatch (external backends).
     forbids_account_switch: bool = False
+    #: True when logout must isolate credentials inside a v2 per-backend vault (e.g. Feishu external vs legacy).
+    isolated_credentials: bool = False
+    #: True when the backend keeps an isolated read-only recalled-message archive queryable via recalled_messages().
+    supports_recalled_archive: bool = False
     #: True when all remote write operations are disabled (e.g. Phase 2A read-only external backend).
     readonly_mode: bool = False
     #: Explicit override for platform.read_states (None keeps legacy platform behavior; False disables auto-settle).
@@ -761,6 +765,19 @@ class Backend(abc.ABC):
     def check_write_describe(self, op_kind: str, params: Dict) -> None:
         """Optional backend-specific pre-confirmation validation hook; raise SendRejected/RPCError to refuse card."""
         return None
+
+    def recalled_messages(self, chat_id: str, *, since: Optional[float] = None, until: Optional[float] = None,
+                          query: str = "", limit: int = 20) -> List[Dict]:
+        """Explicit read-only query over locally retained recalled-message records; never feeds AI/inbox/archive."""
+        return []
+
+    def status_lines(self, tz=None) -> List[str]:
+        """Optional extra status lines shown by <connector>_status (e.g. multi-segment link health)."""
+        return []
+
+    def prune_retention(self, retention_days: int, now: Optional[float] = None) -> int:
+        """Optional backend-side retention cleanup hook (e.g. recalled archive and raw frames)."""
+        return 0
 
     def close(self) -> None:
         """The program is stopping."""

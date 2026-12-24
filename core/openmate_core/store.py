@@ -1318,7 +1318,7 @@ class Store:
             new = []
             pruned = {}
             acct = account_id
-            if strict_origin and not acct:
+            if not acct and (strict_origin or any(getattr(m, "client_id", "") for m in msgs)):
                 meta_row = db.execute("SELECT value FROM meta WHERE key = 'account_id'").fetchone()
                 acct = str(meta_row[0]) if meta_row else ""
             for m in msgs:
@@ -1460,6 +1460,9 @@ class Store:
                                                        "agent_echo", "sync_copy", "local_placeholder", "unconfirmed")
                     ) else 0
                 else:
+                    msg_client_id = str(getattr(m, "client_id", "") or "").strip()
+                    if msg_client_id:
+                        _detect_send_origin(db, m.id, msg_client_id, acct, m.chat_id)
                     eff_from_history = int(bool(from_history))
                 if strict_origin:
                     # Known to have been edited, whoever sent it and however it was read: a late copy of what it said

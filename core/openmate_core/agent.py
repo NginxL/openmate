@@ -6583,18 +6583,19 @@ class AgentRunner:
             cur["image_started"] = time.time()
             self.store.run_put(cur)
 
-        def go() -> dict:
+        def go(client_id: str = "") -> dict:
             self._still_ours(run)
             self._reject_recalled(run["chat_id"], run["request_id"])
             w = self._where(run)  # where its text went (legacy backends without image_threads post pictures to the chat)
             if ((w["reply_to"] or w["root"])
                     and not getattr(self.app.backend, "image_threads", False)
-                    and not getattr(self.app.backend, "forbids_account_switch", False)):
+                    and not (getattr(self.app.backend, "strict_origin", False)
+                             or getattr(self.app.backend, "backend_id", "") == "external")):
                 img_reply_to, img_root, img_to_chat = "", "", False
             else:
                 img_reply_to, img_root, img_to_chat = w["reply_to"], w["root"], w["to_chat"]
             mid = self.app.send_image_as_user(
-                run["chat_id"], path, img_reply_to, img_root, img_to_chat, source="agent"
+                run["chat_id"], path, img_reply_to, img_root, img_to_chat, source="agent", client_id=client_id
             )
             chat = self.store.get_chat(run["chat_id"])
             self.app.record_sent(run["chat_id"], "[图片] %s" % name, str(mid or ""),
@@ -6607,7 +6608,26 @@ class AgentRunner:
 
         mid = ""
         try:
-            mid = str((self.app.send_once(key, "agent", go) or {}).get("message_ref") or "")
+            use_journal = bool(
+                hasattr(self.app, "journaled_write")
+                and getattr(self.app.backend, "supports_client_id", False)
+            )
+            if use_journal:
+                req_digest = write_gate.canonical_digest({
+                    "op_kind": "send_image",
+                    "chat_id": run["chat_id"],
+                    "sha256": sha,
+                })
+                res = self.app.journaled_write(
+                    key, 0, "send_image", "agent", go,
+                    chat_id=run["chat_id"],
+                    request_digest=req_digest,
+                    mirror_legacy_key=key,
+                    legacy_kind="agent",
+                )
+            else:
+                res = self.app.send_once(key, "agent", go)
+            mid = str((res or {}).get("message_ref") or "")
             note = "；图片也发出了"
         except RPCError as e:
             if self.store.send_get(key) is not None:  # sending, uncertain or done: the picture may be visible
