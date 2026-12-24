@@ -78,6 +78,13 @@ def known_kind(chat: Optional[dict], chat_id: str) -> str:
     return ""
 
 
+def main_stream(rows: List[dict]) -> List[dict]:
+    """Those of these rows that have a place in the chat's main stream. A reply read inside a thread has none (Feishu
+    gives it a position below zero): it sorts before all of them, is no place to read older ones from, and does not
+    stand for one of them in a count."""
+    return [r for r in rows if int(r.get("position") or 0) > 0]
+
+
 def log_line(row: dict, tz, me: str = "我", mark: str = "", media_tool: str = "") -> str:
     """"MM-DD HH:MM name: text" (mine as me), for triage context and /agent context. With media_tool, a message with
     a picture or file that can be fetched says how to see it ("[图片]（看图：matefeishu_media message=…）": the tool's

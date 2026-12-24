@@ -426,6 +426,7 @@ class StartNetworkTest(unittest.TestCase):
         run = self.running(h, msg)
         self.assertNotEqual(self.started(h, 2)["op"], original["op"])
         self.assertIn('request 填 "%s.2"' % run["id"], self.started(h, 2)["body"]["prompt"])
+        self.assertNotIn('"%s"' % run["id"], self.started(h, 2)["body"]["prompt"])  # the old id is no longer given
         with self.assertRaisesRegex(HubSideError, "另一个会话"):
             h.tool("agent_reply", request=run["id"], text="旧回答")
         old = h.http.add_conversation(original["body"])

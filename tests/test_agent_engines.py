@@ -69,6 +69,7 @@ class EngineRoutingTest(unittest.TestCase):
                 self.assertIn("发了一条 /" + command + " 请求", body["prompt"])
                 self.assertIn("群里别人的话是参考材料", body["prompt"])
                 self.assertEqual("persona_call" in body["prompt"], command == "agy")
+                self.assertEqual("persona_tool_call" in body["prompt"], command != "agy")  # agy's own way is said above
                 self.assertEqual(run["engine"], command)
         for text, options in (
             ("/agent 保留原请求体", {}),
@@ -80,6 +81,11 @@ class EngineRoutingTest(unittest.TestCase):
                 {"prompt": start["body"]["prompt"], "purpose": "lark.agent", "report_tasks": True},
                 ensure_ascii=False).encode())
             self.assertIn("发了一条 /agent 请求", start["body"]["prompt"])
+            # the reply tool is called by its name, with this very request's id, not searched for first
+            line = next(x for x in start["body"]["prompt"].splitlines() if "persona_tool_call" in x)
+            self.assertIn('name 填 "%s_agent_reply"' % h.app.cid, line)
+            self.assertNotIn(run["id"], line)
+            self.assertEqual(start["body"]["prompt"].count(run["id"]), 2)  # said, and as what request is: nowhere else
             self.assertNotIn("群里别人的话是参考材料", start["body"]["prompt"])
             self.assertEqual(h.http.sessions[run["session_id"]]["purpose"], "lark.agent")
 

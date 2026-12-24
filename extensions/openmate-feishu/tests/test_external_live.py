@@ -620,5 +620,58 @@ class HistoryBeforeThePush(_Base):
         self.assertEqual((self.taken, self.origin()), ([], "agent_echo"))
 
 
+class ContextBesideThreads(_Base):
+    """A thread's replies are kept with positions below zero. They stand for nothing in the main stream a request's
+    context is read from."""
+
+    def setUp(self):
+        super().setUp()
+        store = self.app.store
+        self.main = [Message(id="G%d" % p, chat_id="G", position=p, sender_id="U200", text="第 %d 条" % p,
+                             at=self.now - 9000 + p) for p in range(1, 61)]
+        store.add_messages(self.main[50:], from_history=True)  # 51..60 are here, 1..50 only at the service
+        store.add_messages([Message(id="R%d" % i, chat_id="G", position=-3 - i, root_id="G60", thread_id="G60",
+                                    sender_id="U200", text="话题回复 %d" % i, at=self.now - 60 + i) for i in range(45)],
+                           from_history=True)
+        self.asked = []
+
+        def history(chat, before=None, limit=50):
+            if chat != "G":
+                return []
+            self.asked.append((before, limit))
+            self.assertTrue(before is None or before > 0, before)  # the service refuses anything else
+            rows = [m for m in self.main if before is None or m.position < before]
+            return rows[-limit:]
+        self.b.history = history
+
+    def positions(self, rows):
+        return [r["position"] for r in rows]
+
+    def test_a_requests_context_is_the_main_streams_last_forty(self):
+        run = self.run_for(self.remote("REQ", "G", position=61))
+        row = self.app.store.message("G", "REQ")
+        prompt = self.app.agent.build_prompt(run, row, None)
+        self.assertEqual(self.asked, [(51, agentmod.CONTEXT_MESSAGES + 1 - 11)])
+        for p in (60, 51, 50, 22):
+            self.assertIn("第 %d 条" % p, prompt)
+        self.assertNotIn("话题回复", prompt)
+
+    def test_a_small_groups_context_keeps_the_replies_too(self):
+        del self.main[:45]  # the service has 46..60 in all: with room left, the replies are still shown
+        run = self.run_for(self.remote("REQ", "G", position=61))
+        prompt = self.app.agent.build_prompt(run, self.app.store.message("G", "REQ"), None)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("第 46 条", prompt)
+        self.assertIn("话题回复", prompt)
+
+    def test_a_chat_kept_from_its_first_message_is_not_read_again(self):
+        self.app.store.add_messages(self.main[:12], from_history=True)
+        self.app.store._tx(lambda db: db.execute("DELETE FROM messages WHERE chat_id = 'G' AND position > 12"))
+        run = self.run_for(self.remote("REQ", "G", position=13))
+        prompt = self.app.agent.build_prompt(run, self.app.store.message("G", "REQ"), None)
+        self.assertEqual(self.asked, [])
+        self.assertIn("第 1 条", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

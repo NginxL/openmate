@@ -2882,8 +2882,9 @@ class AgentRunner:
             rows = self.store.agent_binding_context(chat_id, after, run["binding_cursor"], limit)
             if not binding["last_at"] and len(rows) < limit and row.get("position"):
                 # A group selected from 找群 may have no cached history when its first request arrives.
-                self.app.fill_older(chat_id, min(r["position"] for r in rows) if rows else row["position"],
-                                    limit - len(rows), epoch)
+                main = views.main_stream(rows) or views.main_stream([row])
+                if main:
+                    self.app.fill_older(chat_id, min(r["position"] for r in main), limit - len(rows), epoch)
                 rows = self.store.agent_binding_context(chat_id, after, run["binding_cursor"], limit)
             lines = [line(r, 550) for r in rows if r["id"] != quote_id][-CONTEXT_MESSAGES:]
             if lines:
@@ -2996,10 +2997,11 @@ class AgentRunner:
 
         rows = self.store.messages_before(chat_id, None, tone.DAYS_MESSAGES)
         days = tone.owner_days(rows, now, self.app.tz, skip)
-        short = len(rows) < tone.DAYS_MESSAGES and (not rows or (rows[0].get("at") or 0) > now - tone.DAYS_WINDOW * 86400)
+        main = views.main_stream(rows)
+        short = len(rows) < tone.DAYS_MESSAGES and (not main or (main[0].get("at") or 0) > now - tone.DAYS_WINDOW * 86400)
         if days < tone.FAMILIAR_DAYS and short:
             # the store may hold only the chat's last few messages: one more page of older ones, then counted again
-            self.app.fill_older(chat_id, rows[0]["position"] if rows else None,
+            self.app.fill_older(chat_id, main[0]["position"] if main else None,
                                 min(tone.DAYS_FILL, tone.DAYS_MESSAGES - len(rows)))
             days = tone.owner_days(self.store.messages_before(chat_id, None, tone.DAYS_MESSAGES), now, self.app.tz, skip)
         return days
@@ -4643,6 +4645,12 @@ class AgentRunner:
             ("%s（我设成可信的人，不是我本人）在%s里发了一条 %s 请求，请你替我处理。"
              "提问的人不是我：涉及我的隐私、要我拍板或替我答应的事，不要做，留给我。" % (run["asker"].get("name") or "对方", p, prefix)),
             "- 这次请求的 id 是 %s。处理完调用工具 %s_agent_reply 回复：request 填 \"%s\"，text 填要发的内容。回复会以我的身份%s，并自动加上 AI 代答标记，你不用自己加。" % (self._ref(run), c, self._ref(run), _where_words(run.get("placement") or "", self.in_thread, bool(self._quoted_target(run)))),
+        ] + ([
+            # Persona folds most tools away; searching for this one first is a whole round of the model for nothing.
+            # The id is not said again here: a start tried again gets a new one, put in the line above only
+            "- 工具列表里没有直接列出 %s_agent_reply、但有 persona_tool_call 时，不用先搜索：直接调用 persona_tool_call，name 填 \"%s_agent_reply\"，"
+            "arguments 填这里说的参数（request、text 等）。" % (c, c),
+        ] if engine != "agy" else []) + [
             "- 回复以我的名义发出：只写已经做完的事和查到的事实；还没做的写成建议，不要替我答应任何事。",
         ] + (["- 回复和进度的" + TONE_WORDS] if toned else []) + [
             "- 命令被拦下、等我审批时（工具结果说 The owner has not answered this approval yet … End this turn now），不要调用 "
@@ -4826,8 +4834,9 @@ class AgentRunner:
         else:
             upto = int(row["position"]) + 1
             rows = store.messages_before(chat_id, upto, CONTEXT_MESSAGES + 1)
-            if len(rows) < CONTEXT_MESSAGES + 1:
-                app.fill_older(chat_id, rows[0]["position"] if rows else upto, CONTEXT_MESSAGES + 1 - len(rows), epoch)
+            main = views.main_stream(rows)
+            if len(main) < CONTEXT_MESSAGES + 1 and not (main and main[0]["position"] <= 1):  # (1: the chat's first)
+                app.fill_older(chat_id, main[0]["position"] if main else upto, CONTEXT_MESSAGES + 1 - len(main), epoch)
                 rows = store.messages_before(chat_id, upto, CONTEXT_MESSAGES + 1)
             title = "最近 %d 条消息" % CONTEXT_MESSAGES
         since = None  # the context starts after an earlier request: its time
