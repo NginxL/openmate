@@ -2100,6 +2100,7 @@ class ExternalBackend(Backend):
         expected_user: str = "",
         expected_tenant: str = "",
         attachments: Any = None,
+        before_send: Optional[Callable[[], None]] = None,
         **kwargs: Any,
     ) -> str:
         """Phase 2C controlled send: plain text, main-stream direct quote, opening thread, thread reply,
@@ -2192,6 +2193,8 @@ class ExternalBackend(Backend):
             }
         if validated.get("mentions"):
             body["mentions"] = validated["mentions"]
+        if before_send is not None:  # all that is asked first was asked: whether it is still to go
+            before_send()
         try:
             status, doc = wclient.write_json(
                 path,

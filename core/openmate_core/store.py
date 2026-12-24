@@ -1465,7 +1465,7 @@ class Store:
                     # Known to have been edited, whoever sent it and however it was read: a late copy of what it said
                     # before changes nothing and sets nothing off.
                     edit_key = "edited:%s:%s:%s" % (acct, m.chat_id, m.id)
-                    if m.edited is True:
+                    if m.edited is True or "edit_update" in (origin, str(getattr(m, "origin_hint", "") or "")):
                         db.execute("INSERT OR REPLACE INTO seen (key, at) VALUES (?, ?)", (edit_key, now))
                     elif db.execute("SELECT 1 FROM seen WHERE key = ?", (edit_key,)).fetchone():
                         continue

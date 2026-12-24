@@ -4279,8 +4279,10 @@ class ConnectorApp:
     def send_as_user(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
                      to_chat: bool = False, mentions: Optional[List[Tuple[str, str, int]]] = None,
                      rich: bool = False, account: str = "", in_thread: bool = False,
-                     client_id: str = "", source: str = "", gate_checked: bool = False) -> str:
-        """mentions [(user id, name, offset)] (textutil.mention_spans): real @s, each "@name" at offset in text, only
+                     client_id: str = "", source: str = "", gate_checked: bool = False,
+                     before_send: Optional[Callable[[], None]] = None) -> str:
+        """before_send: called by a backend that takes it once everything it asks the service first is answered, right
+        before the message goes; what it raises (SendRejected) is a send that surely did not go out. mentions [(user id, name, offset)] (textutil.mention_spans): real @s, each "@name" at offset in text, only
         where the backend can_mention (SendRejected else). rich: the text is in the Markdown subset (markup) and goes
         formatted, only where the backend can_format (SendRejected else). account: sent only as this account (the
         backend checks it where it takes the session that sends; SendRejected else). in_thread: into root's thread or
@@ -4339,6 +4341,8 @@ class ConnectorApp:
         allow_var = bool(getattr(self.backend, "supports_client_id", False))
         if client_id and self._accepts_kw(send_fn, "client_id", allow_var_kw=allow_var):
             extra["client_id"] = client_id
+        if before_send is not None and self._accepts_kw(send_fn, "before_send", allow_var_kw=False):
+            extra["before_send"] = before_send
         sc = write_gate.current_scope(self)
         if sc.account_id and self._accepts_kw(send_fn, "expected_user", allow_var_kw=allow_var):
             extra["expected_user"] = sc.account_id

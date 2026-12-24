@@ -5976,13 +5976,21 @@ class AgentRunner:
                     self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
                 self._reject_recalled(run["chat_id"], run["request_id"])
 
+            def still_asked() -> None:
+                """The backend has asked the service all it needs, which took a moment: the user may have answered."""
+                try:
+                    self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
+                except RPCError as e:
+                    raise SendRejected(e.message, status=409, code="REQUEST_STOPPED")
+
             def go_journal(client_id: str) -> dict:
                 if not self._remember_post(body, run):
                     raise RPCError("换了%s账号，这个 /agent 请求是之前那个账号的，不再以你的身份发出" % self.app.platform.name)
                 extra = {"mentions": mentions} if mentions else {}
                 mid = self.app.send_as_user(
                     run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat,
-                    client_id=client_id, source=src, gate_checked=True, **extra
+                    client_id=client_id, source=src, gate_checked=True,
+                    before_send=still_asked if final and run.get("kind") == "auto" else None, **extra
                 )
                 chat = self.store.get_chat(run["chat_id"])
                 self.app.record_sent(run["chat_id"], body, str(mid or ""), reply_to=reply_to, root=root,

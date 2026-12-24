@@ -259,6 +259,25 @@ class WhereAReplyGoes(_Base):
             agent._send(run, "agent:%s:1" % run["id"], "三点", final=True, model=True, **agent._where(run))
         self.assertEqual(self.replies(), [])
 
+    def test_an_answer_the_user_gave_while_the_service_was_asked_is_the_last_word(self):
+        agent = self.app.agent
+        self.app.store.autoreply_set("G", True)
+        for step in ("chat_info", "_inspect_reply_target"):
+            run = self.run_for(self.remote("ASK_" + step, "G", mine=False, text="@Alice 几点？"), kind="auto",
+                               state="running")
+            self.srv.write_requests.clear()
+            asked = getattr(self.b, step)
+
+            def answered(*a, _asked=asked, _run=run, **kw):
+                self.app.store.run_put(dict(self.app.store.run_get(_run["id"]), state="stopped"))
+                return _asked(*a, **kw)
+            with self.subTest(step=step), mock.patch.object(agent, "_check_final_request"), \
+                    mock.patch.object(self.b, step, side_effect=answered), self.assertRaises(RPCError):
+                agent._send(run, "agent:%s:1" % run["id"], "三点", final=True, model=True, **agent._where(run))
+            self.assertEqual(self.replies(), [])
+            state = self.app.store.write_journal_get("agent:%s:1" % run["id"], 0)["state"]
+            self.assertEqual(state, "failed_definite")
+
     def test_an_answer_whose_at_is_refused_goes_without_it(self):
         agent, ask = self.app.agent, self.remote("ASK", "G", mine=False, text="@Alice 几点开会？")
         self.app.store.autoreply_set("G", True)
@@ -555,6 +574,9 @@ class HistoryBeforeThePush(_Base):
         self.assertEqual((self.taken, self.app.store.message("G", "M2")["text"]), ([], "取消了"))
         self.app.ingest([self.msg("M3", text="取消了", edited=True)], live=False)  # …by a page read that names no origin
         self.assertEqual(self.app.ingest([self.msg("M3", text="！查发票")], live=True), [])
+        self.app.ingest([self.msg("M5", text="！查发票")], live=False)  # …or found changed by the audit, not said how
+        self.app.ingest([self.msg("M5", text="取消了")], live=False, origin="edit_update")
+        self.assertEqual(self.app.ingest([self.msg("M5", text="！查发票")], live=True), [])
         self.app.store.write_journal_claim(  # …or one the user wrote on the message page
             "ui:4", 0, account_id="U100", tenant_id="T1", backend_id="external", backend_gen=1,
             op_kind="send_text", source="messaging_ui", chat_id="G", client_id="cid-4")
