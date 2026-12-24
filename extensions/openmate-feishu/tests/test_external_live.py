@@ -23,8 +23,9 @@ import test_external_phase_2d as fixture  # noqa: E402 (sets sys.path; a module,
 from openmate_core import agent as agentmod  # noqa: E402
 from openmate_core import tools as toolmod  # noqa: E402
 from openmate_core import write_gate  # noqa: E402
-from openmate_core.backend import Chat, Message, SendRejected  # noqa: E402
+from openmate_core.backend import BackendError, Chat, Message, SendRejected  # noqa: E402
 from openmate_core.wire import RPCError  # noqa: E402
+from openmate_feishu.external import backend as external  # noqa: E402
 from openmate_feishu.external import write_guard  # noqa: E402
 
 
@@ -635,14 +636,15 @@ class ContextBesideThreads(_Base):
                            from_history=True)
         self.asked = []
 
-        def history(chat, before=None, limit=50):
+        def history_page(chat, *, before_position=None, around_position=None, tail=False, limit=100):
             if chat != "G":
-                return []
-            self.asked.append((before, limit))
-            self.assertTrue(before is None or before > 0, before)  # the service refuses anything else
-            rows = [m for m in self.main if before is None or m.position < before]
-            return rows[-limit:]
-        self.b.history = history
+                return {"items": [], "has_older": False}
+            self.asked.append(before_position)
+            self.assertTrue(before_position is None or before_position > 0, before_position)  # nothing else is taken
+            rows = [m for m in self.main if before_position is None or m.position < before_position]
+            return {"items": rows[-limit:], "has_older": len(rows) > limit,
+                    "next_older_cursor": str(rows[-limit].position) if len(rows) > limit else ""}
+        self.b.history_page = history_page
 
     def positions(self, rows):
         return [r["position"] for r in rows]
@@ -651,7 +653,7 @@ class ContextBesideThreads(_Base):
         run = self.run_for(self.remote("REQ", "G", position=61))
         row = self.app.store.message("G", "REQ")
         prompt = self.app.agent.build_prompt(run, row, None)
-        self.assertEqual(self.asked, [(51, agentmod.CONTEXT_MESSAGES + 1 - 11)])
+        self.assertEqual(self.asked, [51])
         for p in (60, 51, 50, 22):
             self.assertIn("第 %d 条" % p, prompt)
         self.assertNotIn("话题回复", prompt)
@@ -671,6 +673,38 @@ class ContextBesideThreads(_Base):
         prompt = self.app.agent.build_prompt(run, self.app.store.message("G", "REQ"), None)
         self.assertEqual(self.asked, [])
         self.assertIn("第 1 条", prompt)
+
+
+class HistoryWindows(_Base):
+    """A page of the service is a window of positions; what was removed leaves it short, or empty."""
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+
+        def page(chat, *, before_position=None, around_position=None, tail=False, limit=100):
+            self.asked.append(before_position)
+            end = 100 if before_position is None else before_position - 1
+            start = max(1, end - limit + 1)
+            rows = [Message(id="G%d" % p, chat_id="G", position=p, sender_id="U200", text="x", at=self.now - 200 + p)
+                    for p in range(start, end + 1) if p < 11 or p > 98]
+            return {"items": rows, "sync_state": "ready", "has_older": start > 1,
+                    "next_older_cursor": str(start) if start > 1 else ""}
+        self.b.history_page = page
+
+    def test_empty_windows_are_passed_over(self):
+        self.assertEqual([m.position for m in self.b.history("G", None, 30)], [99, 100])
+        self.assertEqual(self.asked, [None])
+        self.assertEqual([m.position for m in self.b.history("G", 71, 30)], list(range(1, 11)))
+        self.assertEqual(self.asked, [None, 71, 41])
+
+    def test_too_many_of_them_is_not_the_start(self):
+        with mock.patch.object(external, "HISTORY_WINDOWS", 1), self.assertRaises(BackendError):
+            self.b.history("G", 71, 30)
+
+    def test_the_chats_start_is_nothing(self):
+        self.assertEqual(self.b.history("G", 1, 30), [])
+        self.assertEqual(self.asked, [1])
 
 
 if __name__ == "__main__":

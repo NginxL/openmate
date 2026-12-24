@@ -17,7 +17,7 @@ import os
 import hashlib
 import threading
 
-from . import cards, images, modelimages, spill, views, write_gate
+from . import cards, images, modelimages, paging, spill, views, write_gate
 from .backend import BackendError, SendRejected, UncertainWriteError
 from . import markup
 from .store import deterministic_client_id
@@ -580,12 +580,10 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
         return _read_spill_page(app, chat_id, a, account_id=acct_id)
     limit = _limit(a, 20, 50)
     before = str(a.get("before") or "").strip()
-    before_pos: Optional[int] = None
-    if before:
-        try:
-            before_pos = int(before)
-        except ValueError:
-            raise RPCError("before 不对：用上一页返回的 before")
+    try:
+        place = paging.parse(before)
+    except ValueError:
+        raise RPCError("before 不对：用上一页返回的 before")
     chat = app.store.get_chat(chat_id)
     if chat is None and app.signed_in:
         try:
@@ -607,13 +605,16 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
         if hasattr(app.store, "chat_recall_epoch")
         else 0
     )
-    more = ""
+    more = older = ""
     if filtered:
-        rows, more, scanned = _scan(app, chat_id, thread, before_pos, since, until, words, limit, epoch)
+        rows, more, scanned = _scan(app, chat_id, thread, place, since, until, words, limit, epoch)
     elif thread:
         rows = app.store.thread_messages(chat_id, thread, limit)
     else:
-        rows, _ = app.read_history_page(chat_id, before_pos, limit, epoch)
+        page = app.read_history_page(chat_id, place, limit, epoch)
+        rows = page.rows
+        if len(rows) >= limit or page.at_start is False:
+            older = page.older
     me = app.me_name()
     app.mark_senders(rows)  # sender_kinds: a program's line says so
     head = "%s（%s，chat=%s）" % (views.chat_name(chat, chat_id), "私聊" if chat.get("kind") == "dm" else "群", chat_id)
@@ -626,9 +627,9 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
             head=head, chat_id=chat_id, footer=more,
             account_id=acct_id, epoch=epoch, auth_gen=snap_gen, recall_epoch=snap_rec_epoch,
         )
+    footer = "更早的消息：before=%s" % older if older else ""
     if not rows:
-        return head + "：没有更多消息"
-    footer = "更早的消息：before=%s" % rows[0]["position"] if (not thread and len(rows) >= limit) else ""
+        return head + ("：这一段没有消息；" + footer if footer else "：没有更多消息")
     return _format_messages_output(
         app, head + "，%d 条，从旧到新：" % len(rows), rows, me,
         head=head, chat_id=chat_id, footer=footer,
@@ -647,6 +648,7 @@ def _row_line(app, r: dict, me: str) -> str:
 
 
 SCAN_PAGE = 200  # messages read from the store (and asked of the service) at a time by a filtered read
+SCAN_PAGES, SCAN_SECONDS = 40, 20.0  # …or asks for so many pages (some may show nothing), or takes so long
 SCAN_MOST = 3000  # messages one filtered read looks through before it hands back a before= to go on from
 
 
@@ -686,9 +688,9 @@ def _filter_words(app, since: Optional[float], until: Optional[float], query: An
     return "，".join(bits)
 
 
-def _scan(app, chat_id: str, thread: str, before_pos: Optional[int], since: Optional[float], until: Optional[float],
+def _scan(app, chat_id: str, thread: str, place: Optional[paging.Place], since: Optional[float], until: Optional[float],
           words: List[str], limit: int, epoch: Optional[int] = None):
-    """The newest limit messages that fit, oldest first, looking back from before_pos (the store first, then older
+    """The newest limit messages that fit, oldest first, looking back from place (the store first, then older
     history from the service), at most SCAN_MOST of them. Returns (rows, how to go on or "", how many were looked at)."""
 
     def fits(r: dict) -> bool:
@@ -701,39 +703,59 @@ def _scan(app, chat_id: str, thread: str, before_pos: Optional[int], since: Opti
 
     if thread:
         rows = [r for r in app.store.thread_messages(chat_id, thread, SCAN_MOST)
-                if before_pos is None or r["position"] < before_pos]
+                if place is None or (r["position"], r["seq"]) < (place.position, place.seq)]
         hits = [r for r in rows if fits(r)]
-        more = "更早的符合消息：before=%s" % hits[-limit]["position"] if len(hits) > limit else ""
+        more = ""
+        if len(hits) > limit:
+            pos, seq = hits[-limit]["position"], hits[-limit]["seq"]
+            # its replies may have no place of their own in the chat, the same position for all: then the row says which
+            shared = sum(1 for r in rows if r["position"] == pos) > 1
+            more = "更早的符合消息：before=%s" % paging.Place(pos, seq if shared else 0).text()
         return hits[-limit:], more, len(rows)
+    topic = bool((app.store.get_chat(chat_id) or {}).get("topic"))
+    # a thread's reply may stand at another message's position (or at none): its time says nothing of what comes next
+    own = lambda r: r["position"] > 0 and (topic or not r.get("root_id"))  # noqa: E731
     hits: List[dict] = []  # newest first
-    scanned, pos, done = 0, before_pos, False
+    rest = ""
+    scanned, done, on = 0, False, ""  # on: the before= of what comes before the last one looked at
     last: Optional[dict] = None
-    while scanned < SCAN_MOST and not done:
-        page, at_start = app.read_history_page(chat_id, pos, SCAN_PAGE, epoch)
-        if not page:
-            done = True
-            break
-        for r in reversed(page):
-            if since is not None and r["at"] < since:
-                done = True  # older than the window: what is left is older still
+    until_then = time.monotonic() + SCAN_SECONDS
+    for _ in range(SCAN_PAGES):
+        page = app.read_history_page(chat_id, place, SCAN_PAGE, epoch)
+        for r, before in zip(reversed(page.rows), reversed(page.befores)):
+            if since is not None and r["at"] < since and own(r):
+                done = True  # older than the window: what is left is older still, but replies given an older place
+                if not topic:
+                    late = app.store.replies_below(chat_id, r["position"], r["seq"], since)
+                    scanned += len(late)
+                    late = [m for m in late if fits(m)]
+                    room = limit - len(hits)
+                    if len(late) > room:
+                        rest = "还有 %d 条符合的话题回复没有列出：把时间范围缩小再查" % (len(late) - room)
+                    hits = sorted(hits + late[:room], key=lambda m: m["at"], reverse=True)
                 break
             scanned += 1
-            last = r
+            last, on = r, before
             if fits(r):
                 hits.append(r)
                 if len(hits) >= limit:
                     break
-        if len(hits) >= limit:
+        if done or len(hits) >= limit:
             break
-        pos = page[0]["position"]
-        if len(page) < SCAN_PAGE and at_start is not False:
+        on = page.older
+        if not on or page.at_start is None:
             done = True  # reached the start or could not read farther
+            break
+        if scanned >= SCAN_MOST or time.monotonic() > until_then:
+            break
+        place = paging.parse(on)
     hits.reverse()
     if len(hits) >= limit and not done:
-        return hits, "更早的符合消息：before=%s" % hits[0]["position"], scanned
-    if not done and last is not None:
-        return hits, "看到 %s 还没看完，接着往前：before=%s" % (local_stamp(last["at"], app.tz), last["position"]), scanned
-    return hits, "", scanned
+        return hits, "更早的符合消息：before=%s" % on, scanned
+    if not done and on:
+        seen = "看到 %s 还没看完" % local_stamp(last["at"], app.tz) if last is not None else "还没看完"
+        return hits, "%s，接着往前：before=%s" % (seen, on), scanned
+    return hits, rest, scanned
 
 
 def _search(app, a: dict) -> str:

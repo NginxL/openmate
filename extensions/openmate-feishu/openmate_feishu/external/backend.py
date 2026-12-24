@@ -40,6 +40,7 @@ from openmate_core.backend import (
     SendRejected,
     UncertainWriteError,
 )
+from openmate_core.paging import page_floor
 from openmate_core.store import deterministic_client_id
 
 from .client import (
@@ -72,6 +73,7 @@ MEMBERS_CACHE_TTL = 300.0
 CHAT_META_CACHE_TTL = 300.0
 OP_CONFIG_CACHE_TTL = 60.0
 BUFFER_LIMIT = 5000
+HISTORY_WINDOWS = 20  # empty ones passed over in one read
 READONLY_MSG = "当前外部飞书后端处于只读模式（或未配置写入密钥 hub_write_token），禁止执行写操作"
 
 
@@ -1086,8 +1088,17 @@ class ExternalBackend(Backend):
         }
 
     def history(self, chat_id: str, before_position: Optional[int] = None, limit: int = 50) -> List[Message]:
-        page = self.history_page(chat_id, before_position=before_position, tail=(before_position is None), limit=limit)
-        return page["items"]
+        """Nothing means nothing is older: a page is a window of positions, and one whose messages are all gone is
+        passed over (HISTORY_WINDOWS of them at most: what is older is not known then)."""
+        for _ in range(HISTORY_WINDOWS):
+            page = self.history_page(chat_id, before_position=before_position, tail=(before_position is None), limit=limit)
+            if page["items"] or not page["has_older"]:
+                return page["items"]
+            before = page_floor(page, before_position)
+            if before is None:
+                break
+            before_position, limit = before, 100
+        raise BackendError("这个会话更早的消息暂时读不到", "unreachable")
 
     def thread_history_page(
         self,

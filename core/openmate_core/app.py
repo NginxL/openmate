@@ -24,6 +24,7 @@ from threading import Timer
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import archive_reactions
+from . import paging
 from . import spill
 from . import tools as toolmod
 from . import views
@@ -160,6 +161,8 @@ def _owed_merge(cur: list, new: list) -> None:
 
 PROTOCOL = 1
 THREAD_MOST = 50
+FILL_ROUNDS = 5  # pages one read of older messages asks a service for that says itself whether more is older
+FILL_LEAST, FILL_MOST = 50, 100  # messages asked of it a page
 THREAD_FILL_MOST = 50  # a thread's newest messages read back from the service at once (fill_thread)
 THREAD_FILL_AGAIN = 120.0  # …at most this often a thread
 # a thread's cards read for one request's context (read_topic_cards): at most this many, each at most this long, all of
@@ -2194,7 +2197,7 @@ class ConnectorApp:
                 self._missed_note(added, time.time(), epoch)  # (all said before this read: none came live)
             if not got:
                 return True, 0
-            oldest = min(m.position for m in got)
+            oldest = paging.oldest_place([m.position for m in got])
             if oldest <= pos:
                 return True, 0
             if floor and (not reach or oldest <= reach) and any(0 < m.at < floor for m in got):
@@ -2800,7 +2803,7 @@ class ConnectorApp:
                 self._missed_note(added, cycle.started, cycle.epoch)
             if not got:
                 return not cycle.first or limit == want
-            oldest = min(got, key=lambda m: m.position)
+            oldest = min([m for m in got if m.position > 0] or got, key=lambda m: m.position)  # (page by the main stream)
             if not cycle.first and 0 < oldest.at < oldest_at:
                 log.info("catch-up: reached a chat's history depth limit (window)")
                 return True
@@ -3222,7 +3225,7 @@ class ConnectorApp:
             if not got or newest is None:
                 reached = True
                 break
-            oldest = min(m.position for m in got)
+            oldest = paging.oldest_place([m.position for m in got])
             if oldest <= newest or (before is not None and oldest >= before):
                 reached = True
                 break
@@ -3335,6 +3338,10 @@ class ConnectorApp:
             target_floor = max(1, prev_wm - overlap) if prev_wm > 0 else 0
             before: Optional[int] = None
             highest_pos = prev_wm
+            # a gap the last round's pages did not get through: read from the newest down to what that round began
+            # with, then on from where it stopped
+            left = st.get("cursor") or {}
+            gap_top, gap_next = int(left.get("top") or 0), int(left.get("next") or 0)
             sync_ready = True
             covered = prev_wm == 0
             pages_read = 0
@@ -3365,33 +3372,31 @@ class ConnectorApp:
                 stats["main_stored"] += res.stored_count
                 if res.max_main_pos > highest_pos:
                     highest_pos = res.max_main_pos
-                main_positions = [int(m.position) for m in items if int(m.position or 0) > 0 and not m.root_id]
                 if not hp.get("has_older"):
                     covered = True
                     break
-                if not items or not main_positions:
+                oldest = paging.page_floor(hp, before)
+                if oldest is None:
                     # has_older is True, yet no usable main-stream position to page safely further: do not advance watermark.
                     covered = False
                     sync_ready = False
                     break
-                oldest = min(main_positions)
                 if prev_wm > 0 and oldest <= target_floor:
                     covered = True
-                    break
-                if before is not None and oldest >= before:
-                    sync_ready = False
                     break
                 if prev_wm == 0 and any(0 < float(m.at or 0) < now - t.inbox_window for m in items):
                     covered = True
                     break
-                before = oldest
+                # (past what that round began with, not up to it: a reply said after that message came along since)
+                before = gap_next if gap_next and gap_next < oldest <= max(1, gap_top - overlap) else oldest
             if failed_chat:
                 stats["owed"] += 1
                 self.store.sync_state_set(
                     bid, owner, "chat_main", chat.id,
                     watermark_pos=prev_wm,
                     watermark_at=float(st.get("watermark_at") or 0),
-                    cursor={"owed": True, "reason": "fetch_failed"},
+                    cursor={"owed": True, "reason": "fetch_failed",
+                            **({"top": gap_top, "next": gap_next} if gap_next else {})},
                     now=now,
                 )
                 continue
@@ -3410,7 +3415,8 @@ class ConnectorApp:
                     bid, owner, "chat_main", chat.id,
                     watermark_pos=prev_wm,  # do NOT advance contiguous watermark while incomplete
                     watermark_at=float(st.get("watermark_at") or 0),
-                    cursor={"owed": True, "sync_state": "partial" if not sync_ready else "more_pages"},
+                    cursor={"owed": True, "sync_state": "more_pages", "top": highest_pos, "next": before}
+                    if sync_ready and before else {"owed": True, "sync_state": "partial"},
                     now=now,
                 )
 
@@ -3590,7 +3596,8 @@ class ConnectorApp:
             return IngestResult(0, [], 0, 0, accepted=False)
         new_rows = self.ingest(list(msgs), live=live, account=account, epoch=epoch,
                                catchup=catchup, thread_history=thread_history, origin=origin)
-        max_main = max((int(m.position) for m in msgs if int(m.position or 0) > 0 and not m.root_id), default=0)
+        # (a topic chat's replies have their places in it too: it is read up to the newest of any)
+        max_main = max((int(m.position) for m in msgs if int(m.position or 0) > 0), default=0)
         max_thread = max((int(m.thread_position) for m in msgs
                           if isinstance(getattr(m, "thread_position", None), int) and m.thread_position > 0), default=0)
         return IngestResult(len(new_rows), new_rows, max_main, max_thread, accepted=True)
@@ -5201,38 +5208,138 @@ class ConnectorApp:
 
     def fill_older(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None) -> Optional[bool]:
         """Read older messages into the store. True at the start of history, None when the read is unavailable."""
-        if not self.signed_in or self.link == "expired":
-            return None
+        return self._fill_back(chat_id, before, want, epoch)[0]
+
+    def _fill_back(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None,
+                   enough: Optional[Callable[[int], bool]] = None,
+                   heads: bool = False) -> Tuple[Optional[bool], Optional[int]]:
+        """Read the want main-stream messages before before into the store. (True at the start of history, False when
+        there is more, None when nothing could be read; the position read back to.) A service that says itself whether
+        more is older (history_page) is read on until want came (enough: until it says so of the position reached),
+        FILL_ROUNDS pages at most: a page of it may hold fewer than asked for with much more behind it."""
+        want = max(want, 1)
+        reached, came, read = before, 0, False
+        if epoch is None:
+            epoch = self.account_epoch()
         try:
-            if epoch is None:
-                epoch = self.account_epoch()
-            got = self.backend.history(chat_id, before, max(want, 1))
+            for _ in range(FILL_ROUNDS):
+                if not self.signed_in or self.link == "expired" or not self.owns(epoch):
+                    break
+                size = FILL_MOST if read else min(FILL_MOST, max(want, FILL_LEAST))  # (few came: more at a time)
+                page = self.backend.history_page(chat_id, before_position=reached, tail=reached is None, limit=size)
+                if page is None:
+                    got = self.backend.history(chat_id, reached, want)
+                    self.ingest(got, live=False, epoch=epoch)
+                    low = min((int(m.position) for m in got if int(m.position or 0) > 0), default=None)
+                    if heads and not got and want < 200:
+                        want = 200  # (it looks through so many positions a read: once more, further back)
+                        continue
+                    if not heads or low is None or (reached is not None and low >= reached):
+                        return len(got) < want, low
+                    # the chat's start is told from fewer than asked for: not where a thread's replies are among them
+                    if low <= 1:
+                        return True, low
+                    read, reached, want = True, low, max(want, FILL_LEAST)
+                    if enough is not None and enough(low):
+                        break
+                    continue
+                got = list(page.get("items") or [])
+                self.ingest(got, live=False, epoch=epoch)
+                if not page.get("has_older"):
+                    return True, reached
+                low = paging.page_floor(page, reached)
+                if low is None:
+                    break  # more is older, and no way to it
+                read, reached = True, low
+                came += sum(1 for m in got if int(m.position or 0) > 0)
+                if enough(low) if enough is not None else came >= want:
+                    break
         except BackendError as e:
             log.info("history for a thread page failed: %s", e.kind)
-            return None
-        self.ingest(got, live=False, epoch=epoch)
-        return len(got) < want
+        return (False, reached) if read else (None, None)
 
-    def read_history_page(self, chat_id: str, before: Optional[int], limit: int, epoch: Optional[int],
-                          *, content_only: bool = False) -> Tuple[List[dict], Optional[bool]]:
-        """Load a main-stream page, filling any pruned range before using older cached rows."""
-        page = self.store.messages_before(chat_id, before, limit)
-        rows = [r for r in page if views.has_content(r)] if content_only else page
+    def read_history_page(self, chat_id: str, before: Optional[paging.Place], limit: int, epoch: Optional[int],
+                          *, content_only: bool = False, heads: bool = False,
+                          known_start: bool = False) -> paging.HistoryPage:
+        """The limit messages before a place in the chat, from the store, and from the service first where the store has
+        fewer or some were pruned. content_only: those with something to show. heads: the main stream alone, without
+        any thread's reply. known_start: the store has the chat's start, the service is not asked."""
+        topic = bool((self.store.get_chat(chat_id) or {}).get("topic"))
+        own = lambda r: topic or not r.get("root_id")  # noqa: E731
+        keep = views.has_content if content_only else None
+        start = before or paging.Place()
+        if start.at is None and start.position is not None and not heads:
+            at = self.store.main_time(chat_id, start.position, topic)
+            start = start._replace(at=paging.LATEST if at is None else at)
+
+        def stored(low: int = 1) -> Tuple[List[dict], tuple, bool, List[dict]]:
+            """The main stream down to low, newest first; the place looked through to; whether that is all of it; the
+            replies without a place."""
+            main, looked, all_of_it = paging.take(
+                lambda at, n: self.store.main_before(chat_id, at[0], at[1], n, low=low, heads=heads),
+                (start.position, start.seq), limit + 1, keep, lambda r: (r["position"], r["seq"]))
+            said = [] if heads else paging.take(
+                lambda at, n: self.store.placeless_before(chat_id, at[0], at[1], n),
+                (start.at, start.at_seq), limit + 1, keep, lambda r: (float(r["at"] or 0), r["seq"]))[0]
+            return main, looked, all_of_it, said
+
+        def enough(low: int) -> bool:
+            main, _, _, said = stored(low)
+            return paging.placed(main, said, own) >= limit
+
+        main, looked, all_of_it, replies = stored()
+        at_start: Optional[bool] = False
         floor = self.store.pruned_position(chat_id) if self.platform.message_retention else None
-        if floor is not None and (len(page) < limit or page[0]["position"] <= floor):
+        bound: Optional[int] = None
+        ask = pruned = False
+        if known_start:
+            at_start = all_of_it
+        elif floor is not None and floor > 0 and (len(main) < limit or main[limit - 1]["position"] <= floor):
             # history() reads backwards from an exclusive bound. Start with the newest deleted position,
             # or the caller's bound if it is already inside the pruned range.
-            bound = floor + 1 if before is None else min(before, floor + 1)
-            want = limit - sum(r["position"] > floor for r in rows)
-            at_start = self.fill_older(chat_id, bound, want, epoch)
-            if at_start is None:
+            ask = pruned = True
+            bound = floor + 1 if start.position is None else min(start.position, floor + 1)
+            want = limit - sum(r["position"] > floor for r in main[:limit])
+        elif all_of_it and paging.placed(main, replies, own) < limit:
+            ask, bound = True, looked[0]
+            want = (min(limit * 2, 200) if heads else limit) - len(main)  # (threads' replies come among them)
+        if ask:
+            at_start, reached = self._fill_back(chat_id, bound, want, epoch, enough, heads)
+            if at_start is None and pruned:
                 raise RPCError("暂时无法读取已清理的%s历史消息，请稍后再试" % self.platform.name)
-        elif len(rows) < limit:
-            at_start = self.fill_older(chat_id, rows[0]["position"] if rows else before, limit - len(rows), epoch)
-        else:
-            return rows, False
-        page = self.store.messages_before(chat_id, before, limit)
-        return ([r for r in page if views.has_content(r)] if content_only else page), at_start
+            # what is older than the place read back to may be here with a gap before it: it waits for its page
+            low = reached if at_start is False and reached is not None else 1
+            main, looked, all_of_it, replies = stored(low)
+            if all_of_it and low > 1:
+                looked = (low, 0)
+        if len(main) > limit or not all_of_it:
+            at_start = False
+        fresh = start.position is None
+        if fresh:  # what comes in from here on is newer than this page
+            newest = max([time.time()] + [float(r["at"] or 0) for r in replies[:1] + main])
+            start = paging.Place(int(main[0]["position"]) + 1 if main else looked[0] or 1, 0, newest, paging.LATEST_SEQ)
+        nothing_known = at_start is None and fresh and not main  # (replies alone, and no page before them for now)
+        taken, used = paging.merge(main, replies, start, limit, at_start is True or nothing_known, own)
+        plain = heads or not (replies or self.store.placeless_before(chat_id, None, 0, 1))
+
+        def text(place: paging.Place, nxt: Optional[dict]) -> str:
+            if not plain:
+                return place.text()
+            shared = nxt is not None and nxt["position"] == place.position
+            return paging.Place(place.position, place.seq if shared else 0).text()
+
+        befores, k = [], 0
+        for r, place in taken:
+            k += r["position"] > 0
+            befores.append(text(place, main[k] if k < len(main) else None))
+        older = ""
+        if (used < len(main) or len(taken) - used < len(replies) or at_start is not True) and not nothing_known:
+            end = taken[-1][1] if taken else start
+            if used == len(main) and looked[0] is not None and tuple(looked) < (end.position, end.seq):
+                end = end._replace(position=int(looked[0]), seq=int(looked[1]))
+            if taken or (at_start is False and (fresh or end != start)):
+                older = text(end, main[used] if used < len(main) else None)
+        return paging.HistoryPage([r for r, _ in reversed(taken)], befores[::-1], older, at_start)
 
     def fill_thread(self, chat_id: str, root_id: str, epoch: Optional[int] = None) -> int:
         """Read a thread's newest messages from the service into the store (a reply no push brought): at most once
@@ -5293,10 +5400,10 @@ class ConnectorApp:
         epoch = self.account_epoch()  # the page is of one account's store: another's sign-in meanwhile ends it
         limit = _int(params.get("limit"), 20, 1, THREAD_MOST)
         before = params.get("before") or ""
-        before_pos: Optional[int] = None
+        place: Optional[paging.Place] = None
         if before and not topic:
             try:
-                before_pos = int(before)
+                place = paging.parse(before)
             except ValueError:
                 raise RPCError("before 不是这个连接器给出的位置")
         chat = self.store.get_chat(chat_id)
@@ -5311,8 +5418,8 @@ class ConnectorApp:
             raise RPCError("本地没有这个%s会话" % self.platform.name)
         if topic:
             return self._topic_page(chat, chat_id, topic, thread, limit, str(before), epoch)
-        rows, at_start = self.read_history_page(chat_id, before_pos, limit, epoch, content_only=True)
-        rows.sort(key=lambda r: (r.get("at") or 0, r["position"]))
+        got = self.read_history_page(chat_id, place, limit, epoch, content_only=True)
+        rows = sorted(got.rows, key=lambda r: r.get("at") or 0)  # (as they are where the time is the same)
         me = self.me_name()
         messages = []
         md = self.store.markdowns(chat_id, [r["id"] for r in rows])
@@ -5333,8 +5440,8 @@ class ConnectorApp:
                 page["chat"]["avatar"] = known[0]
             if known is None or known[1] < time.time() - self.timing.avatar_ttl:
                 self._ask_avatars([chat_id])  # (a chat outside the Inbox's days too: in the background)
-        if rows and not (len(rows) < limit and at_start):
-            page["before"] = str(min(r["position"] for r in rows))
+        if got.older:
+            page["before"] = got.older
         if epoch != self.account_epoch():
             raise RPCError("刚换了%s账号，请重新打开这个会话" % self.platform.name)
         return page

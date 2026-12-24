@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from openmate_core import images, views, write_gate
+from openmate_core import images, paging, views, write_gate
 from openmate_core.backend import BackendError, Chat, Message, SendRejected, UncertainWriteError
 from openmate_core.store import deterministic_client_id
 from openmate_core.textutil import one_line, rfc3339
@@ -510,23 +510,24 @@ class Messaging:
             return self._others_page(app, epoch, before, limit)
         chat = self._chat(app, epoch, chat_id)
         store = app.store
-        want = min(limit * 2, 200)  # a thread's replies are left out of the main stream: take more
         has_newer = False
         cursor = ""
+
+        def newer_than(position: int) -> List[dict]:  # (a thread's replies are left out)
+            return store.messages_after(chat_id, position, limit + 1, heads=True)
+
         if after is not None:
-            rows = store.messages_after(chat_id, after, want)
-            main = [r for r in rows if not r.get("root_id")]
-            has_newer = len(main) > limit or len(rows) >= want
-            main, has_older = main[:limit], True
+            newer = newer_than(after)
+            main, has_older, has_newer = newer[:limit], True, len(newer) > limit
         elif around is not None:
             older, _, _ = self._older(app, epoch, chat_id, around + 1, max(1, limit // 2 + 1))
-            newer = [r for r in store.messages_after(chat_id, around, want) if not r.get("root_id")]
+            newer = newer_than(around)
             main = (older + newer)[:limit]
-            has_older, has_newer = True, len(older) + len(newer) > len(main) or bool(newer and len(newer) >= want)
+            has_older, has_newer = True, len(older) + len(newer) > len(main)
         else:
             main, has_older, floor = self._older(app, epoch, chat_id, before, limit)
-            if not main and has_older and floor is not None:
-                cursor = str(max(0, floor))  # a page of thread replies only: the next one starts below them
+            if has_older and floor is not None and (not main or floor < main[0]["position"]):
+                cursor = str(max(0, floor))  # nothing but thread replies and removed messages down to there
         out: Dict[str, Any] = {"account": "", "messages": self._render(app, epoch, owner, chat, main),
                                "has_older": has_older}
         if has_newer:
@@ -538,35 +539,24 @@ class Messaging:
     def _older(self, app, epoch: int, chat_id: str, before: Optional[int],
                limit: int) -> Tuple[List[dict], bool, Optional[int]]:
         """Up to limit main-stream messages before before (the newest when None), oldest first, whether older ones
-        may be there, and the oldest position looked at (None: none): from the store, read from Feishu first when it
-        has fewer (once a chat's start is reached it is not asked again for this generation)."""
-        store = app.store
-        want = min(limit * 2, 200)
-        rows = store.messages_before(chat_id, before, want)
-        at_start: Optional[bool] = False
-        if len(rows) < want and not self._at_start.get((epoch, chat_id)):
-            try:
-                rows, at_start = app.read_history_page(chat_id, before, want, epoch)
-            except RPCError as e:
-                raise Problem(502, str(e.args[0] if e.args else "") or "暂时读不到更早的消息，请稍后再试")
-            if at_start:
-                with self._mu:
-                    if len(self._at_start) > 5000:
-                        self._at_start.clear()
-                    self._at_start[(epoch, chat_id)] = True
-        elif len(rows) < want:
-            at_start = True
-        floor = int(rows[0]["position"]) if rows else None
-        main = [r for r in rows if not r.get("root_id")]
-        more = len(main) > limit
-        main = main[-limit:]
-        if more or len(rows) >= want:
-            return main, True, floor
-        if at_start is None:  # not known (not signed in, or Feishu did not answer): older ones while some are shown
-            if not main:  # nothing to show: not the chat's start, a read to try again
-                raise Problem(503, "暂时读不到这个会话的消息，请稍后再试")
-            return main, True, floor
-        return main, not at_start, floor
+        may be there, and the position they are before: from the store, read from Feishu first when it has fewer
+        (once a chat's start is reached it is not asked again for this generation)."""
+        start = paging.Place(before) if before is not None else None
+        try:
+            page = app.read_history_page(chat_id, start, limit, epoch, heads=True,
+                                         known_start=bool(self._at_start.get((epoch, chat_id))))
+        except RPCError as e:
+            raise Problem(502, str(e.args[0] if e.args else "") or "暂时读不到更早的消息，请稍后再试")
+        if page.at_start:
+            with self._mu:
+                if len(self._at_start) > 5000:
+                    self._at_start.clear()
+                self._at_start[(epoch, chat_id)] = True
+        if page.at_start is None and not page.rows:
+            # not known (not signed in, or Feishu did not answer), nothing to show: not the chat's start, a read to try again
+            raise Problem(503, "暂时读不到这个会话的消息，请稍后再试")
+        older = paging.parse(page.older)
+        return page.rows, older is not None, older.position if older is not None else None
 
     def _others_page(self, app, epoch: int, before: Optional[int], limit: int) -> dict:
         """The folded row of messaging_pinned_only opened: one read-only message for each chat not pinned, the one

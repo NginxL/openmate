@@ -43,6 +43,7 @@ _ARCHIVE_ACK_AT = "message_archive_ack_at"
 _LEGACY_ARCHIVE_READ = "archive_read"
 _RETENTION_STARTED_AT = "message_retention_started_at"
 _PRUNED_POSITION = "message_pruned_position:"
+_PRUNED_SAID = "message_pruned_said:"  # of those with no place in the chat (a thread's replies): when the newest was said
 
 _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)",
@@ -85,6 +86,7 @@ _SCHEMA = [
     "CREATE INDEX IF NOT EXISTS messages_chat_position ON messages (chat_id, position)",
     "CREATE INDEX IF NOT EXISTS messages_chat_root_pos ON messages (chat_id, root_id, position, seq)",
     "CREATE INDEX IF NOT EXISTS messages_id ON messages (id)",
+    "CREATE INDEX IF NOT EXISTS messages_placeless ON messages (chat_id, at, seq) WHERE position <= 0",
     # the account's own lines and the @me it got, per chat: 需要我 finds the last of each without a scan
     "CREATE INDEX IF NOT EXISTS messages_chat_mine ON messages (chat_id, position, seq) WHERE mine = 1",
     "CREATE INDEX IF NOT EXISTS messages_chat_at_me ON messages (chat_id, position, seq) WHERE at_me = 1 AND mine = 0",
@@ -420,6 +422,8 @@ _RECALL_NOTICE_TEXT = "[这条消息已撤回]"
 _DELETE_NOTICE_TEXT = "[这条消息已删除]"
 _RESTRICTED_NOTICE_TEXT = "[受限消息，内容不可查看]"
 
+# those outside threads, found by position without passing over the replies between them
+_HEADS = "INDEXED BY messages_chat_root_pos WHERE root_id = '' AND "
 _MESSAGE_COLUMNS = (
     "seq, chat_id, id, position, sender_id, sender_name, mine, type, text, at, root_id, thread_id, parent_id, "
     "at_me, at_all, media, from_history, received, blocked"
@@ -1574,7 +1578,15 @@ class Store:
                     if m.chat_id not in pruned:
                         pruned[m.chat_id] = self._pruned_position(db, m.chat_id)
                     floor = pruned[m.chat_id]
-                    if floor is not None and position <= floor and not db.execute(
+                    if position > 0:
+                        below = floor is not None and position <= floor
+                    else:  # no place in the chat: by when it was said
+                        said = db.execute("SELECT value FROM meta WHERE key = ?", (_PRUNED_SAID + m.chat_id,)).fetchone()
+                        if said is None and floor is not None:  # pruned before that was noted: what is kept says since when
+                            said = db.execute("SELECT at FROM messages " + _HEADS + "chat_id = ? AND position > ? "
+                                              "ORDER BY position, seq LIMIT 1", (m.chat_id, max(0, floor))).fetchone()
+                        below = said is not None and float(m.at or 0) <= float(said[0] or 0)
+                    if below and not db.execute(
                             "SELECT 1 FROM messages WHERE chat_id = ? AND id = ?", (m.chat_id, m.id)).fetchone():
                         continue  # background reads stop at pruned history; explicit paging may fetch it
                 if thread_history and position <= 0:
@@ -1761,6 +1773,11 @@ class Store:
                         # turned into a notice (a recall): what it carried is not offered any more
                         db.execute("UPDATE messages SET media = '[]' WHERE chat_id = ? AND id = ? AND media != '[]'",
                                    (m.chat_id, m.id))
+                    if strict_origin and m.root_id and m.root_id != m.id and not m.same_as:
+                        # an earlier reading may have known only what it answers, not the thread it is in
+                        db.execute("UPDATE messages SET root_id = ?, thread_id = CASE WHEN thread_id = '' THEN ? "
+                                   "ELSE thread_id END WHERE chat_id = ? AND id = ? AND root_id = '' AND parent_id != ''",
+                                   (m.root_id, m.thread_id or "", m.chat_id, m.id))
                     if m.at_me or m.at_all:  # a history read may not know whom a message mentions (Feishu)
                         db.execute("UPDATE messages SET at_me = MAX(at_me, ?), at_all = MAX(at_all, ?) "
                                    "WHERE chat_id = ? AND id = ?",
@@ -1967,6 +1984,46 @@ class Store:
             )
         return [_message_row(r) for r in reversed(rows)]
 
+    def main_before(self, chat_id: str, position: Optional[int], seq: int, limit: int, *, low: int = 1,
+                    heads: bool = False) -> List[dict]:
+        """Up to limit of the chat's messages with a place in its main stream (a position above zero) before
+        (position, seq) (None: the newest), none below low, newest first. heads: those outside threads."""
+        sql = ("SELECT " + _MESSAGE_COLUMNS + " FROM messages " + (_HEADS if heads else "WHERE ") +
+               "chat_id = ? AND position >= ? ")
+        args: list = [chat_id, max(1, int(low))]
+        if position is not None:
+            sql += "AND position <= ? AND (position < ? OR seq < ?) "
+            args += [int(position), int(position), int(seq)]
+        rows = self._all(sql + "ORDER BY position DESC, seq DESC LIMIT ?", (*args, limit))
+        return [_message_row(r) for r in rows]
+
+    def main_time(self, chat_id: str, position: int, topic: bool = False) -> Optional[float]:
+        """When the first message at its own place from position on was said (outside a topic chat a thread's reply may
+        have been given another message's); None when there is none."""
+        rows = self._all("SELECT at FROM messages " + ("WHERE " if topic else _HEADS) +
+                         "chat_id = ? AND position >= ? ORDER BY position, seq LIMIT 1",
+                         (chat_id, max(1, int(position))))
+        return float(rows[0]["at"] or 0) if rows else None
+
+    def placeless_before(self, chat_id: str, at: Optional[float], seq: int, limit: int) -> List[dict]:
+        """Up to limit of the messages without a place in the main stream (a thread's replies: a position of zero or
+        below, the same for many) said before (at, seq) (None: the newest), newest first."""
+        sql = "SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND position <= 0 "
+        args: list = [chat_id]
+        if at is not None:
+            sql += "AND at <= ? AND (at < ? OR seq < ?) "
+            args += [float(at), float(at), int(seq)]
+        rows = self._all(sql + "ORDER BY at DESC, seq DESC LIMIT ?", (*args, limit))
+        return [_message_row(r) for r in rows]
+
+    def replies_below(self, chat_id: str, position: int, seq: int, since: float) -> List[dict]:
+        """The threads' replies said at since or later that stand before (position, seq), newest first: outside a topic
+        chat a reply may have been given an older message's position."""
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND position > 0 "
+                         "AND position <= ? AND (position < ? OR seq < ?) AND root_id != '' AND at >= ? "
+                         "ORDER BY at DESC, seq DESC", (chat_id, int(position), int(position), int(seq), float(since)))
+        return [_message_row(r) for r in rows]
+
     def thread_messages(self, chat_id: str, root_id: str, limit: int) -> List[dict]:
         """The thread rooted at root_id (its root first), the newest limit messages, oldest first."""
         rows = self._all(  # the newest replies through their index (limited there), then the root by id
@@ -2028,11 +2085,11 @@ class Store:
                 out[cid].insert(0, _message_row(r))
         return out
 
-    def messages_after(self, chat_id: str, position: int, limit: int) -> List[dict]:
-        rows = self._all(
-            "SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND position > ? ORDER BY position, seq LIMIT ?",
-            (chat_id, int(position), limit),
-        )
+    def messages_after(self, chat_id: str, position: int, limit: int, *, heads: bool = False) -> List[dict]:
+        """Up to limit messages after position, oldest first. heads: those outside threads."""
+        rows = self._all("SELECT " + _MESSAGE_COLUMNS + " FROM messages " + (_HEADS if heads else "WHERE ") +
+                         "chat_id = ? AND position > ? ORDER BY position, seq LIMIT ?",
+                         (chat_id, int(position), limit))
         return [_message_row(r) for r in rows]
 
     def history_rows(self, chat_id: str, *, older_than: Optional[tuple] = None, newer_than: Optional[tuple] = None,
@@ -2181,7 +2238,7 @@ class Store:
                     rule, bound = "seq <= ?", ack if replay is None else replay
                 else:
                     rule, bound = f"{_WHEN} < ?", cutoff
-                rows = db.execute("SELECT seq, id, position FROM messages WHERE chat_id = ? AND position < ? "
+                rows = db.execute("SELECT seq, id, position, at FROM messages WHERE chat_id = ? AND position < ? "
                                   f"AND received < ? AND {rule} ORDER BY position, seq LIMIT ?",
                                   (cid, cut, grace, bound, BATCH)).fetchall()
                 if not rows:
@@ -2191,6 +2248,11 @@ class Store:
                 db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
                            "value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
                            (_PRUNED_POSITION + cid, str(rows[-1]["position"])))
+                said = max((float(r["at"] or 0) for r in rows if r["position"] <= 0), default=None)
+                if said is not None:
+                    db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
+                               "value = excluded.value WHERE CAST(value AS REAL) < CAST(excluded.value AS REAL)",
+                               (_PRUNED_SAID + cid, repr(said)))
                 return len(rows)
 
             while not stopping():
@@ -2877,7 +2939,7 @@ class Store:
             db.execute("DELETE FROM meta WHERE key IN ('initial_history_done', 'caught_up_at', 'catchup_before', "
                        "'catchup_alive', 'last_live_at', 'catchup_list_cutoff', 'render_version', "
                        "'account_name', 'catchup_owed', 'missed_ats', 'catchup_unfinished', 'auto_thread_cards')")
-            db.execute("DELETE FROM meta WHERE key GLOB ?", (_PRUNED_POSITION + "*",))
+            db.execute("DELETE FROM meta WHERE key GLOB ? OR key GLOB ?", (_PRUNED_POSITION + "*", _PRUNED_SAID + "*"))
             db.execute("DELETE FROM meta WHERE key GLOB 'agent_conv:*'")  # its routes' shared conversations (agent.py)
             if owner:
                 db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('account_id', ?)", (owner,))
