@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -455,7 +456,7 @@ class ToolReads(PagingBase):
     def test_a_reply_given_an_older_position_does_not_end_a_search_by_time(self):
         msgs = [self.main(1), self.reply(3, 3, position=1, text="needle new"), self.reply(2, 2, position=1), self.main(4)]
         self.serve(msgs, msgs)
-        since = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self.t0 + 28))
+        since = datetime.fromtimestamp(self.t0 + 28, timezone.utc).isoformat()
         self.assertIn("needle new", self.read(since=since, query="needle"))
         self.app.store.add_messages([self.main(2)], from_history=True)  # …nor does one said before it
         self.assertIn("needle new", self.read(since=since, query="needle"))
@@ -465,7 +466,7 @@ class ToolReads(PagingBase):
         late = [self.reply(n, 5, position=1, text="needle" if n == 0 else "word") for n in range(230)]
         self.app.store.add_messages(late, from_history=True)
         self.serve([self.main(1), self.main(9)], [self.main(9), self.main(1)])  # 1 came last, at the same position
-        since = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self.t0 + 40))
+        since = datetime.fromtimestamp(self.t0 + 40, timezone.utc).isoformat()
         self.assertIn("needle", self.read(since=since, query="needle"))
         text = self.read(since=since, query="word", limit=20)
         self.assertEqual(text.count("(id=R"), 20)
