@@ -53,10 +53,14 @@ def make_backend(config: Dict, data_dir: str) -> Backend:
     from .install import Installer, prune_versions
 
     hub_url = str(config.get("hub_url") or "")
-    try:
-        ret_days = max(0, int(config.get("message_retention_days") or 0))
-    except (TypeError, ValueError):
-        ret_days = 0
+    raw_ret = config.get("archive_retention_days") if "archive_retention_days" in config else None
+    if raw_ret is None or raw_ret == "":
+        ret_days: Optional[int] = None  # use unified default (30 days)
+    else:
+        try:
+            ret_days = max(0, min(3650, int(raw_ret)))
+        except (TypeError, ValueError):
+            ret_days = None
     if hub_url.strip():  # through AgentWechat (hub.py): the program is not fetched nor run (the address as written)
         threading.Thread(target=prune_versions, args=(os.path.join(data_dir, "native"),),
                          name="matewechat-prune", daemon=True).start()
@@ -129,7 +133,22 @@ def media_tools(app) -> Dict:
             lines.append("还在下载，稍后再查一次。")
         from openmate_core import spill
 
-        return spill.spill_if_large("\n".join(lines), header="微信媒体消息（id=%s）" % mid, tz=getattr(app, "tz", None))
+        acct = getattr(app, "account", None)
+        acct_id = str(
+            (getattr(acct, "id", "") if acct is not None else "")
+            or getattr(app, "_owner", "")
+            or (app.store.meta_get("account_id") if getattr(app, "store", None) is not None else "")
+            or ""
+        ).strip()
+        chat_id = str(ev.get("chat") or "").strip()
+        return spill.spill_if_large(
+            "\n".join(lines),
+            header="微信媒体消息（id=%s）" % mid,
+            tz=getattr(app, "tz", None),
+            account_id=acct_id,
+            chat_id=chat_id,
+            tool_name=CONNECTOR_ID + "_messages",
+        )
 
     return {MEDIA_TOOL: (schema, run)}
 

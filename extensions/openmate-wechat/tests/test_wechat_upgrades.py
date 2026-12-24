@@ -62,7 +62,7 @@ class _HubHarnessBase(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix="om-wx-upg-")
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def make_harness(self, config=None, retention_days=0):
+    def make_harness(self, config=None, retention_days=None):
         cfg = dict(config or {})
         h = Harness(
             self,
@@ -138,13 +138,14 @@ class SafetyFoundationUpgradeTest(_HubHarnessBase):
         h.app.m_logout({})
         self.assertEqual(h.app.creds, "none")
 
-        # Native mode keeps 100% legacy defaults.
+        # Native mode keeps legacy account switch on fresh un-locked dirs, while still enforcing confirm_scopes.
         nb = wb.WeChatBackend(None, os.path.join(self.dir, "native_only"))
         self.addCleanup(nb.close)
         self.assertFalse(nb.forbids_account_switch)
         self.assertFalse(nb.supports_client_id)
         self.assertEqual(nb.backend_id, "default")
-        self.assertIsNone(nb.write_policy())
+        self.assertIsNotNone(nb.write_policy())
+        self.assertTrue(nb.write_policy().require_confirm_scope)
 
     def test_hub_write_journal_deterministic_key_needs_review_uncertain_zero_resend_and_echo_reconcile(self):
         h = self.make_harness()
@@ -314,8 +315,8 @@ class RecalledArchiveUpgradeTest(_HubHarnessBase):
             )
         )
 
-        # 1. Independent recalled_archive holds the sanitized original.
-        recs = h.app.backend.recalled_messages("wxid_alice")
+        # 1. Independent recalled_archive holds the sanitized original (accessible ONLY via controlled list_recalled).
+        recs = h.app.backend.list_recalled("wxid_alice", account_id="wxid_me", caller="owner_manual")
         self.assertEqual(len(recs), 1)
         rec = recs[0]
         self.assertEqual(rec["chat_id"], "wxid_alice")
@@ -344,30 +345,25 @@ class RecalledArchiveUpgradeTest(_HubHarnessBase):
         self.assertNotIn("明天价格改成 998", json.dumps(kb, ensure_ascii=False))
         self.assertEqual(h.app.store.runs_in_state(["running", "answered"]), [])
 
-        # 3. Explicit read-only query via matewechat_messages(recalled_only=True) exposes it cleanly.
+        # 3. Generic matewechat_messages tool MUST NOT expose recalled_only and MUST reject any attempt to read it.
         schemas = {t["name"]: t for t in toolmod.read_tools(h.app)}
-        self.assertIn("recalled_only", schemas["matewechat_messages"]["input_schema"]["properties"])
-        rec_out = toolmod.call_tool(h.app, {
-            "name": "matewechat_messages",
-            "args": {"chat": "wxid_alice", "recalled_only": True, "query": "998"},
-        })["text"]
-        self.assertIn("已撤回消息留底", rec_out)
-        self.assertIn("明天价格改成 998", rec_out)
-        self.assertNotIn("supersecret_tok_12345", rec_out)
-
-        # Non-matching query returns empty notice.
-        empty_out = toolmod.call_tool(h.app, {
-            "name": "matewechat_messages",
-            "args": {"chat": "wxid_alice", "recalled_only": True, "query": "不存在的词"},
-        })["text"]
-        self.assertIn("没有找到已撤回消息留底", empty_out)
-
-        # Invalid type for recalled_only is rejected.
-        with self.assertRaises(RPCError):
+        self.assertNotIn("recalled_only", schemas["matewechat_messages"]["input_schema"]["properties"])
+        with self.assertRaises(RPCError) as e_forbid:
             toolmod.call_tool(h.app, {
                 "name": "matewechat_messages",
-                "args": {"chat": "wxid_alice", "recalled_only": "yes"},
+                "args": {"chat": "wxid_alice", "recalled_only": True, "query": "998"},
             })
+        self.assertEqual(e_forbid.exception.code, "forbidden")
+
+        # Non-matching query via controlled owner_manual method returns empty list.
+        self.assertEqual(
+            h.app.backend.list_recalled("wxid_alice", account_id="wxid_me", caller="owner_manual", query="不存在的词"),
+            [],
+        )
+
+        # Non-owner caller is rejected.
+        with self.assertRaises(BackendError):
+            h.app.backend.list_recalled("wxid_alice", account_id="wxid_me", caller="agent")
 
     def test_native_recall_xml_archives_original_and_retention_prunes(self):
         b = wb.WeChatBackend(None, os.path.join(self.dir, "native_rec"))
@@ -383,24 +379,25 @@ class RecalledArchiveUpgradeTest(_HubHarnessBase):
             "event": "message", "origin": "live", "id": "5001", "chat": GROUP, "group": True,
             "sender": "wxid_bob", "mine": False, "type": "TEXT", "wire_type": 1,
             "text": "原生模式发错的一句话", "at": now_i - 20, "quotable": True,
+            "content": "原生模式发错的一句话",
         }, got.append, "wxid_me")
         self.assertEqual(len(got), 1)
 
-        # Native wire_type=10002 revokemsg notification targeting 5001.
+        # Production native wire_type=10002 recall event shape: empty content + explicit recalled_id from Rust.
         b._on_event({
             "event": "message", "origin": "live", "id": "5002", "chat": GROUP, "group": True,
             "sender": "wxid_bob", "mine": False, "type": "SYSTEM", "wire_type": 10002,
-            "text": "[撤回了一条消息]", "at": now_i - 5,
-            "content": "<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>5001</newmsgid></revokemsg></sysmsg>",
+            "text": "[撤回了一条消息]", "at": now_i - 5, "content": "", "recalled_id": "5001",
         }, got.append, "wxid_me")
 
-        # Main message tombstoned; original archived in recalled_archive.
+        # Main message tombstoned (with content cleared); original archived in recalled_archive.
         row_5001, _ = b.store.message("5001")
         self.assertEqual(row_5001["type"], "SYSTEM")
         self.assertEqual(row_5001["text"], "[撤回了一条消息]")
+        self.assertEqual(row_5001.get("content", ""), "")
         self.assertTrue(row_5001.get("recalled"))
 
-        recs = b.recalled_messages(GROUP)
+        recs = b.list_recalled(GROUP, account_id="wxid_me", caller="owner_manual")
         self.assertEqual(len(recs), 1)
         self.assertEqual(recs[0]["message_id"], "5001")
         self.assertEqual(recs[0]["sender_name"], "鲍勃")
@@ -408,13 +405,14 @@ class RecalledArchiveUpgradeTest(_HubHarnessBase):
 
         # Retention pruning deletes expired records while keeping fresh ones.
         b.store.add_recalled(
-            GROUP, "4000", sender_id="wxid_bob", sender_name="鲍勃",
+            GROUP, "4000", account_id="wxid_me", sender_id="wxid_bob", sender_name="鲍勃",
             original_text="40天前的撤回", original_at=now_i - 40 * 86400, recalled_at=now_i - 40 * 86400,
         )
-        self.assertEqual(len(b.recalled_messages(GROUP)), 2)
+        # Unified cutoff already hides the 40-day-old record even before pruning runs!
+        self.assertEqual([r["message_id"] for r in b.list_recalled(GROUP, account_id="wxid_me", caller="owner_manual")], ["5001"])
         pruned = b.prune_retention(retention_days=30, now=float(now_i))
         self.assertGreaterEqual(pruned, 1)
-        remaining = [r["message_id"] for r in b.recalled_messages(GROUP)]
+        remaining = [r["message_id"] for r in b.list_recalled(GROUP, account_id="wxid_me", caller="owner_manual")]
         self.assertEqual(remaining, ["5001"])
 
 
@@ -739,6 +737,7 @@ class HealthAndWakeUpgradeTest(_HubHarnessBase):
         self.assertIn("探活通过", status_text)
 
         # Case D: Long silent gap (both clocks +120s) detected by idle check_wake_idle -> recycles SSE & catches up!
+        link.wake.record_stream_activity()
         streams_before = self.hub.streams
         clock["wall"] += 120.0
         clock["mono"] += 120.0

@@ -23,7 +23,12 @@ class FakeHub:
         self.me = me
         self.authenticated = True
         self.connection: Optional[str] = None  # override account_obj()["connection"] when set
+        self.connection_omit = False  # when True, omit "connection" key from account_obj()
         self.health_fail = 0  # HTTP status for GET /health when > 0 (e.g. 503); -1 closes connection
+        self.health_body: Any = None  # custom JSON body for HTTP 200 GET /health (e.g. {"status": "unhealthy"})
+        self.send_http_status = 0  # when > 0, POST /sends returns this HTTP error status (e.g. 408)
+        self.send_no_server_id = False  # when True, accepted sends omit serverId (tests synthetic-ID rejection)
+        self.on_upload_done: Optional[Any] = None  # optional hook called right after /uploads succeeds
         self.accounts_extra: List[dict] = []
         self.cv = threading.Condition()
         self.events: List[dict] = []
@@ -173,6 +178,8 @@ class FakeHub:
                         return
                     if hub.health_fail > 0:
                         return self._err(hub.health_fail, "unhealthy")
+                    if hub.health_body is not None:
+                        return self._json(200, hub.health_body)
                     return self._json(200, {"status": "ok"})
                 if self.headers.get("Authorization") != "Bearer " + hub.token:
                     return self._err(401, "unauthorized")
@@ -289,6 +296,8 @@ class FakeHub:
                         return self._err(400, "invalid_upload")
                     uid = "src_%d" % next(hub._ids)
                     hub.uploads[uid] = part
+                    if callable(hub.on_upload_done):
+                        hub.on_upload_done()
                     return self._json(201, {"id": uid, "name": part["name"], "mimeType": part["mime"],
                                             "size": len(part["data"])})
                 if rest == ["sends"]:
@@ -347,6 +356,8 @@ class FakeHub:
                 key = self.headers.get("Idempotency-Key") or ""
                 if not key:
                     return self._err(400, "idempotency_key_required")
+                if hub.send_http_status > 0:
+                    return self._err(hub.send_http_status, "request_timeout" if hub.send_http_status == 408 else "http_err")
                 if hub.send_outcome == "refuse":
                     return self._err(400, "invalid_thread")
                 if hub.gone_members and set((body.get("mentions") or {}).get("userIds") or []) & hub.gone_members:
@@ -378,7 +389,7 @@ class FakeHub:
                         if hub.echo_first:
                             hub.push("message.committed", echo)
                             time.sleep(0.3)
-                        s.update(state="accepted", serverId=m["serverId"], localMessageId=m["id"])
+                        s.update(state="accepted", serverId=(None if hub.send_no_server_id else m["serverId"]), localMessageId=m["id"])
                         if not hub.echo_first:
                             hub.push("message.committed", echo)
                     else:
@@ -486,7 +497,9 @@ class FakeHub:
 
     def account_obj(self) -> dict:
         conn = self.connection if self.connection is not None else ("online" if self.authenticated else "disconnected")
-        return {"id": self.account, "alias": "me", "authenticated": self.authenticated,
-                # AgentWechat's own values (wechat-core runtime.rs account_status): online, reconnecting, disconnected
-                "connection": conn,
-                "ownUsername": self.me if self.authenticated else None}
+        obj = {"id": self.account, "alias": "me", "authenticated": self.authenticated,
+               "ownUsername": self.me if self.authenticated else None}
+        if not self.connection_omit:
+            # AgentWechat's own values (wechat-core runtime.rs account_status): online, reconnecting, disconnected
+            obj["connection"] = conn
+        return obj

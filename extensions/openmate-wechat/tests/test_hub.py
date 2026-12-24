@@ -950,15 +950,20 @@ class RecallOperationTest(unittest.TestCase):
                                         "mine": True, "sender": self.backend.me, "at": int(time.time())})
 
     def test_recall_submits_once_and_follows_the_returned_operation(self):
+        online_acct = {"id": "account-1", "authenticated": True, "ownUsername": "wxid_me", "connection": "online"}
         pending = {"id": "op-1", "state": "queued"}
-        self.client.call.side_effect = [pending, dict(pending, state="succeeded"), pending,
-                                        dict(pending, state="failed", result={"remoteOutcome": "rejected"})]
+        self.client.call.side_effect = [
+            online_acct, pending, dict(pending, state="succeeded"),
+            online_acct, pending, dict(pending, state="failed", result={"remoteOutcome": "rejected"}),
+        ]
         with patch.object(wh.time, "sleep"):
             self.backend.recall(self.chat, self.mid)
         with patch.object(wh.time, "sleep"), self.assertRaises(BackendError) as err:
             self.backend.recall(self.chat, self.mid)
         self.assertEqual(err.exception.kind, "rejected")
-        post, get, post_again, get_again = self.client.call.call_args_list
+        pre1, post, get, pre2, post_again, get_again = self.client.call.call_args_list
+        self.assertEqual(pre1.args, ("GET", "/v1/accounts/account-1"))
+        self.assertEqual(pre2.args, ("GET", "/v1/accounts/account-1"))
         self.assertEqual(post.args, ("POST", "/v1/accounts/account-1/messages/msg%3Awith%2Fslash/recall",
                                      {"serverId": self.mid}))
         self.assertEqual(get.args, ("GET", "/v1/accounts/account-1/operations/op-1"))
@@ -967,12 +972,14 @@ class RecallOperationTest(unittest.TestCase):
         self.assertEqual(get.args, get_again.args)
 
     def test_recall_polling_shares_the_post_deadline(self):
-        self.client.call.return_value = {"id": "op-1", "state": "queued"}
+        online_acct = {"id": "account-1", "authenticated": True, "ownUsername": "wxid_me", "connection": "online"}
+        self.client.call.side_effect = [online_acct, {"id": "op-1", "state": "queued"}, {"id": "op-1", "state": "queued"}]
         with patch.object(wh.time, "monotonic", side_effect=(0.0, 0.5, 0.75, 2.9, 3.0)), \
                 patch.object(wh.time, "sleep"), self.assertRaises(BackendError) as err:
             self.backend.recall(self.chat, self.mid)
         self.assertEqual(err.exception.kind, "timeout")
-        self.assertEqual([c.kwargs["timeout"] for c in self.client.call.call_args_list], [3.0, 2.25])
+        # First call is the preflight account check (timeout=3.0), followed by POST (3.0) and poll GET (2.25).
+        self.assertEqual([c.kwargs["timeout"] for c in self.client.call.call_args_list[1:]], [3.0, 2.25])
 
     def test_message_recall_reports_an_unreachable_hub(self):
         self.client.call.side_effect = wh.HubDown("ConnectionRefusedError")

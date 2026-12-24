@@ -364,6 +364,14 @@
         "description": "私聊和文件传输助手会进知识库；群聊默认不进（群里其他人没同意被记录）。公众号和服务号从不进。",
         "default": false
       },
+      "archive_retention_days": {
+        "type": "integer",
+        "title": "本地留底与原始帧保留天数",
+        "description": "本机独立留底（已撤回消息留底与原始消息帧）保留多少天，1 到 3650，默认 30 天；填 0 表示关闭留底与原始帧保留（立即清理已有记录且不再留存）。不影响主聊天记录。",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3650
+      },
       "voice_to_text": {
         "type": "string",
         "title": "语音转文字命令（可选）",

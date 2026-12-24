@@ -51,6 +51,7 @@ NO_VOICE_COMMAND = "没有转文字：设置里没有配语音转文字命令"
 FRAME_WAIT = 30.0
 RECORD_LINES = 60
 RECORD_CHARS = 4000
+RECORD_FULL_CHARS = 512 << 10  # 512 KiB safety ceiling when rendering full forwarded records for spill-to-disk
 WORKERS = 2
 KINDS = ("image", "voice", "video", "file")
 MEDIA_CACHE = "cache/media"  # Persona excludes the top-level cache directory from upgrade backups
@@ -129,13 +130,18 @@ def find_ffmpeg() -> str:
 # ---------------------------------------------------------------- text
 
 
-def record_text(media: dict) -> str:
-    """A forwarded chat record as lines: "[聊天记录] title（n 条）：" then "who（when）：text"."""
+def record_text(media: dict, *, full: bool = False) -> str:
+    """A forwarded chat record as lines: "[聊天记录] title（n 条）：" then "who（when）：text".
+
+    When full=True, preserves all items and full text (bounded only by RECORD_FULL_CHARS) so tool-layer
+    spill-to-disk handles oversized merged forwards losslessly, and explicitly annotates upstream truncation.
+    """
     items = [i for i in media.get("items") or [] if isinstance(i, dict)]
     title = str(media.get("title") or "聊天记录")
     head = "[聊天记录] %s（%d 条）：" % (title, len(items)) if items else "[聊天记录] " + title
     lines = [head]
-    for it in items[:RECORD_LINES]:
+    chosen = items if full else items[:RECORD_LINES]
+    for it in chosen:
         kind = str(it.get("type") or "")
         said = str(it.get("text") or "").strip()
         tag = RECORD_TYPES.get(kind, "[消息]")
@@ -148,15 +154,23 @@ def record_text(media: dict) -> str:
         who = str(it.get("who") or "").strip() or "未知"
         when = str(it.get("when") or "").strip()
         lines.append("%s%s：%s" % (who, "（%s）" % when if when else "", said.replace("\n", " ") or tag or "[消息]"))
-    if len(items) > RECORD_LINES:
+    if not full and len(items) > RECORD_LINES:
         lines.append("……还有 %d 条" % (len(items) - RECORD_LINES))
     if not items and media.get("desc"):
         lines.append(str(media.get("desc")))
+    source_cut = bool(media.get("truncated") or media.get("source_truncated"))
+    if source_cut:
+        lines.append("（注：源合并转发数据本身已被上游截断，以上为上游提供的全部内容）")
     text = "\n".join(lines)
+    if full:
+        if len(text) > RECORD_FULL_CHARS:
+            notice = "\n（注：单条合并转发超过 %d 字节上限，尾部已截断）" % RECORD_FULL_CHARS
+            return text[: max(1, RECORD_FULL_CHARS - len(notice))] + notice
+        return text
     return text if len(text) <= RECORD_CHARS else text[: RECORD_CHARS - 1] + "…"
 
 
-def render(ev: dict, row: Optional[dict]) -> str:
+def render(ev: dict, row: Optional[dict], *, full_record: bool = True) -> str:
     """The message's text with what was fetched: local paths, a voice note's words, or why there is nothing."""
     media = ev.get("media") if isinstance(ev.get("media"), dict) else None
     base = str(ev.get("text") or "")
@@ -164,7 +178,7 @@ def render(ev: dict, row: Optional[dict]) -> str:
         return base
     kind = media.get("kind")
     if kind == "record":
-        return record_text(media)
+        return record_text(media, full=full_record)
     if kind not in KINDS:
         return base
     if kind == "voice" and media.get("ms"):

@@ -27,10 +27,12 @@ class ImageQualityTest(unittest.TestCase):
     def test_posts_an_original_quality_image(self):
         client = Mock(spec=wh.HubClient)
         client.upload.return_value = {"id": "upload_fixture"}
+        online_acct = {"id": "account_fixture", "authenticated": True, "ownUsername": "wxid_fixture", "connection": "online"}
         client.call.side_effect = [
             {"items": [{"id": "account_fixture"}]},
-            {"authenticated": True, "ownUsername": "wxid_fixture"},
-            {"state": "accepted", "serverMessageId": "image_fixture"},
+            online_acct,  # pre-upload preflight check
+            online_acct,  # post-upload preflight check before POST /sends
+            {"state": "accepted", "serverMessageId": "900001"},
         ]
         link = wh.HubLink(client)
         link.start()
@@ -39,7 +41,7 @@ class ImageQualityTest(unittest.TestCase):
             path.write_bytes(PNG)
             sent = link._op_send_image(2, chat=GROUP, path=str(path), key="om-fixture")
 
-        self.assertEqual(sent["message_id"], "image_fixture")
+        self.assertEqual(sent["message_id"], "900001")
         client.call.assert_called_with("POST", "/v1/accounts/account_fixture/sends",
                                        {"threadId": GROUP, "kind": "image", "sourceId": "upload_fixture",
                                         "imageQuality": "original"}, headers={"Idempotency-Key": "om-fixture"},
