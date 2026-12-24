@@ -457,6 +457,34 @@ pub fn record_items(record: &str) -> Vec<Value> {
     out
 }
 
+/// Extract the recalled target message server id from a wire_type=10002 `<revokemsg>` XML body.
+/// Prefers `<newmsgid>` over `<msgid>`; returns None when absent, zero, or invalid.
+pub fn revoked_id(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
+        return None;
+    }
+    let xml = match trimmed.find('<') {
+        Some(idx) => &trimmed[idx..],
+        None => return None,
+    };
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let revoke = element(&doc, "revokemsg")?;
+    for tag in ["newmsgid", "msgid"] {
+        if let Some(val) = xml_text(revoke, &[tag]) {
+            let clean = val.trim();
+            if !clean.is_empty()
+                && clean != "0"
+                && clean.len() <= 64
+                && !clean.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The message event for OpenMate, and what a quote of it needs (text messages only).
 pub fn normalize(raw: &Raw, own: &str, origin: &str) -> (Value, Option<Quotable>) {
     let group = is_group(raw.chat);
@@ -510,6 +538,11 @@ pub fn normalize(raw: &Raw, own: &str, origin: &str) -> (Value, Option<Quotable>
         "content": if raw.message_type == 1 { body.as_str() } else { "" },
         "msgsource": if raw.message_type == 1 { raw.msgsource.unwrap_or("") } else { "" },
     });
+    if raw.message_type == 10002 {
+        if let Some(target_id) = revoked_id(&body) {
+            event["recalled_id"] = Value::String(target_id);
+        }
+    }
     if let Some(media) = media_info(raw.message_type, &body) {
         event["media"] = media;
     }
@@ -906,5 +939,40 @@ mod tests {
         assert!(render_mentions("x", &[("a,b".into(), "x".into())]).is_err());
         let (t, _) = render_mentions("x", &[("wxid_b".into(), "bad\nname".into())]).unwrap();
         assert_eq!(t, "@wxid_b\u{2005}x");
+    }
+
+    #[test]
+    fn recall_10002_extracts_newmsgid_and_keeps_content_empty() {
+        let xml = "<sysmsg type=\"revokemsg\"><revokemsg><session>wxid_bob</session><msgid>11111</msgid><newmsgid>888888999999</newmsgid><replacemsg><![CDATA[\"Bob\"撤回了一条消息]]></replacemsg></revokemsg></sysmsg>";
+        let (e, q) = normalize(&raw("wxid_bob", "wxid_bob", false, 10002, xml, None), "wxid_me", "live");
+        assert_eq!(e["type"], "SYSTEM");
+        assert_eq!(e["wire_type"], 10002);
+        assert_eq!(e["text"], "[撤回了一条消息]");
+        assert_eq!(e["recalled_id"], "888888999999");
+        assert_eq!(e["content"], "", "raw XML must never leak into content");
+        assert!(q.is_none());
+    }
+
+    #[test]
+    fn recall_10002_group_envelope_and_msgid_fallback() {
+        let group_xml = "wxid_bob:\n<sysmsg type=\"revokemsg\"><revokemsg><session>1@chatroom</session><msgid>555666</msgid><newmsgid>0</newmsgid></revokemsg></sysmsg>";
+        let (e, _) = normalize(&raw("1@chatroom", "1@chatroom", false, 10002, group_xml, None), "wxid_me", "live");
+        assert_eq!(e["sender"], "wxid_bob");
+        assert_eq!(e["recalled_id"], "555666", "falls back to <msgid> when <newmsgid> is 0");
+        assert_eq!(e["content"], "");
+
+        let only_msgid = "<revokemsg><msgid>777888</msgid></revokemsg>";
+        assert_eq!(revoked_id(only_msgid).as_deref(), Some("777888"));
+
+        // Non-revoke or malformed 10002 payload: omitted cleanly, never panics or leaks content.
+        let other = "<sysmsg type=\"pat\"><pat><fromusername>wxid_bob</fromusername></pat></sysmsg>";
+        let (e2, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 10002, other, None), "wxid_me", "live");
+        assert!(e2.get("recalled_id").is_none());
+        assert_eq!(e2["content"], "");
+
+        let malformed = "<revokemsg><newmsgid>not closed";
+        let (e3, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 10002, malformed, None), "wxid_me", "live");
+        assert!(e3.get("recalled_id").is_none());
+        assert_eq!(e3["content"], "");
     }
 }
