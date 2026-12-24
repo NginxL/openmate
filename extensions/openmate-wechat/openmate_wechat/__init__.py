@@ -53,17 +53,22 @@ def make_backend(config: Dict, data_dir: str) -> Backend:
     from .install import Installer, prune_versions
 
     hub_url = str(config.get("hub_url") or "")
+    try:
+        ret_days = max(0, int(config.get("message_retention_days") or 0))
+    except (TypeError, ValueError):
+        ret_days = 0
     if hub_url.strip():  # through AgentWechat (hub.py): the program is not fetched nor run (the address as written)
         threading.Thread(target=prune_versions, args=(os.path.join(data_dir, "native"),),
                          name="matewechat-prune", daemon=True).start()
         return WeChatBackend(None, data_dir, ack_text=str(config.get("agent_ack_reaction") or ""),
-                             voice_cmd=str(config.get("voice_to_text") or ""), hub_url=hub_url)
+                             voice_cmd=str(config.get("voice_to_text") or ""), hub_url=hub_url,
+                             retention_days=ret_days)
 
     inst = Installer(data_dir, str(config.get("native_path") or ""))
     inst.start()  # in the background: the extension answers the hub meanwhile
     # path(wait): waits that long for a download in progress
     return WeChatBackend(inst.path, data_dir, ack_text=str(config.get("agent_ack_reaction") or ""),
-                         voice_cmd=str(config.get("voice_to_text") or ""))
+                         voice_cmd=str(config.get("voice_to_text") or ""), retention_days=ret_days)
 
 
 def archive_chat(chat_id: str, chat, config: Dict) -> Optional[bool]:
@@ -122,7 +127,9 @@ def media_tools(app) -> Dict:
         lines = [text]
         if st is not None and st.get("state") == "pending":
             lines.append("还在下载，稍后再查一次。")
-        return "\n".join(lines)
+        from openmate_core import spill
+
+        return spill.spill_if_large("\n".join(lines), header="微信媒体消息（id=%s）" % mid, tz=getattr(app, "tz", None))
 
     return {MEDIA_TOOL: (schema, run)}
 

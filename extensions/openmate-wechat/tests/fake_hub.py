@@ -22,6 +22,8 @@ class FakeHub:
         self.account = account
         self.me = me
         self.authenticated = True
+        self.connection: Optional[str] = None  # override account_obj()["connection"] when set
+        self.health_fail = 0  # HTTP status for GET /health when > 0 (e.g. 503); -1 closes connection
         self.accounts_extra: List[dict] = []
         self.cv = threading.Condition()
         self.events: List[dict] = []
@@ -165,6 +167,13 @@ class FakeHub:
                 else:
                     body = self._body() if method == "POST" else None
                 hub.requests.append((method, urllib.parse.unquote(u.path), body, dict(self.headers), q))
+                if u.path == "/health" and method == "GET":
+                    if hub.health_fail == -1:
+                        self.close_connection = True
+                        return
+                    if hub.health_fail > 0:
+                        return self._err(hub.health_fail, "unhealthy")
+                    return self._json(200, {"status": "ok"})
                 if self.headers.get("Authorization") != "Bearer " + hub.token:
                     return self._err(401, "unauthorized")
                 parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/")]
@@ -476,7 +485,8 @@ class FakeHub:
         return H
 
     def account_obj(self) -> dict:
+        conn = self.connection if self.connection is not None else ("online" if self.authenticated else "disconnected")
         return {"id": self.account, "alias": "me", "authenticated": self.authenticated,
                 # AgentWechat's own values (wechat-core runtime.rs account_status): online, reconnecting, disconnected
-                "connection": "online" if self.authenticated else "disconnected",
+                "connection": conn,
                 "ownUsername": self.me if self.authenticated else None}

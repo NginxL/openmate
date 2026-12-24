@@ -69,8 +69,94 @@ CATCH_UP_EACH = 50
 MEMBERS_MOST = 3000
 RECORD_MOST = 4000  # a forwarded chat record's text, as matewechat-native's
 ID_MOST = 512
+WAKE_CLOCK_JUMP_S = 30.0  # wall-clock vs monotonic drift indicating host sleep/wake
+WAKE_SILENT_GAP_S = 90.0  # prolonged silence well beyond AgentWechat's 15 s SSE keepalive
 TOKEN = re.compile(r"^[\x21-\x7e]{16,1024}$")  # printable ASCII, no spaces: what the hub issues
 HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")  # a host name
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _client_id_from_key(key: str) -> str:
+    """Extract deterministic UUIDv5 client_id from an 'om-<uuid>' Idempotency-Key ('' for random keys)."""
+    if isinstance(key, str) and key.startswith("om-"):
+        rest = key[3:]
+        if _UUID_RE.fullmatch(rest):
+            return rest
+    return ""
+
+
+class WakeDetector:
+    """Detect macOS sleep/wake via monotonic-vs-wall clock jump or prolonged silence."""
+
+    def __init__(
+        self,
+        *,
+        jump_threshold: float = WAKE_CLOCK_JUMP_S,
+        gap_threshold: float = WAKE_SILENT_GAP_S,
+        wall_clock: Callable[[], float] = time.time,
+        mono_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.jump_threshold = float(jump_threshold)
+        self.gap_threshold = float(gap_threshold)
+        self._wall = wall_clock
+        self._mono = mono_clock
+        self._mu = threading.Lock()
+        self._last_wall = float(self._wall())
+        self._last_mono = float(self._mono())
+        self.pending = False
+        self.wake_events = 0
+        self.last_wake_at = 0.0
+        self.last_jump_s = 0.0
+        self.last_gap_s = 0.0
+        self.last_check_at = 0.0
+        self.last_check_ok: Optional[bool] = None
+
+    def observe(self) -> Optional[dict]:
+        """Record a tick and return event details when a sleep/wake jump or long silent gap occurred."""
+        now_w = float(self._wall())
+        now_m = float(self._mono())
+        with self._mu:
+            dw = now_w - self._last_wall
+            dm = now_m - self._last_mono
+            self._last_wall = now_w
+            self._last_mono = now_m
+            jump = dw - dm
+            gap = max(dw, dm)
+            if abs(jump) >= self.jump_threshold or gap >= self.gap_threshold:
+                self.pending = True
+                self.wake_events += 1
+                self.last_wake_at = now_w
+                self.last_jump_s = jump
+                self.last_gap_s = gap
+                return {"at": now_w, "jump_s": jump, "gap_s": gap, "count": self.wake_events}
+            return None
+
+    def mark_checked(self, ok: bool) -> None:
+        now_w = float(self._wall())
+        with self._mu:
+            self.last_check_at = now_w
+            self.last_check_ok = bool(ok)
+            if ok:
+                self.pending = False
+
+    def reset(self) -> None:
+        now_w = float(self._wall())
+        now_m = float(self._mono())
+        with self._mu:
+            self._last_wall = now_w
+            self._last_mono = now_m
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._mu:
+            return {
+                "wake_events": self.wake_events,
+                "last_wake_at": self.last_wake_at,
+                "wake_pending": self.pending,
+                "last_wake_check_at": self.last_check_at,
+                "last_wake_check_ok": self.last_check_ok,
+                "last_jump_s": round(self.last_jump_s, 2),
+                "last_gap_s": round(self.last_gap_s, 2),
+            }
 
 
 def is_group(chat_id: str) -> bool:
@@ -291,6 +377,11 @@ class HubClient:
         except (ValueError, UnicodeDecodeError):
             raise HubDown("answer is not JSON")
 
+    def health(self, timeout: float = 5.0) -> dict:
+        """Probe AgentWechat's /health route to verify the local hub is responsive."""
+        ans = self.call("GET", "/health", timeout=timeout)
+        return ans if isinstance(ans, dict) else {"status": "ok"}
+
     def upload(self, path: str, name: str, data: bytes, mime: str, timeout: float = 120.0) -> Any:
         """One file to the hub's /uploads (multipart, the field "file"); its answer (the staged source: its id)."""
         boundary = "openmate-" + os.urandom(12).hex()
@@ -361,7 +452,12 @@ class HubClient:
         try:
             try:
                 conn.request("GET", self.base + path, headers=self._headers(accept="text/event-stream"))
+                live_sock = conn.sock
+                conn._openmate_sock = live_sock  # type: ignore[attr-defined]
                 r = conn.getresponse()
+                resp_sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+                if resp_sock is not None:
+                    conn._openmate_sock = resp_sock  # type: ignore[attr-defined]
             except (OSError, http.client.HTTPException) as e:
                 raise HubDown(type(e).__name__)
             if r.status >= 400:
@@ -401,6 +497,7 @@ class HubClient:
         finally:
             if hold is not None:
                 hold(None)
+            conn._openmate_sock = None  # type: ignore[attr-defined]
             conn.close()
 
 
@@ -432,12 +529,14 @@ def _stuck_doc(raw: str) -> Optional[Tuple[str, str, int, dict]]:
 
 
 class _Listen:
-    """One listen: its stop, and the stream it reads (closed to wake the read)."""
+    """One listen: its stop, and the stream it reads (closed to wake the read or cut short a backoff sleep)."""
 
     def __init__(self) -> None:
         self.stop = threading.Event()
         self.conn: Optional[http.client.HTTPConnection] = None
         self.mu = threading.Lock()
+        self._cv = threading.Condition(self.mu)
+        self._kicked = False
 
     def hold(self, conn: Optional[http.client.HTTPConnection]) -> None:
         with self.mu:
@@ -448,15 +547,48 @@ class _Listen:
 
     def end(self) -> None:
         self.stop.set()
-        with self.mu:
+        with self._cv:
             conn = self.conn
+            self._cv.notify_all()
         if conn is not None:
             self._close(conn)
+
+    def abort_stream(self) -> None:
+        """Close the active SSE socket and wake any backoff wait without ending the listen loop."""
+        with self._cv:
+            self._kicked = True
+            conn = self.conn
+            self._cv.notify_all()
+        if conn is not None:
+            self._close(conn)
+
+    def consume_kick(self) -> bool:
+        with self._cv:
+            was = self._kicked
+            self._kicked = False
+            return was
+
+    def wait(self, seconds: float) -> bool:
+        """Wait up to seconds for stop or kick; returns True when woken early by kick (not stop)."""
+        if type(self.stop) is not threading.Event:
+            self.stop.wait(seconds)
+            return False
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        with self._cv:
+            while not self.stop.is_set() and not self._kicked:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(left)
+            if self.stop.is_set():
+                return False
+            self._kicked = False
+            return True
 
     @staticmethod
     def _close(conn: http.client.HTTPConnection) -> None:
         try:
-            sock = conn.sock
+            sock = conn.sock or getattr(conn, "_openmate_sock", None)
             if sock is not None:
                 sock.shutdown(2)  # wakes a read in another thread
         except OSError:
@@ -493,6 +625,24 @@ class HubLink:
         # listens of this link (a reconnect makes a new one), and handed to the backend to keep across restarts
         # ("stuck" events, given back to _op_listen), so no listen's catch-up ever moves the cursor past it
         self._stuck: Optional[Tuple[str, str, int, dict]] = None
+        # Client IDs bound to confirmed/settled sends for passive write_journal echo convergence.
+        self._own_client_by_id: Dict[str, str] = {}
+        # Three-segment health metrics & macOS sleep/wake detector.
+        self.wake = WakeDetector()
+        self._local_state = "disconnected"  # connected | reconnecting | disconnected | closed
+        self._stream_open = False
+        self._streams_opened = 0
+        self._sse_reconnects = 0
+        self._last_event_at = 0.0
+        self._last_data_event_at = 0.0
+        self._last_health_ok_at = 0.0
+        self._last_health_error = ""
+        self._upstream_state = "unknown"  # online | connection_unavailable | disconnected | signed_out | reconnecting | unknown
+        self._cursor_current = -1
+        self._cursor_head = -1
+        self._cursor_expired = False
+        self._cursor_expired_count = 0
+        self._last_sync_at = 0.0
 
     # ---------------------------------------------------------------- life
 
@@ -518,12 +668,16 @@ class HubLink:
             raise NativeError("config", "这个 AgentWechat 访问密钥能读 %d 个账号：请发一个只限一个账号的密钥（--accounts）"
                               % len(items))
         self.account = str(chosen[0]["id"])
+        self.wake.reset()
         with self._mu:
             self._alive = True
+            self._local_state = "connected"
 
     def close(self) -> None:
         with self._mu:
             self._alive = False
+            self._stream_open = False
+            self._local_state = "closed"
             listens = list(self._listens.values())
             self._listens.clear()
             subs = list(self._subs.values())
@@ -561,7 +715,12 @@ class HubLink:
         fn = getattr(self, "_op_" + op, None)
         if fn is None:
             raise NativeError("unsupported", "AgentWechat 模式不支持 %s" % op)
-        if self.foreign and op not in ("hello", "restore", "logout", "stop", "listen"):
+        if self.foreign and self.wake.pending and op in ("send", "send_image", "recall"):
+            ok_w, why_w = self.verify_after_wake(force=True)
+            if not ok_w:
+                raise NativeError("config" if why_w == OTHER_ACCOUNT else "input",
+                                  "休眠唤醒自检未通过：%s" % why_w)
+        if self.foreign and op not in ("hello", "restore", "logout", "stop", "listen", "account_check"):
             raise NativeError("config", OTHER_ACCOUNT)
         try:
             return fn(timeout, **params)
@@ -608,6 +767,134 @@ class HubLink:
     def _op_logout(self, timeout: float, **_: Any) -> dict:
         return {}  # the account stays signed in on the hub: only this extension lets go of it
 
+    def _op_account_check(self, timeout: float, **_: Any) -> dict:
+        """Lightweight account identity & connection status check for verify_identity()."""
+        a = self._get("", timeout=min(timeout, 10))
+        if not isinstance(a, dict):
+            return {"authenticated": False, "own_username": "", "hub_account": self.account, "connection": "unknown"}
+        auth = bool(a.get("authenticated"))
+        own = str(a.get("ownUsername") or "")
+        conn = a.get("connection")
+        up_state = "signed_out" if not auth else (
+            "online" if conn is None or str(conn) in ("online", "connected") else str(conn)
+        )
+        with self._mu:
+            self._upstream_state = up_state
+        return {"authenticated": auth, "own_username": own, "hub_account": self.account, "connection": up_state}
+
+    def probe_health(self, timeout: float = 5.0) -> dict:
+        """Actively probe AgentWechat /health and update local health metrics."""
+        if not self._alive:
+            raise HubDown("closed")
+        try:
+            res = self.client.health(timeout=timeout)
+        except (HubDown, HubError) as e:
+            with self._mu:
+                self._last_health_error = str(e)
+            raise
+        now = time.time()
+        with self._mu:
+            self._last_health_ok_at = now
+            self._last_health_error = ""
+        return res
+
+    def verify_after_wake(self, *, force: bool = False, timeout: float = 5.0) -> Tuple[bool, str]:
+        """When a host sleep/wake jump or prolonged silence occurred, probe /health and verify account binding
+        before allowing writes or catch-up."""
+        ev = self.wake.observe()
+        if ev is None and not self.wake.pending and not force:
+            return True, ""
+        if ev is not None:
+            log.info("detected potential sleep/wake (jump=%.1fs, gap=%.1fs): probing AgentWechat /health and account",
+                     ev["jump_s"], ev["gap_s"])
+        try:
+            self.probe_health(timeout=timeout)
+        except (HubDown, HubError) as e:
+            self.wake.mark_checked(False)
+            with self._mu:
+                self._local_state = "disconnected"
+            return False, "探活 AgentWechat /health 失败（%s）" % e
+        try:
+            self._check_account()
+        except _OtherAccount:
+            self.wake.mark_checked(False)
+            return False, OTHER_ACCOUNT
+        except _SignedOut:
+            self.wake.mark_checked(False)
+            return False, SIGNED_OUT
+        except (HubDown, HubError) as e:
+            self.wake.mark_checked(False)
+            return False, "校验 AgentWechat 账号绑定失败（%s）" % e
+        self.wake.mark_checked(True)
+        with self._mu:
+            if self._alive:
+                self._local_state = "connected"
+        return True, ""
+
+    def check_wake_idle(self) -> Optional[Tuple[bool, str]]:
+        """Called periodically from the idle listen loop: if sleep/wake occurred, run active self-check and
+        recycle any potentially half-open SSE stream immediately."""
+        ev = self.wake.observe()
+        if ev is None and not self.wake.pending:
+            return None
+        ok, why = self.verify_after_wake(force=True)
+        with self._mu:
+            listens = list(self._listens.values())
+            if not ok and self._alive:
+                self._stream_open = False
+                self._local_state = "reconnecting"
+        for li in listens:
+            li.abort_stream()
+        return ok, why
+
+    def health_snapshot(self, *, probe: bool = False) -> Dict[str, Any]:
+        """Return three-segment health metrics + sleep/wake status for matewechat_status."""
+        if probe and self._alive:
+            try:
+                self.probe_health(timeout=3.0)
+            except (HubDown, HubError):
+                pass
+            try:
+                self._check_account()
+            except (_SignedOut, _OtherAccount, HubDown, HubError):
+                pass
+        with self._mu:
+            cur = self._cursor_current
+            head = self._cursor_head
+            lag = max(0, head - cur) if (head >= 0 and cur >= 0) else 0
+            stuck_at = self._stuck[1] if self._stuck is not None else ""
+            bound = self.expect or self.me
+            consistent = (not self.foreign) and bool(self.me) and (not self.expect or self.me == self.expect)
+            return {
+                "openmate_to_hub": {
+                    "state": self._local_state,
+                    "stream_open": self._stream_open,
+                    "last_event_at": self._last_event_at,
+                    "last_data_event_at": self._last_data_event_at,
+                    "sse_reconnects": self._sse_reconnects,
+                    "last_health_ok_at": self._last_health_ok_at,
+                    "last_health_error": self._last_health_error,
+                },
+                "hub_to_wechat": {
+                    "upstream_state": self._upstream_state,
+                    "cursor_current": cur,
+                    "cursor_head": head,
+                    "cursor_lag": lag,
+                    "cursor_expired": self._cursor_expired,
+                    "cursor_expired_count": self._cursor_expired_count,
+                    "stuck_cursor": stuck_at,
+                },
+                "account_sync": {
+                    "bound_account": bound,
+                    "active_account": self.me,
+                    "hub_account": self.account,
+                    "consistent": consistent,
+                    "foreign": self.foreign,
+                    "last_sync_at": self._last_sync_at,
+                },
+                "wake": self.wake.snapshot(),
+            }
+
     def _op_restore(self, timeout: float, **_: Any) -> dict:
         a = self._get("", timeout=min(timeout, 15))
         if not isinstance(a, dict) or not a.get("authenticated") or not a.get("ownUsername"):
@@ -618,6 +905,9 @@ class HubLink:
         self.me = str(a.get("ownUsername"))
         self.expect = self.expect or self.me
         self.foreign = False
+        conn = a.get("connection")
+        with self._mu:
+            self._upstream_state = "online" if conn is None or str(conn) in ("online", "connected") else str(conn)
         name = ""
         try:
             c = self._get("/contacts/" + seg(self.me), timeout=10)
@@ -880,11 +1170,16 @@ class HubLink:
         if not (hub_id or server_id):
             return
         now = time.time()
+        cid = _client_id_from_key(entry[1])
         with self._mu:
             if hub_id:
                 self._own_hub[hub_id] = now
+                if cid:
+                    self._own_client_by_id[hub_id] = cid
             if server_id:
                 self._own_server[server_id] = now
+                if cid:
+                    self._own_client_by_id[server_id] = cid
             entries = self._pending.get(chat, [])
             if entry in entries:
                 entries.remove(entry)  # the backend drops its record on disk once its message is kept
@@ -892,6 +1187,15 @@ class HubLink:
                 if len(d) > 2000:
                     for k, _ in sorted(d.items(), key=lambda kv: kv[1])[:1000]:
                         d.pop(k, None)
+                        self._own_client_by_id.pop(k, None)
+
+    def _client_id_of(self, hub_id: str, server_id: str) -> str:
+        with self._mu:
+            if server_id and server_id in self._own_client_by_id:
+                return self._own_client_by_id[server_id]
+            if hub_id and hub_id in self._own_client_by_id:
+                return self._own_client_by_id[hub_id]
+            return ""
 
     def _known_id(self, hub_id: str, server_id: str) -> bool:
         with self._mu:
@@ -948,6 +1252,13 @@ class HubLink:
             state = str(s.get("state") or "")
             if (hub_id and hub_id == ids[0]) or (server_id and server_id == ids[1]):
                 self._keep_own(hub_id, server_id)
+                cid = _client_id_from_key(entry[1])
+                if cid:
+                    with self._mu:
+                        if hub_id:
+                            self._own_client_by_id[hub_id] = cid
+                        if server_id:
+                            self._own_client_by_id[server_id] = cid
                 self._settle(chat, entry)
                 return True
             if state in ("failed", "cancelled", "unsupported"):
@@ -1088,6 +1399,10 @@ class HubLink:
 
     def _send(self, body: dict, key: str, wait: float,
               before: Optional[Callable[[dict], Optional[dict]]] = None) -> dict:
+        ok, wake_why = self.verify_after_wake()
+        if not ok:
+            log.info("a send was refused before it went out (wake_check_failed)")
+            return {"status": "rejected", "message": "休眠唤醒自检未通过，没有发送：%s" % wake_why}
         try:
             a = self._get("", timeout=10)
             own = str(a.get("ownUsername") or "") if isinstance(a, dict) else ""
@@ -1130,7 +1445,7 @@ class HubLink:
             return {"status": "rejected", "message": "已退出登录，没有发送"}
         except HubError as e:
             if e.status >= 500:
-                return {"status": "unknown", "message": "AgentWechat 出错了（%s）" % e.code}
+                return {"status": "unknown", "code": "HUB_5XX", "message": "AgentWechat 出错了（%s）" % e.code}
             if e.code in ("auth_required", "profile_keys_missing"):
                 return {"status": "rejected", "message": SIGNED_OUT}
             return {"status": "rejected", "message": "AgentWechat 没有接受：%s" % e.code}
@@ -1142,9 +1457,9 @@ class HubLink:
                 s = self._get("/sends/by-idempotency-key?" + urllib.parse.urlencode({"key": key}), timeout=10)
             except HubError:
                 # not found (yet) is not "not sent": the request may still be on its way in; never sent again
-                return {"status": "unknown", "message": "连不上 AgentWechat，发送结果不确定"}
+                return {"status": "unknown", "code": "HUB_UNREACHABLE", "message": "连不上 AgentWechat，发送结果不确定"}
             except HubDown:
-                return {"status": "unknown", "message": "连不上 AgentWechat，发送结果不确定"}
+                return {"status": "unknown", "code": "HUB_UNREACHABLE", "message": "连不上 AgentWechat，发送结果不确定"}
         deadline = time.time() + wait
         while True:
             state = str(s.get("state") or "") if isinstance(s, dict) else ""
@@ -1153,7 +1468,7 @@ class HubLink:
                 return {"status": "rejected", "message": "微信没有接受这条消息（%s）" % why}
             if state == "needs_review":
                 why = s.get("errorCode") or s.get("reason") or ""
-                return {"status": "unknown", "message": "AgentWechat 说结果要核对（%s）" % why}
+                return {"status": "unknown", "code": "NEEDS_REVIEW", "message": "AgentWechat 说结果要核对（%s）" % why}
             server = str(s.get("serverId") or s.get("serverMessageId") or "") if isinstance(s, dict) else ""
             if state == "accepted" and (server or time.time() > deadline):
                 # WeChat's id is the message's id here (its echo has the same); the hub's own id comes once the
@@ -1163,7 +1478,7 @@ class HubLink:
                     "hub-" + hashlib.sha256(hub_id.encode()).hexdigest()[:32] if hub_id else ""),
                         "created_at": seconds(s.get("createdAt")) or int(time.time()), "hub_id": hub_id}
             if time.time() > deadline or not s.get("id"):
-                return {"status": "unknown", "message": "AgentWechat %d 秒没有确认" % int(wait)}
+                return {"status": "unknown", "code": "HUB_TIMEOUT", "message": "AgentWechat %d 秒没有确认" % int(wait)}
             time.sleep(0.5)
             try:
                 s = self._get("/sends/" + seg(s["id"]), timeout=10)
@@ -1171,6 +1486,9 @@ class HubLink:
                 log.info("a send's state could not be read now: %s", e)
 
     def _op_recall(self, timeout: float, hub_id: str, server_id: str, chat: str = "") -> dict:
+        ok, wake_why = self.verify_after_wake()
+        if not ok:
+            raise NativeGone("休眠唤醒自检未通过，未撤回：%s" % wake_why)
         deadline = time.monotonic() + timeout
         if not hub_id and chat:
             # A send of a moment ago: among the chat's latest messages, looked up within the same budget.
@@ -1241,7 +1559,10 @@ class HubLink:
         head = str((got or {}).get("asOfEventCursor") or "0") if isinstance(got, dict) else "0"
         items = [t for t in (got.get("items") if isinstance(got, dict) else None) or []
                  if isinstance(t, dict) and not t.get("deleted")]
-        return (int(head) if head.isdigit() else 0), items
+        val = int(head) if head.isdigit() else 0
+        with self._mu:
+            self._cursor_head = max(self._cursor_head, val) if val > 0 else max(0, self._cursor_head)
+        return val, items
 
     def _stuck_load(self, gen: int, after: int) -> Tuple[str, int, Optional[dict]]:
         """The event kept as stuck, when it is still ahead of this listen's cursor (this hub account's): its cursor,
@@ -1286,6 +1607,9 @@ class HubLink:
         the log."""
         stop = li.stop
         after = self.cursor_of(saved)
+        with self._mu:
+            if after >= 0:
+                self._cursor_current = after
         backoff = 1.0
         caught_up = -1e9
         # the event that failed the last time it was read, how many times in a row, and that event itself (handled
@@ -1296,6 +1620,13 @@ class HubLink:
             handling = failed_on = ""  # the event being handled now; the one this round failed on
             handling_ev: Optional[dict] = None
             try:
+                ok_wake, wake_why = self.verify_after_wake()
+                if not ok_wake:
+                    if wake_why == OTHER_ACCOUNT:
+                        raise _OtherAccount()
+                    if wake_why == SIGNED_OUT:
+                        raise _SignedOut()
+                    raise HubDown(wake_why)
                 self._check_account()
                 head, _ = self._head()
                 if after < 0 or after > head:
@@ -1311,6 +1642,10 @@ class HubLink:
                         stuck_at, stuck, stuck_ev = "", 0, None
                         self._stuck_keep(gen, stop, "", 0, None)
                     after = self._catch_up(gen, stop)
+                    with self._mu:
+                        self._cursor_current = after
+                        self._cursor_expired = False
+                        self._last_sync_at = time.time()
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                 began = time.monotonic()
                 taken = float("inf")  # when this stream was taken (wall clock): nothing is live before it is
@@ -1322,16 +1657,41 @@ class HubLink:
                         return
                     if eid == OPEN:
                         taken = time.time()
+                        with self._mu:
+                            self._stream_open = True
+                            self._local_state = "connected"
+                            self._last_event_at = taken
+                            self._streams_opened += 1
+                            if self._streams_opened > 1:
+                                self._sse_reconnects += 1
                         self._emit(gen, {"event": "link", "up": True})
                         continue
                     if eid == KEEPALIVE:
+                        with self._mu:
+                            self._last_event_at = time.time()
+                        if self.wake.observe() is not None or self.wake.pending:
+                            raise HubDown("检测到休眠唤醒，重建实时连接")
                         # The worker emits no success after a failed tick. A quiet, still-open stream lets us
                         # clear the soft down after a while without treating the account's reported status as proof.
                         if (soft_down_at is not None and not self.foreign
                                 and time.monotonic() - soft_down_at >= SOFT_DOWN_RETRY):
                             soft_down_at = None
+                            with self._mu:
+                                self._upstream_state = "online"
                             self._emit(gen, {"event": "link", "up": True})
                         continue
+                    now_ev = time.time()
+                    with self._mu:
+                        self._last_event_at = now_ev
+                        self._last_data_event_at = now_ev
+                    if self.wake.observe() is not None or self.wake.pending:
+                        ok_w, wake_w = self.verify_after_wake(force=True)
+                        if not ok_w:
+                            if wake_w == OTHER_ACCOUNT:
+                                raise _OtherAccount()
+                            if wake_w == SIGNED_OUT:
+                                raise _SignedOut()
+                            raise HubDown(wake_w)
                     try:
                         ev = json.loads(data)
                     except ValueError:
@@ -1346,8 +1706,12 @@ class HubLink:
                     if signal == "disconnected":
                         disconnected = True
                         soft_down_at = None
+                        with self._mu:
+                            self._upstream_state = "disconnected"
                         self._emit(gen, {"event": "link", "up": False, "why": "AgentWechat 断开了与微信的连接"})
                     elif signal == "connection_unavailable" and not disconnected:
+                        with self._mu:
+                            self._upstream_state = "connection_unavailable"
                         if soft_down_at is None:
                             self._emit(gen, {"event": "link", "up": False, "why": "AgentWechat 暂时连不上微信，正在重连"})
                         soft_down_at = time.monotonic()
@@ -1356,8 +1720,20 @@ class HubLink:
                             or (soft_down_at is not None and signal in ("activity", "push_connected"))):
                         disconnected = False
                         soft_down_at = None
+                        with self._mu:
+                            self._upstream_state = "online"
                         self._emit(gen, {"event": "link", "up": True})
+                    elif not self.foreign and signal in ("activity", "push_connected"):
+                        with self._mu:
+                            if self._upstream_state in ("unknown", "reconnecting"):
+                                self._upstream_state = "online"
                     after = int(cur)
+                    with self._mu:
+                        self._cursor_current = after
+                        if after > self._cursor_head:
+                            self._cursor_head = after
+                        self._cursor_expired = False
+                        self._last_sync_at = time.time()
                     self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                     handling, handling_ev = "", None
                     if stuck_at and after >= int(stuck_at):
@@ -1374,6 +1750,8 @@ class HubLink:
                             # nothing listened): signed in again since and connected, as the account says now
                             disconnected = False
                             soft_down_at = None
+                            with self._mu:
+                                self._upstream_state = "online"
                             log.info("a disconnect from before this stream was that sign-out's: the link is up")
                             self._emit(gen, {"event": "link", "up": True})
                     if time.monotonic() - began > 60:
@@ -1383,6 +1761,10 @@ class HubLink:
             except _OtherAccount:
                 reason = OTHER_ACCOUNT
             except HubError as e:
+                if e.code == "event_cursor_expired":
+                    with self._mu:
+                        self._cursor_expired = True
+                        self._cursor_expired_count += 1
                 if e.code == "event_cursor_expired" and time.monotonic() - caught_up > CATCH_UP_EVERY:
                     caught_up = time.monotonic()  # once a minute at most: a log that keeps expiring backs off
                     log.warning("AgentWechat no longer has events after %s: catching up from the chat list", after)
@@ -1396,7 +1778,14 @@ class HubLink:
                                         "(the log no longer has it)", stuck_at, stuck)
                             stuck_at, stuck, stuck_ev = "", 0, None
                             self._stuck_keep(gen, stop, "", 0, None)
+                        ok_cw, why_cw = self.verify_after_wake()
+                        if not ok_cw:
+                            raise HubDown(why_cw)
                         after = self._catch_up(gen, stop)
+                        with self._mu:
+                            self._cursor_current = after
+                            self._cursor_expired = False
+                            self._last_sync_at = time.time()
                         self._emit(gen, {"event": "cursor", "cursor": "%s:%d" % (self.account, after)})
                         continue
                     except (HubError, HubDown) as e2:
@@ -1423,6 +1812,10 @@ class HubLink:
                 failed_on = handling  # handling an event failed unexpectedly: counted as one too
             if stop.is_set():
                 return
+            with self._mu:
+                self._stream_open = False
+                if self._alive:
+                    self._local_state = "reconnecting"
             if failed_on:
                 if failed_on != stuck_at:
                     stuck, stuck_ev = 0, handling_ev
@@ -1434,26 +1827,39 @@ class HubLink:
                     if stuck == STUCK_AFTER or stuck % STUCK_NOTE_EVERY == 0:
                         log.warning("the event at cursor %s failed %d times in a row: the cursor stays before it "
                                     "(never skipped)", stuck_at, stuck)
+            if li.consume_kick():
+                backoff = 1.0
+                continue
             self._emit(gen, {"event": "link", "up": False, "why": reason})
             # signed out there: asked again every few seconds at most, so a sign-in there is seen soon (a request to
             # the hub on this computer each time); a hub that is down, another account or an error backs off as ever
-            stop.wait(min(backoff, SIGNED_OUT_POLL) if reason == SIGNED_OUT else backoff)
-            backoff = min(backoff * 2, 60.0)
+            delay = min(backoff, SIGNED_OUT_POLL) if reason == SIGNED_OUT else backoff
+            if li.wait(delay):
+                backoff = 1.0
+            else:
+                backoff = min(backoff * 2, 60.0)
 
     def _check_account(self) -> dict:
         """The hub's account is signed in as the one this extension serves (its answer): _SignedOut when it is not
         signed in (or its name cannot be read yet), _OtherAccount when another WeChat account is."""
         a = self._get("", timeout=10)
         if not isinstance(a, dict) or not a.get("authenticated"):
+            with self._mu:
+                self._upstream_state = "signed_out"
             raise _SignedOut()
         own = str(a.get("ownUsername") or "")
         if not own:
+            with self._mu:
+                self._upstream_state = "signed_out"
             raise _SignedOut()  # no name for the account yet: as restore takes it, never another account
         if self.expect and own != self.expect:
             self.foreign = True
             raise _OtherAccount()
         self.foreign = False
         self.me = own or self.me
+        conn = a.get("connection")
+        with self._mu:
+            self._upstream_state = "online" if conn is None or str(conn) in ("online", "connected") else str(conn)
         return a
 
     def _signed_out_before(self) -> Optional[bool]:
@@ -1503,10 +1909,13 @@ class HubLink:
             if out is None and data.get("serverId") and data.get("threadId"):
                 # the hub had not kept it: known here by WeChat's id, which is the message's id here
                 out = {"event": "message", "origin": "catchup", "id": str(data["serverId"]),
-                       "chat": str(data["threadId"]), "type": "SYSTEM", "text": "[撤回了一条消息]"}
+                       "chat": str(data["threadId"]), "type": "SYSTEM", "text": "[撤回了一条消息]",
+                       "_raw_frame": {"source": "hub_recall", "data": dict(data)}}
             if out is not None:
                 out["update"] = True  # a message kept already: its new text (a recall notice) replaces the old
                 out["recalled"] = True
+                obs = seconds(data.get("observedAt")) or seconds(ev.get("createdAt")) or int(time.time())
+                out["recalled_at"] = obs
                 self._emit(gen, out)
         elif kind == "thread.read-state":
             # read on the phone (remote_read, or entering / leaving the chat there) or in the desktop app
@@ -1622,109 +2031,21 @@ class HubLink:
         server = str(msg.get("serverId") or "")
         outgoing = msg.get("direction") == "outgoing"
         body = str(msg.get("body") or "")
+        matched_client_id = ""
         if outgoing:
             if not self._known_id(hub_id, server):
                 self._wait_sends(chat, stop)  # a send of ours to the chat in flight: its answer tells first
             if self._own(chat, hub_id, server, body):  # judged once: a text of ours answers one message only
                 origin = "local_send"  # ours: history (the backend kept it when it sent it)
+                matched_client_id = self._client_id_of(hub_id, server)
             elif origin == "local_send":
                 origin = "live"  # the user's own, typed in the desktop app (one typed on the phone is live already)
-        group = is_group(chat)
-        envelope = False
-        sender = self.me if outgoing else str(msg.get("senderId") or ("" if group else chat))
-        if group and not outgoing and sender in ("", chat):
-            # a WeCom group's line the hub did not split ("<member id>:\n<text>"), as matewechat-native reads it
-            who, nl, rest = body.partition(":\n")
-            if nl and who and " " not in who and len(who) <= 128 and who != chat:
-                sender, body, envelope = who, rest, True
-            else:
-                sender = ""  # never the group itself: someone in it, not known
-        wire = msg.get("type") if isinstance(msg.get("type"), int) else 0
-        app = msg.get("appMessageType") if isinstance(msg.get("appMessageType"), int) else 0
-        link = msg.get("link") if isinstance(msg.get("link"), dict) else {}
-        title = str(link.get("title") or "")
-        m = msg.get("mentions") if isinstance(msg.get("mentions"), dict) else {}
-        known = m.get("state") == "known"
-        quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else None
-        parent = quoted_who = quoted_text = ""
-        media: Optional[dict] = None
-
-        def ref(quality: str) -> str:
-            return "hub:%s:%s" % (hub_id, quality)
-
-        if wire == 1:
-            kind, text = "TEXT", body
-        elif wire == 3:
-            kind, text = "IMAGE", "[图片]"
-            # the fetcher tries "mid" first, then "big", then "thumb": the original picture first here
-            media = {"kind": "image", "mid": ref("original"), "big": ref("standard"), "thumb": ref("thumbnail"),
-                     "aes_key": "hub", "hub": True}
-        elif wire == 34:
-            kind, text = "AUDIO", "[语音]"
-            media = {"kind": "voice", "length": 1, "ref": hub_id, "hub": True}
-        elif wire in (43, 62):
-            kind, text = "VIDEO", "[视频]"
-            if wire == 43:  # the hub keeps no copies of an old short video (62): a placeholder only
-                media = {"kind": "video", "thumb": ref("thumbnail"), "url": ref("normal"), "aes_key": "hub",
-                         "hub": True}
-        elif wire == 42:
-            kind, text = "CARD", ("[名片] %s" % strip_label(body, "[Shared contact]")) if body else "[名片]"
-        elif wire == 47:
-            kind, text = "STICKER", "[表情]"
-        elif wire == 48:
-            loc = msg.get("location") if isinstance(msg.get("location"), dict) else {}
-            place = " ".join(str(loc.get(k) or "") for k in ("name", "address") if loc.get(k))
-            kind, text = "CARD", ("[位置] %s" % place) if place else "[位置]"
-        elif wire == 49 and app == 57:
-            kind, text = "TEXT", body
-        elif wire == 49 and app == 6:
-            media = self._file_media(hub_id, title)  # the file's name is its media's (a file message has no body)
-            kind, text = "FILE", ("[文件] %s" % media["name"]).rstrip()
-        elif wire == 49 and app == 19:
-            # the hub gives the forwarded chat's lines in the body ("[Chat History] title\nwho: text…")
-            kind, text = "CARD", "[聊天记录] %s" % strip_label(body, "[Chat History]")[:RECORD_MOST]
-        elif wire == 49 and app in (33, 36):
-            kind, text = "CARD", "[小程序] %s" % (title or body)
-        elif wire == 49 and app == 53:
-            kind, text = "CARD", group_note(body, msg.get("summary"))
-        elif wire == 49:
-            kind, text = "CARD", ("[链接] %s" % title) if title else (
-                "[链接] %s" % strip_label(body, "[Link]") if body else "[卡片消息]")
-        elif wire == 50:
-            kind, text = "SYSTEM", "[通话]"
-        elif wire == 10000:
-            kind, text = "SYSTEM", body or "[系统消息]"
-        elif wire == 10002:
-            kind, text = "SYSTEM", "[撤回了一条消息]"
-        else:
-            kind, text = "SYSTEM", "[暂不支持的消息]"
-        if quote is not None:
-            parent = str(quote.get("serverId") or "")
-            quoted_who = str(quote.get("senderName") or quote.get("senderId") or "")
-            quoted_text = str(quote.get("embeddedText") or "")
-        recalled = isinstance(msg.get("recall"), dict)
-        if recalled:
-            kind = "SYSTEM"
-            text = str(msg["recall"].get("replacementText") or "[撤回了一条消息]")
-            media = None
-        quotable = wire == 1 and bool(server) and (outgoing or bool(sender))
-        ev: Dict[str, Any] = {
-            "event": "message", "origin": origin, "id": server or ("hub-" + hashlib.sha256(hub_id.encode()).hexdigest()[:32]),
-            "hub_id": hub_id, "chat": chat,
-            "group": group, "sender": sender, "mine": outgoing, "type": kind, "wire_type": wire, "text": text,
-            "at": seconds(msg.get("createdAt")) or int(time.time()),
-            "at_me": (not outgoing) and known and bool(m.get("self")),
-            "at_all": (not outgoing) and known and bool(m.get("all")),
-            "mentions_known": known, "parent": parent, "quoted_sender": quoted_who, "quoted_text": quoted_text,
-            "quotable": quotable, "content": body if wire == 1 else "", "msgsource": "",
-        }
-        if media is not None:
-            ev["media"] = media
-        if envelope:
-            ev["envelope"] = True  # its sender read from the text: a quote of it would be named otherwise
-        if recalled:
-            ev["update"] = True  # kept already: its text and media go (wherever the recall was seen)
-            ev["recalled"] = True
+        ev = parse_hub_message(msg, me=self.me, origin=origin, file_media_fn=self._file_media)
+        if ev is None:
+            return None
+        if matched_client_id:
+            ev["client_id"] = matched_client_id
+        ev["_raw_frame"] = {"source": "hub", "msg": msg}
         return ev
 
     def _file_media(self, hub_id: str, name: str) -> dict:
@@ -1742,6 +2063,131 @@ class HubLink:
         except (HubError, HubDown) as e:
             log.info("a file message's details were not read: %s", e)
         return media
+
+
+def parse_hub_message(
+    msg: dict,
+    *,
+    me: str = "",
+    origin: str = "live",
+    file_media_fn: Optional[Callable[[str, str], dict]] = None,
+) -> Optional[dict]:
+    """Pure parser converting a raw AgentWechat message dict into OpenMate's normalized WeChat message event.
+
+    Shared by live ingestion (HubLink.message_event) and local offline re-projection (reproject_messages).
+    """
+    if not isinstance(msg, dict):
+        return None
+    hub_id = str(msg.get("id") or "")
+    chat = str(msg.get("threadId") or "")
+    if not hub_id or not chat:
+        return None
+    server = str(msg.get("serverId") or "")
+    outgoing = msg.get("direction") == "outgoing"
+    body = str(msg.get("body") or "")
+    group = is_group(chat)
+    envelope = False
+    sender = me if outgoing else str(msg.get("senderId") or ("" if group else chat))
+    if group and not outgoing and sender in ("", chat):
+        # a WeCom group's line the hub did not split ("<member id>:\n<text>"), as matewechat-native reads it
+        who, nl, rest = body.partition(":\n")
+        if nl and who and " " not in who and len(who) <= 128 and who != chat:
+            sender, body, envelope = who, rest, True
+        else:
+            sender = ""  # never the group itself: someone in it, not known
+    wire = msg.get("type") if isinstance(msg.get("type"), int) else 0
+    app = msg.get("appMessageType") if isinstance(msg.get("appMessageType"), int) else 0
+    link = msg.get("link") if isinstance(msg.get("link"), dict) else {}
+    title = str(link.get("title") or "")
+    m = msg.get("mentions") if isinstance(msg.get("mentions"), dict) else {}
+    known = m.get("state") == "known"
+    quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else None
+    parent = quoted_who = quoted_text = ""
+    media: Optional[dict] = None
+
+    def ref(quality: str) -> str:
+        return "hub:%s:%s" % (hub_id, quality)
+
+    if wire == 1:
+        kind, text = "TEXT", body
+    elif wire == 3:
+        kind, text = "IMAGE", "[图片]"
+        # the fetcher tries "mid" first, then "big", then "thumb": the original picture first here
+        media = {"kind": "image", "mid": ref("original"), "big": ref("standard"), "thumb": ref("thumbnail"),
+                 "aes_key": "hub", "hub": True}
+    elif wire == 34:
+        kind, text = "AUDIO", "[语音]"
+        media = {"kind": "voice", "length": 1, "ref": hub_id, "hub": True}
+    elif wire in (43, 62):
+        kind, text = "VIDEO", "[视频]"
+        if wire == 43:  # the hub keeps no copies of an old short video (62): a placeholder only
+            media = {"kind": "video", "thumb": ref("thumbnail"), "url": ref("normal"), "aes_key": "hub",
+                     "hub": True}
+    elif wire == 42:
+        kind, text = "CARD", ("[名片] %s" % strip_label(body, "[Shared contact]")) if body else "[名片]"
+    elif wire == 47:
+        kind, text = "STICKER", "[表情]"
+    elif wire == 48:
+        loc = msg.get("location") if isinstance(msg.get("location"), dict) else {}
+        place = " ".join(str(loc.get(k) or "") for k in ("name", "address") if loc.get(k))
+        kind, text = "CARD", ("[位置] %s" % place) if place else "[位置]"
+    elif wire == 49 and app == 57:
+        kind, text = "TEXT", body
+    elif wire == 49 and app == 6:
+        if callable(file_media_fn):
+            media = file_media_fn(hub_id, title)
+        else:
+            media = {"kind": "file", "url": "hub:%s:original" % hub_id, "aes_key": "hub", "name": title, "hub": True}
+        kind, text = "FILE", ("[文件] %s" % media["name"]).rstrip()
+    elif wire == 49 and app == 19:
+        # the hub gives the forwarded chat's lines in the body ("[Chat History] title\nwho: text…")
+        kind, text = "CARD", "[聊天记录] %s" % strip_label(body, "[Chat History]")[:RECORD_MOST]
+    elif wire == 49 and app in (33, 36):
+        kind, text = "CARD", "[小程序] %s" % (title or body)
+    elif wire == 49 and app == 53:
+        kind, text = "CARD", group_note(body, msg.get("summary"))
+    elif wire == 49:
+        kind, text = "CARD", ("[链接] %s" % title) if title else (
+            "[链接] %s" % strip_label(body, "[Link]") if body else "[卡片消息]")
+    elif wire == 50:
+        kind, text = "SYSTEM", "[通话]"
+    elif wire == 10000:
+        kind, text = "SYSTEM", body or "[系统消息]"
+    elif wire == 10002:
+        kind, text = "SYSTEM", "[撤回了一条消息]"
+    else:
+        kind, text = "SYSTEM", "[暂不支持的消息]"
+    if quote is not None:
+        parent = str(quote.get("serverId") or "")
+        quoted_who = str(quote.get("senderName") or quote.get("senderId") or "")
+        quoted_text = str(quote.get("embeddedText") or "")
+    recalled = isinstance(msg.get("recall"), dict)
+    recalled_at = 0
+    if recalled:
+        kind = "SYSTEM"
+        text = str(msg["recall"].get("replacementText") or "[撤回了一条消息]")
+        recalled_at = seconds(msg["recall"].get("observedAt")) or int(time.time())
+        media = None
+    quotable = wire == 1 and bool(server) and (outgoing or bool(sender))
+    ev: Dict[str, Any] = {
+        "event": "message", "origin": origin, "id": server or ("hub-" + hashlib.sha256(hub_id.encode()).hexdigest()[:32]),
+        "hub_id": hub_id, "chat": chat,
+        "group": group, "sender": sender, "mine": outgoing, "type": kind, "wire_type": wire, "text": text,
+        "at": seconds(msg.get("createdAt")) or int(time.time()),
+        "at_me": (not outgoing) and known and bool(m.get("self")),
+        "at_all": (not outgoing) and known and bool(m.get("all")),
+        "mentions_known": known, "parent": parent, "quoted_sender": quoted_who, "quoted_text": quoted_text,
+        "quotable": quotable, "content": body if wire == 1 else "", "msgsource": "",
+    }
+    if media is not None:
+        ev["media"] = media
+    if envelope:
+        ev["envelope"] = True  # its sender read from the text: a quote of it would be named otherwise
+    if recalled:
+        ev["update"] = True  # kept already: its text and media go (wherever the recall was seen)
+        ev["recalled"] = True
+        ev["recalled_at"] = recalled_at
+    return ev
 
 
 STUCK = "AgentWechat 里有一条消息一直读不出来：停在这条等它恢复（不跳过，后面的消息也先等着）"

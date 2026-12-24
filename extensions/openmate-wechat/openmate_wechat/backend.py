@@ -22,7 +22,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openmate_core.backend import (
     Account,
@@ -30,6 +30,7 @@ from openmate_core.backend import (
     BackendError,
     Chat,
     CredentialsExpired,
+    IdentityProof,
     LoginDone,
     LoginQR,
     Media,
@@ -38,11 +39,25 @@ from openmate_core.backend import (
     OnMessage,
     OnRecalled,
     Person,
+    RestoreReady,
     SendRejected,
+    UncertainWriteError,
 )
+from openmate_core.textutil import local_stamp
+from openmate_core.write_gate import WritePolicy
 
 from . import media as wm
-from .hub import OTHER_ACCOUNT, PENDING_KEEP, BadSetting, HubClient, HubLink
+from .hub import (
+    OTHER_ACCOUNT,
+    PENDING_KEEP,
+    RECORD_MOST,
+    BadSetting,
+    HubClient,
+    HubLink,
+    group_note,
+    parse_hub_message,
+    strip_label,
+)
 from .native import Native, NativeError, NativeGone
 
 log = logging.getLogger("openmate.wechat")
@@ -73,6 +88,92 @@ SERVICE_SUFFIXES = ("@im.bot", "@stranger", "@kefu.openim", "@opencustomerservic
                     "@weclaw", "@im.chatroom")
 PERSON_ID = re.compile(r"^(wxid_[A-Za-z0-9_-]{4,64}|[A-Za-z][A-Za-z0-9_-]{5,31})$")
 
+# Retention and safety caps for recalled_archive and raw_frames.
+RECALLED_KEEP_DAYS = wm.MEDIA_KEEP_DAYS
+RAW_FRAME_KEEP_DAYS = wm.MEDIA_KEEP_DAYS
+RAW_FRAME_MAX_ROWS = 50_000
+RAW_FRAME_MAX_BYTES = 128 << 20  # 128 MiB payload cap
+RECALLED_TEXT_MOST = 16_000
+RAW_FRAME_JSON_MOST = 256 << 10  # 256 KiB per raw frame
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:token|cookie|authorization|password|passwd|secret|auth_?key|session_?key|"
+    r"aes_?key|credential|bearer|private_?key|api_?key)|^(?:inline|headers)$",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_COOKIE_RE = re.compile(r"(?im)\b(?:set-)?cookie\s*:\s*[^\r\n]+")
+_SECRET_QS_RE = re.compile(r"(?i)([?&](?:access_?token|token|auth|secret|cookie|session_?key)=)[^&\s]+")
+_REVOKEMSG_ID_RE = re.compile(r"<(?:newmsgid|msgid)>\s*([0-9]{1,24})\s*</(?:newmsgid|msgid)>", re.IGNORECASE)
+
+# Hub-mode write policy: enforces single-use signed confirm_scopes on confirmed tools while preserving
+# WeChat's existing /agent, auto_reply, channel, inbox, and manual confirmation flows.
+HUB_WRITE_POLICY = WritePolicy(
+    mode="wechat_hub",
+    allow_confirmed_tools=True,
+    allow_messaging_manual=True,
+    allow_agent_implicit_writes=True,
+    allow_auto_reply=True,
+    allow_doc_auto_reply=True,
+    allow_channel_writes=True,
+    allow_outbound_writes=True,
+    allow_inbox_writes=True,
+    require_confirm_scope=True,
+    allowed_op_kinds=None,
+)
+
+
+def sanitize_text(text: Any, *, limit: int = RECALLED_TEXT_MOST) -> str:
+    """Redact tokens, cookies, and secret query parameters from text before persisting to archive tables."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _BEARER_RE.sub("Bearer [REDACTED]", s)
+    s = _COOKIE_RE.sub("Cookie: [REDACTED]", s)
+    s = _SECRET_QS_RE.sub(r"\1[REDACTED]", s)
+    if limit > 0 and len(s) > limit:
+        s = s[: max(1, limit - 1)] + "…"
+    return s
+
+
+def sanitize_frame(obj: Any, *, _depth: int = 0) -> Any:
+    """Recursively strip credentials/tokens/cookies/AES keys/inline blobs from a raw message frame."""
+    if _depth > 12:
+        return "[truncated]"
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        return sanitize_text(obj, limit=65_536)
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _SENSITIVE_KEY_RE.search(ks):
+                continue
+            out[ks] = sanitize_frame(v, _depth=_depth + 1)
+            if len(out) >= 256:
+                break
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_frame(x, _depth=_depth + 1) for x in obj[:512]]
+    return sanitize_text(obj, limit=4096)
+
+
+def _extract_native_recalled_id(ev: dict) -> str:
+    """Return the target message id referenced by a native WeChat recall notification, or '' if absent."""
+    for key in ("recalled_id", "target_id", "revoke_id", "revoked_id"):
+        val = str(ev.get(key) or "").strip()
+        if val:
+            return val
+    for field in ("content", "raw_xml", "xml", "text"):
+        raw = str(ev.get(field) or "")
+        if raw and ("revokemsg" in raw.lower() or "newmsgid" in raw.lower() or "msgid" in raw.lower()):
+            m = _REVOKEMSG_ID_RE.search(raw)
+            if m:
+                return m.group(1)
+    return ""
+
+
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS messages (
@@ -84,6 +185,27 @@ SCHEMA = (
         id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', named_at REAL NOT NULL DEFAULT 0,
         members INTEGER NOT NULL DEFAULT 0)""",
     "CREATE TABLE IF NOT EXISTS names (key TEXT PRIMARY KEY, name TEXT NOT NULL, mention TEXT NOT NULL, at REAL NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS recalled_archive (
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT '',
+        sender_name TEXT NOT NULL DEFAULT '',
+        original_text TEXT NOT NULL DEFAULT '',
+        original_type TEXT NOT NULL DEFAULT 'TEXT',
+        original_at INTEGER NOT NULL DEFAULT 0,
+        recalled_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (chat_id, message_id))""",
+    "CREATE INDEX IF NOT EXISTS recalled_archive_chat_at ON recalled_archive (chat_id, recalled_at DESC)",
+    """CREATE TABLE IF NOT EXISTS raw_frames (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        received_at REAL NOT NULL,
+        payload_json TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS raw_frames_chat_at ON raw_frames (chat_id, received_at)",
+    "CREATE INDEX IF NOT EXISTS raw_frames_mid ON raw_frames (message_id)",
+    "CREATE INDEX IF NOT EXISTS raw_frames_received ON raw_frames (received_at)",
 )
 
 
@@ -162,7 +284,7 @@ class Store:
 
     def wipe(self) -> None:
         with self._mu:
-            for t in ("messages", "chats", "names", "media"):
+            for t in ("messages", "chats", "names", "media", "recalled_archive", "raw_frames"):
                 self._db.execute("DELETE FROM " + t)
             self._db.execute("DELETE FROM kv WHERE key IN ('cursor', 'hub_cursor', 'hub_stuck', 'groups_at', "
                              "'catalog_cursor', "
@@ -316,6 +438,364 @@ class Store:
                 "SELECT id FROM chats WHERE " + GROUP_SQL + " AND " + HERE_SQL + " AND name != '' AND named_at < ? "
                 "ORDER BY named_at LIMIT ?", (older_than, limit)).fetchall()]
 
+    # ---- isolated recalled-message archive (read-only query only; never feeds AI/inbox/archive) ----
+
+    def add_recalled(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        sender_id: str = "",
+        sender_name: str = "",
+        original_text: str = "",
+        original_type: str = "TEXT",
+        original_at: int = 0,
+        recalled_at: int = 0,
+    ) -> bool:
+        """Persist a sanitized snapshot of a recalled message once (never overwrites an existing original)."""
+        cid, mid = str(chat_id or "").strip(), str(message_id or "").strip()
+        if not cid or not mid:
+            return False
+        safe_text = sanitize_text(original_text, limit=RECALLED_TEXT_MOST)
+        rec_ts = int(recalled_at or time.time())
+        orig_ts = int(original_at or 0)
+        with self._mu:
+            cur = self._db.execute(
+                """INSERT OR IGNORE INTO recalled_archive
+                   (chat_id, message_id, sender_id, sender_name, original_text, original_type, original_at, recalled_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cid, mid, str(sender_id or ""), sanitize_text(sender_name, limit=256),
+                 safe_text, str(original_type or "TEXT"), orig_ts, rec_ts),
+            )
+            return (cur.rowcount or 0) == 1
+
+    def is_recalled(self, chat_id: str, message_id: str) -> bool:
+        with self._mu:
+            row = self._db.execute(
+                "SELECT 1 FROM recalled_archive WHERE chat_id=? AND message_id=? LIMIT 1",
+                (str(chat_id or ""), str(message_id or "")),
+            ).fetchone()
+        return row is not None
+
+    def recalled_messages(
+        self,
+        chat_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        query: str = "",
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Explicit read-only lookup of archived recalled messages for one chat (oldest first)."""
+        q = ("SELECT chat_id, message_id, sender_id, sender_name, original_text, original_type, "
+             "original_at, recalled_at FROM recalled_archive WHERE chat_id=?")
+        args: List[Any] = [str(chat_id or "")]
+        if since is not None:
+            q += " AND recalled_at >= ?"
+            args.append(float(since))
+        if until is not None:
+            q += " AND recalled_at <= ?"
+            args.append(float(until))
+        q += " ORDER BY recalled_at DESC, original_at DESC, message_id DESC"
+        words = [w.casefold() for w in str(query or "").split()]
+        lim = max(1, min(int(limit or 20), 200))
+        if not words:
+            q += " LIMIT ?"
+            args.append(lim)
+        with self._mu:
+            rows = self._db.execute(q, args).fetchall()
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            rec = {
+                "chat_id": r[0],
+                "message_id": r[1],
+                "sender_id": r[2],
+                "sender_name": r[3],
+                "original_text": r[4],
+                "original_type": r[5],
+                "original_at": int(r[6] or 0),
+                "recalled_at": int(r[7] or 0),
+            }
+            if words:
+                hay = ("%s %s %s" % (rec["original_text"], rec["sender_name"], rec["sender_id"])).casefold()
+                if not all(w in hay for w in words):
+                    continue
+            items.append(rec)
+            if len(items) >= lim:
+                break
+        items.reverse()
+        return items
+
+    def prune_recalled(self, retention_days: int = RECALLED_KEEP_DAYS, now: Optional[float] = None) -> int:
+        """Delete recalled archive rows older than retention_days."""
+        if retention_days <= 0:
+            return 0
+        cutoff = int((time.time() if now is None else float(now)) - retention_days * 86400.0)
+        with self._mu:
+            cur = self._db.execute("DELETE FROM recalled_archive WHERE recalled_at < ?", (cutoff,))
+            return int(cur.rowcount or 0)
+
+    # ---- append-only cold archive of sanitized raw message frames ----
+
+    def append_raw_frame(
+        self,
+        source: str,
+        chat_id: str,
+        message_id: str,
+        payload: Any,
+        *,
+        received_at: Optional[float] = None,
+    ) -> int:
+        """Append one sanitized raw frame (never updates/deletes existing frames); returns assigned seq."""
+        src = str(source or "unknown")[:32]
+        cid = str(chat_id or "")
+        mid = str(message_id or "")
+        if not cid or not mid:
+            return 0
+        clean = sanitize_frame(payload)
+        encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > RAW_FRAME_JSON_MOST:
+            encoded = json.dumps(
+                {"truncated": True, "source": src, "chat_id": cid, "message_id": mid,
+                 "preview": sanitize_text(encoded[:2048], limit=2048)},
+                ensure_ascii=False, separators=(",", ":"),
+            )
+        ts = float(received_at if received_at is not None else time.time())
+        with self._mu:
+            cur = self._db.execute(
+                "INSERT INTO raw_frames (source, chat_id, message_id, received_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (src, cid, mid, ts, encoded),
+            )
+            return int(cur.lastrowid or 0)
+
+    def raw_frames(
+        self,
+        *,
+        chat_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Read raw frames in append order (seq ASC), optionally filtered by chat_id and since timestamp."""
+        q = "SELECT seq, source, chat_id, message_id, received_at, payload_json FROM raw_frames WHERE 1=1"
+        args: List[Any] = []
+        if chat_id:
+            q += " AND chat_id=?"
+            args.append(str(chat_id))
+        if since is not None:
+            q += " AND received_at >= ?"
+            args.append(float(since))
+        q += " ORDER BY seq ASC"
+        if limit and limit > 0:
+            q += " LIMIT ?"
+            args.append(int(limit))
+        with self._mu:
+            rows = self._db.execute(q, args).fetchall()
+        out: List[Dict[str, Any]] = []
+        for seq, src, cid, mid, r_at, pjson in rows:
+            try:
+                payload = json.loads(pjson)
+            except ValueError:
+                payload = {}
+            out.append({
+                "seq": int(seq),
+                "source": str(src),
+                "chat_id": str(cid),
+                "message_id": str(mid),
+                "received_at": float(r_at or 0.0),
+                "payload": payload if isinstance(payload, dict) else {},
+            })
+        return out
+
+    def raw_frames_count(self) -> int:
+        with self._mu:
+            return int(self._db.execute("SELECT COUNT(*) FROM raw_frames").fetchone()[0])
+
+    def prune_raw_frames(
+        self,
+        *,
+        retention_days: int = RAW_FRAME_KEEP_DAYS,
+        max_rows: int = RAW_FRAME_MAX_ROWS,
+        max_bytes: int = RAW_FRAME_MAX_BYTES,
+        now: Optional[float] = None,
+    ) -> int:
+        """Enforce age retention, row cap, and total byte cap on raw_frames."""
+        ts = time.time() if now is None else float(now)
+        deleted = 0
+        with self._mu:
+            if retention_days > 0:
+                cutoff = ts - retention_days * 86400.0
+                cur = self._db.execute("DELETE FROM raw_frames WHERE received_at < ?", (cutoff,))
+                deleted += int(cur.rowcount or 0)
+            if max_rows > 0:
+                total = int(self._db.execute("SELECT COUNT(*) FROM raw_frames").fetchone()[0])
+                excess = total - int(max_rows)
+                if excess > 0:
+                    cur = self._db.execute(
+                        "DELETE FROM raw_frames WHERE seq IN "
+                        "(SELECT seq FROM raw_frames ORDER BY seq ASC LIMIT ?)",
+                        (excess,),
+                    )
+                    deleted += int(cur.rowcount or 0)
+            if max_bytes > 0:
+                while True:
+                    row = self._db.execute(
+                        "SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM raw_frames"
+                    ).fetchone()
+                    size_b = int(row[0] or 0) if row else 0
+                    if size_b <= max_bytes:
+                        break
+                    cur = self._db.execute(
+                        "DELETE FROM raw_frames WHERE seq IN "
+                        "(SELECT seq FROM raw_frames ORDER BY seq ASC LIMIT 500)"
+                    )
+                    gone = int(cur.rowcount or 0)
+                    deleted += gone
+                    if gone == 0:
+                        break
+        return deleted
+
+
+def parse_raw_frame(
+    source: str,
+    payload: dict,
+    *,
+    me: str = "",
+    existing: Optional[dict] = None,
+) -> Optional[dict]:
+    """Run the latest WeChat message display parser on one archived raw frame.
+
+    Returns a dict of normalized display fields (type, text, parent, quoted_sender, quoted_text,
+    content, quotable) or None when the frame carries no displayable update (e.g. a recall frame).
+    """
+    if not isinstance(payload, dict):
+        return None
+    if source == "hub" and isinstance(payload.get("msg"), dict):
+        ex_media = (existing or {}).get("media")
+        file_fn = (lambda _hid, _title: dict(ex_media)) if (
+            isinstance(ex_media, dict) and ex_media.get("kind") == "file"
+        ) else None
+        ev = parse_hub_message(
+            payload["msg"],
+            me=me,
+            origin=str((existing or {}).get("origin") or "catchup"),
+            file_media_fn=file_fn,
+        )
+        if ev is None or ev.get("recalled"):
+            return None
+        return {
+            "type": ev["type"],
+            "text": ev["text"],
+            "parent": ev.get("parent", ""),
+            "quoted_sender": ev.get("quoted_sender", ""),
+            "quoted_text": ev.get("quoted_text", ""),
+            "content": ev.get("content", ""),
+            "quotable": bool(ev.get("quotable", False)),
+        }
+    if source == "native":
+        if payload.get("recalled") or payload.get("wire_type") == 10002:
+            return None
+        wire = payload.get("wire_type") if isinstance(payload.get("wire_type"), int) else 0
+        app_t = payload.get("app_type") if isinstance(payload.get("app_type"), int) else 0
+        body = str(payload.get("content") or payload.get("body") or payload.get("text") or "")
+        kind = str(payload.get("type") or (existing or {}).get("type") or "TEXT")
+        text = str(payload.get("text") or (existing or {}).get("text") or "")
+        summary = payload.get("summary")
+        if (wire == 49 and app_t == 53) or (isinstance(summary, dict) and summary.get("kind") == "group_note"):
+            kind = "CARD"
+            text = group_note(body, summary)
+        elif wire == 49 and app_t == 19:
+            kind = "CARD"
+            if payload.get("record_xml"):
+                rec = wm.chat_record(str(payload["record_xml"]))
+                text = "[聊天记录] %s" % rec if rec else "[聊天记录]"
+            else:
+                text = "[聊天记录] %s" % strip_label(body, "[Chat History]")[:RECORD_MOST]
+        quote = payload.get("quote") if isinstance(payload.get("quote"), dict) else {}
+        parent = str(payload.get("parent") or quote.get("serverId") or (existing or {}).get("parent") or "")
+        q_sender = str(payload.get("quoted_sender") or quote.get("senderName") or quote.get("senderId")
+                       or (existing or {}).get("quoted_sender") or "")
+        q_text = str(payload.get("quoted_text") or quote.get("embeddedText")
+                     or (existing or {}).get("quoted_text") or "")
+        return {
+            "type": kind,
+            "text": text,
+            "parent": parent,
+            "quoted_sender": q_sender,
+            "quoted_text": q_text,
+            "content": str(payload.get("content") or (existing or {}).get("content") or ""),
+            "quotable": bool(payload.get("quotable", (existing or {}).get("quotable", False))),
+        }
+    return None
+
+
+def _is_tombstoned(store: Store, chat_id: str, message_id: str, row: dict) -> bool:
+    if row.get("recalled"):
+        return True
+    if store.is_recalled(chat_id, message_id):
+        return True
+    if row.get("type") == "SYSTEM" and "撤回" in str(row.get("text") or ""):
+        return True
+    return False
+
+
+def reproject_messages(
+    store: Store,
+    *,
+    chat_id: Optional[str] = None,
+    since: Optional[float] = None,
+    me: str = "",
+    fetcher: Any = None,
+    parser: Optional[Callable[[str, dict, dict], Optional[dict]]] = None,
+    on_updated: Optional[Callable[[dict, int], None]] = None,
+) -> Dict[str, int]:
+    """Re-run the latest display parser over archived raw_frames without disturbing handled/archived/tombstone state."""
+    frames = store.raw_frames(chat_id=chat_id, since=since)
+    # Keep the latest non-recall raw frame per message_id in append order.
+    latest: Dict[str, Dict[str, Any]] = {}
+    for fr in frames:
+        if fr["source"] == "hub_recall":
+            continue
+        latest[fr["message_id"]] = fr
+
+    stats = {"scanned": len(latest), "updated": 0, "skipped_tombstone": 0, "skipped_missing": 0, "unchanged": 0}
+    for mid, fr in latest.items():
+        got = store.message(mid)
+        if got is None:
+            stats["skipped_missing"] += 1
+            continue
+        old, pos = got
+        cid = str(old.get("chat") or fr["chat_id"] or "")
+        if _is_tombstoned(store, cid, mid, old):
+            stats["skipped_tombstone"] += 1
+            continue
+        if callable(parser):
+            patch = parser(fr["source"], fr["payload"], dict(old))
+        else:
+            patch = parse_raw_frame(fr["source"], fr["payload"], me=me, existing=old)
+        if not isinstance(patch, dict):
+            stats["unchanged"] += 1
+            continue
+        new = dict(old)
+        for field in ("type", "text", "parent", "quoted_sender", "quoted_text", "content", "quotable"):
+            if field in patch and patch[field] is not None:
+                new[field] = patch[field]
+        # Re-apply media/voice transcript rendering when local fetched media state exists.
+        if isinstance(new.get("media"), dict) and fetcher is not None:
+            st = fetcher.state(mid)
+            if st is not None:
+                rendered = wm.render(new, st)
+                if rendered:
+                    new["text"] = rendered
+        if new == old:
+            stats["unchanged"] += 1
+            continue
+        store.replace(mid, new)
+        stats["updated"] += 1
+        if callable(on_updated):
+            on_updated(new, pos)
+    return stats
+
 
 class WeChatBackend(Backend):
     render_version = "1"
@@ -326,8 +806,11 @@ class WeChatBackend(Backend):
     can_recall = False
     # a live message the core did not take comes again: the cursor stays before it (listen_with_recall's held)
     live_redelivered = True
+    # Explicit read-only recalled-message archive query via matewechat_messages(recalled_only=True).
+    supports_recalled_archive = True
 
-    def __init__(self, native_path: Any, data_dir: str, ack_text: str = "", voice_cmd: str = "", hub_url: str = ""):
+    def __init__(self, native_path: Any, data_dir: str, ack_text: str = "", voice_cmd: str = "", hub_url: str = "",
+                 retention_days: int = 0):
         """native_path: the program's path, or a callable that returns it (waiting for a download) or raises.
         ack_text: the line put in the chat when the user's /agent request is taken (the setting agent_ack_reaction; never
         for 自动代答: Platform.ack_auto is off for WeChat); WeChat has no reactions, so the core's "reaction" is this message.
@@ -335,6 +818,7 @@ class WeChatBackend(Backend):
         self.ack_text = (ack_text or "").strip()
         self._native_path = native_path
         self.hub_url = hub_url or ""  # as written: its checks see what was typed (control characters too)
+        self._retention_days = max(0, int(retention_days or 0))
         self._sealed: List[str] = []  # the accounts the core's saved sign-in names (restore tells them)
         os.makedirs(data_dir, exist_ok=True)
         media_dir = os.path.join(data_dir, "media")
@@ -375,6 +859,42 @@ class WeChatBackend(Backend):
         self.fetcher = wm.Fetcher(media_dir, self.store.db, self._media_call, self._media_fetched,
                                   voice_cmd=voice_cmd)
         self._pruned_at = 0.0
+        self._last_sync_at = 0.0
+
+    @property
+    def backend_id(self) -> str:  # type: ignore[override]
+        return "hub" if self.hub_url else "default"
+
+    @property
+    def forbids_account_switch(self) -> bool:  # type: ignore[override]
+        return bool(self.hub_url)
+
+    @property
+    def supports_client_id(self) -> bool:  # type: ignore[override]
+        return bool(self.hub_url)
+
+    def write_policy(self) -> Optional[WritePolicy]:
+        return HUB_WRITE_POLICY if self.hub_url else None
+
+    def verify_identity(self, *, for_write: bool = False) -> Optional[IdentityProof]:
+        """Authoritative account proof for core's four-tuple account_locks check (Hub mode only)."""
+        if not self.hub_url:
+            return None
+        n = self._ready_for
+        if n is None:
+            n = self._link(restore=False, wait=5.0)
+        r = self._call(n, "account_check", 10)
+        own = str(r.get("own_username") or "")
+        auth = bool(r.get("authenticated"))
+        slot = str(r.get("hub_account") or getattr(n, "account", "") or self.store.get("hub_account") or "")
+        return IdentityProof(
+            user_id=own,
+            tenant_id="",
+            account_slot=slot,
+            session_user_id=own,
+            bootstrapped=bool(auth and own),
+            display_name=self.me_name or own,
+        )
 
     # ---------------------------------------------------------------- the program
 
@@ -591,9 +1111,78 @@ class WeChatBackend(Backend):
         r = self._call(n, "restore", 15)  # another account there: refused (config), nothing taken
         self._begin_sign_in(n)
         self._mark_ready(n)
-        acct = self._adopt(r.get("account") or {})
-        self.store.put("hub_account", str((r.get("account") or {}).get("hub_account") or ""))
-        return LoginDone(credentials={"v": 1, "hub": True, "account": acct.id}, account=acct)
+        raw_acct = r.get("account") or {}
+        acct = self._adopt(raw_acct)
+        hub_slot = str(raw_acct.get("hub_account") or getattr(n, "account", "") or "")
+        self.store.put("hub_account", hub_slot)
+        proof = IdentityProof(
+            user_id=acct.id,
+            tenant_id="",
+            account_slot=hub_slot,
+            session_user_id=acct.id,
+            bootstrapped=bool(acct.id),
+            display_name=acct.name,
+        )
+        return LoginDone(credentials={"v": 1, "hub": True, "account": acct.id}, account=acct, proof=proof)
+
+    def prepare_restore(self, credentials: Dict) -> RestoreReady:
+        """Two-step restore for Hub mode so core's account_locks check runs BEFORE anything is adopted locally."""
+        if not self.hub_url:
+            return super().prepare_restore(credentials)
+        c = credentials if isinstance(credentials, dict) else {}
+        st = c.get("state") if isinstance(c.get("state"), dict) else {}
+        sealed = [str(x) for x in (c.get("account"), st.get("own_username"), st.get("username")) if x]
+        with self._auth_mu:
+            if self._signed_out:
+                raise CredentialsExpired("已在这里退出登录，请重新登录")
+            epoch = self._auth_epoch
+        self._sealed = [x for x in sealed if x]
+        known = self._known_accounts()
+        if len(known) > 1:
+            raise BackendError(OTHER_ACCOUNT, "config")
+        n = self._link(restore=False)
+        if len(known) == 1:
+            n.expect = next(iter(known))
+        r = self._call(n, "restore", 15)
+        raw_acct = r.get("account") or {}
+        uid = str(raw_acct.get("id") or "")
+        uname = str(raw_acct.get("name") or uid)
+        hub_slot = str(raw_acct.get("hub_account") or getattr(n, "account", "") or "")
+        if known and known != {uid}:
+            with self._mu:
+                if self._native is n:
+                    self._native = None
+                    self._ready_for = None
+            n.close()
+            raise BackendError(OTHER_ACCOUNT, "config")
+        acct_preview = Account(id=uid, name=uname)
+        proof = IdentityProof(
+            user_id=uid,
+            tenant_id="",
+            account_slot=hub_slot,
+            session_user_id=uid,
+            bootstrapped=bool(uid),
+            display_name=uname,
+        )
+
+        def take() -> Account:
+            with self._auth_mu:
+                if self._signed_out or self._auth_epoch != epoch:
+                    raise CredentialsExpired("已在这里退出登录，请重新登录")
+                self._mark_ready(n)
+            adopted = self._adopt(raw_acct)
+            self.store.put("hub_account", hub_slot)
+            self._after_restore()
+            return adopted
+
+        def drop() -> None:
+            with self._mu:
+                if self._native is n:
+                    self._native = None
+                    self._ready_for = None
+            n.close()
+
+        return RestoreReady(acct_preview, take=take, drop=drop, proof=proof)
 
     def restore(self, credentials: Dict) -> Account:
         if self.hub_url:
@@ -741,6 +1330,11 @@ class WeChatBackend(Backend):
                 try:
                     ev = events.get(timeout=1.0)
                 except Exception:
+                    if self.hub_url and hasattr(n, "check_wake_idle"):
+                        try:
+                            n.check_wake_idle()
+                        except Exception:
+                            log.debug("wake idle check failed", exc_info=True)
                     continue
                 if ev is None:
                     raise BackendError("微信组件退出了，正在重新连接", "unreachable")
@@ -748,24 +1342,37 @@ class WeChatBackend(Backend):
                     continue  # an older listen's last words (another account's, maybe): never ours to act on
                 kind = ev.get("event")
                 if kind == "message":
+                    recalled_target = self._native_recall_target(ev)
                     if not self._on_event(ev, on_message, me):
                         held = True
                         if self.hub_url:
                             # the hub's stream goes on in memory: listening again from the kept cursor brings it back
                             # (kept, not handed over: it is handed over then; what came after it is caught up)
                             raise BackendError("一条微信消息没交给 Persona，正在重新连接再交一次", "unreachable")
-                    elif on_recalled is not None and ev.get("recalled") and gen == self._gen and (
+                    elif on_recalled is not None and (ev.get("recalled") or recalled_target) and gen == self._gen and (
                             not me or self.store.get("account") in ("", me)):
-                        chat, mid = str(ev.get("chat") or ""), str(ev.get("id") or "")
+                        chat = str(ev.get("chat") or "")
+                        mid = recalled_target or str(ev.get("id") or "")
                         if chat and mid:
                             try:
                                 on_recalled(chat, mid)
                             except Exception as e:
                                 log.warning("a pushed recall was not taken (%s)", type(e).__name__)
+                elif kind == "recalled":
+                    chat = str(ev.get("chat") or "")
+                    target_mid = str(ev.get("message_id") or ev.get("target_id") or ev.get("id") or "")
+                    if chat and target_mid and (not me or self.store.get("account") in ("", me)):
+                        self._handle_native_recall(chat, target_mid, ev, me)
+                        if on_recalled is not None and gen == self._gen:
+                            try:
+                                on_recalled(chat, target_mid)
+                            except Exception as e:
+                                log.warning("a native recall was not taken (%s)", type(e).__name__)
                 elif kind == "cursor":
                     if not held:
                         # after the messages before it
                         self.store.put(self._cursor_key(), str(ev.get("cursor") or ""))
+                        self._last_sync_at = time.time()
                 elif kind == "stuck":  # the event that keeps failing after the cursor (or none any more)
                     self.store.put(STUCK_KEY, str(ev.get("stuck") or ""))
                 elif kind == "link":
@@ -796,22 +1403,100 @@ class WeChatBackend(Backend):
                 except NativeError:
                     pass
 
+    @staticmethod
+    def _native_recall_target(ev: dict) -> str:
+        if ev.get("recalled") and not ev.get("update"):
+            return _extract_native_recalled_id(ev)
+        if ev.get("wire_type") == 10002 or ev.get("recalled_id") or ev.get("target_id"):
+            return _extract_native_recalled_id(ev)
+        return ""
+
+    def _archive_recalled_original(self, old: dict, pos: int, recalled_at: int = 0) -> None:
+        """Persist a sanitized copy of the original message into the isolated recalled_archive table."""
+        cid = str(old.get("chat") or "")
+        mid = str(old.get("id") or "")
+        if not cid or not mid or old.get("recalled"):
+            return
+        if old.get("type") == "SYSTEM" and str(old.get("text") or "").strip() in (
+                "[撤回了一条消息]", "[Message recalled]", "[这条消息已撤回]"):
+            return
+        sender = str(old.get("sender") or "")
+        mine = bool(old.get("mine"))
+        sname = self.me_name if mine else ""
+        if not mine and sender:
+            cached = self.store.name(self._name_key(sender, cid))
+            sname = cached[0] if cached else ""
+        orig_text = str(old.get("text") or "")
+        if isinstance(old.get("media"), dict):
+            try:
+                orig_text = wm.render(old, self.fetcher.state(mid)) or orig_text
+            except Exception:
+                pass
+        self.store.add_recalled(
+            cid,
+            mid,
+            sender_id=sender,
+            sender_name=sname or sender,
+            original_text=orig_text,
+            original_type=str(old.get("type") or "TEXT"),
+            original_at=int(old.get("at") or 0),
+            recalled_at=int(recalled_at or time.time()),
+        )
+
+    def _handle_native_recall(self, chat: str, target_mid: str, ev: dict, me: str = "") -> None:
+        """Archive the original message into recalled_archive and tombstone the main messages row."""
+        got = self.store.message(target_mid)
+        if got is None:
+            return
+        old, pos = got
+        if str(old.get("chat") or "") != chat:
+            return
+        rec_at = int(ev.get("recalled_at") or ev.get("at") or time.time())
+        self._archive_recalled_original(old, pos, recalled_at=rec_at)
+        notice = str(ev.get("replacement_text") or "[撤回了一条消息]")
+        new = dict(old)
+        new.update(type="SYSTEM", text=notice, quotable=False, recalled=True)
+        if new.pop("media", None) is not None:
+            self.fetcher.forget(target_mid)
+        if new != old:
+            self.store.replace(target_mid, new)
+            if (self.store.seen(target_mid) or (0, False))[1]:
+                try:
+                    self._to_history([self._message(new, pos)], me)
+                except Exception:
+                    log.exception("the core did not take a recalled WeChat message notice")
+
     def _on_event(self, ev: dict, on_message: OnMessage, me: str = "") -> bool:
         """Keep the message; give a live one to the core first (so a history read can't take it before /agent and
         自动代答 see it). False when the core could not take it."""
         mid, chat = str(ev.get("id") or ""), str(ev.get("chat") or "")
+        raw_frame = ev.pop("_raw_frame", None)
         inline = ev.pop("inline", None)  # a voice note's SILK or a picture's thumbnail: a file, never in the database
         if not mid or not chat:
             return True
         if not isinstance(ev.get("media"), dict):
             ev.pop("media", None)
+        if me and self.store.get("account") not in ("", me):
+            return True  # read for another account than this store's now (signed in again meanwhile): not kept
+        # Cold-archive sanitized raw frame (append-only) before mutating or discarding update events.
+        try:
+            if isinstance(raw_frame, dict) and raw_frame.get("source"):
+                self.store.append_raw_frame(str(raw_frame["source"]), chat, mid, raw_frame)
+            else:
+                self.store.append_raw_frame("native", chat, mid, ev)
+        except Exception:
+            log.debug("failed to append WeChat raw frame", exc_info=True)
+        self._last_sync_at = time.time()
+        # Native recall notification carrying a target message id (wire_type=10002 / revokemsg XML):
+        # archive original into recalled_archive and tombstone original row while keeping notice safe.
+        native_target = self._native_recall_target(ev)
+        if native_target and native_target != mid:
+            self._handle_native_recall(chat, native_target, ev, me)
         seen = self.store.seen(mid)
         if inline and isinstance(ev.get("media"), dict) and seen is None:
             self.fetcher.keep_inline(mid, ev["media"], str(inline))
         if ev.get("update") and seen is None:
             return True  # a recall of a message never kept here
-        if me and self.store.get("account") not in ("", me):
-            return True  # read for another account than this store's now (signed in again meanwhile): not kept
         if seen is not None and (ev.get("hub_id") or ev.get("update")):
             self._renew(mid, ev, me)
         if seen is not None and seen[1]:
@@ -846,6 +1531,12 @@ class WeChatBackend(Backend):
                 new["media"] = ev["media"]  # kept from the program: fetched through the hub from now on
                 new["native_media"] = om  # and through the program again if the hub is left
         if ev.get("update"):
+            is_recall = bool(ev.get("recalled")) or (
+                str(ev.get("type") or "") == "SYSTEM" and "撤回" in str(ev.get("text") or "")
+            )
+            if is_recall:
+                self._archive_recalled_original(old, pos, recalled_at=int(ev.get("recalled_at") or time.time()))
+                new["recalled"] = True
             new.update(type=ev.get("type") or old.get("type"), text=str(ev.get("text") or ""), quotable=False)
             if new.pop("media", None) is not None:
                 self.fetcher.forget(mid)  # recalled: its picture or file is not served from here any more
@@ -900,6 +1591,7 @@ class WeChatBackend(Backend):
             parent_id=str(ev.get("parent") or ""), at_all=bool(ev.get("at_all")),
             at_me=bool(ev.get("at_me")) and not bool(ev.get("at_all")),  # @me among @everyone is a notice
             media=media,
+            client_id=str(ev.get("client_id") or ""),
         )
 
     # ---------------------------------------------------------------- reads
@@ -1370,11 +2062,207 @@ class WeChatBackend(Backend):
                 self.fetcher.want(mid, self._media_of(got[0]), force=True)
         self._media_prune_due()
 
+    def _effective_retention_days(self, retention_days: int = 0) -> int:
+        if retention_days and retention_days > 0:
+            return int(retention_days)
+        if self._retention_days > 0:
+            return int(self._retention_days)
+        return RECALLED_KEEP_DAYS
+
+    def prune_retention(self, retention_days: int = 0, now: Optional[float] = None) -> int:
+        """Prune recalled_archive and raw_frames according to configured retention days and size caps."""
+        days = self._effective_retention_days(retention_days)
+        gone_rec = self.store.prune_recalled(days, now=now)
+        gone_raw = self.store.prune_raw_frames(retention_days=days, now=now)
+        return gone_rec + gone_raw
+
+    def recalled_messages(
+        self,
+        chat_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        query: str = "",
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Explicit read-only query of locally retained recalled-message originals (never feeds AI/inbox/KB)."""
+        if self._foreign_store():
+            return []
+        return self.store.recalled_messages(chat_id, since=since, until=until, query=query, limit=limit)
+
+    def reproject_messages(
+        self,
+        chat_id: Optional[str] = None,
+        since: Optional[float] = None,
+        *,
+        parser: Optional[Callable[[str, dict, dict], Optional[dict]]] = None,
+        push_to_core: bool = True,
+    ) -> Dict[str, int]:
+        """Re-run the latest WeChat display parser over archived raw_frames without touching handled/archived/tombstone state."""
+        if self._foreign_store():
+            return {"scanned": 0, "updated": 0, "skipped_tombstone": 0, "skipped_missing": 0, "unchanged": 0}
+        owner = self.me or self.store.get("account")
+
+        def _push(updated_ev: dict, pos: int) -> None:
+            if not push_to_core:
+                return
+            mid = str(updated_ev.get("id") or "")
+            if not (self.store.seen(mid) or (0, False))[1]:
+                return
+            try:
+                self._to_history([self._message(updated_ev, pos)], owner)
+            except Exception:
+                log.exception("the core did not take a reprojected WeChat message")
+
+        return reproject_messages(
+            self.store,
+            chat_id=chat_id,
+            since=since,
+            me=self.me,
+            fetcher=self.fetcher,
+            parser=parser,
+            on_updated=_push,
+        )
+
+    def health_snapshot(self, *, probe: bool = False) -> Dict[str, Any]:
+        """Return structured three-segment link health metrics + sleep/wake self-check state."""
+        n = self._native
+        if self.hub_url:
+            if isinstance(n, HubLink):
+                snap = n.health_snapshot(probe=probe)
+            else:
+                bound = self._bound()
+                saved_cur = self.store.get("hub_cursor")
+                cur_num = int(saved_cur.rpartition(":")[2]) if saved_cur.rpartition(":")[2].isdigit() else -1
+                snap = {
+                    "openmate_to_hub": {
+                        "state": "disconnected",
+                        "stream_open": False,
+                        "last_event_at": 0.0,
+                        "last_data_event_at": 0.0,
+                        "sse_reconnects": 0,
+                        "last_health_ok_at": 0.0,
+                        "last_health_error": "",
+                    },
+                    "hub_to_wechat": {
+                        "upstream_state": "unknown",
+                        "cursor_current": cur_num,
+                        "cursor_head": -1,
+                        "cursor_lag": 0,
+                        "cursor_expired": False,
+                        "cursor_expired_count": 0,
+                        "stuck_cursor": "",
+                    },
+                    "account_sync": {
+                        "bound_account": bound,
+                        "active_account": self.me,
+                        "hub_account": self.store.get("hub_account"),
+                        "consistent": bool(bound and (not self.me or self.me == bound) and not self._foreign_store()),
+                        "foreign": self._foreign_store(),
+                        "last_sync_at": self._last_sync_at,
+                    },
+                    "wake": {
+                        "wake_events": 0,
+                        "last_wake_at": 0.0,
+                        "wake_pending": False,
+                        "last_wake_check_at": 0.0,
+                        "last_wake_check_ok": None,
+                        "last_jump_s": 0.0,
+                        "last_gap_s": 0.0,
+                    },
+                }
+            if self._last_sync_at > float(snap["account_sync"].get("last_sync_at") or 0.0):
+                snap["account_sync"]["last_sync_at"] = self._last_sync_at
+            snap["mode"] = "hub"
+            return snap
+        alive = bool(n is not None and n.alive())
+        bound = self.store.get("account") or self.me
+        return {
+            "mode": "native",
+            "openmate_to_hub": {"state": "connected" if alive else "disconnected"},
+            "hub_to_wechat": {"upstream_state": "online" if (alive and self._ready_for is n) else "unknown"},
+            "account_sync": {
+                "bound_account": bound,
+                "active_account": self.me,
+                "hub_account": "",
+                "consistent": bool(bound and not self._foreign_store()),
+                "foreign": self._foreign_store(),
+                "last_sync_at": self._last_sync_at,
+            },
+            "wake": {"wake_events": 0, "wake_pending": False},
+        }
+
+    def status_lines(self, tz=None) -> List[str]:
+        """Human-readable three-segment link health lines rendered inside matewechat_status."""
+        if not self.hub_url:
+            return []
+        snap = self.health_snapshot(probe=False)
+        s1 = snap["openmate_to_hub"]
+        s2 = snap["hub_to_wechat"]
+        s3 = snap["account_sync"]
+        wk = snap["wake"]
+        state_zh = {
+            "connected": "已连接",
+            "reconnecting": "重连中",
+            "disconnected": "已断开",
+            "closed": "已关闭",
+        }
+        up_zh = {
+            "online": "在线",
+            "connected": "在线",
+            "reconnecting": "重连中",
+            "connection_unavailable": "暂时不可用",
+            "disconnected": "已断开",
+            "signed_out": "未登录",
+            "unknown": "未知",
+        }
+        ev_at = local_stamp(s1["last_event_at"], tz) if s1.get("last_event_at") else "无"
+        line1 = "链路健康 [1/3 OpenMate ↔ AgentWechat]：%s，最近事件 %s，SSE 重连 %d 次" % (
+            state_zh.get(s1["state"], s1["state"]),
+            ev_at,
+            int(s1.get("sse_reconnects") or 0),
+        )
+        cur_s = str(s2["cursor_current"]) if int(s2.get("cursor_current", -1)) >= 0 else "无"
+        head_s = str(s2["cursor_head"]) if int(s2.get("cursor_head", -1)) >= 0 else "未知"
+        cur_status = "已过期需补拉" if s2.get("cursor_expired") else "正常"
+        if s2.get("stuck_cursor"):
+            cur_status += "（卡在游标 %s）" % s2["stuck_cursor"]
+        line2 = "链路健康 [2/3 AgentWechat ↔ 微信上游]：%s，游标积压 %d 条（当前 %s / 最新 %s），游标状态：%s" % (
+            up_zh.get(s2["upstream_state"], s2["upstream_state"]),
+            int(s2.get("cursor_lag") or 0),
+            cur_s,
+            head_s,
+            cur_status,
+        )
+        bound = s3.get("bound_account") or "未绑定"
+        slot = s3.get("hub_account") or "未知"
+        bind_status = "冲突（异号锁定保护）" if s3.get("foreign") else ("已锁定一致" if s3.get("consistent") else "待确认")
+        sync_at = local_stamp(s3["last_sync_at"], tz) if s3.get("last_sync_at") else "无"
+        line3 = "链路健康 [3/3 账号绑定与同步]：账号 %s（槽位 %s，%s），最后同步 %s" % (
+            bound, slot, bind_status, sync_at,
+        )
+        out = [line1, line2, line3]
+        if wk.get("wake_events") or wk.get("wake_pending"):
+            w_at = local_stamp(wk["last_wake_at"], tz) if wk.get("last_wake_at") else "未知"
+            w_state = "待自检" if wk.get("wake_pending") else (
+                "探活通过" if wk.get("last_wake_check_ok") is True else (
+                    "探活失败" if wk.get("last_wake_check_ok") is False else "未执行"
+                )
+            )
+            out.append("休眠唤醒自检：检测 %d 次，最近唤醒 %s，状态：%s" % (
+                int(wk.get("wake_events") or 0), w_at, w_state,
+            ))
+        return out
+
     def _media_prune_due(self) -> None:
         if time.time() - self._pruned_at > 86400:
             self._pruned_at = time.time()
             for mid in self.fetcher.prune():
                 self._media_fetched(mid)
+            try:
+                self.prune_retention()
+            except Exception:
+                log.debug("WeChat retention prune deferred", exc_info=True)
 
     def fetch_media(self, mid: str, again: bool = False, wait: float = 200.0) -> Tuple[dict, Optional[dict], str]:
         """(the kept event, the fetch state, the message's text) of a message, fetching its media first when that has
@@ -1460,8 +2348,17 @@ class WeChatBackend(Backend):
             kind = {"input": "rejected", "error": "failed", "hub_signed_out": "expired"}.get(e.kind, e.kind)
             raise BackendError(e.message, kind) from e
 
+    def _check_expected_user(self, expected_user: str) -> None:
+        exp = str(expected_user or "").strip()
+        if not exp:
+            return
+        cur = self.me or self._bound()
+        if cur and cur != exp:
+            raise SendRejected("目标账号与当前已锁定微信号不一致，没有发送", status=409, code="ACCOUNT_MISMATCH")
+
     def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
-             mention: bool = True, notice: bool = False) -> str:
+             to_chat: bool = False, mention: bool = True, notice: bool = False, *,
+             client_id: str = "", expected_user: str = "", expected_tenant: str = "") -> str:
         """Text as the account into chat_id (root names no other chat on WeChat). reply_to is quoted; in a group, its
         sender is @-ed too when it is someone else (unless mention is False). Only a send that surely did not go out
         raises SendRejected."""
@@ -1469,7 +2366,9 @@ class WeChatBackend(Backend):
             raise SendRejected("消息内容是空的")
         with self._auth_mu:
             epoch, me = self._auth_epoch, self.me  # the sign-in this send belongs to
-        params: Dict[str, Any] = {"chat": chat_id, "text": text, "key": "om-" + uuid.uuid4().hex}
+            self._check_expected_user(expected_user)
+        idem_key = ("om-" + str(client_id).strip()) if str(client_id or "").strip() else ("om-" + uuid.uuid4().hex)
+        params: Dict[str, Any] = {"chat": chat_id, "text": text, "key": idem_key}
         got = self.store.message(reply_to) if reply_to else None
         if got is not None and got[0].get("chat") == chat_id:
             ev = got[0]
@@ -1510,6 +2409,8 @@ class WeChatBackend(Backend):
         try:
             r = n.call("send", timeout=SEND_WAIT, **params)
         except NativeGone as e:
+            if self.hub_url:
+                raise UncertainWriteError("发送结果不确定（%s），不会自动重发" % e.message, code="HUB_GONE")
             raise BackendError("发送结果不确定（%s），不会自动重发" % e.message, "unknown")
         except NativeError as e:
             if unsure:
@@ -1536,6 +2437,11 @@ class WeChatBackend(Backend):
             return mid
         if status in ("rejected", "not_sent"):
             raise SendRejected(str(r.get("message") or "微信没有接受这条消息"))
+        if self.hub_url:
+            raise UncertainWriteError(
+                "发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"),
+                code=str(r.get("code") or "UNCERTAIN"),
+            )
         raise BackendError("发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"), "unknown")
 
     @property
@@ -1543,14 +2449,16 @@ class WeChatBackend(Backend):
         """Through AgentWechat only, for now (it stages and sends pictures itself; the program has no picture send)."""
         return bool(self.hub_url)
 
-    def send_image(self, chat_id: str, path: str) -> str:
+    def send_image(self, chat_id: str, path: str, *,
+                   client_id: str = "", expected_user: str = "", expected_tenant: str = "") -> str:
         """The picture at path (checked by the core) into chat_id as the account, through AgentWechat. Its echo comes
         back from the hub as a send of ours (history). Only a send that surely did not go out raises SendRejected."""
         if not self.hub_url:
             raise SendRejected("微信现在不能发图片（只有通过 AgentWechat 时可以）")
         with self._auth_mu:
             epoch, me = self._auth_epoch, self.me  # the sign-in this send belongs to
-        key = "om-" + uuid.uuid4().hex
+            self._check_expected_user(expected_user)
+        key = ("om-" + str(client_id).strip()) if str(client_id or "").strip() else ("om-" + uuid.uuid4().hex)
         try:
             n = self._link()
         except BackendError as e:
@@ -1566,7 +2474,7 @@ class WeChatBackend(Backend):
         try:
             r = n.call("send_image", timeout=IMAGE_SEND_WAIT, chat=chat_id, path=path, key=key)
         except NativeGone as e:
-            raise BackendError("图片发送结果不确定（%s），不会自动重发" % e.message, "unknown")
+            raise UncertainWriteError("图片发送结果不确定（%s），不会自动重发" % e.message, code="HUB_GONE")
         except NativeError as e:
             self.store.drop(unsure)
             raise SendRejected("没有发送：%s" % e.message)
@@ -1582,7 +2490,10 @@ class WeChatBackend(Backend):
                 self.store.put(unsure, json.dumps({"chat": chat_id, "at": time.time(), "server": mid},
                                                   ensure_ascii=False))
             return mid
-        raise BackendError("图片发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"), "unknown")
+        raise UncertainWriteError(
+            "图片发送结果不确定：%s；不会自动重发" % (r.get("message") or "微信没有确认"),
+            code=str(r.get("code") or "UNCERTAIN"),
+        )
 
     def _keep_own_send(self, chat_id: str, mid: str, text: str, params: Dict[str, Any], sent_at: int = 0,
                        notice: bool = False, hub_id: str = "", quoted: bool = True, mentioned: bool = True,
@@ -1630,7 +2541,9 @@ class WeChatBackend(Backend):
         elif self.on_history is not None:
             self.on_history(msgs)
 
-    def create_chat(self, user_id: str) -> str:
+    def create_chat(self, user_id: str, *, client_id: str = "", expected_user: str = "",
+                    expected_tenant: str = "") -> str:
+        self._check_expected_user(expected_user)
         if not user_id or is_group(user_id):
             raise BackendError("不是一个微信用户", "not_found")
         return user_id  # a direct chat's id is the person's id
