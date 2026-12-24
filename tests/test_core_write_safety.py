@@ -714,6 +714,31 @@ class CoreWriteSafetyTest(unittest.TestCase):
         self.assertFalse(write_gate.allows_implicit_agent_write(app, "edit"))
         self.assertFalse(write_gate.allows_implicit_agent_write(app, "recall"))
 
+    def test_marks_apart_only_for_restricted_implicit_write_policies(self):
+        from openmate_core.agent import AgentRunner
+
+        wechat_like = write_gate.WritePolicy(
+            mode="wechat_hub",
+            allow_agent_implicit_writes=True,
+            require_confirm_scope=True,
+            require_exact_card_binding=True,
+        )
+        for pol, expect in (
+            (write_gate.LEGACY_POLICY, False),
+            (wechat_like, False),
+            (write_gate.READ_ONLY_POLICY, True),
+            (write_gate.CONFIRM_ONLY_2B_POLICY, True),
+            (write_gate.CONFIRM_ONLY_2C_POLICY, True),
+            (write_gate.CONTROLLED_AUTO_POLICY, True),
+        ):
+            with self.subTest(mode=pol.mode):
+                b = _StubBackend(backend_id="hub" if pol.mode == "wechat_hub" else "external", tenant_id="T1", policy=pol)
+                app = _make_app(self.tmp, b)
+                self.addCleanup(app.store.close)
+                runner = AgentRunner.__new__(AgentRunner)
+                runner.app = app
+                self.assertIs(runner._marks_apart(), expect)
+
 
 if __name__ == "__main__":
     unittest.main()

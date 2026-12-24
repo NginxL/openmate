@@ -2220,9 +2220,11 @@ class AgentRunner:
         return None
 
     def _mark(self, run_id: str, step: Callable[..., None], *args) -> None:
-        """Put a request's mark: in place, as ever, where the backend writes to the service itself. Behind a write
-        policy (an external backend) a mark is several requests to another program, so it is put on a thread of its
-        run's own, one after the other: a slow or stuck one holds up neither the run's start nor its answer."""
+        """Put a request's mark: in place, as ever, where the backend writes to the service itself (or uses a custom
+        policy with implicit writes enabled, such as WeChat's synchronous ack_id message). Behind a restricted write
+        policy (an external backend with implicit writes disabled) a mark is several requests to another program, so it
+        is put on a thread of its run's own, one after the other: a slow or stuck one holds up neither the run's start
+        nor its answer."""
         if not self._marks_apart():
             step(*args)
             return
@@ -2240,7 +2242,8 @@ class AgentRunner:
                 log.warning("the /agent request's marks were not put: no thread could be started")
 
     def _marks_apart(self) -> bool:
-        return write_gate.policy_for(self.app).mode != "legacy"
+        pol = write_gate.policy_for(self.app)
+        return pol.mode != "legacy" and not pol.allow_agent_implicit_writes
 
     def _marks_left(self) -> None:
         """At start, behind a write policy: the requests that ended while their mark was still to be swapped (its
