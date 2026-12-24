@@ -9,7 +9,7 @@
         "manifest_version": 1,
         "id": "openmate-feishu",
         "name": "飞书（OpenMate）",
-        "version": "0.11.121",
+        "version": "0.11.122",
         "description": "把飞书私聊和群消息接进 Persona 的收件箱和知识库，通过确认卡片以你的身份发消息，支持用「！」开头让 Agent 处理（也认 /agent）。通过你自己安装的 LarkAgentX（非官方网页协议）连接，与飞书官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -901,9 +901,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-feishu/0.11.121/openmate-feishu-0.11.121.tar.gz",
-          "sha256": "842eb1edebdbaafbbd974584d55999498113a279235c07cf3bb12eebb83d262a",
-          "size": 738882
+          "url": "packages/openmate-feishu/0.11.122/openmate-feishu-0.11.122.tar.gz",
+          "sha256": "f1dce12194892b51f74372331bfb1086a076c2b554f0ac675567aa51f1ea2a11",
+          "size": 761353
         }
       ]
     },
@@ -912,7 +912,7 @@
         "manifest_version": 1,
         "id": "openmate-wechat",
         "name": "微信（OpenMate）",
-        "version": "0.1.115",
+        "version": "0.1.116",
         "description": "把微信私聊和群里 @你 的消息接进 Persona 的收件箱和会话页，私聊进知识库；在微信里用「！」开头（也认 /agent）让 Agent 以你的身份处理和回复，勾选的群里有人 @ 你时自动代答，助手代发的消息都要你在确认卡片上确认。以一台新电脑的身份登录你的微信（非官方协议），与腾讯官方无关。",
         "publisher": "NginxL",
         "homepage": "https://github.com/NginxL/openmate",
@@ -1269,6 +1269,14 @@
               "description": "私聊和文件传输助手会进知识库；群聊默认不进（群里其他人没同意被记录）。公众号和服务号从不进。",
               "default": false
             },
+            "archive_retention_days": {
+              "type": "integer",
+              "title": "本地留底与原始帧保留天数",
+              "description": "本机独立留底（已撤回消息留底与原始消息帧）保留多少天，1 到 3650，默认 30 天；填 0 表示关闭留底与原始帧保留（立即清理已有记录且不再留存）。不影响主聊天记录。",
+              "default": 30,
+              "minimum": 0,
+              "maximum": 3650
+            },
             "voice_to_text": {
               "type": "string",
               "title": "语音转文字命令（可选）",
@@ -1328,9 +1336,9 @@
       "icon": "assets/icon.png",
       "packages": [
         {
-          "url": "packages/openmate-wechat/0.1.115/openmate-wechat-0.1.115.tar.gz",
-          "sha256": "6adebb826dce3cffaea729b14b37ff443ed5731097467695ef13aaa8f6dcc801",
-          "size": 507718
+          "url": "packages/openmate-wechat/0.1.116/openmate-wechat-0.1.116.tar.gz",
+          "sha256": "fac60509f20ca42ae395f7d74a73ad1b7c015e78c669dbe48af791494879d17c",
+          "size": 579530
         }
       ]
     }
