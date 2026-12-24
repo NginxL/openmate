@@ -227,10 +227,11 @@ class ExternalBackend(Backend):
         # Validate URL early without needing secrets yet (secrets are attached by core right after make_backend).
         self._validate_url_and_slot()
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # (reentrant: a sign-in is bound only while it is known to be still wanted)
         self._client: Optional[ExternalClient] = None
         self._client_token: str = ""
         self._write_client: Optional[ExternalWriteClient] = None
+        self._sign_in = 0  # goes up at each sign-out: what began before one is not finished after it
         self._write_client_token: str = ""
         self._store: Any = None
         self._cursors = CursorStore(clock=clock)
@@ -497,6 +498,7 @@ class ExternalBackend(Backend):
         with self._lock:
             conn = self._active_conn
             self._active_conn = None
+            self._sign_in += 1
             self._signed_in = False
             self._bound_user_id = ""
             self._bound_tenant_id = ""
@@ -661,6 +663,8 @@ class ExternalBackend(Backend):
         on_recalled: OnRecalled,
     ) -> None:
         client = self._require_client()
+        with self._lock:
+            sign_in = self._sign_in
         proof = self.verify_identity()
         if not proof.bootstrapped:
             raise BackendError("外部服务正在同步账号身份，暂未建立订阅", "unreachable")
@@ -672,7 +676,10 @@ class ExternalBackend(Backend):
         if bound_slot and proof.account_slot != bound_slot:
             raise CredentialsExpired("外部服务当前账号槽位缺失或已变化，已停止订阅")
         if not bound_uid:
-            self._set_bound(proof)
+            with self._lock:  # (reentrant: _set_bound takes it too)
+                if self._sign_in != sign_in or self._closed or stop.is_set():
+                    return  # signed out while the service was asked: nobody is signed in again by that
+                self._set_bound(proof)
             bound_uid, bound_tid, bound_slot = self._bound_ids()
 
         def hold(conn: Optional[http.client.HTTPConnection]) -> None:
@@ -711,18 +718,12 @@ class ExternalBackend(Backend):
             if isinstance(raw_msg, dict):
                 kind, topic = self._live_chat_kind(cid)
                 msg = normalize_message(raw_msg, bound_user_id=bound_uid, chat_topic_mode=topic)
-                if msg is not None and (msg.mine or msg.at_me) and kind != "dm":
-                    # one that may set something off: where it is answered goes by how the group is now
-                    now_kind, now_topic = self._live_chat_kind(cid, fresh=True)
-                    if (now_kind, now_topic) != (kind, topic):
-                        kind, topic = now_kind, now_topic
-                        msg = normalize_message(raw_msg, bound_user_id=bound_uid, chat_topic_mode=topic)
                 if msg is not None:
                     _place_live(msg, kind, topic)
             elif cid and mid:
                 msg = self.message_detail(cid, mid)
                 if msg is not None:
-                    _place_live(msg, *self._live_chat_kind(cid, fresh=True))
+                    _place_live(msg, *self._live_chat_kind(cid))
             if msg is None or msg.is_local_placeholder:
                 return
             sec = str(getattr(msg, "security_state", "normal") or "normal")
@@ -913,10 +914,10 @@ class ExternalBackend(Backend):
 
     # ------------------------------------------------------------------ conversations & metadata
 
-    def _live_chat_kind(self, chat_id: str, fresh: bool = False) -> Tuple[str, bool]:
+    def _live_chat_kind(self, chat_id: str) -> Tuple[str, bool]:
         """("dm" | "group" | "" when not known, topic mode) of a live message's chat: what is known of it here, else
-        asked. fresh: a group's is asked for again once the service said it changed (a group turns topics on and off);
-        what the store kept is from before. Never in the way of the message: a failed read leaves what was known."""
+        asked. A group's is asked for again once the service said it changed (a group turns topics on and off): what
+        the store kept is from before. Never in the way of the message: a failed read leaves what was known."""
         with self._lock:
             entry = self._chat_meta.get(chat_id)
         if entry is not None and entry[1].get("kind") and (self._clock() - entry[0]) < CHAT_META_CACHE_TTL:
@@ -924,7 +925,7 @@ class ExternalBackend(Backend):
         row = self._store.get_chat(chat_id) if self._store is not None else None
         kind = views.known_kind(row, chat_id)
         topic = kind == "group" and bool(row and row.get("topic"))
-        if kind == "dm" or (kind and not fresh):
+        if kind == "dm":
             return kind, topic
         try:
             chat = self.chat_info(chat_id)
@@ -2718,6 +2719,8 @@ class ExternalBackend(Backend):
     ) -> None:
         if self.readonly_mode:
             raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
+        with self._lock:
+            sign_in = self._sign_in
         wclient = self._require_write_client()
         bound_uid, bound_tid, bound_slot = self._bound_ids()
         uid, tid, slot = write_guard.validate_identity_binding(
@@ -2743,7 +2746,8 @@ class ExternalBackend(Backend):
             target_missing=t_miss,
         )
         with self._lock:  # a mark is put in the background: signed out, or closed, while its message was read
-            same = self._write_client is wclient and (self._bound_user_id, self._bound_tenant_id) == (bound_uid, bound_tid)
+            same = (self._sign_in == sign_in and not self._closed and self._write_client is wclient
+                    and (self._bound_user_id, self._bound_tenant_id) == (bound_uid, bound_tid))
         if not same or not bound_uid:
             raise SendRejected("账号已退出或已更换，表情未发出", status=409, code="IDENTITY_MISMATCH")
         cid = str(client_id or "").strip() or str(uuid.uuid4())

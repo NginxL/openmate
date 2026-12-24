@@ -550,6 +550,8 @@ def validate_send_request(
                 label="话题根消息",
             )
         t_root_existing = str(_msg_attr(target_msg, "root_id", "") or "").strip()
+        if not t_root_existing and _is_thread_reply(target_msg, target_id):
+            t_root_existing = str(_msg_attr(target_msg, "thread_id", "") or "").strip()  # the next best word for it
         if t_root_existing and t_root_existing != rt:
             raise SendRejected(
                 "回复目标消息不属于指定话题（root=%s），未发出" % rt,

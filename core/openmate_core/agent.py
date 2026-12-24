@@ -1022,8 +1022,6 @@ class AgentRunner:
         self._prune(force=True)
         self._resume_cut_off()
         if self.enabled:
-            self._marks_left()
-        if self.enabled:
             for run in self.store.runs_in_state(["forwarded"]):
                 if not run.get("noted") and time.time() - float(run.get("created") or 0) < self.app.timing.agent_keep:
                     # handed on, then cut off before the thread was told: told now (once: the send journal's key)
@@ -2250,17 +2248,27 @@ class AgentRunner:
         if not self._marks_apart():
             return
         since = time.time() - MARKS_LEFT_KEEP
-        for run in self.store.runs_in_state(["done", "failed", "stopped", "timeout"]):
-            if (run.get("acked") and not run.get("ack_end") and not run.get("awaiting")
+        for run in self.store.runs_in_state(["done", "failed", "stopped", "timeout", "forwarded"]):
+            if (run.get("acked") and not run.get("ack_end") and self._over(run)
                     and float(run.get("created") or 0) >= since):
                 self._end_reaction(run["id"], self._ended_as(run))
+
+    @staticmethod
+    def _over(run: dict) -> bool:
+        """Whether nothing more is to come of a run that would end its mark itself: not one waiting for the user, or
+        whose last words are just being sent for it, or handed on before its thread was told."""
+        if run.get("awaiting") or run.get("fallback") == "claimed":
+            return False
+        if run.get("state") == "forwarded":
+            return bool(run.get("noted"))
+        return run.get("state") in ("stopped", "failed", "timeout", "done")
 
     @staticmethod
     def _ended_as(run: dict) -> str:
         """_end_reaction's word for a run that is over."""
         state = run.get("state")
-        if state == "done":
-            return "done" if run.get("replies") else "stopped"
+        if state in ("done", "forwarded"):
+            return "done" if run.get("replies") or run.get("fallback") == "sent" or state == "forwarded" else "stopped"
         return "failed" if state == "timeout" else str(state)
 
     def _mark_lane(self, run_id: str, lane: deque) -> None:
@@ -2326,8 +2334,7 @@ class AgentRunner:
                 self._end_reaction(cur["id"], "stopped")  # the user's reply came while the reaction was being put
             elif cur.get("stop_reason") == RECALL_STOP:
                 self._recall_ack(cur["id"], epoch)
-            elif (self._marks_apart() and cur.get("state") in ("stopped", "failed", "timeout", "done")
-                  and not cur.get("awaiting")):
+            elif self._marks_apart() and self._over(cur):
                 self._end_reaction(cur["id"], self._ended_as(cur))  # it ended before there was a mark to swap
 
     def _recall_ack(self, run_id: str, epoch: Optional[int]) -> None:
@@ -4958,6 +4965,10 @@ class AgentRunner:
                 return
             if first:
                 first, self._waited = False, (since, time.time())
+                try:
+                    self._marks_left()  # signed in by now: a mark cannot be put before
+                except Exception:
+                    log.exception("the /agent requests' marks left by the last stop were not looked at")
             try:
                 self._round()
             except Exception as e:
@@ -5960,7 +5971,8 @@ class AgentRunner:
                 if final:
                     self._check_final_request(run["chat_id"], run["request_id"], epoch)
                     self._still_ours(run)
-                if self._is_bound(run) and (final or key.startswith("agent:%s:progress:" % run["id"])):
+                if ((self._is_bound(run) and (final or key.startswith("agent:%s:progress:" % run["id"])))
+                        or (final and run.get("kind") == "auto")):  # the user may have answered while it was checked
                     self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
                 self._reject_recalled(run["chat_id"], run["request_id"])
 

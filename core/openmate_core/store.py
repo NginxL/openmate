@@ -1445,8 +1445,6 @@ class Store:
                         msg_origin = "sync_copy"
                     elif hint in ("history_backfill", "history_catchup") and _may_be_ours(db, m, acct):
                         msg_origin = "unconfirmed"
-                    elif hint in ("history_backfill", "history_catchup") and m.edited is True:
-                        msg_origin = "edit_update"  # what it said first is not known: never taken for a new request
                     elif hint in _VALID_ORIGINS:
                         msg_origin = hint
                     elif from_history:
@@ -1463,10 +1461,14 @@ class Store:
                     ) else 0
                 else:
                     eff_from_history = int(bool(from_history))
-                if strict_origin and m.edited is not True and db.execute(
-                        "SELECT 1 FROM message_origins WHERE account_id = ? AND chat_id = ? AND message_id = ? "
-                        "AND first_origin = 'edit_update'", (acct, m.chat_id, m.id)).fetchone():
-                    continue  # stored as edited: a late copy of what it said before changes nothing
+                if strict_origin:
+                    # Known to have been edited, whoever sent it and however it was read: a late copy of what it said
+                    # before changes nothing and sets nothing off.
+                    edit_key = "edited:%s:%s:%s" % (acct, m.chat_id, m.id)
+                    if m.edited is True:
+                        db.execute("INSERT OR REPLACE INTO seen (key, at) VALUES (?, ?)", (edit_key, now))
+                    elif db.execute("SELECT 1 FROM seen WHERE key = ?", (edit_key,)).fetchone():
+                        continue
                 cur = db.execute(
                     "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1500,7 +1502,7 @@ class Store:
                              ),
                              cid_val, now),
                         )
-                        if msg_origin in ("unconfirmed", "edit_update", "sync_copy"):
+                        if msg_origin in ("unconfirmed", "sync_copy"):
                             # …and what this reading knows of a history row: it is never taken for a new message later.
                             db.execute(
                                 "UPDATE message_origins SET first_origin = ? WHERE account_id = ? AND chat_id = ? "
@@ -1553,7 +1555,7 @@ class Store:
                                    "WHERE chat_id = ? AND id = ?",
                                    (int(bool(m.at_me)), int(bool(m.at_all)), m.chat_id, m.id))
                     if (strict_origin and claim_fresh > 0 and not from_history
-                            and msg_origin in ("live_new", "messaging_manual")
+                            and msg_origin in ("live_new", "messaging_manual") and m.edited is not True
                             and m.at and abs(now - float(m.at)) <= claim_fresh
                             and db.execute(
                                 "UPDATE messages SET from_history = 0 WHERE chat_id = ? AND id = ? AND from_history = 1 "

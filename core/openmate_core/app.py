@@ -4855,6 +4855,8 @@ class ConnectorApp:
             mid = self.send_as_user(
                 chat_id, text, reply_to, root, mentions=spans or None, rich=rich,
                 client_id=cid, source="inbox", gate_checked=True,
+                # a topic's item is answered in that topic or not at all, behind a backend that checks it
+                in_thread=bool(topic and getattr(self.backend, "strict_origin", False)),
             )
             return {"text": "已发送", "message_ref": mid}
 
