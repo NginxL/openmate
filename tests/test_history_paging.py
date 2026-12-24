@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -533,6 +534,16 @@ class TopicChat(PagingBase):
         self.assertLessEqual(asked, 10)
         self.assertEqual(self.met(self.back(50)), ["M1", "M2", "M700"])  # the start is known now
         self.assertEqual(len(self.b.calls), asked)
+
+    def test_a_start_a_service_was_wrong_about_is_asked_for_again(self):
+        whole, self.b.last = self.b.history_page, 700
+        self.b.history_page = lambda *a, **k: {"items": self.msgs[-1:], "has_older": False}
+        self.assertEqual(self.back(50), [["M700"]])
+        self.b.history_page = whole
+        self.assertEqual(self.back(50), [["M700"]])
+        clock = time.monotonic
+        with mock.patch.object(messaging.time, "monotonic", lambda: clock() + messaging.START_FRESH + 1):
+            self.assertEqual(self.met(self.back(50)), ["M1", "M2", "M700"])
 
     def test_a_page_says_how_far_it_looked(self):
         self.src._render = lambda app, epoch, owner, chat, rows: [r["id"] for r in rows]

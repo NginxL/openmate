@@ -81,6 +81,7 @@ MEDIA_IN_MESSAGE = 20
 PREVIEW_MOST = 200
 REACTIONS_FRESH = 30.0
 PINNED_FRESH = 120.0
+START_FRESH = 600.0  # a chat read to its start is not asked for older ones this long (a service may have been wrong)
 PINNED_RETRY = 10.0
 PINNED_INFO_MOST = 30  # pinned chats not in the store asked about (their names) in one read
 OTHERS_LINES = 5  # latest lines shown for each folded chat
@@ -157,7 +158,7 @@ class Messaging:
         self._mu = threading.Lock()
         self._inflight: Set[str] = set()  # journal keys being sent by this run
         self._reactions: Dict[str, Tuple[float, int, list]] = {}  # message id → (when read, generation, counts)
-        self._at_start: Dict[Tuple[int, str], bool] = {}  # (generation, chat): its history's start is in the store
+        self._at_start: Dict[Tuple[int, str], float] = {}  # (generation, chat): when its history was read to its start
         self._sent: Dict[str, Tuple[int, str, str]] = {}  # message id → (generation, chat, client id) of sends
         self._sent_loaded = -1  # the generation whose journal _sent was filled from
         self._pinned: Tuple[int, float, Optional[List[str]]] = (-1, 0.0, None)  # (generation, read at, chat ids)
@@ -540,18 +541,19 @@ class Messaging:
                limit: int) -> Tuple[List[dict], bool, Optional[int]]:
         """Up to limit main-stream messages before before (the newest when None), oldest first, whether older ones
         may be there, and the position they are before: from the store, read from Feishu first when it has fewer
-        (once a chat's start is reached it is not asked again for this generation)."""
+        (once a chat's start is reached it is not asked again for START_FRESH seconds)."""
         start = paging.Place(before) if before is not None else None
+        known = self._at_start.get((epoch, chat_id), -START_FRESH)
         try:
             page = app.read_history_page(chat_id, start, limit, epoch, heads=True,
-                                         known_start=bool(self._at_start.get((epoch, chat_id))))
+                                         known_start=time.monotonic() < known + START_FRESH)
         except RPCError as e:
             raise Problem(502, str(e.args[0] if e.args else "") or "暂时读不到更早的消息，请稍后再试")
-        if page.at_start:
+        if page.at_start and time.monotonic() >= known + START_FRESH:
             with self._mu:
                 if len(self._at_start) > 5000:
                     self._at_start.clear()
-                self._at_start[(epoch, chat_id)] = True
+                self._at_start[(epoch, chat_id)] = time.monotonic()
         if page.at_start is None and not page.rows:
             # not known (not signed in, or Feishu did not answer), nothing to show: not the chat's start, a read to try again
             raise Problem(503, "暂时读不到这个会话的消息，请稍后再试")
