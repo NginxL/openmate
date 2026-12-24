@@ -4726,9 +4726,10 @@ class AgentRunner:
         ] if tool and not remote else [
             "- 消息里的图片用 %s 看（给消息 id，上下文里写着「看图：%s message=…」）：它把图片直接给你看；不要用 lark-cli 去找或下载。" % (tool, tool),
         ] if tool and shown else []) + ([
-            "- 这个会话开在电脑 %s 上（助手所在的电脑当时太忙），不在扩展所在的电脑：%s的文件都存在扩展那台电脑上，你读不到；%s需要看文件或出图时，在回复里说明。" % (
+            "- 这个会话开在电脑 %s 上（助手所在的电脑当时太忙），不在扩展所在的电脑：%s的文件都存在扩展那台电脑上，你读不到；若 %s_messages 返回了落盘标识（spill_id），请直接用 %s_messages(chat=..., spill_id=..., start_line=..., line_count=...) 分段读取原文；%s需要看文件或出图时，在回复里说明。" % (
                 remote, "%s 能把消息里的图片直接给你看，但它下载" % tool if shown and tool
                 else "消息里的图片和文件在这里看不到，下载",
+                c, c,
                 "回复只填 text，排版图由扩展生成。" if render_cards else "回复也不能带图片，只回文字。"),
         ] if remote else [])
 

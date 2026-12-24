@@ -109,6 +109,10 @@ class Message:
     client_id: str = ""
     #: local placeholder message (e.g. local:*) that must never be stored as an official message
     is_local_placeholder: bool = False
+    #: True when delivering an in-place reprojection / media-text enrichment that must never change archive seq
+    in_place_projection: bool = False
+    #: Optional platform-specific safe notice text for tombstone states (e.g. WeChat "[撤回了一条消息]")
+    tombstone_notice: str = ""
 
 
 @dataclass
@@ -202,6 +206,8 @@ class LoginDone:
     credentials: Dict
     account: Account
     proof: Optional["IdentityProof"] = None
+    take: Optional[Callable[[], Account]] = None
+    drop: Optional[Callable[[], None]] = None
 
 
 @dataclass(frozen=True)
@@ -351,6 +357,8 @@ class Backend(abc.ABC):
     on_history_for: Optional[Callable[[List["Message"], str], None]] = None
     #: Set by the core: checked history persistence that raises on DB failure instead of swallowing exceptions.
     on_history_checked: Optional[Callable[..., "IngestResult"]] = None
+    #: Set by the core: in-place reprojection / media enrichment update that preserves archive seq, handled, and tombstones.
+    on_projection_update: Optional[Callable[[List["Message"], str], None]] = None
     #: Set by the core: trigger a full three-chain reconcile when an external event stream signals resync_required.
     on_resync_required: Optional[Callable[[str], None]] = None
     #: Stable backend namespace identifier (e.g. "larkagentx", "external") for credential vaulting and sync watermarks.
@@ -458,6 +466,11 @@ class Backend(abc.ABC):
         AgentWechat): its LoginDone, as login_finish's. None (the default): sign in with login_start's QR.
         BackendError: it cannot sign in now (its message is shown to the user)."""
         return None
+
+    def prepare_login_direct(self) -> Optional[LoginDone]:
+        """Two-phase direct login: probe remote identity without marking ready or taking over slots/writes.
+        Core verifies identity/slot locks and then invokes LoginDone.take(), or LoginDone.drop() on refusal."""
+        return self.login_direct()
 
     @abc.abstractmethod
     def restore(self, credentials: Dict) -> Account:
@@ -758,6 +771,11 @@ class Backend(abc.ABC):
         """Authoritatively bound remote tenant id for this backend, or empty string when not applicable."""
         return ""
 
+    @property
+    def bound_account_slot(self) -> str:
+        """Authoritatively bound external account slot (e.g. AgentWechat hub account id), or empty string."""
+        return ""
+
     def write_policy(self):
         """Optional WritePolicy object (openmate_core.write_gate.WritePolicy) controlling write capabilities."""
         return None
@@ -766,9 +784,16 @@ class Backend(abc.ABC):
         """Optional backend-specific pre-confirmation validation hook; raise SendRejected/RPCError to refuse card."""
         return None
 
+    def list_recalled(self, chat_id: str, *, account_id: str = "", caller: str = "",
+                      since: Optional[float] = None, until: Optional[float] = None,
+                      query: str = "", limit: int = 20, offset: int = 0) -> List[Dict]:
+        """Controlled internal read-only recalled-message query (requires explicit owner-manual caller & account check).
+        NEVER exposed to generic model/agent tools."""
+        return []
+
     def recalled_messages(self, chat_id: str, *, since: Optional[float] = None, until: Optional[float] = None,
                           query: str = "", limit: int = 20) -> List[Dict]:
-        """Explicit read-only query over locally retained recalled-message records; never feeds AI/inbox/archive."""
+        """Deprecated alias for controlled read-only recalled-message query; never feeds AI/inbox/archive."""
         return []
 
     def status_lines(self, tz=None) -> List[str]:

@@ -45,15 +45,13 @@ def _messages_tool(app, c: str, p: str) -> dict:
         "since": {"type": "string", "description": "从这个时间起，如 2026-11-12 15:49 或 2026-11-12（我的时区），可选"},
         "until": {"type": "string", "description": "到这个时间为止，格式同 since，只写日期时含这一整天，可选"},
         "query": {"type": "string", "description": "关键词，可选；多个词用空格隔开，要全部出现"},
+        "spill_id": {"type": "string", "description": "可选：超长结果落盘后返回的 spill_id（仅限当前账号和当前 chat），用于跨机按行分段读取"},
+        "start_line": {"type": "integer", "minimum": 1, "description": "可选：配合 spill_id 使用，从第几物理行开始读（从 1 开始）"},
+        "line_count": {"type": "integer", "minimum": 1, "maximum": 200, "description": "可选：配合 spill_id 使用，一次最多读多少行（默认 80，上限 200）"},
     }
     desc = ("读一个%s会话的消息，从旧到新，每页最多 50 条；用返回的 before 往前翻。给 thread 只看一个话题。"
-            "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。" % (p, p))
-    if getattr(app.backend, "supports_recalled_archive", False):
-        props["recalled_only"] = {
-            "type": "boolean",
-            "description": "true：仅查询本地独立留底的已撤回消息原文（按会话与时间段/关键词只读查询，不进入自动代答与知识库），默认 false",
-        }
-        desc += "给 recalled_only=true 只查本机独立留底的已撤回消息（只读）。"
+            "给 since / until 只看一段时间，给 query 只看含这个词的消息（内容或发送人），不够时会去%s补读更早的历史。"
+            "结果超长落盘后，可传 spill_id + start_line + line_count 按物理行分段读取（仅限同一账号与同一会话，跨机通用）。" % (p, p))
     return {"name": c + "_messages", "description": desc, "input_schema": _obj(props, ["chat"])}
 
 
@@ -347,6 +345,17 @@ def _messages(app, a: dict) -> str:
     return out
 
 
+def _current_account_id(app) -> str:
+    acct = getattr(app, "account", None)
+    store = getattr(app, "store", None)
+    return str(
+        (getattr(acct, "id", "") if acct is not None else "")
+        or getattr(app, "_owner", "")
+        or (store.meta_get("account_id") if store is not None else "")
+        or ""
+    ).strip()
+
+
 def _format_messages_output(
     app,
     title_line: str,
@@ -354,12 +363,16 @@ def _format_messages_output(
     me: str,
     *,
     head: str,
+    chat_id: str = "",
     footer: str = "",
 ) -> str:
-    """Format rows and automatically spill oversized listings to a 0600 file with a <=40-line outline."""
-    lines: List[str] = [title_line]
+    """Format rows and automatically spill oversized listings to an account-isolated 0600 file with a <=40-line outline."""
+    safe_title = spill._one_line_strict(title_line, 240)
+    safe_head = spill._one_line_strict(head, 120)
+    safe_footer = spill._one_line_strict(footer, 200) if footer else ""
+    lines: List[str] = [safe_title]
     entries: List[Dict[str, Any]] = []
-    cur_line = title_line.count("\n") + 2
+    cur_line = 2  # safe_title is strictly 1 physical LF line
     for r in rows:
         block = _row_line(app, r, me)
         span = block.count("\n") + 1
@@ -375,82 +388,78 @@ def _format_messages_output(
             "is_forward": "[聊天记录]" in (r.get("text") or ""),
         })
         cur_line += span
-    if footer:
-        lines.append(footer)
+    if safe_footer:
+        lines.append(safe_footer)
     full = "\n".join(lines)
     return spill.spill_if_large(
         full,
-        header=head,
+        header=safe_head,
         entries=entries,
         item_count=len(rows),
-        footer=footer,
+        footer=safe_footer,
         tz=app.tz,
+        account_id=_current_account_id(app),
+        chat_id=chat_id,
+        tool_name=app.cid + "_messages",
     )
 
 
-def _recalled_messages_read(
-    app,
-    chat: dict,
-    chat_id: str,
-    since: Optional[float],
-    until: Optional[float],
-    query: str,
-    limit: int,
-) -> str:
-    """Explicit read-only view of locally archived recalled messages (isolated from AI/inbox/KB)."""
-    backend = app.backend
-    if backend is None or not getattr(backend, "supports_recalled_archive", False):
-        raise RPCError("当前%s后端不支持撤回消息留底查询" % app.platform.name)
-    head = "%s（%s，chat=%s）已撤回消息留底" % (
-        views.chat_name(chat, chat_id),
-        "私聊" if chat.get("kind") == "dm" else "群",
-        chat_id,
-    )
-    fwords = _filter_words(app, since, until, query)
-    if fwords:
-        head += "，" + fwords
+def _read_spill_page(app, chat_id: str, a: dict) -> str:
+    """Controlled remote/local line-range reader bound strictly to current account and chat_id."""
+    sid = str(a.get("spill_id") or "").strip()
     try:
-        items = backend.recalled_messages(chat_id, since=since, until=until, query=query, limit=limit)
-    except BackendError as e:
-        raise RPCError("查询撤回留底失败：" + e.message)
-    if not items:
-        return head + "：没有找到已撤回消息留底"
-    title = head + "：%d 条，从旧到新（独立留底，仅供人工只读查看，不参与自动代答与知识库归档）：" % len(items)
-    lines: List[str] = [title]
-    entries: List[Dict[str, Any]] = []
-    cur_line = title.count("\n") + 2
-    for item in items:
-        orig_at = float(item.get("original_at") or 0)
-        rec_at = float(item.get("recalled_at") or 0)
-        who = str(item.get("sender_name") or item.get("sender_id") or "未知")
-        text = str(item.get("original_text") or "").replace("\r", "")
-        orig_stamp = local_stamp(orig_at, app.tz) if orig_at else "时间未知"
-        rec_stamp = local_stamp(rec_at, app.tz) if rec_at else "时间未知"
-        block = "[撤回于 %s] %s %s: %s (id=%s)" % (rec_stamp, orig_stamp, who, text, item.get("message_id") or "")
-        span = block.count("\n") + 1
-        lines.append(block)
-        entries.append({
-            "start_line": cur_line,
-            "end_line": cur_line + span - 1,
-            "at": rec_at or orig_at,
-            "sender": who,
-            "topic": "",
-            "text": text,
-            "is_forward": "[聊天记录]" in text,
-        })
-        cur_line += span
-    full = "\n".join(lines)
-    return spill.spill_if_large(full, header=head, entries=entries, item_count=len(items), tz=app.tz)
+        start_line = int(a.get("start_line") or 1)
+    except (TypeError, ValueError):
+        raise RPCError("start_line 必须是正整数")
+    if start_line < 1:
+        raise RPCError("start_line 必须 >= 1")
+    try:
+        line_count = int(a.get("line_count") or spill.SPILL_PAGE_DEFAULT_LINES)
+    except (TypeError, ValueError):
+        raise RPCError("line_count 必须是正整数")
+    if line_count < 1:
+        raise RPCError("line_count 必须 >= 1")
+    acct_id = _current_account_id(app)
+    try:
+        page = spill.read_spill_lines(
+            sid,
+            account_id=acct_id,
+            chat_id=chat_id,
+            start_line=start_line,
+            line_count=line_count,
+        )
+    except ValueError as e:
+        raise RPCError(str(e), "invalid_params")
+    except PermissionError as e:
+        raise RPCError(str(e), "forbidden")
+    except FileNotFoundError as e:
+        raise RPCError(str(e), "not_found")
+    except OSError as e:
+        raise RPCError("读取落盘分段失败：%s" % (e.strerror or type(e).__name__))
+
+    header = "落盘分段读取（chat=%s，spill_id=%s，第 L%d-L%d 行 / 共 %d 行）：" % (
+        chat_id, page["spill_id"], page["start_line"], page["end_line"], page["total_lines"]
+    )
+    if not page["text"]:
+        return header + "\n（已超过文件末尾，没有更多行）"
+    out = [header, page["text"]]
+    if page["next_start_line"] is not None:
+        out.append(
+            "下一段：%s_messages(chat=%r, spill_id=%r, start_line=%d, line_count=%d)"
+            % (app.cid, chat_id, page["spill_id"], page["next_start_line"], min(line_count, spill.SPILL_PAGE_MAX_LINES))
+        )
+    return "\n".join(out)
 
 
 def _messages_read(app, a: dict, epoch: int) -> str:
     _require_store(app)
+    # Hard server-side isolation: generic agent tools NEVER read recalled_archive.
+    if "recalled_only" in a or "include_recalled" in a or "recalled_archive" in a:
+        raise RPCError("通用消息工具不提供已撤回消息原文查询", "forbidden")
     chat_id = _need(a, "chat", "会话 id")
+    if str(a.get("spill_id") or "").strip():
+        return _read_spill_page(app, chat_id, a)
     limit = _limit(a, 20, 50)
-    recalled_raw = a.get("recalled_only")
-    if recalled_raw is not None and type(recalled_raw) is not bool:
-        raise RPCError("recalled_only 要写 true 或 false")
-    recalled_only = recalled_raw is True
     before = str(a.get("before") or "").strip()
     before_pos: Optional[int] = None
     if before:
@@ -469,8 +478,6 @@ def _messages_read(app, a: dict, epoch: int) -> str:
             raise RPCError("刚换了%s账号，请重新读这个会话" % app.platform.name)
         raise RPCError("没有这个%s会话：%s" % (app.platform.name, chat_id))
     since, until = _when(app, a.get("since"), False), _when(app, a.get("until"), True)
-    if recalled_only:
-        return _recalled_messages_read(app, chat, chat_id, since, until, str(a.get("query") or ""), limit)
     thread = str(a.get("thread") or "").strip()
     if thread and not before:  # its replies no push brought (a thread of an ordinary group): read back first
         app.fill_thread(chat_id, thread, epoch)
@@ -490,11 +497,11 @@ def _messages_read(app, a: dict, epoch: int) -> str:
         head += "，" + _filter_words(app, since, until, a.get("query"))
         if not rows:
             return head + "：看了 %d 条，没有符合的消息%s" % (scanned, "；" + more if more else "")
-        return _format_messages_output(app, head + "：%d 条，从旧到新：" % len(rows), rows, me, head=head, footer=more)
+        return _format_messages_output(app, head + "：%d 条，从旧到新：" % len(rows), rows, me, head=head, chat_id=chat_id, footer=more)
     if not rows:
         return head + "：没有更多消息"
     footer = "更早的消息：before=%s" % rows[0]["position"] if (not thread and len(rows) >= limit) else ""
-    return _format_messages_output(app, head + "，%d 条，从旧到新：" % len(rows), rows, me, head=head, footer=footer)
+    return _format_messages_output(app, head + "，%d 条，从旧到新：" % len(rows), rows, me, head=head, chat_id=chat_id, footer=footer)
 
 
 def _row_line(app, r: dict, me: str) -> str:
@@ -1074,7 +1081,7 @@ def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: s
         )
         mid_s = str(mid or "").strip()
         strict_mid = bool(getattr(app.backend, "forbids_account_switch", False) or getattr(app.backend, "strict_origin", False))
-        if mid_s.startswith("local:") or (strict_mid and not mid_s):
+        if mid_s.startswith(("local:", "hub-", "tmp:", "pending:")) or (strict_mid and not mid_s):
             raise UncertainWriteError("外部服务未返回正式图片消息 ID，结果不确定，请去%s核对，不会重发" % app.platform.name)
         if op_key and app.store is not None and hasattr(app.store, "write_journal_finish"):
             app.store.write_journal_finish(op_key, part_index, "confirmed", result_message_id=mid_s,
@@ -1098,10 +1105,33 @@ def _send_picture(app, chat_id: str, pic: Optional[tuple], as_asked, reply_to: s
         return "；图片的结果不确定（可能已经发出），请先在%s里看一下，不要直接重发" % app.platform.name
 
 
+def _card_id_from_params(params: dict) -> str:
+    """Extract explicit confirmation card identifier from Persona host RPC params when present."""
+    for key in ("confirm_id", "card_id", "card_key"):
+        val = str(params.get(key) or "").strip()
+        if val:
+            return val
+    act = params.get("action")
+    if isinstance(act, dict):
+        for key in ("confirm_id", "card_id", "card_key"):
+            val = str(act.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _describe_answer(name: str, visible: str, summary: str, rec: Optional[dict]) -> dict:
+    ans: Dict[str, Any] = {"action": {"name": name, "visible": visible}, "summary": summary}
+    if isinstance(rec, dict) and rec.get("card_key"):
+        ans["confirm_id"] = str(rec["card_key"])
+    return ans
+
+
 def describe(app, params: dict) -> dict:
     name = str(params.get("name") or "")
     a = _args(params)
     c = app.cid
+    host_cid = _card_id_from_params(params) or str(params.get("request_id") or "").strip()
     if name == c + "_send":
         is_thread_hint = bool(a.get("in_thread")) or (":" in str(a.get("chat") or ""))
         pre_ops = ["send_thread_reply" if is_thread_hint else ("send_reply" if a.get("reply_to") else "send_text")]
@@ -1148,8 +1178,10 @@ def describe(app, params: dict) -> dict:
             to_chat=bool(a.get("to_chat", False)), in_thread=in_thread,
             mentions=mentions, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
         )
-        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=scope_args, scope=sc)
-        return {"action": {"name": name, "visible": visible}, "summary": summary}
+        rec = write_gate.WriteGate.record_confirm_scope(
+            app, tool_name=name, args=scope_args, scope=sc, host_card_id=host_cid,
+        )
+        return _describe_answer(name, visible, summary, rec)
     if name == c + "_send_dm":
         pre_ops = ["create_dm", "send_text"]
         if str(a.get("image") or "").strip():
@@ -1176,15 +1208,19 @@ def describe(app, params: dict) -> dict:
         dm_scope_args = _dm_scope_payload(
             a, user_id=user, text=text, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
         )
-        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=dm_scope_args, scope=sc)
-        return {"action": {"name": name, "visible": visible}, "summary": summary}
+        rec_dm = write_gate.WriteGate.record_confirm_scope(
+            app, tool_name=name, args=dm_scope_args, scope=sc, host_card_id=host_cid,
+        )
+        return _describe_answer(name, visible, summary, rec_dm)
     extra = _platform_writes(app).get(name)
     if extra is not None:
         ext_op = write_gate.im_tool_op_kind(app, name, a)
         sc = write_gate.WriteGate.check_describe(app, tool_name=name, op_kinds=ext_op, args=a)
         visible, summary = extra[1](a)
-        write_gate.WriteGate.record_confirm_scope(app, tool_name=name, args=a, scope=sc)
-        return {"action": {"name": name, "visible": visible}, "summary": summary}
+        rec_ext = write_gate.WriteGate.record_confirm_scope(
+            app, tool_name=name, args=a, scope=sc, host_card_id=host_cid,
+        )
+        return _describe_answer(name, visible, summary, rec_ext)
     raise RPCError("没有这个写操作：%s" % name)
 
 
@@ -1198,6 +1234,7 @@ def do(app, params: dict) -> dict:
     request_id = str(params.get("request_id") or "").strip()
     if not request_id:
         raise RPCError("缺少 request_id，不执行")
+    card_id = _card_id_from_params(params)
     a = _args(params)
     c = app.cid
     _require_store(app)
@@ -1252,7 +1289,7 @@ def do(app, params: dict) -> dict:
             mentions=mentions, rich=bool(rich), image_sha256=(pic[1] if pic is not None else ""),
         )
         write_gate.WriteGate.verify_confirm_scope(
-            app, tool_name=name, args=scope_args, request_id=request_id, scope=sc,
+            app, tool_name=name, args=scope_args, request_id=request_id, card_id=card_id, scope=sc,
         )
         req_digest = write_gate.args_digest(name, scope_args)
 
@@ -1331,7 +1368,7 @@ def do(app, params: dict) -> dict:
             a, user_id=user, text=text, rich=bool(rich), image_sha256=(dm_pic[1] if dm_pic is not None else ""),
         )
         write_gate.WriteGate.verify_confirm_scope(
-            app, tool_name=name, args=dm_scope_args, request_id=request_id, scope=sc_dm,
+            app, tool_name=name, args=dm_scope_args, request_id=request_id, card_id=card_id, scope=sc_dm,
         )
 
         # Part 0: create_dm (sharded so a confirmed DM is never re-created, and a rejected/uncertain DM never sends text).
@@ -1393,6 +1430,7 @@ def do(app, params: dict) -> dict:
                 tool_name=name,
                 args=a,
                 request_id=request_id,
+                card_id=card_id,
                 has_user_confirmation=True,
             )
         except SendRejected as e:

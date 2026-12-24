@@ -168,6 +168,7 @@ class WriteScope:
     backend_id: str
     backend_gen: int
     policy_mode: str
+    account_slot: str = ""
 
 
 def _canonical(value: Any) -> Any:
@@ -193,13 +194,15 @@ def args_digest(tool_name: str, args: Optional[Dict[str, Any]]) -> str:
 
 def make_card_key(tool_name: str, digest: str, scope: WriteScope) -> str:
     """Unique per-describe card key so each approval card can be atomically bound and consumed once."""
-    seed = "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s" % (
+    seed = "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s" % (
         str(tool_name or ""),
         str(digest or ""),
         scope.account_id,
         scope.tenant_id,
+        scope.account_slot,
         scope.backend_id,
         int(scope.backend_gen),
+        scope.policy_mode,
         uuid.uuid4().hex,
     )
     return "card:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
@@ -239,12 +242,17 @@ def current_scope(app: Any) -> WriteScope:
     ).strip()
     backend_id = str(getattr(backend, "backend_id", "default") or "default").strip()
     tenant_id = ""
+    account_slot = ""
     if backend is not None:
         tenant_id = str(getattr(backend, "bound_tenant_id", "") or getattr(backend, "_bound_tenant_id", "") or "").strip()
-    if not tenant_id and store is not None and hasattr(store, "account_lock_get"):
+        account_slot = str(getattr(backend, "bound_account_slot", "") or "").strip()
+    if store is not None and hasattr(store, "account_lock_get"):
         lock = store.account_lock_get(backend_id)
         if lock is not None:
-            tenant_id = str(lock.get("remote_tenant_id") or "").strip()
+            if not tenant_id:
+                tenant_id = str(lock.get("remote_tenant_id") or "").strip()
+            if not account_slot:
+                account_slot = str(lock.get("hub_slot") or "").strip()
     backend_gen = int(getattr(app, "backend_generation", 0) or 0)
     if store is not None:
         raw_gen = store.meta_get("backend_gen")
@@ -259,6 +267,7 @@ def current_scope(app: Any) -> WriteScope:
         backend_id=backend_id,
         backend_gen=backend_gen,
         policy_mode=pol.mode,
+        account_slot=account_slot,
     )
 
 
@@ -365,6 +374,7 @@ class WriteGate:
         scope: Optional[WriteScope] = None,
         ttl: float = CONFIRM_SCOPE_TTL,
         now: Optional[float] = None,
+        host_card_id: str = "",
     ) -> Optional[dict]:
         """Persist a signed confirmation scope binding after actions.describe succeeds."""
         store = getattr(app, "store", None)
@@ -381,14 +391,17 @@ class WriteGate:
             dig,
             account_id=sc.account_id,
             tenant_id=sc.tenant_id,
+            account_slot=sc.account_slot,
             backend_id=sc.backend_id,
             backend_gen=sc.backend_gen,
             policy_mode=sc.policy_mode,
             expires_at=exp,
             now=ts,
+            host_card_id=str(host_card_id or "").strip(),
         )
         return {
             "card_key": ckey,
+            "host_card_id": str(host_card_id or "").strip(),
             "tool_name": tool_name,
             "args_digest": dig,
             "scope": sc,
@@ -402,20 +415,22 @@ class WriteGate:
         tool_name: str,
         args: Dict[str, Any],
         request_id: str = "",
+        card_id: str = "",
         scope: Optional[WriteScope] = None,
         now: Optional[float] = None,
     ) -> None:
-        """Atomically verify and consume one confirm_scopes card bound to request_id.
+        """Atomically verify and consume one confirm_scopes card bound to request_id (and optional card_id).
 
-        - In confirm_only / external modes (require_confirm_scope=True):
-          * An unexpired, unconsumed card matching (account_id, tenant_id, backend_id, backend_gen)
-            is atomically bound to request_id so one describe CANNOT be replayed with different request_ids.
+        - When card_id is provided: ONLY that exact card (by card_key or host_card_id) may be consumed; an old
+          request can never steal a newer card with identical parameters.
+        - In modes with require_confirm_scope=True (WeChat Hub, WeChat native, Feishu external confirm_only/controlled_auto):
+          * An unexpired, unconsumed card matching (account_id, tenant_id, account_slot, backend_id, backend_gen,
+            policy_mode, tool_name, args_digest) is atomically bound to request_id so one describe CANNOT be replayed.
           * Retrying the SAME request_id after a definite failure reuses its bound card cleanly.
-          * Missing, mismatched (cross-account/tenant/backend/gen), already-consumed, or expired cards
-            are strictly rejected.
-        - In legacy mode (require_confirm_scope=False):
-          * Missing/consumed cards keep legacy tests compatible; scope mismatches (e.g., cross-backend
-            or cross-generation replay of an unconsumed card) are still strictly rejected.
+          * Missing, mismatched, already-consumed, or expired cards are strictly rejected.
+        - In legacy mode (require_confirm_scope=False, e.g. FixtureBackend / legacy Feishu tests without describe):
+          * Explicit card_id is still strictly verified; missing/consumed cards without card_id keep legacy tests
+            compatible while scope mismatches are strictly rejected.
         """
         store = getattr(app, "store", None)
         if store is None or not hasattr(store, "confirm_scope_claim"):
@@ -424,20 +439,25 @@ class WriteGate:
         sc = scope if scope is not None else current_scope(app)
         ts = float(now if now is not None else time.time())
         dig = args_digest(tool_name, args)
+        cid = str(card_id or "").strip()
+        strict = bool(policy.require_confirm_scope or cid)
         status, _, reasons = store.confirm_scope_claim(
             tool_name,
             dig,
             account_id=sc.account_id,
             tenant_id=sc.tenant_id,
+            account_slot=sc.account_slot,
             backend_id=sc.backend_id,
             backend_gen=sc.backend_gen,
+            policy_mode=sc.policy_mode,
             request_id=request_id,
+            card_id=cid,
             now=ts,
         )
         if status == "ok":
             return
         if status == "missing":
-            if policy.require_confirm_scope:
+            if strict:
                 raise RPCError("没有找到与当前账号和后端匹配的确认卡签名，未发出：请重新生成确认卡并确认",
                                "confirm_scope_missing")
             return
@@ -446,7 +466,7 @@ class WriteGate:
             raise RPCError("这张确认卡已失效（%s），未发出：请重新生成确认卡并确认" % why,
                            "confirm_scope_mismatch")
         if status == "consumed":
-            if policy.require_confirm_scope:
+            if strict:
                 raise RPCError("这张确认卡已经使用过了，不能用新的请求重复执行，未发出：如需再次发送，请重新生成确认卡并确认",
                                "confirm_scope_consumed")
             return
@@ -461,6 +481,7 @@ class WriteGate:
         tool_name: str = "",
         args: Optional[Dict[str, Any]] = None,
         request_id: str = "",
+        card_id: str = "",
         chat_id: str = "",
         has_user_confirmation: bool = False,
         verify_scope: bool = True,
@@ -494,7 +515,7 @@ class WriteGate:
         sc = current_scope(app)
         if verify_scope and src == "tool" and tool_name and args is not None:
             WriteGate.verify_confirm_scope(
-                app, tool_name=tool_name, args=args, request_id=request_id, scope=sc, now=now
+                app, tool_name=tool_name, args=args, request_id=request_id, card_id=card_id, scope=sc, now=now
             )
         return sc
 

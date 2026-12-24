@@ -24,6 +24,7 @@ from threading import Timer
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import archive_reactions
+from . import spill
 from . import tools as toolmod
 from . import views
 from . import write_gate
@@ -339,6 +340,7 @@ class ConnectorApp:
         self.done_rounds = 0  # finished rounds (tests wait on it)
         self.ready = threading.Event()
         self.closing = threading.Event()
+        self._aux_stop = threading.Event()  # independent stop signal for spill & backend-retention sweeps
         self.reaction_archive = archive_reactions.ReactionArchive(self)  # (Platform.archive_reactions only)
         self._inflight: set = set()
         self._names: Dict[str, str] = {}
@@ -526,6 +528,7 @@ class ConnectorApp:
                 self.backend.on_history = self._history_from_backend
                 self.backend.on_history_for = self._history_for_account
                 self.backend.on_history_checked = self.ingest_checked
+                self.backend.on_projection_update = self._projection_update_from_backend
                 self.backend.on_resync_required = self._on_resync_required
                 self.backend.on_people_kinds = self._people_kinds_from_backend
                 self.backend.on_chat_gone = self._chat_gone
@@ -575,11 +578,21 @@ class ConnectorApp:
             self.channel.start()
             if self.backend is not None:  # the done marks, and the live link's watch (linkwatch.py)
                 threading.Thread(target=self._done_loop, name="openmate-done", daemon=True).start()
-            if self._retention_days():
+            has_backend_retention = bool(
+                self.backend is not None and getattr(self.backend, "has_retention_store", False)
+            )
+            if self.platform.message_retention and self._retention_days():
                 self.store.observe_message_retention()
                 threading.Thread(target=self._prune_loop, name="openmate-prune", daemon=True).start()
             elif self.platform.message_retention:
                 self.store.reset_message_retention()
+            if has_backend_retention:
+                try:
+                    self.backend.prune_retention()
+                except Exception:
+                    log.debug("startup backend retention prune deferred", exc_info=True)
+                threading.Thread(target=self._backend_retention_loop, name="openmate-backend-prune", daemon=True).start()
+            spill.start_spill_cleaner(stop_event=self._aux_stop)
             self._ui().update_badge()  # the hub forgets an extension's badges when it restarts
             if self.timing.warm_pages:
                 self._ui().warm()
@@ -628,6 +641,7 @@ class ConnectorApp:
 
     def shutdown(self) -> None:
         self.closing.set()
+        self._aux_stop.set()
         if self.agent is not None:
             self.agent._stop.set()  # first: what waits for the sign-in ends as stopped, kept for the next start
         self.restored.set()
@@ -829,12 +843,18 @@ class ConnectorApp:
         return ids
 
     def _verify_external_identity(self, acct: Account, proof: Optional[IdentityProof] = None) -> Optional[IdentityProof]:
-        """Enforce strict four-tuple account lock for backends that forbid automatic account-switch wipes."""
-        if self.backend is None or not getattr(self.backend, "forbids_account_switch", False):
+        """Enforce strict four-tuple account lock across Hub/external modes AND cross-mode native fallback."""
+        strict_locks = (
+            self.store.strict_account_locks()
+            if (self.store is not None and hasattr(self.store, "strict_account_locks"))
+            else []
+        )
+        forbid = bool(self.backend is not None and getattr(self.backend, "forbids_account_switch", False))
+        if not forbid and not strict_locks:
             return proof
-        if proof is None:
+        if forbid and proof is None and self.backend is not None:
             proof = self.backend.verify_identity()
-        if proof is not None:
+        if proof is not None and forbid:
             if not proof.user_id:
                 raise BackendError("外部服务未返回有效账号身份，暂未接管", "unreachable")
             if not proof.bootstrapped:
@@ -843,28 +863,34 @@ class ConnectorApp:
                 raise BackendError("外部服务会话账号与缓存身份不一致，已拒绝接管", "config")
             if acct.id and proof.user_id != acct.id:
                 raise BackendError("外部服务身份核验不一致，已拒绝接管", "config")
-        target_uid = (proof.user_id if proof is not None else "") or acct.id
+        target_uid = (proof.user_id if proof is not None and proof.user_id else "") or acct.id
         if not target_uid:
             raise BackendError("外部服务缺少账号 ID，已拒绝接管", "config")
         known = self._known_accounts()
         if known and target_uid not in known:
-            raise BackendError("外部服务当前账号与本地已绑定账号不一致，已拒绝接管以保护本地数据", "config")
+            raise BackendError("当前账号与本地已绑定账号不一致，已拒绝接管以保护本地数据（请换用独立数据目录或显式迁移）", "config")
         if self.store is not None:
             existing = self.store.meta_get("account_id")
             if existing and existing != target_uid:
-                raise BackendError("外部模式下禁止切换账号，已拒绝清空本地数据", "config")
-            lock = self.store.account_lock_get(self._backend_id())
-            if lock is not None:
-                if lock.get("core_account_id") and lock["core_account_id"] != target_uid:
-                    raise BackendError("外部服务账号与已锁定核心账号不一致，已拒绝接管", "config")
-                if lock.get("remote_user_id") and lock["remote_user_id"] != target_uid:
-                    raise BackendError("外部服务远端用户与已锁定账号不一致，已拒绝接管", "config")
-                if lock.get("remote_tenant_id"):
-                    if proof is None or not proof.tenant_id or lock["remote_tenant_id"] != proof.tenant_id:
-                        raise BackendError("外部服务租户缺失或与本地绑定租户不一致，已拒绝接管", "config")
-                if lock.get("hub_slot"):
-                    if proof is None or not proof.account_slot or lock["hub_slot"] != proof.account_slot:
-                        raise BackendError("外部服务账号槽位缺失或与本地绑定槽位不一致，已拒绝接管", "config")
+                raise BackendError("当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）", "config")
+            for slock in strict_locks:
+                if slock.get("core_account_id") and slock["core_account_id"] != target_uid:
+                    raise BackendError("当前共享数据目录已锁定账号 %s，禁止跨模式隐式换号清库（请换用独立数据目录或显式迁移）" % slock["core_account_id"], "config")
+                if slock.get("remote_user_id") and slock["remote_user_id"] != target_uid:
+                    raise BackendError("当前共享数据目录已锁定远端账号 %s，禁止隐式换号清库（请换用独立数据目录或显式迁移）" % slock["remote_user_id"], "config")
+            if forbid:
+                lock = self.store.account_lock_get(self._backend_id())
+                if lock is not None:
+                    if lock.get("core_account_id") and lock["core_account_id"] != target_uid:
+                        raise BackendError("外部服务账号与已锁定核心账号不一致，已拒绝接管", "config")
+                    if lock.get("remote_user_id") and lock["remote_user_id"] != target_uid:
+                        raise BackendError("外部服务远端用户与已锁定账号不一致，已拒绝接管", "config")
+                    if lock.get("remote_tenant_id"):
+                        if proof is None or not proof.tenant_id or lock["remote_tenant_id"] != proof.tenant_id:
+                            raise BackendError("外部服务租户缺失或与本地绑定租户不一致，已拒绝接管", "config")
+                    if lock.get("hub_slot"):
+                        if proof is None or not proof.account_slot or lock["hub_slot"] != proof.account_slot:
+                            raise BackendError("外部服务账号槽位缺失或与本地绑定槽位不一致，已拒绝接管", "config")
         return proof
 
     def _record_account_lock(self, acct: Account, proof: Optional[IdentityProof] = None) -> None:
@@ -1016,6 +1042,22 @@ class ConnectorApp:
         except Exception:
             if not self.closing.is_set():
                 log.exception("the adapter's history could not be kept")
+
+    def _projection_update_from_backend(self, msgs: list, account: str = "") -> None:
+        """In-place reprojection / media-text enrichment update: never changes archive seq, handled marks, or origins."""
+        if self.store is None or not msgs:
+            return
+        try:
+            with self.owned(None, account=account) as ok:
+                if not ok:
+                    return
+                acct_id = account or self.store.meta_get("account_id") or self._owner
+                updated = self.store.reproject_messages_in_place(list(msgs), account_id=acct_id)
+            if updated:
+                self.mark_changed("inbox", "chats")
+        except Exception:
+            if not self.closing.is_set():
+                log.exception("the adapter's projection update could not be kept")
 
     def _credentials_rotated_now(self, creds: dict) -> bool:
         """Seal rotated credentials before the adapter uses them: in the caller's thread, in order with every other
@@ -1185,8 +1227,22 @@ class ConnectorApp:
         self._done_wake.set()
 
     def _retention_days(self) -> int:
-        """message_retention_days, where the manifest has it (Feishu): 0 (the default) keeps every message."""
+        """message_retention_days, where the platform supports main-cache pruning (Feishu): 0 keeps every message."""
+        if not self.platform.message_retention:
+            return 0
         return _int(self._declared("message_retention_days"), 0, 0, RETENTION_DAYS_MOST)
+
+    def _backend_retention_loop(self) -> None:
+        self.ready.wait()
+        interval = max(60.0, float(self.timing.prune_every or 6 * 3600.0))
+        while not self._aux_stop.wait(interval):
+            if self.closing.is_set() or self.backend is None:
+                return
+            try:
+                self.backend.prune_retention()
+            except Exception:
+                if not self.closing.is_set():
+                    log.exception("pruning backend retention data failed")
 
     def _prune_loop(self) -> None:
         self.ready.wait()
@@ -1200,19 +1256,22 @@ class ConnectorApp:
                     log.exception("pruning the local messages failed")
 
     def prune_messages(self, now: Optional[float] = None) -> int:
-        """Prune the local Feishu cache using its configured age and the knowledge base's progress."""
+        """Prune local message cache (Feishu opt-in) and backend retention stores independently."""
+        gone = 0
         days = self._retention_days()
-        if not days or self.store is None:
-            return 0
-        with self._done_mu:  # finish before the account's store is wiped or closed
-            if self.closing.is_set():
-                return 0
-            gone = self.store.prune_messages(days, now=now, stopping=self.closing.is_set)
-        if gone:
-            log.info("%d local message(s) older than %d day(s) deleted", gone, days)
+        if self.platform.message_retention and days and self.store is not None:
+            with self._done_mu:  # finish before the account's store is wiped or closed
+                if self.closing.is_set():
+                    return 0
+                gone = self.store.prune_messages(days, now=now, stopping=self.closing.is_set)
+            if gone:
+                log.info("%d local message(s) older than %d day(s) deleted", gone, days)
         if self.backend is not None and hasattr(self.backend, "prune_retention"):
             try:
-                self.backend.prune_retention(days, now=now)
+                if getattr(self.backend, "has_retention_store", False):
+                    self.backend.prune_retention(now=now)
+                elif days:
+                    self.backend.prune_retention(days, now=now)
             except Exception:
                 log.exception("pruning backend retention data failed")
         return gone
@@ -1675,17 +1734,30 @@ class ConnectorApp:
             return
         existing = self.store.meta_get("account_id")
         forbid = bool(getattr(self.backend, "forbids_account_switch", False))
-        if forbid:
+        strict_locks = self.store.strict_account_locks() if hasattr(self.store, "strict_account_locks") else []
+        if forbid or strict_locks:
             known = self._known_accounts()
-            if (existing and existing != acct.id) or (known and acct.id not in known):
-                raise BackendError("外部模式下账号与本地已绑定账号不匹配，已拒绝切换且未清空本地库", "config")
+            locked_ids = {
+                str(r.get("core_account_id") or "") for r in strict_locks if str(r.get("core_account_id") or "")
+            } | {
+                str(r.get("remote_user_id") or "") for r in strict_locks if str(r.get("remote_user_id") or "")
+            }
+            if ((existing and existing != acct.id)
+                    or (known and acct.id not in known)
+                    or (locked_ids and acct.id not in locked_ids)):
+                raise BackendError(
+                    "当前共享数据目录已建立严格账号锁，禁止隐式换号清库（请换用独立数据目录或显式迁移）",
+                    "config",
+                )
             if existing == acct.id:
-                self._record_account_lock(acct, proof)
+                if forbid:
+                    self._record_account_lock(acct, proof)
                 return
             with self._done_mu:
                 with self._wipe_mu:
                     self.store.meta_set("account_id", acct.id)
-                    self._record_account_lock(acct, proof)
+                    if forbid:
+                        self._record_account_lock(acct, proof)
                     with self.lock:
                         self._owner = acct.id
             return
@@ -2090,12 +2162,15 @@ class ConnectorApp:
     def _on_live_recalled(self, gen: int, chat_id: str, message_id: str, epoch: int) -> None:
         if gen != self._gen:
             return
-        if self.store is not None and chat_id and message_id and getattr(self.backend, "strict_origin", False):
+        if self.store is not None and chat_id and message_id:
             try:
                 with self.owned(epoch) as ok:
                     if ok:
                         owner = self.store.meta_get("account_id") or self._owner
-                        self.store.mark_tombstone(owner, chat_id, message_id, state="recalled", reason="live_event")
+                        notice = "[撤回了一条消息]" if getattr(self.platform, "connector_id", "") == "matewechat" else ""
+                        self.store.mark_tombstone(
+                            owner, chat_id, message_id, state="recalled", reason="live_event", notice=notice
+                        )
             except Exception:
                 log.exception("could not persist recall tombstone")
         if self.agent is not None:
@@ -3674,7 +3749,7 @@ class ConnectorApp:
     def _login_direct(self):
         """A sign-in with nothing to scan (the adapter's account is signed in where it connects: AgentWechat): its
         LoginDone, or None for a QR. The step registered the sign-in first (_login_register), once for both."""
-        direct = getattr(self.backend, "login_direct", None)
+        direct = getattr(self.backend, "prepare_login_direct", None) or getattr(self.backend, "login_direct", None)
         if direct is None:
             return None
         if self.creds == "error" and getattr(self.backend, "signs_in_elsewhere", False):
@@ -3688,15 +3763,34 @@ class ConnectorApp:
                 self._credentials = creds
                 self.backend.saved_credentials = dict(creds)
                 self.creds = "present"
+        done = None
         try:
             done = direct()
-            if done is not None and getattr(self.backend, "forbids_account_switch", False):
-                verified = self._verify_external_identity(done.account, getattr(done, "proof", None))
-                if verified is not None:
-                    done.proof = verified
+            if done is not None:
+                strict_locks = (
+                    self.store.strict_account_locks()
+                    if (self.store is not None and hasattr(self.store, "strict_account_locks"))
+                    else []
+                )
+                if getattr(self.backend, "forbids_account_switch", False) or strict_locks:
+                    verified = self._verify_external_identity(done.account, getattr(done, "proof", None))
+                    if verified is not None:
+                        done.proof = verified
             return done
         except BackendError as e:
+            if done is not None and callable(getattr(done, "drop", None)):
+                try:
+                    done.drop()
+                except Exception:
+                    log.exception("could not drop refused direct-login candidate")
             raise RPCError("没能登录：%s" % e.message)
+        except Exception:
+            if done is not None and callable(getattr(done, "drop", None)):
+                try:
+                    done.drop()
+                except Exception:
+                    log.exception("could not drop failed direct-login candidate")
+            raise
 
     def m_login_step(self, params: dict) -> dict:
         if self.backend is None or self.store is None:
@@ -3787,9 +3881,20 @@ class ConnectorApp:
                 self._bind_account(done.account, proof=proof)
             else:
                 self._bind_account(done.account)
+            take_fn = getattr(done, "take", None)
+            if callable(take_fn):
+                adopted = take_fn()
+                if adopted is not None:
+                    done.account = adopted
             self.account = done.account  # the store is its: what is said of the account now is this one's (the name
             # kept for a start, and the adapter's word, wait for the seal: _remember_account)
         except Exception:
+            drop_fn = getattr(done, "drop", None)
+            if callable(drop_fn):
+                try:
+                    drop_fn()
+                except Exception:
+                    log.exception("could not drop failed sign-in candidate")
             log.exception("the store could not be taken over by the account signed in")
             self._abandon_sign_in("登录没有完成，请重新扫码登录")
             raise RPCError("登录没有完成：本地数据没能换到这个账号，请重新扫码")
@@ -4165,6 +4270,24 @@ class ConnectorApp:
             except SendRejected as e:
                 status = int(getattr(e, "status", 0) or 0)
                 code = str(getattr(e, "code", "") or "")
+                # Definite-failure HTTP status whitelist: HTTP 408 / 429 / 5xx / unknown statuses after dispatch
+                # MUST NEVER be downgraded to failed_definite (which would permit retries/resends).
+                definite_statuses = (0, 400, 401, 403, 404, 405, 409, 410, 413, 415, 422)
+                if status not in definite_statuses:
+                    fin = self.store.write_journal_finish(
+                        op_key, part_index, "uncertain",
+                        http_status=status, error_code=code or ("HTTP_%d" % status),
+                        result={"error": e.message},
+                        mirror_legacy_key=mkey,
+                    )
+                    if fin is not None and str(fin.get("state") or "") == "confirmed":
+                        res_ok = dict(fin.get("result") or {})
+                        if fin.get("result_message_id") and not res_ok.get("message_ref"):
+                            res_ok["message_ref"] = str(fin["result_message_id"])
+                        res_ok.setdefault("text", "已发送")
+                        return res_ok
+                    log.warning("a %s write returned non-definite HTTP %d (%s): marked uncertain", op_kind, status, code)
+                    raise RPCError("发送结果不确定（%s），可能已经发出去了。请先在%s里核对，不会自动重发。" % (e.message, self.platform.name), "uncertain")
                 jstate = "rejected" if status == 403 or code in ("READ_ONLY_FORBIDDEN", "WRITE_POLICY_FORBIDDEN", "REJECTED") else "failed_definite"
                 self.store.write_journal_finish(
                     op_key, part_index, jstate,
@@ -4207,8 +4330,8 @@ class ConnectorApp:
             res_chat = str(res_dict.get("chat_id") or chat_id or "").strip()
             msg_producing = op_kind in ("send_text", "send_reply", "send_thread_reply", "send_image", "send_file")
             strict_mid = bool(getattr(self.backend, "forbids_account_switch", False) or getattr(self.backend, "strict_origin", False))
-            if msg_producing and (mid.startswith("local:") or (strict_mid and not mid)):
-                err_code = "LOCAL_PLACEHOLDER" if mid.startswith("local:") else "MISSING_MESSAGE_ID"
+            if msg_producing and (mid.startswith(("local:", "hub-", "tmp:", "pending:")) or (strict_mid and not mid)):
+                err_code = "SYNTHETIC_MESSAGE_ID" if mid.startswith(("local:", "hub-", "tmp:", "pending:")) else "MISSING_MESSAGE_ID"
                 fin = self.store.write_journal_finish(
                     op_key, part_index, "uncertain",
                     chat_id=res_chat, error_code=err_code,

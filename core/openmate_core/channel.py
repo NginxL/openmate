@@ -249,6 +249,12 @@ class ChannelBridge:
             # one call per ref at a time (a second one waits for the first's answer); a question is sent and written
             # down while no line is being checked and handed over
             done = app.store.send_get(key)
+            wj0 = app.store.write_journal_get(key, 0) if hasattr(app.store, "write_journal_get") else None
+            if done is None and wj0 is not None:
+                if wj0["state"] == "confirmed":
+                    done = {"state": "done", "result": dict(wj0.get("result") or {})}
+                elif wj0["state"] in ("uncertain", "pending"):
+                    done = {"state": "uncertain", "result": dict(wj0.get("result") or {})}
             if done is not None and done["state"] == "done":
                 self._track(epoch, done["result"], ref, kind)  # what a cut-off first time did not write down
                 if not pictures:
@@ -257,9 +263,18 @@ class ChannelBridge:
                 return app.send_once(key, "channel", _never)
             gone_to = ""  # the chat what of this ref went out already went to: the rest goes there or nowhere
             if pictures:
-                # the text and each picture once each (their own keys): a ref sent again sends only what did not go
+                # the text and each picture once each (their own keys and journal parts): a ref sent again sends only what did not go
                 keys = _picture_keys(self.id, ref, pictures)
-                sent = [app.store.send_get(k) for k in keys]
+                sent = []
+                for p_idx, pkey in enumerate(keys, 1):
+                    srow = app.store.send_get(pkey)
+                    if srow is None and hasattr(app.store, "write_journal_get"):
+                        wjp = app.store.write_journal_get(key, p_idx)
+                        if wjp is not None and wjp["state"] == "confirmed":
+                            srow = {"state": "done", "result": dict(wjp.get("result") or {})}
+                        elif wjp is not None and wjp["state"] in ("uncertain", "pending"):
+                            srow = {"state": "uncertain", "result": dict(wjp.get("result") or {})}
+                    sent.append(srow)
                 if all(r is not None and r["state"] == "done" for r in sent) and (done is not None or not text.strip()):
                     return _answer(done["result"] if done is not None else sent[0]["result"])
                 for r in [done] + sent:
@@ -294,38 +309,49 @@ class ChannelBridge:
                 res = done["result"] if done is not None else \
                     self._deliver(chat, key, text, where, "Persona 渠道把%s以你的身份发到" % what, epoch, owner)
                 self._track(epoch, res, ref, kind)
-            for data, pkey in zip(pictures, _picture_keys(self.id, ref, pictures)):
+            for p_idx, (data, pkey) in enumerate(zip(pictures, _picture_keys(self.id, ref, pictures)), 1):
                 if where == MAIN and res and res.get("message_ref"):
                     where = self._under(chat, str(res["message_ref"]))  # a topic group: in the first part's topic
-                got = self._deliver_picture(chat, pkey, data, where,
+                got = self._deliver_picture(chat, key, p_idx, pkey, data, where,
                                             "Persona 渠道把%s里的一张图片以你的身份发到" % what, epoch, owner)
                 self._track(epoch, got, ref, "answer" if kind == "ask" else kind)  # (the question is its text)
                 res = res or got
             return _answer(res)
 
     def _deliver(self, chat: str, key: str, text: str, where: dict, summary: str, epoch: int, owner: str) -> dict:
-        """text with the AI mark into chat as the user, once per key, only while the account of epoch and owner is the
-        one signed in; told to the hub's sent-as-user ledger."""
+        """text with the AI mark into chat as the user, once per key via sharded write_journal with deterministic
+        client_id, only while the account of epoch and owner is the one signed in."""
         app = self.app
         body = app.agent.with_suffix(text, None, ("", ""))
+        op_kind = "send_reply" if (where["reply_to"] or where["root"]) else "send_text"
+        req_digest = write_gate.canonical_digest({
+            "op": "channel_text", "chat": chat, "body": body,
+            "reply_to": where["reply_to"] or "", "root": where["root"] or "", "to_chat": bool(where["to_chat"]),
+        })
 
-        def go() -> dict:
+        def go(client_id: str) -> dict:
             if not app.owns(epoch, owner=owner):  # another account signed in meanwhile: not said in its name
                 raise RPCError("换了%s账号，这条不再以你的身份发出" % app.platform.name, "cannot_send")
-            op_kind = "send_reply" if (where["reply_to"] or where["root"]) else "send_text"
             if not write_gate.allows_channel_write(app, op_kind):
                 raise RPCError("当前外部后端模式禁止渠道自动外发", "cannot_send")
             at = time.time()  # before it is in the chat: a reply to it always comes after
             # its echo is known by its id (send_as_user tells outgoing), only in this chat: not /agent's text cache,
             # which would take the user's own same words for an echo for ten minutes
             mid = app.send_as_user(chat, body, where["reply_to"] or None, where["root"] or None,
-                                   to_chat=where["to_chat"], source="channel")
+                                   to_chat=where["to_chat"], client_id=client_id, source="channel", gate_checked=True)
             app.record_sent(chat, body, str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                             setting="channel",
                             summary=summary + views.where(app.platform.name, app.store.get_chat(chat), chat))
             return {"text": "已发送", "message_ref": mid, "chat": chat, "owner": owner, "at": at}
 
-        return app.send_once(key, "channel", go)
+        if hasattr(app, "journaled_write"):
+            return app.journaled_write(
+                key, 0, op_kind, "channel", go,
+                chat_id=chat, target_id=where["reply_to"] or where["root"] or "",
+                request_digest=req_digest, body_text=body,
+                mirror_legacy_key=key, legacy_kind="channel", gate_checked=True,
+            )
+        return app.send_once(key, "channel", lambda: go(""))
 
     def _under(self, chat: str, first: str) -> dict:
         """Where the rest of a send with nothing to answer goes once its first part is in chat: in a group that shows
@@ -338,26 +364,38 @@ class ChannelBridge:
             return {"reply_to": first, "root": "", "to_chat": False}  # (a group switched to topics: a quote goes in)
         return MAIN
 
-    def _deliver_picture(self, chat: str, key: str, data: bytes, where: dict, summary: str, epoch: int,
-                         owner: str) -> dict:
-        """A picture into chat as the user, where its text went, once per key, only while the account of epoch and
-        owner is the one signed in; told to the hub's sent-as-user ledger."""
+    def _deliver_picture(self, chat: str, op_key: str, part_index: int, pkey: str, data: bytes, where: dict,
+                         summary: str, epoch: int, owner: str) -> dict:
+        """A picture into chat as the user, where its text went, once per (op_key, part_index) via write_journal
+        with deterministic client_id, only while the account of epoch and owner is the one signed in."""
         app = self.app
-        path, _ = images.keep(data, app.data_dir)
+        path, sha = images.keep(data, app.data_dir)
+        req_digest = write_gate.canonical_digest({
+            "op": "channel_image", "chat": chat, "sha256": sha, "part": int(part_index),
+            "reply_to": where["reply_to"] or "", "root": where["root"] or "", "to_chat": bool(where["to_chat"]),
+        })
 
-        def go() -> dict:
+        def go(client_id: str) -> dict:
             if not app.owns(epoch, owner=owner):
                 raise RPCError("换了%s账号，这张图片不再以你的身份发出" % app.platform.name, "cannot_send")
             if not write_gate.allows_channel_write(app, "send_image"):
                 raise RPCError("当前外部后端模式禁止渠道发送图片", "cannot_send")
             at = time.time()
-            mid = app.send_image_as_user(chat, path, where["reply_to"], where["root"], where["to_chat"], source="channel")
+            mid = app.send_image_as_user(chat, path, where["reply_to"], where["root"], where["to_chat"],
+                                         source="channel", gate_checked=True, client_id=client_id)
             app.record_sent(chat, "[图片]", str(mid or ""), reply_to=where["reply_to"], root=where["root"],
                             setting="channel",
                             summary=summary + views.where(app.platform.name, app.store.get_chat(chat), chat))
             return {"text": "已发送", "message_ref": mid, "chat": chat, "owner": owner, "at": at}
 
-        return app.send_once(key, "channel", go)
+        if hasattr(app, "journaled_write"):
+            return app.journaled_write(
+                op_key, part_index, "send_image", "channel", go,
+                chat_id=chat, target_id=where["reply_to"] or where["root"] or "",
+                request_digest=req_digest,
+                mirror_legacy_key=pkey, legacy_kind="channel", gate_checked=True,
+            )
+        return app.send_once(pkey, "channel", lambda: go(""))
 
     def _track(self, epoch: Optional[int], res, ref: str, kind: str) -> None:
         """Write down what was sent (again: each once), for the account it was sent as only: a reply to it is

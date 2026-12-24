@@ -252,6 +252,7 @@ _SCHEMA = [
         state TEXT NOT NULL,
         reason TEXT NOT NULL DEFAULT '',
         marked_at REAL NOT NULL,
+        notice TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (account_id, chat_id, message_id))""",
     """CREATE TABLE IF NOT EXISTS search_cursors (
         handle TEXT PRIMARY KEY,
@@ -294,19 +295,27 @@ _SCHEMA = [
         args_digest TEXT NOT NULL,
         account_id TEXT NOT NULL DEFAULT '',
         tenant_id TEXT NOT NULL DEFAULT '',
+        account_slot TEXT NOT NULL DEFAULT '',
         backend_id TEXT NOT NULL DEFAULT '',
         backend_gen INTEGER NOT NULL DEFAULT 0,
         policy_mode TEXT NOT NULL DEFAULT '',
         expires_at REAL NOT NULL,
         created_at REAL NOT NULL,
         consumed_by TEXT NOT NULL DEFAULT '',
-        consumed_at REAL NOT NULL DEFAULT 0)""",
+        consumed_at REAL NOT NULL DEFAULT 0,
+        host_card_id TEXT NOT NULL DEFAULT '')""",
     "CREATE INDEX IF NOT EXISTS confirm_scopes_lookup ON confirm_scopes (tool_name, args_digest, expires_at)",
 ]
 
 _WRITE_JOURNAL_NS = uuid.uuid5(uuid.NAMESPACE_URL, "https://openmate.local/write-journal/v1")
 WRITE_JOURNAL_STATES = frozenset(("pending", "uncertain", "confirmed", "failed_definite", "rejected"))
 _WRITE_JOURNAL_FINAL_LOCK = frozenset(("uncertain", "confirmed"))
+
+
+def _is_synthetic_message_id(mid: str) -> bool:
+    """True for local placeholders or synthetic IDs that must NEVER be accepted as proof of remote delivery."""
+    s = str(mid or "").strip()
+    return (not s) or s.startswith(("local:", "hub-", "tmp:", "pending:"))
 
 
 def deterministic_client_id(account_id: str, op_key: str, part_index: int = 0) -> str:
@@ -484,6 +493,16 @@ class Store:
                 self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN consumed_by TEXT NOT NULL DEFAULT ''")
             if cs_cols and "consumed_at" not in cs_cols:
                 self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN consumed_at REAL NOT NULL DEFAULT 0")
+            if cs_cols and "account_slot" not in cs_cols:
+                self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN account_slot TEXT NOT NULL DEFAULT ''")
+            if cs_cols and "host_card_id" not in cs_cols:
+                self._db.execute("ALTER TABLE confirm_scopes ADD COLUMN host_card_id TEXT NOT NULL DEFAULT ''")
+            mt_cols = {r[1] for r in self._db.execute("PRAGMA table_info(message_tombstones)").fetchall()}
+            if mt_cols and "notice" not in mt_cols:
+                self._db.execute("ALTER TABLE message_tombstones ADD COLUMN notice TEXT NOT NULL DEFAULT ''")
+            msg_cols = {r[1] for r in self._db.execute("PRAGMA table_info(messages)").fetchall()}
+            if msg_cols and "row_version" not in msg_cols:
+                self._db.execute("ALTER TABLE messages ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1")
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 # a new store; an older one's version is _migrate's to set (with what it marks), never set over here
                 self._db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
@@ -1210,7 +1229,8 @@ class Store:
                         return True
             return False
 
-        def _detect_send_origin(db, msg_id: str, client_id: str = "", acct: str = "", chat_id: str = "") -> str:
+        def _detect_send_origin(db, msg_id: str, client_id: str = "", acct: str = "", chat_id: str = "",
+                                *, mine: bool = True) -> str:
             # Check unified write_journal first (covers confirmed, uncertain, pending; reconciles uncertain echo by client_id).
             wj_row = None
             cid_s = str(client_id or "").strip()
@@ -1221,8 +1241,10 @@ class Store:
                     "WHERE account_id = ? AND client_id = ? AND state IN ('confirmed', 'uncertain', 'pending') LIMIT 1",
                     (acct, cid_s),
                 ).fetchone()
-                if (wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
-                        and mid_s and not mid_s.startswith("local:")
+                # Only an outgoing (mine=True) event on the same account & chat carrying a real non-synthetic server ID
+                # may converge pending/uncertain -> confirmed.
+                if (mine and wj_row is not None and str(wj_row["state"]) in ("pending", "uncertain")
+                        and acct and not _is_synthetic_message_id(mid_s)
                         and (not str(wj_row["chat_id"] or "") or str(wj_row["chat_id"]) == chat_id)):
                     # Passive echo reconciliation: converge pending/uncertain -> confirmed in BOTH write_journal
                     # and legacy sends within the same transaction, without triggering any new action.
@@ -1304,12 +1326,12 @@ class Store:
                 return ""
             return "messaging_manual" if str(rows[0]["kind"] or "") == "messaging" else "agent_echo"
 
-        def _safe_notice(sec: str) -> Tuple[str, str]:
+        def _safe_notice(sec: str, custom_notice: str = "") -> Tuple[str, str]:
             """Fixed safe notice per security state: NEVER reads incoming message text/markdown/media."""
             if sec in ("recalled", "recalled_retained"):
-                return _RECALL_NOTICE_TEXT, "SYSTEM"
+                return (custom_notice.strip() or _RECALL_NOTICE_TEXT), "SYSTEM"
             if sec == "deleted":
-                return _DELETE_NOTICE_TEXT, "SYSTEM"
+                return (custom_notice.strip() or _DELETE_NOTICE_TEXT), "SYSTEM"
             if sec == "dlp_blocked":
                 return "[飞书的安全策略拦下了这条消息，内容看不到]", "TEXT"
             return _RESTRICTED_NOTICE_TEXT, "TEXT"
@@ -1318,7 +1340,7 @@ class Store:
             new = []
             pruned = {}
             acct = account_id
-            if not acct and (strict_origin or any(getattr(m, "client_id", "") for m in msgs)):
+            if not acct:
                 meta_row = db.execute("SELECT value FROM meta WHERE key = 'account_id'").fetchone()
                 acct = str(meta_row[0]) if meta_row else ""
             for m in msgs:
@@ -1333,61 +1355,88 @@ class Store:
                     )
                     continue
                 sec = str(getattr(m, "security_state", "") or "normal").strip().lower()
-                if strict_origin:
-                    tomb = db.execute(
-                        "SELECT state FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
-                        (acct, m.chat_id, m.id),
-                    ).fetchone()
-                    orig_row = db.execute(
+                custom_notice = str(getattr(m, "tombstone_notice", "") or "").strip()
+                tomb = db.execute(
+                    "SELECT state, notice FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                    (acct, m.chat_id, m.id),
+                ).fetchone()
+                orig_row = (
+                    db.execute(
                         "SELECT first_origin, security_state FROM message_origins "
                         "WHERE account_id = ? AND chat_id = ? AND message_id = ?",
                         (acct, m.chat_id, m.id),
                     ).fetchone()
-                    legacy_blocked = db.execute(
+                    if strict_origin else None
+                )
+                legacy_blocked = (
+                    db.execute(
                         "SELECT type FROM messages WHERE chat_id = ? AND id = ? AND blocked = 1",
                         (m.chat_id, m.id),
                     ).fetchone()
-                    if (tomb is not None
-                            or (orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES)
-                            or legacy_blocked is not None):
-                        # Irreversible tombstone (including legacy blocked=1 rows): never restore text, markdown, or media.
-                        if tomb is not None:
-                            t_state = str(tomb["state"])
-                        elif orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES:
-                            t_state = str(orig_row["security_state"])
-                        else:
-                            t_state = "recalled" if str(legacy_blocked["type"] or "").upper() == "SYSTEM" else "restricted"
-                            db.execute(
-                                "INSERT OR IGNORE INTO message_tombstones "
-                                "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, 'legacy_blocked', ?)",
-                                (acct, m.chat_id, m.id, t_state, now),
-                            )
-                            db.execute(
-                                "INSERT INTO message_origins "
-                                "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
-                                "VALUES (?, ?, ?, 'history_backfill', ?, '', ?, ?) "
-                                "ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET "
-                                "security_state = excluded.security_state, recalled_at = excluded.recalled_at",
-                                (acct, m.chat_id, m.id, t_state, now, now),
-                            )
-                        safe_text, safe_type = _safe_notice(t_state)
-                        db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
+                    if strict_origin else None
+                )
+                if (tomb is not None
+                        or (orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES)
+                        or legacy_blocked is not None):
+                    # Irreversible tombstone (enabled across ALL backends including WeChat): never restore text/markdown/media/parent.
+                    if tomb is not None:
+                        t_state = str(tomb["state"])
+                        t_notice = str(tomb["notice"] or "") or custom_notice
+                    elif orig_row is not None and str(orig_row["security_state"]) in _TOMBSTONE_STATES:
+                        t_state = str(orig_row["security_state"])
+                        t_notice = custom_notice
+                    else:
+                        t_state = "recalled" if str(legacy_blocked["type"] or "").upper() == "SYSTEM" else "restricted"
+                        t_notice = custom_notice
                         db.execute(
-                            "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
-                            "WHERE chat_id = ? AND id = ? AND (blocked = 0 OR media != '[]' OR text != ?)",
+                            "INSERT OR IGNORE INTO message_tombstones "
+                            "(account_id, chat_id, message_id, state, reason, marked_at, notice) "
+                            "VALUES (?, ?, ?, ?, 'legacy_blocked', ?, ?)",
+                            (acct, m.chat_id, m.id, t_state, now, t_notice),
+                        )
+                        db.execute(
+                            "INSERT INTO message_origins "
+                            "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
+                            "VALUES (?, ?, ?, 'history_backfill', ?, '', ?, ?) "
+                            "ON CONFLICT(account_id, chat_id, message_id) DO UPDATE SET "
+                            "security_state = excluded.security_state, recalled_at = excluded.recalled_at",
+                            (acct, m.chat_id, m.id, t_state, now, now),
+                        )
+                    safe_text, safe_type = _safe_notice(t_state, t_notice)
+                    db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
+                    existing_msg = db.execute(
+                        "SELECT 1 FROM messages WHERE chat_id = ? AND id = ?", (m.chat_id, m.id)
+                    ).fetchone()
+                    if existing_msg is not None:
+                        db.execute(
+                            "UPDATE messages SET text = ?, type = ?, media = '[]', parent_id = '', "
+                            "blocked = 1, at_me = 0, at_all = 0, row_version = row_version + 1 "
+                            "WHERE chat_id = ? AND id = ? AND (blocked = 0 OR media != '[]' OR text != ? OR parent_id != '')",
                             (safe_text, safe_type, m.chat_id, m.id, safe_text),
                         )
-                        continue
-                    if sec in _TOMBSTONE_STATES:
-                        safe_text, safe_type = _safe_notice(sec)
+                    elif not strict_origin:
                         pos = int(m.position)
-                        if thread_history and pos <= 0:
-                            pos = self._thread_history_position(db, m)
                         db.execute(
-                            "INSERT OR REPLACE INTO message_tombstones "
-                            "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, ?, ?)",
-                            (acct, m.chat_id, m.id, sec, "ingest", now),
+                            "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
+                                safe_type, safe_text, float(m.at or 0), "", "", "", 0, 0, "[]", 1, now, 1,
+                            ),
                         )
+                        changed.add(m.chat_id)
+                    continue
+                if sec in _TOMBSTONE_STATES:
+                    safe_text, safe_type = _safe_notice(sec, custom_notice)
+                    pos = int(m.position)
+                    if thread_history and pos <= 0:
+                        pos = self._thread_history_position(db, m)
+                    db.execute(
+                        "INSERT OR REPLACE INTO message_tombstones "
+                        "(account_id, chat_id, message_id, state, reason, marked_at, notice) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (acct, m.chat_id, m.id, sec, "ingest", now, custom_notice),
+                    )
+                    if strict_origin:
                         db.execute(
                             "INSERT INTO message_origins "
                             "(account_id, chat_id, message_id, first_origin, security_state, client_id, first_seen_at, recalled_at) "
@@ -1397,24 +1446,24 @@ class Store:
                             (acct, m.chat_id, m.id, "history_backfill" if from_history else "live_new",
                              sec, str(getattr(m, "client_id", "") or ""), now, now),
                         )
-                        db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
-                        cur = db.execute(
-                            "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
-                                safe_type, safe_text, float(m.at or 0), m.root_id or "", m.thread_id or "",
-                                m.parent_id or "", 0, 0, "[]", 1, now, 1,
-                            ),
+                    db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (m.chat_id, m.id))
+                    cur = db.execute(
+                        "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            m.chat_id, m.id, pos, m.sender_id or "", m.sender_name or "", int(bool(m.mine)),
+                            safe_type, safe_text, float(m.at or 0), "", "", "", 0, 0, "[]", 1, now, 1,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        db.execute(
+                            "UPDATE messages SET text = ?, type = ?, media = '[]', parent_id = '', "
+                            "blocked = 1, at_me = 0, at_all = 0, row_version = row_version + 1 "
+                            "WHERE chat_id = ? AND id = ?",
+                            (safe_text, safe_type, m.chat_id, m.id),
                         )
-                        if cur.rowcount != 1:
-                            db.execute(
-                                "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
-                                "WHERE chat_id = ? AND id = ?",
-                                (safe_text, safe_type, m.chat_id, m.id),
-                            )
-                        changed.add(m.chat_id)
-                        continue
+                    changed.add(m.chat_id)
+                    continue
                 position = int(m.position)
                 if catchup:
                     if m.chat_id not in pruned:
@@ -1433,7 +1482,7 @@ class Store:
                 if strict_origin:
                     msg_client_id = str(getattr(m, "client_id", "") or "").strip()
                     echo_origin = _detect_send_origin(
-                        db, m.id, msg_client_id, acct, m.chat_id
+                        db, m.id, msg_client_id, acct, m.chat_id, mine=bool(m.mine)
                     )
                     hint = str(getattr(m, "origin_hint", "") or origin or "").strip()
                     if echo_origin == "agent_echo":
@@ -1462,7 +1511,7 @@ class Store:
                 else:
                     msg_client_id = str(getattr(m, "client_id", "") or "").strip()
                     if msg_client_id:
-                        _detect_send_origin(db, m.id, msg_client_id, acct, m.chat_id)
+                        _detect_send_origin(db, m.id, msg_client_id, acct, m.chat_id, mine=bool(m.mine))
                     eff_from_history = int(bool(from_history))
                 if strict_origin:
                     # Known to have been edited, whoever sent it and however it was read: a late copy of what it said
@@ -1520,8 +1569,9 @@ class Store:
                                 "WHERE account_id = ? AND chat_id = ? AND message_id = ?",
                                 (cid_val, cid_val, acct, m.chat_id, m.id),
                             )
+                    in_place = bool(getattr(m, "in_place_projection", False))
                     blank = (
-                        None if strict_origin else
+                        None if (strict_origin or in_place) else
                         (db.execute("SELECT " + _INSERT_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ? "
                                     "AND text = ''", (m.chat_id, m.id)).fetchone() if (m.text or "").strip() else None)
                     )
@@ -1534,16 +1584,35 @@ class Store:
                     kind = (m.type or "TEXT").upper()
                     if m.blocked:  # marked whatever its text (a reading with none keeps the stored one, now blocked)
                         db.execute("UPDATE messages SET text = CASE WHEN ? != '' THEN ? ELSE text END, "
-                                   "type = CASE WHEN ? != '' THEN ? ELSE type END, blocked = 1 "
+                                   "type = CASE WHEN ? != '' THEN ? ELSE type END, blocked = 1, "
+                                   "row_version = row_version + 1 "
                                    "WHERE chat_id = ? AND id = ? AND (text != ? OR blocked = 0)",
                                    (m.text or "", m.text or "", m.text or "", kind, m.chat_id, m.id, m.text or ""))
                     elif m.text and not (m.keep_text and blank is None):
                         # (a reading that says less than one before keeps the stored text: blank is None here means it
                         # has one)
                         # a blocked message stays so (a later reading that is not the note, a decode failure's
-                        # placeholder, never brings it to the archive); only a recall's notice replaces its note
-                        db.execute("UPDATE messages SET text = ?, type = ? WHERE chat_id = ? AND id = ? AND text != ? "
-                                   "AND (blocked = 0 OR ? = 'SYSTEM')", (m.text, kind, m.chat_id, m.id, m.text, kind))
+                        # placeholder, never brings it to the archive); only a recall's notice replaces its note.
+                        # Never downgrade an existing local SYSTEM notice (e.g. "处理中...") back to TEXT.
+                        cur_row = db.execute(
+                            "SELECT type, text, mine, blocked FROM messages WHERE chat_id = ? AND id = ?",
+                            (m.chat_id, m.id),
+                        ).fetchone()
+                        if cur_row is not None:
+                            cur_type = str(cur_row["type"] or "").upper()
+                            cur_blocked = int(cur_row["blocked"] or 0)
+                            if cur_blocked and kind != "SYSTEM":
+                                pass
+                            elif cur_type == "SYSTEM" and kind != "SYSTEM" and (
+                                    in_place or bool(cur_row["mine"]) or "撤回" in str(cur_row["text"] or "")):
+                                pass
+                            else:
+                                db.execute(
+                                    "UPDATE messages SET text = ?, type = ?, row_version = row_version + 1 "
+                                    "WHERE chat_id = ? AND id = ? AND (text != ? OR type != ?) "
+                                    "AND (blocked = 0 OR ? = 'SYSTEM')",
+                                    (m.text, kind, m.chat_id, m.id, m.text, kind, kind),
+                                )
                     if (m.type or "").upper() == "POST" and m.text and not m.blocked:
                         # a rich text's pictures as this reading has them (an earlier one may have had none, an edit
                         # others): they are its words' (Feishu)
@@ -1611,6 +1680,85 @@ class Store:
                         row["client_id"] = str(m.client_id)
                 new.append(row)
             return new
+
+        return self._tx(run, chat_ids=changed)
+
+    def reproject_messages_in_place(
+        self,
+        msgs: Iterable[Message],
+        *,
+        account_id: str = "",
+        expected_versions: Optional[Dict[Tuple[str, str], int]] = None,
+    ) -> int:
+        """Update display text/type/parent/media on existing rows strictly in-place.
+
+        Guarantees:
+        - NEVER deletes or reinserts rows -> archive seq, from_history, message_origins, and handled marks never move.
+        - NEVER overwrites tombstoned, recalled, blocked, or stale-version rows.
+        - NEVER downgrades an existing local SYSTEM notice (e.g. "处理中...") back to TEXT.
+        - Preserves existing non-empty parent_id when the reprojected message has an empty parent_id.
+        """
+        items = list(msgs)
+        if not items:
+            return 0
+        changed = set()
+
+        def run(db):
+            acct = account_id
+            if not acct:
+                meta_row = db.execute("SELECT value FROM meta WHERE key = 'account_id'").fetchone()
+                acct = str(meta_row[0]) if meta_row else ""
+            updated = 0
+            for m in items:
+                if not m.id or not m.chat_id:
+                    continue
+                tomb = db.execute(
+                    "SELECT 1 FROM message_tombstones WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                    (acct, m.chat_id, m.id),
+                ).fetchone()
+                if tomb is not None:
+                    continue
+                orig_sec = db.execute(
+                    "SELECT security_state FROM message_origins WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                    (acct, m.chat_id, m.id),
+                ).fetchone()
+                if orig_sec is not None and str(orig_sec["security_state"]) in _TOMBSTONE_STATES:
+                    continue
+                cur = db.execute(
+                    "SELECT type, text, parent_id, mine, blocked, row_version FROM messages WHERE chat_id = ? AND id = ?",
+                    (m.chat_id, m.id),
+                ).fetchone()
+                if cur is None:
+                    continue
+                if int(cur["blocked"] or 0):
+                    continue
+                cur_type = str(cur["type"] or "").upper()
+                cur_text = str(cur["text"] or "")
+                cur_parent = str(cur["parent_id"] or "")
+                cur_ver = int(cur["row_version"] or 1)
+                if expected_versions is not None:
+                    exp_v = expected_versions.get((m.chat_id, m.id))
+                    if exp_v is not None and int(exp_v) != cur_ver:
+                        continue
+                if cur_type == "SYSTEM" and "撤回" in cur_text:
+                    continue
+                new_type = (m.type or "TEXT").upper()
+                # Preserve local SYSTEM notices (e.g. "处理中...") against being flipped back to TEXT.
+                if cur_type == "SYSTEM" and new_type != "SYSTEM" and bool(cur["mine"]):
+                    new_type = "SYSTEM"
+                new_text = m.text if (m.text or "").strip() else cur_text
+                new_parent = str(m.parent_id or "").strip() or cur_parent
+                if new_text == cur_text and new_type == cur_type and new_parent == cur_parent:
+                    continue
+                res = db.execute(
+                    "UPDATE messages SET text = ?, type = ?, parent_id = ?, row_version = row_version + 1 "
+                    "WHERE chat_id = ? AND id = ? AND blocked = 0 AND row_version = ?",
+                    (new_text, new_type, new_parent, m.chat_id, m.id, cur_ver),
+                )
+                if res.rowcount == 1:
+                    updated += 1
+                    changed.add(m.chat_id)
+            return updated
 
         return self._tx(run, chat_ids=changed)
 
@@ -2048,7 +2196,8 @@ class Store:
             return  # (never so many: nothing pruned this time rather than a statement too long)
         but = " AND key NOT IN (%s)" % ",".join("?" * len(keep)) if keep else ""
         self._tx(lambda db: db.execute(
-            "DELETE FROM sends WHERE updated < ? AND state != 'sending' AND key NOT LIKE 'outbound:%' "
+            "DELETE FROM sends WHERE updated < ? AND state NOT IN ('sending', 'uncertain') "
+            "AND key NOT LIKE 'outbound:%' "
             "AND NOT (substr(key, 1, 6) = 'agent:' "
             "AND substr(key, 7, instr(substr(key, 7), ':') - 1) IN (SELECT id FROM runs))" + but,
             (before, *keep)), count=False)
@@ -2537,6 +2686,21 @@ class Store:
             raise RuntimeError("wipe_account_data is forbidden in strict external mode")
 
         def run(db):
+            # Refuse implicit account-switch wipes whenever ANY strict_no_wipe account lock exists in this shared data dir.
+            strict_locks = db.execute(
+                "SELECT backend_id, core_account_id, remote_user_id FROM account_locks WHERE strict_no_wipe = 1"
+            ).fetchall()
+            if strict_locks:
+                locked_ids = {
+                    str(r["core_account_id"] or "") for r in strict_locks if str(r["core_account_id"] or "")
+                } | {
+                    str(r["remote_user_id"] or "") for r in strict_locks if str(r["remote_user_id"] or "")
+                }
+                if not owner or not locked_ids or owner not in locked_ids:
+                    raise RuntimeError(
+                        "wipe_account_data refused: strict account lock exists (%s); "
+                        "use a separate data directory or explicit migration" % (", ".join(sorted(locked_ids)) or "locked")
+                    )
             runs = [r["id"] for r in db.execute("SELECT id FROM runs").fetchall()]
             # the groups marked for 自动代答 and who is a person were the old account's choices and knowledge
             for table in ("chats", "messages", "names", "runs", "seen", "autoreply", "people", "guest_quota", "gone", "agent_bindings",
@@ -2599,6 +2763,11 @@ class Store:
 
     def account_locks_all(self) -> List[dict]:
         return [dict(r) for r in self._all("SELECT * FROM account_locks ORDER BY backend_id")]
+
+    def strict_account_locks(self) -> List[dict]:
+        return [dict(r) for r in self._all(
+            "SELECT * FROM account_locks WHERE strict_no_wipe = 1 ORDER BY backend_id"
+        )]
 
     def account_lock_set(
         self,
@@ -2798,21 +2967,23 @@ class Store:
         *,
         state: str = "recalled",
         reason: str = "",
+        notice: str = "",
         now: Optional[float] = None,
         clear_message: bool = True,
     ) -> None:
         ts = float(now if now is not None else time.time())
         sec = state if state in _TOMBSTONE_STATES else "recalled"
-        notice = _DELETE_NOTICE_TEXT if sec == "deleted" else (
+        custom = str(notice or "").strip()
+        eff_notice = custom or (_DELETE_NOTICE_TEXT if sec == "deleted" else (
             _RESTRICTED_NOTICE_TEXT if sec in ("restricted", "decrypt_failed", "ephemeral") else _RECALL_NOTICE_TEXT
-        )
+        ))
         kind = "SYSTEM" if sec in ("recalled", "recalled_retained", "deleted") else "TEXT"
 
         def run(db):
             db.execute(
                 "INSERT OR REPLACE INTO message_tombstones "
-                "(account_id, chat_id, message_id, state, reason, marked_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (account_id, chat_id, message_id, sec, reason or "", ts),
+                "(account_id, chat_id, message_id, state, reason, marked_at, notice) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account_id, chat_id, message_id, sec, reason or "", ts, custom),
             )
             db.execute(
                 "INSERT INTO message_origins "
@@ -2825,9 +2996,10 @@ class Store:
             if clear_message:
                 db.execute("DELETE FROM markdown WHERE chat_id = ? AND id = ?", (chat_id, message_id))
                 db.execute(
-                    "UPDATE messages SET text = ?, type = ?, media = '[]', blocked = 1, at_me = 0, at_all = 0 "
+                    "UPDATE messages SET text = ?, type = ?, media = '[]', parent_id = '', blocked = 1, "
+                    "at_me = 0, at_all = 0, row_version = row_version + 1 "
                     "WHERE chat_id = ? AND id = ?",
-                    (notice, kind, chat_id, message_id),
+                    (eff_notice, kind, chat_id, message_id),
                 )
 
         self._tx(run, chat_ids=(chat_id,) if clear_message else ())
@@ -3058,10 +3230,10 @@ class Store:
             raise ValueError("invalid terminal write_journal state: %r" % (state,))
         mid = str(result_message_id or "").strip()
         err = str(error_code or "")
-        if st == "confirmed" and mid.startswith("local:"):
+        if st == "confirmed" and mid and _is_synthetic_message_id(mid):
             st = "uncertain"
             mid = ""
-            err = err or "LOCAL_PLACEHOLDER"
+            err = err or "SYNTHETIC_MESSAGE_ID"
         ts = float(now if now is not None else time.time())
         lres_dict = mirror_legacy_result if mirror_legacy_result is not None else (result or {})
         ljson = json.dumps(lres_dict, ensure_ascii=False, separators=(",", ":"))
@@ -3254,25 +3426,27 @@ class Store:
         *,
         account_id: str,
         tenant_id: str = "",
+        account_slot: str = "",
         backend_id: str = "",
         backend_gen: int = 0,
         policy_mode: str = "",
         expires_at: float,
         now: Optional[float] = None,
+        host_card_id: str = "",
     ) -> None:
         ts = float(now if now is not None else time.time())
 
         def run(db):
             db.execute(
                 """INSERT OR REPLACE INTO confirm_scopes
-                   (card_key, tool_name, args_digest, account_id, tenant_id,
-                    backend_id, backend_gen, policy_mode, expires_at, created_at, consumed_by, consumed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)""",
+                   (card_key, tool_name, args_digest, account_id, tenant_id, account_slot,
+                    backend_id, backend_gen, policy_mode, expires_at, created_at, consumed_by, consumed_at, host_card_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)""",
                 (
                     str(card_key), str(tool_name), str(args_digest),
-                    str(account_id or ""), str(tenant_id or ""),
+                    str(account_id or ""), str(tenant_id or ""), str(account_slot or ""),
                     str(backend_id or ""), int(backend_gen or 0),
-                    str(policy_mode or ""), float(expires_at), ts,
+                    str(policy_mode or ""), float(expires_at), ts, str(host_card_id or "").strip(),
                 ),
             )
 
@@ -3296,44 +3470,104 @@ class Store:
         *,
         account_id: str,
         tenant_id: str,
+        account_slot: str = "",
         backend_id: str,
         backend_gen: int,
+        policy_mode: str = "",
         request_id: str,
+        card_id: str = "",
         now: Optional[float] = None,
     ) -> Tuple[str, Optional[dict], List[str]]:
-        """Atomically verify and consume one confirmation card for request_id.
+        """Atomically verify and consume one confirmation card bound to card_id / request_id.
 
         Rules:
-        - If a matching, unexpired card is already bound to this exact request_id (e.g., retry after a definite
-          failure), reuse it.
-        - Otherwise, atomically bind ONE unconsumed, unexpired card matching the exact
-          (account_id, tenant_id, backend_id, backend_gen) tuple to request_id so a single describe cannot be
-          replayed with different request_ids.
+        - When card_id is given (or matches a card's card_key / host_card_id): ONLY that exact card is eligible.
+          A stale/consumed/mismatched request bound to card A can NEVER steal an unrelated card B with identical args.
+        - Otherwise, if a card was recorded with host_card_id == request_id, ONLY that card is eligible.
+        - Otherwise (legacy host calling describe/do without card_id): reuse a card already bound to request_id,
+          or atomically claim the oldest unconsumed, unexpired card matching the full scope tuple
+          (account_id, tenant_id, account_slot, backend_id, backend_gen, policy_mode, tool_name, args_digest).
         - Returns (status, card_row, mismatch_reasons) where status is one of:
           'ok' | 'missing' | 'mismatch' | 'consumed' | 'expired'.
         """
         ts = float(now if now is not None else time.time())
         req = str(request_id or "").strip()
+        cid = str(card_id or "").strip()
 
         def run(db):
-            rows = db.execute(
-                "SELECT * FROM confirm_scopes WHERE tool_name = ? AND args_digest = ? ORDER BY created_at DESC",
-                (str(tool_name), str(args_digest)),
-            ).fetchall()
-            if not rows:
-                return "missing", None, []
-
             def _matches(r) -> Tuple[bool, List[str]]:
                 reasons = []
+                if str(r["tool_name"] or "") != str(tool_name):
+                    reasons.append("工具名不一致")
+                if str(r["args_digest"] or "") != str(args_digest):
+                    reasons.append("请求内容已篡改")
                 if str(r["account_id"] or "") != str(account_id or ""):
                     reasons.append("账号已变更")
                 if str(r["tenant_id"] or "") != str(tenant_id or ""):
                     reasons.append("租户已变更")
+                stored_slot = str(r["account_slot"] or "") if "account_slot" in r.keys() else ""
+                if stored_slot != str(account_slot or ""):
+                    reasons.append("账号槽位已变更")
                 if str(r["backend_id"] or "") != str(backend_id or ""):
                     reasons.append("后端已切换")
                 if int(r["backend_gen"] or 0) != int(backend_gen or 0):
                     reasons.append("后端代际已更新")
+                stored_mode = str(r["policy_mode"] or "")
+                if policy_mode and stored_mode and stored_mode != str(policy_mode):
+                    reasons.append("写入模式已变更")
                 return (len(reasons) == 0), reasons
+
+            def _claim_exact(target) -> Tuple[str, Optional[dict], List[str]]:
+                ok, reasons = _matches(target)
+                exp = float(target["expires_at"] or 0)
+                cby = str(target["consumed_by"] or "")
+                if not ok:
+                    return "mismatch", dict(target), reasons
+                if exp <= ts:
+                    return "expired", dict(target), []
+                if cby:
+                    if req and cby == req:
+                        return "ok", dict(target), []
+                    return "consumed", dict(target), []
+                if req:
+                    cur = db.execute(
+                        "UPDATE confirm_scopes SET consumed_by = ?, consumed_at = ? "
+                        "WHERE card_key = ? AND consumed_by = ''",
+                        (req, ts, target["card_key"]),
+                    )
+                    if cur.rowcount == 1:
+                        fresh = db.execute(
+                            "SELECT * FROM confirm_scopes WHERE card_key = ?", (target["card_key"],)
+                        ).fetchone()
+                        return "ok", dict(fresh) if fresh else dict(target), []
+                    return "consumed", dict(target), []
+                return "ok", dict(target), []
+
+            # 0. Exact card binding when explicit card_id is provided (NEVER falls back to stealing another card).
+            if cid:
+                target = db.execute(
+                    "SELECT * FROM confirm_scopes WHERE card_key = ? OR host_card_id = ? ORDER BY created_at ASC LIMIT 1",
+                    (cid, cid),
+                ).fetchone()
+                if target is None:
+                    return "missing", None, []
+                return _claim_exact(target)
+
+            # 0b. Implicit exact binding if the host passed request_id during describe (stored as host_card_id).
+            if req:
+                by_req_host = db.execute(
+                    "SELECT * FROM confirm_scopes WHERE host_card_id = ? ORDER BY created_at ASC LIMIT 1",
+                    (req,),
+                ).fetchone()
+                if by_req_host is not None:
+                    return _claim_exact(by_req_host)
+
+            rows = db.execute(
+                "SELECT * FROM confirm_scopes WHERE tool_name = ? AND args_digest = ? ORDER BY created_at ASC",
+                (str(tool_name), str(args_digest)),
+            ).fetchall()
+            if not rows:
+                return "missing", None, []
 
             # 1. Reuse card already bound to this exact request_id (allows retry after definite failure).
             if req:
@@ -3346,7 +3580,7 @@ class Store:
                             return "mismatch", dict(r), reasons
                         return "expired", dict(r), []
 
-            # 2. Atomically claim one unconsumed, unexpired card matching the exact scope tuple.
+            # 2. Atomically claim one unconsumed, unexpired card matching the exact scope tuple (FIFO).
             unconsumed_mismatch: List[str] = []
             any_unconsumed_mismatch = False
             any_consumed_matching = False
@@ -3380,7 +3614,6 @@ class Store:
                 return "consumed", None, []
             if any_unconsumed_mismatch:
                 return "mismatch", None, list(dict.fromkeys(unconsumed_mismatch))
-            # Distinguish scope mismatch on consumed cards vs pure expiration.
             for r in rows:
                 ok, reasons = _matches(r)
                 if not ok and float(r["expires_at"] or 0) > ts:
