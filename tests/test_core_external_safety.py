@@ -353,8 +353,9 @@ class CoreExternalSafetyTest(unittest.TestCase):
 
         app.agent = _SpyAgent()
 
-        # 1. History backfill arrives first with a ! command
-        m_hist = Message(id="M10", chat_id="C1", position=10, sender_id="U100", mine=True, text="！执行指令", at=time.time())
+        # 1. History backfill arrives first with a ! command, long enough ago to be no news (agent_fresh)
+        m_hist = Message(id="M10", chat_id="C1", position=10, sender_id="U100", mine=True, text="！执行指令",
+                         at=time.time() - app.timing.agent_fresh - 60)
         app.ingest([m_hist], live=False)
         orig = app.store.message_origin_get("U100", "C1", "M10")
         self.assertEqual(orig["first_origin"], "history_backfill")

@@ -562,10 +562,10 @@ class ExternalPhase2DTest(unittest.TestCase):
         bang_claims.clear()
         auto_starts.clear()
 
-        # History backfill stores a bang message in G1
+        # History backfill stores a bang message in G1, sent too long ago (agent_fresh) for a late push to be taken
         app.ingest([
             Message(id="hist_bang", chat_id="G1", position=5, sender_id="U100", sender_name="Alice",
-                    mine=True, type="TEXT", text="！历史补拉命令", at=self.now - 20),
+                    mine=True, type="TEXT", text="！历史补拉命令", at=self.now - 700),
         ], live=False, origin="history_backfill")
 
         # Record an uncertain write_journal entry for DM_ECHO to simulate late echo with client_id
@@ -607,7 +607,7 @@ class ExternalPhase2DTest(unittest.TestCase):
             "chat_id": "G1", "message_id": "hist_bang",
             "message": {
                 "id": "hist_bang", "chat_id": "G1", "sender_id": "U100", "sender_name": "Alice",
-                "position": 5, "type": "TEXT", "text": "！历史补拉命令", "at": self.now - 20, "edited": False,
+                "position": 5, "type": "TEXT", "text": "！历史补拉命令", "at": self.now - 700, "edited": False,
             },
         }))
         # 2) Edited old message changed into '！xxx'

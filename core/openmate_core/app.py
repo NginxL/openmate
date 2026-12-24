@@ -3535,7 +3535,8 @@ class ConnectorApp:
             new = self.store.add_messages(msgs, from_history=not live,
                                           catchup=catchup and self.platform.message_retention,
                                           thread_history=thread_history and self.platform.message_retention,
-                                          strict_origin=strict_origin, account_id=acct_id, origin=origin)
+                                          strict_origin=strict_origin, account_id=acct_id, origin=origin,
+                                          claim_fresh=self.timing.agent_fresh if strict_origin else 0.0)
             if live_receipt is not None:
                 self._record_live_receipt(*live_receipt)
             if new and self._auto_settle_by_own_msg():

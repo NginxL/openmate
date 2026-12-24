@@ -535,14 +535,18 @@ def validate_send_request(
         label="要回复的目标消息",
     )
     if rt and rt != target_id:
-        _check_target_message(
-            chat_id=cid,
-            target_id=rt,
-            target_msg=root_msg,
-            target_tombstoned=root_tombstoned,
-            target_missing=root_missing,
-            label="话题根消息",
-        )
+        # Replying to a message already in the thread needs nothing of the thread's first message: one recalled, or
+        # not kept by the service, still leaves the thread open to replies. Only that it is of this chat is checked.
+        root_chat = str(_msg_attr(root_msg, "chat_id", "") or "").strip()
+        if not _is_thread_reply(target_msg, target_id) or (root_chat and root_chat != cid):
+            _check_target_message(
+                chat_id=cid,
+                target_id=rt,
+                target_msg=root_msg,
+                target_tombstoned=root_tombstoned,
+                target_missing=root_missing,
+                label="话题根消息",
+            )
         t_root_existing = str(_msg_attr(target_msg, "root_id", "") or "").strip()
         if t_root_existing and t_root_existing != rt:
             raise SendRejected(
@@ -554,7 +558,10 @@ def validate_send_request(
     target_in_thread = _is_thread_reply(target_msg, target_id)
     if ckind == "dm":
         # DM cannot open an arbitrary thread on an ordinary DM message without an existing thread root.
-        want_thread = bool(in_thread or rt or target_in_thread)
+        # A root that is the very message replied to names no thread by itself (a caller that does not know the chat is
+        # direct anchors the reply on its request): it is a plain quote unless that message really is a thread root.
+        names_thread = bool(rt) and (rt != target_id or _has_thread_root_evidence(target_msg, target_id))
+        want_thread = bool(in_thread or names_thread or target_in_thread)
         if want_thread:
             root_evidence = _has_thread_root_evidence(root_msg if (rt and rt != target_id) else target_msg, rt or target_id)
             if not (target_in_thread or root_evidence):
@@ -566,6 +573,7 @@ def validate_send_request(
             reply_mode = "thread"
             op_kind = "send_thread_reply"
         else:
+            rt = ""
             reply_mode = "direct"
             op_kind = "send_reply"
     elif topic_mode or rt or in_thread or target_in_thread:

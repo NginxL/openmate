@@ -71,6 +71,8 @@ class WritePolicy:
     allow_confirmed_tools: bool = True
     allow_messaging_manual: bool = True
     allow_agent_implicit_writes: bool = True
+    #: the marks on a request the user wrote themself (taken, done, failed), where the other implicit writes are off
+    allow_request_reactions: bool = True
     allow_auto_reply: bool = True
     allow_doc_auto_reply: bool = True
     allow_channel_writes: bool = True
@@ -99,6 +101,7 @@ READ_ONLY_POLICY = WritePolicy(
     allow_confirmed_tools=False,
     allow_messaging_manual=False,
     allow_agent_implicit_writes=False,
+    allow_request_reactions=False,
     allow_auto_reply=False,
     allow_doc_auto_reply=False,
     allow_channel_writes=False,
@@ -113,6 +116,7 @@ CONFIRM_ONLY_2B_POLICY = WritePolicy(
     allow_confirmed_tools=True,
     allow_messaging_manual=True,
     allow_agent_implicit_writes=False,
+    allow_request_reactions=False,
     allow_auto_reply=False,
     allow_doc_auto_reply=False,
     allow_channel_writes=False,
@@ -127,6 +131,7 @@ CONFIRM_ONLY_2C_POLICY = WritePolicy(
     allow_confirmed_tools=True,
     allow_messaging_manual=True,
     allow_agent_implicit_writes=False,
+    allow_request_reactions=False,
     allow_auto_reply=False,
     allow_doc_auto_reply=False,
     allow_channel_writes=False,
@@ -141,6 +146,7 @@ CONTROLLED_AUTO_POLICY = WritePolicy(
     allow_confirmed_tools=True,
     allow_messaging_manual=True,
     allow_agent_implicit_writes=False,
+    allow_request_reactions=True,
     allow_auto_reply=True,
     allow_doc_auto_reply=False,
     allow_channel_writes=False,
@@ -503,6 +509,19 @@ def allows_implicit_agent_write(app: Any, op_kind: str) -> bool:
     if pol.allowed_op_kinds is not None and op_kind not in pol.allowed_op_kinds:
         return False
     return True
+
+
+def allows_request_reaction(app: Any, op_kind: str, *, own_request: bool) -> bool:
+    """True when the mark on a request may be put or taken back: wherever implicit writes are allowed, and, where they
+    are not, only by a policy that lets the marks through, only "react" / "unreact", and only on a request the account
+    itself wrote (own_request). Nothing else implicit goes this way: no edit, no recall, nobody else's message."""
+    if allows_implicit_agent_write(app, op_kind):
+        return True
+    if op_kind not in ("react", "unreact") or not own_request or getattr(app, "_switching", False):
+        return False
+    pol = policy_for(app)
+    return bool(pol.allow_request_reactions
+                and (pol.allowed_op_kinds is None or op_kind in pol.allowed_op_kinds))
 
 
 def allows_auto_reply_direct(app: Any) -> bool:

@@ -22,7 +22,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from openmate_core import write_gate
+from openmate_core import views, write_gate
 from openmate_core.backend import (
     Account,
     Backend,
@@ -165,6 +165,18 @@ def _translate_write_error(err: Exception) -> BackendError:
     return UncertainWriteError("外部飞书服务写入结果不确定，请去飞书核对，不会重发", code=type(err).__name__)
 
 
+def _place_live(msg: Message, kind: str, topic: bool) -> None:
+    """Where a live message shows (Message.placement), as the core reads it: "chat" for any message in a plain group's
+    main stream, not only one that quotes another, "" in a direct chat and a topic group. The service leaves an
+    ordinary main-stream message's placement empty, which the core takes for "not known" and answers in a thread
+    opened on the request even where agent_reply_in_thread is off."""
+    if kind == "dm" or topic:
+        msg.placement = ""
+    elif (kind == "group" and not msg.placement and not msg.root_id and not msg.thread_id
+            and msg.thread_position is None and int(msg.position or 0) > 0):
+        msg.placement = "chat"
+
+
 class _ExternalReacted(dict):
     """Dict {message_id: positive_timestamp} carrying .types and .unasked for Core's _done_round."""
 
@@ -179,6 +191,7 @@ class ExternalBackend(Backend):
 
     backend_id = "external"
     forbids_account_switch = True
+    thread_to_chat = False  # to_chat is refused (write_guard): a reply in a thread shows in the thread alone
     supports_client_id = True
     signs_in_elsewhere = True
     feed_positions = False
@@ -688,7 +701,7 @@ class ExternalBackend(Backend):
         buffer_queue: List[Tuple[str, Dict[str, Any]]] = []
         buffer_overflow = False
 
-        def _dispatch_message_payload(payload: Dict[str, Any], *, from_buffer: bool = False) -> None:
+        def _dispatch_message_payload(payload: Dict[str, Any]) -> None:
             cid = str(payload.get("chat_id") or "").strip()
             mid = str(payload.get("message_id") or "").strip()
             if mid.startswith("local:"):
@@ -696,10 +709,14 @@ class ExternalBackend(Backend):
             raw_msg = payload.get("message")
             msg: Optional[Message] = None
             if isinstance(raw_msg, dict):
-                msg = normalize_message(raw_msg, bound_user_id=bound_uid,
-                                        chat_topic_mode=self._cached_topic_mode(cid))
+                kind, topic = self._live_chat_kind(cid)
+                msg = normalize_message(raw_msg, bound_user_id=bound_uid, chat_topic_mode=topic)
+                if msg is not None:
+                    _place_live(msg, kind, topic)
             elif cid and mid:
                 msg = self.message_detail(cid, mid)
+                if msg is not None:
+                    _place_live(msg, *self._live_chat_kind(cid))
             if msg is None or msg.is_local_placeholder:
                 return
             sec = str(getattr(msg, "security_state", "normal") or "normal")
@@ -714,11 +731,7 @@ class ExternalBackend(Backend):
                 msg.origin_hint = "edit_update"
                 self._deliver_history([msg], origin="edit_update")
                 return
-            if from_buffer and self._store is not None:
-                # Already persisted by catch-up / reconcile: keep as history, never flip to live.
-                if self._store.message(msg.chat_id, msg.id) is not None:
-                    self._deliver_history([msg], origin="history_backfill")
-                    return
+            # A copy the catch-up stored first is the store's to judge (add_messages, claim_fresh).
             on_message(msg)
 
         def _drain_buffer() -> None:
@@ -734,7 +747,7 @@ class ExternalBackend(Backend):
                 if stop.is_set():
                     return
                 if ev_type == "message.upserted":
-                    _dispatch_message_payload(pl, from_buffer=True)
+                    _dispatch_message_payload(pl)
 
         try:
             with self._lock:
@@ -786,7 +799,7 @@ class ExternalBackend(Backend):
                         else:
                             buffer_overflow = True
                     else:
-                        _dispatch_message_payload(payload, from_buffer=False)
+                        _dispatch_message_payload(payload)
                     continue
 
                 if ev_type == "message.recalled":
@@ -893,6 +906,23 @@ class ExternalBackend(Backend):
             self._deliver_history([detail], origin="history_backfill")
 
     # ------------------------------------------------------------------ conversations & metadata
+
+    def _live_chat_kind(self, chat_id: str) -> Tuple[str, bool]:
+        """("dm" | "group" | "" when not known, topic mode) of a live message's chat: what is known of it here, else
+        asked once. Never in the way of the message: a failed read leaves the kind unknown."""
+        with self._lock:
+            entry = self._chat_meta.get(chat_id)
+        if entry is not None and entry[1].get("kind") and (self._clock() - entry[0]) < CHAT_META_CACHE_TTL:
+            return str(entry[1]["kind"]), bool(entry[1].get("topic_mode", False))
+        row = self._store.get_chat(chat_id) if self._store is not None else None
+        kind = views.known_kind(row, chat_id)
+        if kind:
+            return kind, kind == "group" and bool(row.get("topic"))
+        try:
+            chat = self.chat_info(chat_id)
+            return str(chat.kind or ""), bool(chat.topic)
+        except BackendError:
+            return "", False
 
     def _cached_topic_mode(self, chat_id: str) -> bool:
         with self._lock:

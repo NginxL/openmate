@@ -1164,7 +1164,8 @@ class Store:
 
     def add_messages(self, msgs: List[Message], from_history: bool, now: Optional[float] = None, *,
                      catchup: bool = False, thread_history: bool = False,
-                     strict_origin: bool = False, account_id: str = "", origin: str = "") -> List[dict]:
+                     strict_origin: bool = False, account_id: str = "", origin: str = "",
+                     claim_fresh: float = 0.0) -> List[dict]:
         """Store messages not stored yet (by chat and id). A later copy only renews the text and type when it reads
         otherwise (an edit, or a better reading by a newer version). Answers the new rows, and, for a live copy of a
         message a history read stored first, that row once (its first live delivery, claimed here: from_history
@@ -1173,8 +1174,11 @@ class Store:
         quote of that same live reading (none of it stored: /agent keeps what it needs with its run).
         Catch-up respects each chat's pruned boundary. Thread history can carry replies without main-stream positions.
         When strict_origin is True (external backends): local placeholders are skipped, message_origins and
-        message_tombstones are enforced, from_history never flips 1->0, and recalled/deleted tombstones are never
-        reverted by subsequent catch-up reads."""
+        message_tombstones are enforced, and recalled/deleted tombstones are never reverted by subsequent catch-up
+        reads. A history row stays history there whatever is delivered later, but for one case: claim_fresh > 0, and a
+        message sent within that many seconds is delivered live for the first time (a reconnect's history read got to
+        it before its push). It is claimed once, as above; an edit, an echo of a send, a recalled or withheld message
+        never is."""
         now = now or time.time()
         changed = set()
 
@@ -1530,6 +1534,26 @@ class Store:
                         db.execute("UPDATE messages SET at_me = MAX(at_me, ?), at_all = MAX(at_all, ?) "
                                    "WHERE chat_id = ? AND id = ?",
                                    (int(bool(m.at_me)), int(bool(m.at_all)), m.chat_id, m.id))
+                    if (strict_origin and claim_fresh > 0 and not from_history
+                            and msg_origin in ("live_new", "messaging_manual")
+                            and m.at and abs(now - float(m.at)) <= claim_fresh
+                            and db.execute(
+                                "UPDATE messages SET from_history = 0 WHERE chat_id = ? AND id = ? AND from_history = 1 "
+                                "AND blocked = 0 AND EXISTS (SELECT 1 FROM message_origins o WHERE o.account_id = ? "
+                                "AND o.chat_id = messages.chat_id AND o.message_id = messages.id "
+                                "AND o.security_state = 'normal' "
+                                "AND o.first_origin IN ('history_backfill', 'history_catchup'))",
+                                (m.chat_id, m.id, acct)).rowcount == 1):
+                        db.execute(
+                            "UPDATE message_origins SET first_origin = ? "
+                            "WHERE account_id = ? AND chat_id = ? AND message_id = ?",
+                            (msg_origin, acct, m.chat_id, m.id))
+                        r = db.execute("SELECT " + _MESSAGE_COLUMNS + " FROM messages WHERE chat_id = ? AND id = ?",
+                                       (m.chat_id, m.id)).fetchone()
+                        if r is not None:
+                            row = _live_row(r, m)  # its first live delivery
+                            row["first_origin"], row["security_state"] = msg_origin, "normal"
+                            new.append(row)
                     if (not strict_origin and not from_history and db.execute(
                             "UPDATE messages SET from_history = 0 WHERE chat_id = ? AND id = ? AND from_history = 1",
                             (m.chat_id, m.id)).rowcount == 1):

@@ -132,6 +132,7 @@ def normalize_conversation(obj: Dict[str, Any]) -> Tuple[Chat, Dict[str, Any]]:
     done_verified = (d.get("done_verified") is True) and not is_marked_unread
     done_at = parse_timestamp(d.get("done_at") if d.get("done_at") is not None else d.get("done_at_ms"))
     meta = {
+        "kind": kind,
         "pinned": bool(d.get("pinned", False)),
         "pinned_rank_ms": _parse_int(d.get("pinned_rank_ms"), 0),
         "done": bool(d.get("done", False)),

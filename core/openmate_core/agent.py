@@ -49,11 +49,12 @@ import threading
 import time
 import unicodedata
 import uuid
-from typing import Dict, List, Optional, Sequence, Tuple
+from collections import deque
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from . import cards, images, modelimages, placement, routing, tone, views, write_gate
-from .backend import BackendError, SendRejected
+from .backend import BackendError, SendRejected, UncertainWriteError
 from .hub import HubError, hub_time, session_busy
 from .store import SENDS_KEEP
 from .textutil import clip, local_stamp, mention_spans, one_line, strip_leading_mentions
@@ -957,6 +958,8 @@ class AgentRunner:
         self._placing: Dict[Tuple[str, str], list] = {}  # _place: one at a time per thread ([lock, users])
         self._placing_mu = threading.Lock()
         self._stop = threading.Event()
+        self._marks_mu = threading.Lock()
+        self._marks: Dict[str, deque] = {}  # run id -> its marks still to be put, in order (_mark)
         self._sign_in_by = time.monotonic() + app.timing.agent_timeout  # (_sign_in_back)
         self._waited = (0.0, 0.0)  # from when to when the first round waited for the sign-in (_waited_since)
         self._wake = threading.Event()
@@ -2215,12 +2218,51 @@ class AgentRunner:
                 return r
         return None
 
+    def _mark(self, run_id: str, step: Callable[..., None], *args) -> None:
+        """Put a request's mark: in place, as ever, where the backend writes to the service itself. Behind a write
+        policy (an external backend) a mark is several requests to another program, so it is put on a thread of its
+        run's own, one after the other: a slow or stuck one holds up neither the run's start nor its answer."""
+        if write_gate.policy_for(self.app).mode == "legacy":
+            step(*args)
+            return
+        with self._marks_mu:
+            lane = self._marks.get(run_id)
+            if lane is not None:
+                lane.append((step, args))
+                return
+            lane = self._marks[run_id] = deque([(step, args)])
+        threading.Thread(target=self._mark_lane, args=(run_id, lane), name="openmate-marks", daemon=True).start()
+
+    def _mark_lane(self, run_id: str, lane: deque) -> None:
+        while True:
+            with self._marks_mu:
+                if not lane or self._stop.is_set():
+                    self._marks.pop(run_id, None)
+                    return
+                step, args = lane.popleft()
+            try:
+                step(*args)
+            except Exception as e:
+                if not self._stop.is_set():
+                    log.info("a mark on the /agent request was not put (%s)", e.__class__.__name__)
+
+    def _may_mark(self, run: dict, op_kind: str) -> bool:
+        """Whether write_gate lets this run's request be marked: where implicit writes are off, only a request the
+        account itself wrote (never one somebody else's message made: 自动代答, a trusted sender's, a document's)."""
+        own = False
+        if run.get("kind") not in QUIET_KINDS and not run.get("asker_id"):
+            row = self.store.message(run["chat_id"], run["request_id"])
+            own = bool(row and row.get("mine") and not row.get("blocked"))
+        return write_gate.allows_request_reaction(self.app, op_kind, own_request=own)
+
     def _ack_request(self, run: dict, epoch: Optional[int] = None) -> None:
         """Say the request was taken: a reaction on it (agent_ack_reaction; none when empty). Never in the way."""
+        self._mark(run["id"], self._ack_now, run, epoch)
+
+    def _ack_now(self, run: dict, epoch: Optional[int] = None) -> None:
         backend = getattr(self.app, "backend", None)
-        if (not self.ack or backend is None or run.get("kind") == "doc"
-                or not write_gate.allows_implicit_agent_write(self.app, "react")):
-            return  # a document's comment has no chat message to react on, or implicit writes disabled by write_gate
+        if (not self.ack or backend is None or run.get("kind") == "doc" or not self._may_mark(run, "react")):
+            return  # a document's comment has no chat message to react on, or the mark is refused by write_gate
         with self.app.owned(epoch) as ok:
             if not ok or not self.store.seen_add("ack:%s" % run["id"]):
                 return
@@ -2228,6 +2270,9 @@ class AgentRunner:
             return
         try:
             mid = backend.react(run["chat_id"], run["request_id"], self.ack)
+        except UncertainWriteError as e:  # it may well be there: the end of the run takes it back
+            log.info("the /agent request's reaction may not have been put (%s)", e.code or e.kind)
+            mid = None
         except Exception as e:
             if not self._recalled(run["chat_id"], run["request_id"]):
                 log.info("the /agent request's reaction was not put (%s)", getattr(e, "kind", "") or e.__class__.__name__)
@@ -2272,12 +2317,13 @@ class AgentRunner:
     def _end_reaction(self, run_id: str, outcome: str) -> None:
         """Swap the request's 🤔 for how it ended: "done" ✅, "failed" ❌ (a timeout too), "stopped" nothing. Only where
         the 🤔 went on, once per run, never in the way of the run."""
-        if not write_gate.allows_implicit_agent_write(self.app, "unreact"):
-            return
+        self._mark(run_id, self._end_now, run_id, outcome)
+
+    def _end_now(self, run_id: str, outcome: str) -> None:
         with self._lock(run_id):
             cur = self.store.run_get(run_id)
             if (cur is None or not cur.get("acked") or cur.get("ack_end") or cur.get("stop_reason") == RECALL_STOP
-                    or self._recalled(cur["chat_id"], cur["request_id"])):
+                    or self._recalled(cur["chat_id"], cur["request_id"]) or not self._may_mark(cur, "unreact")):
                 return
             cur["ack_end"] = outcome
             self.store.run_put(cur)
@@ -4012,7 +4058,8 @@ class AgentRunner:
         """The list said in the chat, where a /stop's notice would go: no model is asked, no conversation started."""
         try:
             body = self.with_suffix(self.routes_list(), None, ("", ""))
-            where = _where(row["id"], row.get("root_id") or "", row.get("placement") or "", "", in_thread=self.in_thread)
+            where = self._placed(_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
+                                        in_thread=self.in_thread, dm=self._in_dm(row["chat_id"])))
 
             def go() -> dict:
                 if not self.app.owns(epoch) or not self._remember_post(body):
@@ -5763,8 +5810,20 @@ class AgentRunner:
         stream."""
         if run.get("kind") == "auto" and run.get("auto_thread"):
             return {"reply_to": run["request_id"], "root": run.get("root_id") or run["request_id"], "to_chat": False}
-        return _where(run["request_id"], run.get("root_id") or "", run.get("placement") or "", run["request_id"],
-                      in_thread=self.in_thread, quoted=self._quoted_target(run))
+        return self._placed(_where(run["request_id"], run.get("root_id") or "", run.get("placement") or "",
+                                   run["request_id"], in_thread=self.in_thread, quoted=self._quoted_target(run),
+                                   dm=self._in_dm(run["chat_id"])))
+
+    def _placed(self, where: dict) -> dict:
+        """The same place, as this backend can send there: one that cannot also show a thread's reply in the main
+        stream (thread_to_chat False) gets it in the thread alone. The copy only followed how the request was sent;
+        without this the whole answer would be refused for it."""
+        if where["to_chat"] and not getattr(getattr(self.app, "backend", None), "thread_to_chat", True):
+            return dict(where, to_chat=False)
+        return where
+
+    def _in_dm(self, chat_id: str) -> bool:
+        return _known_kind(self.store.get_chat(chat_id), chat_id) == "dm"
 
     def _quoted_target(self, run: dict) -> str:
         """The message a main-stream request quoted, when agent_quoted_reply_target sends its replies under it: only
@@ -6388,7 +6447,18 @@ class AgentRunner:
                         mentions = spans
                     else:
                         at_note = "；at 没有生效（正文里的「@名字」被 AI 标记行改掉了），发出的是普通文字"
-                res = self._send(cur, key, body, mentions=mentions, final=True, model=True, **self._where(cur))
+                try:
+                    res = self._send(cur, key, body, mentions=mentions, final=True, model=True, **self._where(cur))
+                except RPCError as e:
+                    # An external backend checks an @ against the group's members before anything goes out (a list it
+                    # could not read whole, two members of one name, the name written twice). The @ of the asker is
+                    # ours, not the answer's: without it the answer still goes under what they asked.
+                    if not asker or not str(e.code or "").startswith("MENTION_"):
+                        raise
+                    log.info("自动代答: sent without the @ of its asker (%s)", e.code)
+                    body = self._marked(text, cur, me, cleaned=cleaned)[0]
+                    at_note = "；没有 @ 提问人（@ 的核验没有通过）"
+                    res = self._send(cur, key, body, final=True, model=True, **self._where(cur))
             sent_id = str(res.get("message_ref") or "")
             went = True
         except RPCError:
@@ -6824,14 +6894,18 @@ def _where_words(placement: str, in_thread: bool = False, quoted: bool = False) 
 
 
 def _where(request_id: str, root_id: str, placement: str, old_root: str, in_thread: bool = False,
-           quoted: str = "") -> dict:
+           quoted: str = "", dm: bool = False) -> dict:
     """The send arguments (reply_to, root, to_chat) of a reply to request_id, back where it was asked: in the main
     stream quoting it ("chat"), in its thread ("thread"), in its thread and also in the main stream quoting it
     ("thread_chat"). A request whose placement is unknown ("": a direct chat, a thread-first group, a run from before
     placements were read) keeps the old way: its thread, else old_root. in_thread (agent_reply_in_thread): a request in
     the main stream is answered in a thread opened on it instead. quoted (agent_quoted_reply_target "quoted"): the
     message a main-stream request quoted, under which its replies go instead (in a thread opened on it, or quoting it
-    in the main stream); never a request's in a thread, a direct chat or a topic group, which go back there."""
+    in the main stream); never a request's in a thread, a direct chat or a topic group, which go back there. dm: the
+    chat is surely a direct one, where no thread is opened: a reply quotes its request, and only one asked inside a
+    topic there (root_id) goes into that topic."""
+    if dm:
+        return {"reply_to": request_id, "root": root_id if root_id != request_id else "", "to_chat": False}
     if placement == "chat" and quoted:
         return {"reply_to": quoted, "root": quoted if in_thread else "", "to_chat": False}
     if placement == "chat" and in_thread:

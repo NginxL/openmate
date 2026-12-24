@@ -340,6 +340,7 @@ class CorePhase2DTest(unittest.TestCase):
             settle_own_reply=True,  # even with own_reply settlement ON, history_backfill must NEVER settle
         )
         app = self._app(b)
+        app.timing.agent_fresh = 5.0  # everything below is older: past the time a late push may still be taken once
         now = time.time()
         app.store.upsert_chat(Chat(id="G1", kind="group", name="Team"))
         app.store.upsert_chat(Chat(id="DM1", kind="dm", name="Bob", peer_id="U200"))

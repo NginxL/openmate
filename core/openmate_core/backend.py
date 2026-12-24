@@ -376,7 +376,8 @@ class Backend(abc.ABC):
     require_reaction_timestamp: bool = False
     #: Fail closed on group archiving when mute state is unavailable or muted_known is False.
     archive_mute_fail_closed: bool = False
-    #: Enforce persistent message_origins, forbid from_history 1->0 flip, and irreversible recall tombstones.
+    #: Enforce persistent message_origins and irreversible recall tombstones; a history row turns live only for the
+    #: first live delivery of a message just sent (Store.add_messages, claim_fresh).
     strict_origin: bool = False
     #: When True, message_gone() returning None pauses automatic replies instead of proceeding as not recalled.
     strict_recall_check: bool = False
@@ -708,6 +709,9 @@ class Backend(abc.ABC):
     #: Whether send_image also takes reply_to, root and to_chat (the place send gives a text with them: a thread, a
     #: quote, a thread and the chat); the core passes them only then
     image_threads: bool = False
+    #: False when send() cannot also show a thread's reply in the main stream (to_chat): /agent then replies in the
+    #: thread alone, instead of having its whole answer refused.
+    thread_to_chat: bool = True
 
     def send_image(self, chat_id: str, path: str) -> str:
         """Send the picture at path (a PNG or JPEG of at most 10 MB the core checked and copied into the extension's

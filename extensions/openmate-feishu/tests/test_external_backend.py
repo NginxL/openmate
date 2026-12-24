@@ -548,6 +548,7 @@ class ExternalBackendContractTest(unittest.TestCase):
         app._bind_account(done.account)
         app._remember_account(done.account)
         app.link = "up"
+        app.timing.agent_fresh = 5.0  # what history reads below is older: no late push of it is taken any more
         b.register_active_thread("C10", "M101")
 
         # Spy agent to verify 0 false triggers on history, edits, recalls, and late duplicates
