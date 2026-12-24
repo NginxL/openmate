@@ -99,6 +99,7 @@ BOT_THREAD_MOST = 3
 BOT_QUOTA = "auto_bot:"  # the ledger's kind for those: "auto_bot:<thread>"
 BOT_CHAIN_MOST = 50  # quotes followed up to find where a chain with a bot began
 DOC_TEXT_MOST = 8000  # characters of a document included in a 文档代答 prompt
+MARKS_LEFT_KEEP = 3600.0  # a request's mark left unswapped by a restart is still swapped this long after it was asked
 DEFAULT_ACK = "THINKING"  # the reaction that says a request was taken (Feishu's 🤔)
 DEFAULT_DONE = "DONE"  # what replaces it when the turn ended (Feishu's ✅ 完成)
 DEFAULT_FAIL = "CrossMark"  # and when the request failed or timed out (Feishu's ❌)
@@ -1020,6 +1021,8 @@ class AgentRunner:
             log.exception("the guest quota ledger could not be filled from the kept runs")
         self._prune(force=True)
         self._resume_cut_off()
+        if self.enabled:
+            self._marks_left()
         if self.enabled:
             for run in self.store.runs_in_state(["forwarded"]):
                 if not run.get("noted") and time.time() - float(run.get("created") or 0) < self.app.timing.agent_keep:
@@ -2222,16 +2225,43 @@ class AgentRunner:
         """Put a request's mark: in place, as ever, where the backend writes to the service itself. Behind a write
         policy (an external backend) a mark is several requests to another program, so it is put on a thread of its
         run's own, one after the other: a slow or stuck one holds up neither the run's start nor its answer."""
-        if write_gate.policy_for(self.app).mode == "legacy":
+        if not self._marks_apart():
             step(*args)
             return
+        epoch = self.app.account_epoch()
         with self._marks_mu:
             lane = self._marks.get(run_id)
             if lane is not None:
-                lane.append((step, args))
+                lane.append((epoch, step, args))
                 return
-            lane = self._marks[run_id] = deque([(step, args)])
-        threading.Thread(target=self._mark_lane, args=(run_id, lane), name="openmate-marks", daemon=True).start()
+            lane = self._marks[run_id] = deque([(epoch, step, args)])
+            try:
+                threading.Thread(target=self._mark_lane, args=(run_id, lane), name="openmate-marks", daemon=True).start()
+            except RuntimeError:  # no thread to be had: the request goes on without its marks
+                del self._marks[run_id]
+                log.warning("the /agent request's marks were not put: no thread could be started")
+
+    def _marks_apart(self) -> bool:
+        return write_gate.policy_for(self.app).mode != "legacy"
+
+    def _marks_left(self) -> None:
+        """At start, behind a write policy: the requests that ended while their mark was still to be swapped (its
+        thread went with the extension) get it now."""
+        if not self._marks_apart():
+            return
+        since = time.time() - MARKS_LEFT_KEEP
+        for run in self.store.runs_in_state(["done", "failed", "stopped", "timeout"]):
+            if (run.get("acked") and not run.get("ack_end") and not run.get("awaiting")
+                    and float(run.get("created") or 0) >= since):
+                self._end_reaction(run["id"], self._ended_as(run))
+
+    @staticmethod
+    def _ended_as(run: dict) -> str:
+        """_end_reaction's word for a run that is over."""
+        state = run.get("state")
+        if state == "done":
+            return "done" if run.get("replies") else "stopped"
+        return "failed" if state == "timeout" else str(state)
 
     def _mark_lane(self, run_id: str, lane: deque) -> None:
         while True:
@@ -2239,9 +2269,10 @@ class AgentRunner:
                 if not lane or self._stop.is_set():
                     self._marks.pop(run_id, None)
                     return
-                step, args = lane.popleft()
+                epoch, step, args = lane.popleft()
             try:
-                step(*args)
+                if self.app.owns(epoch):  # signed out, or another account since: its marks are not put
+                    step(*args)
             except Exception as e:
                 if not self._stop.is_set():
                     log.info("a mark on the /agent request was not put (%s)", e.__class__.__name__)
@@ -2268,6 +2299,8 @@ class AgentRunner:
                 return
         if self._gone(run["id"]) or self._recalled(run["chat_id"], run["request_id"]):
             return
+        if self._marks_apart() and (self.store.run_get(run["id"]) or {}).get("state") == "stopped":
+            return  # stopped before its mark's turn came
         try:
             mid = backend.react(run["chat_id"], run["request_id"], self.ack)
         except UncertainWriteError as e:  # it may well be there: the end of the run takes it back
@@ -2293,6 +2326,9 @@ class AgentRunner:
                 self._end_reaction(cur["id"], "stopped")  # the user's reply came while the reaction was being put
             elif cur.get("stop_reason") == RECALL_STOP:
                 self._recall_ack(cur["id"], epoch)
+            elif (self._marks_apart() and cur.get("state") in ("stopped", "failed", "timeout", "done")
+                  and not cur.get("awaiting")):
+                self._end_reaction(cur["id"], self._ended_as(cur))  # it ended before there was a mark to swap
 
     def _recall_ack(self, run_id: str, epoch: Optional[int]) -> None:
         """Take back a message sent as an ack, once even if the stop and the send finish together."""
@@ -4058,8 +4094,7 @@ class AgentRunner:
         """The list said in the chat, where a /stop's notice would go: no model is asked, no conversation started."""
         try:
             body = self.with_suffix(self.routes_list(), None, ("", ""))
-            where = self._placed(_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
-                                        in_thread=self.in_thread, dm=self._in_dm(row["chat_id"])))
+            where = self._where_asked(row)
 
             def go() -> dict:
                 if not self.app.owns(epoch) or not self._remember_post(body):
@@ -5814,6 +5849,12 @@ class AgentRunner:
                                    run["request_id"], in_thread=self.in_thread, quoted=self._quoted_target(run),
                                    dm=self._in_dm(run["chat_id"])))
 
+    def _where_asked(self, row: dict) -> dict:
+        """Where a word about a command goes that has no run of its own (/stop, the list of routes): back where its
+        message is."""
+        return self._placed(_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
+                                   in_thread=self.in_thread, dm=self._in_dm(row["chat_id"])))
+
     def _placed(self, where: dict) -> dict:
         """The same place, as this backend can send there: one that cannot also show a thread's reply in the main
         stream (thread_to_chat False) gets it in the thread alone. The copy only followed how the request was sent;
@@ -6453,8 +6494,12 @@ class AgentRunner:
                     # An external backend checks an @ against the group's members before anything goes out (a list it
                     # could not read whole, two members of one name, the name written twice). The @ of the asker is
                     # ours, not the answer's: without it the answer still goes under what they asked.
-                    if not asker or not str(e.code or "").startswith("MENTION_"):
+                    # A bot is only answered with its @ (it reads nothing else), and an answer the user gave, or a stop,
+                    # while the members were read is the last word.
+                    if (not asker or not str(e.code or "").startswith("MENTION_")
+                            or cur.get("asker_kind") == "bot"):
                         raise
+                    self._check_reply_state(self.store.run_get(rid) or dict(cur, state="stopped"))
                     log.info("自动代答: sent without the @ of its asker (%s)", e.code)
                     body = self._marked(text, cur, me, cleaned=cleaned)[0]
                     at_note = "；没有 @ 提问人（@ 的核验没有通过）"
@@ -6781,8 +6826,7 @@ class AgentRunner:
                         else "结果不再发回群里；要停下会话请到 Persona 里停")
                 self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]),
                                 text,
-                                **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
-                                         in_thread=self.in_thread))
+                                **self._where_asked(row))
             return
         if stop_reason == USER_REPLY_STOP:
             log.info("自动代答 %s: stopped because the user replied in the group (message %s)", cur["id"], row["id"])
@@ -6865,8 +6909,7 @@ class AgentRunner:
             if background:
                 text += "。它在 Persona 里还有后台任务在跑，这里停不掉；它之后不会再回复到这里"
         self._post_once(cur, "agent-stop:%s:%s" % (row["chat_id"], row["id"]), text,
-                        **_where(row["id"], row.get("root_id") or "", row.get("placement") or "", "",
-                                 in_thread=self.in_thread))
+                        **self._where_asked(row))
 
 
 def _card_key(chat_id: str, request_id: str) -> str:

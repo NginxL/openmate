@@ -695,6 +695,14 @@ def _topic_of(app, a: dict) -> Tuple[str, str]:
     return chat_id, ""
 
 
+def _into_thread(app, a: dict) -> bool:
+    """Whether the send goes into a thread or not at all: asked for (in_thread), or, behind a backend that checks it, the
+    thread its chat names ("<chat>:<root>"). The card said that thread; a plain quote in its place is never sent."""
+    if a.get("in_thread", False):
+        return True
+    return bool(getattr(app.backend, "strict_origin", False) and _topic_of(app, a)[1])
+
+
 def _send_card(app, a: dict) -> tuple:
     """(chat id, text, reply_to, root, visible, the card's words, @ spans, rich) of a send to a chat: root is the thread
     it goes into (None: none), an Inbox topic's, the quoted message's, or one an automatic reply's draft opens on its
@@ -988,7 +996,7 @@ def describe(app, params: dict) -> dict:
         epoch = app.account_epoch()
         chat_id, text, reply_to, root, visible, summary, mentions, rich = _send_card(app, a)
         pic = _card_image(app, name, a, confirmed=False)
-        in_thread = bool(a.get("in_thread", False))
+        in_thread = _into_thread(app, a)
         op_kinds = ["send_thread_reply" if (root or in_thread) else ("send_reply" if reply_to else "send_text")]
         if pic is not None:
             op_kinds.append("send_image")
@@ -1103,7 +1111,7 @@ def do(app, params: dict) -> dict:
             # (a store busy for a moment): nothing sent, the same request may try again
             raise RPCError("没能读出这条消息的发送信息（%s），没有发出，请再试一次" % type(e).__name__)
 
-        in_thread = bool(a.get("in_thread", False))
+        in_thread = _into_thread(app, a)
         to_chat = bool(a.get("to_chat", False))
         op_kind = "send_thread_reply" if (root or in_thread) else ("send_reply" if reply_to else "send_text")
         op_kinds = [op_kind] + (["send_image"] if str(a.get("image") or "").strip() else [])

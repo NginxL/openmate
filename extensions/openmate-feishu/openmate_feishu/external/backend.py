@@ -711,12 +711,18 @@ class ExternalBackend(Backend):
             if isinstance(raw_msg, dict):
                 kind, topic = self._live_chat_kind(cid)
                 msg = normalize_message(raw_msg, bound_user_id=bound_uid, chat_topic_mode=topic)
+                if msg is not None and (msg.mine or msg.at_me) and kind != "dm":
+                    # one that may set something off: where it is answered goes by how the group is now
+                    now_kind, now_topic = self._live_chat_kind(cid, fresh=True)
+                    if (now_kind, now_topic) != (kind, topic):
+                        kind, topic = now_kind, now_topic
+                        msg = normalize_message(raw_msg, bound_user_id=bound_uid, chat_topic_mode=topic)
                 if msg is not None:
                     _place_live(msg, kind, topic)
             elif cid and mid:
                 msg = self.message_detail(cid, mid)
                 if msg is not None:
-                    _place_live(msg, *self._live_chat_kind(cid))
+                    _place_live(msg, *self._live_chat_kind(cid, fresh=True))
             if msg is None or msg.is_local_placeholder:
                 return
             sec = str(getattr(msg, "security_state", "normal") or "normal")
@@ -907,22 +913,24 @@ class ExternalBackend(Backend):
 
     # ------------------------------------------------------------------ conversations & metadata
 
-    def _live_chat_kind(self, chat_id: str) -> Tuple[str, bool]:
+    def _live_chat_kind(self, chat_id: str, fresh: bool = False) -> Tuple[str, bool]:
         """("dm" | "group" | "" when not known, topic mode) of a live message's chat: what is known of it here, else
-        asked once. Never in the way of the message: a failed read leaves the kind unknown."""
+        asked. fresh: a group's is asked for again once the service said it changed (a group turns topics on and off);
+        what the store kept is from before. Never in the way of the message: a failed read leaves what was known."""
         with self._lock:
             entry = self._chat_meta.get(chat_id)
         if entry is not None and entry[1].get("kind") and (self._clock() - entry[0]) < CHAT_META_CACHE_TTL:
             return str(entry[1]["kind"]), bool(entry[1].get("topic_mode", False))
         row = self._store.get_chat(chat_id) if self._store is not None else None
         kind = views.known_kind(row, chat_id)
-        if kind:
-            return kind, kind == "group" and bool(row.get("topic"))
+        topic = kind == "group" and bool(row and row.get("topic"))
+        if kind == "dm" or (kind and not fresh):
+            return kind, topic
         try:
             chat = self.chat_info(chat_id)
             return str(chat.kind or ""), bool(chat.topic)
         except BackendError:
-            return "", False
+            return kind, topic
 
     def _cached_topic_mode(self, chat_id: str) -> bool:
         with self._lock:
@@ -2734,6 +2742,10 @@ class ExternalBackend(Backend):
             target_tombstoned=t_tomb,
             target_missing=t_miss,
         )
+        with self._lock:  # a mark is put in the background: signed out, or closed, while its message was read
+            same = self._write_client is wclient and (self._bound_user_id, self._bound_tenant_id) == (bound_uid, bound_tid)
+        if not same or not bound_uid:
+            raise SendRejected("账号已退出或已更换，表情未发出", status=409, code="IDENTITY_MISMATCH")
         cid = str(client_id or "").strip() or str(uuid.uuid4())
         try:
             if active:

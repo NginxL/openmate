@@ -535,10 +535,12 @@ def validate_send_request(
         label="要回复的目标消息",
     )
     if rt and rt != target_id:
-        # Replying to a message already in the thread needs nothing of the thread's first message: one recalled, or
-        # not kept by the service, still leaves the thread open to replies. Only that it is of this chat is checked.
+        # Replying to a message that says it is in this very thread needs nothing of the thread's first message: one
+        # recalled, or not kept by the service, still leaves the thread open to replies. Anything less is no proof of
+        # which thread it is in, and only the message is sent: it would go into that one, whatever thread was named.
         root_chat = str(_msg_attr(root_msg, "chat_id", "") or "").strip()
-        if not _is_thread_reply(target_msg, target_id) or (root_chat and root_chat != cid):
+        in_this_thread = str(_msg_attr(target_msg, "root_id", "") or "").strip() == rt
+        if not in_this_thread or (root_chat and root_chat != cid):
             _check_target_message(
                 chat_id=cid,
                 target_id=rt,

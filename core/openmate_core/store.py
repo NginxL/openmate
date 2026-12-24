@@ -1182,6 +1182,34 @@ class Store:
         now = now or time.time()
         changed = set()
 
+        def _may_be_ours(db, m, acct: str) -> bool:
+            """Whether an own message reads like a write whose outcome is not known, sent about then: an echo without
+            its client id. Judged by when the message was sent as well as by now, so one read back or delivered late is
+            still known for it."""
+            if not m.mine or not (m.text or "").strip():
+                return False
+            norm_body = " ".join((m.text or "").split())
+            inc_hash = normalized_body_hash(norm_body)
+            sent = float(m.at or 0) or now
+            for cr in db.execute(
+                    "SELECT result_json FROM write_journal "
+                    "WHERE account_id = ? AND chat_id = ? AND source != 'messaging_ui' "
+                    "AND state IN ('uncertain', 'pending') AND (ABS(updated_at - ?) <= 120.0 "
+                    "OR (? >= created_at - 120.0 AND ? <= updated_at + 120.0))",
+                    (acct, m.chat_id, now, sent, sent)).fetchall():
+                try:
+                    cd = json.loads(cr["result_json"] or "{}")
+                except ValueError:
+                    continue
+                if isinstance(cd, dict):
+                    chash = str(cd.get("_body_hash") or "").strip()
+                    if chash and inc_hash and chash == inc_hash:
+                        return True
+                    ctext = str(cd.get("body") or cd.get("sent_text") or "").strip()
+                    if ctext and " ".join(ctext.split()) == norm_body:
+                        return True
+            return False
+
         def _detect_send_origin(db, msg_id: str, client_id: str = "", acct: str = "", chat_id: str = "") -> str:
             # Check unified write_journal first (covers confirmed, uncertain, pending; reconciles uncertain echo by client_id).
             wj_row = None
@@ -1413,48 +1441,32 @@ class Store:
                         msg_origin = "agent_echo"
                     elif echo_origin == "messaging_manual":
                         msg_origin = "messaging_manual"
+                    elif m.same_as and hint in ("", "live_new", "history_backfill", "history_catchup"):
+                        msg_origin = "sync_copy"
+                    elif hint in ("history_backfill", "history_catchup") and _may_be_ours(db, m, acct):
+                        msg_origin = "unconfirmed"
+                    elif hint in ("history_backfill", "history_catchup") and m.edited is True:
+                        msg_origin = "edit_update"  # what it said first is not known: never taken for a new request
                     elif hint in _VALID_ORIGINS:
                         msg_origin = hint
-                    elif m.same_as:
-                        msg_origin = "sync_copy"
                     elif from_history:
                         msg_origin = "history_backfill"
                     elif m.edited is True:
                         msg_origin = "edit_update"
                     else:
-                        # Conservative fallback: own message arriving within +-120s of an uncertain/pending non-UI write
-                        # in the same chat with matching normalized body hash -> mark 'unconfirmed' to prevent self-triggering.
-                        unconfirmed_match = False
-                        if m.mine and (m.text or "").strip():
-                            norm_body = " ".join((m.text or "").split())
-                            inc_hash = normalized_body_hash(norm_body)
-                            cand_rows = db.execute(
-                                "SELECT result_json FROM write_journal "
-                                "WHERE account_id = ? AND chat_id = ? AND source != 'messaging_ui' "
-                                "AND state IN ('uncertain', 'pending') AND ABS(updated_at - ?) <= 120.0",
-                                (acct, m.chat_id, now),
-                            ).fetchall()
-                            for cr in cand_rows:
-                                try:
-                                    cd = json.loads(cr["result_json"] or "{}")
-                                except ValueError:
-                                    continue
-                                if isinstance(cd, dict):
-                                    chash = str(cd.get("_body_hash") or "").strip()
-                                    if chash and inc_hash and chash == inc_hash:
-                                        unconfirmed_match = True
-                                        break
-                                    ctext = str(cd.get("body") or cd.get("sent_text") or "").strip()
-                                    if ctext and " ".join(ctext.split()) == norm_body:
-                                        unconfirmed_match = True
-                                        break
-                        msg_origin = "unconfirmed" if unconfirmed_match else "live_new"
+                        # Conservative fallback: an own message that reads like a write of unknown outcome is
+                        # 'unconfirmed', so it never sets anything off.
+                        msg_origin = "unconfirmed" if _may_be_ours(db, m, acct) else "live_new"
                     eff_from_history = 1 if (
                         from_history or msg_origin in ("history_backfill", "history_catchup", "edit_update",
                                                        "agent_echo", "sync_copy", "local_placeholder", "unconfirmed")
                     ) else 0
                 else:
                     eff_from_history = int(bool(from_history))
+                if strict_origin and m.edited is not True and db.execute(
+                        "SELECT 1 FROM message_origins WHERE account_id = ? AND chat_id = ? AND message_id = ? "
+                        "AND first_origin = 'edit_update'", (acct, m.chat_id, m.id)).fetchone():
+                    continue  # stored as edited: a late copy of what it said before changes nothing
                 cur = db.execute(
                     "INSERT OR IGNORE INTO messages (" + _MESSAGE_COLUMNS.replace("seq, ", "") + ") "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1488,6 +1500,12 @@ class Store:
                              ),
                              cid_val, now),
                         )
+                        if msg_origin in ("unconfirmed", "edit_update", "sync_copy"):
+                            # …and what this reading knows of a history row: it is never taken for a new message later.
+                            db.execute(
+                                "UPDATE message_origins SET first_origin = ? WHERE account_id = ? AND chat_id = ? "
+                                "AND message_id = ? AND first_origin IN ('history_backfill', 'history_catchup')",
+                                (msg_origin, acct, m.chat_id, m.id))
                         if echo_origin == "agent_echo":
                             # Monotonic tightening only: if a late echo confirms agent_echo by client_id,
                             # tighten first_origin to 'agent_echo' so it can NEVER trigger or settle.
@@ -1541,9 +1559,9 @@ class Store:
                                 "UPDATE messages SET from_history = 0 WHERE chat_id = ? AND id = ? AND from_history = 1 "
                                 "AND blocked = 0 AND EXISTS (SELECT 1 FROM message_origins o WHERE o.account_id = ? "
                                 "AND o.chat_id = messages.chat_id AND o.message_id = messages.id "
-                                "AND o.security_state = 'normal' "
-                                "AND o.first_origin IN ('history_backfill', 'history_catchup'))",
-                                (m.chat_id, m.id, acct)).rowcount == 1):
+                                "AND o.security_state = 'normal' AND (o.first_origin IN ('history_backfill', "
+                                "'history_catchup') OR (o.first_origin = 'messaging_manual' AND ? = o.first_origin)))",
+                                (m.chat_id, m.id, acct, msg_origin)).rowcount == 1):
                         db.execute(
                             "UPDATE message_origins SET first_origin = ? "
                             "WHERE account_id = ? AND chat_id = ? AND message_id = ?",

@@ -21,6 +21,7 @@ if HERE not in sys.path:
 import test_external_phase_2d as fixture  # noqa: E402 (sets sys.path; a module, so its tests are not run twice)
 
 from openmate_core import agent as agentmod  # noqa: E402
+from openmate_core import tools as toolmod  # noqa: E402
 from openmate_core import write_gate  # noqa: E402
 from openmate_core.backend import Chat, Message, SendRejected  # noqa: E402
 from openmate_core.wire import RPCError  # noqa: E402
@@ -199,6 +200,37 @@ class WhereAReplyGoes(_Base):
             self.b.send("G", "收到", reply_to="G_SUB", root="ELSEWHERE")
         self.assertEqual((ctx.exception.code, self.replies()), ("REPLY_TARGET_WRONG_CHAT", []))
 
+    def test_a_thread_named_but_not_proved_is_refused(self):
+        # in a thread, not said which: the message alone is sent, so it would go into its own thread, not the named one
+        self.remote("LOOSE", "G", thread_id="A", thread_position=2, position=0, placement="thread")
+        self.srv.write_requests.clear()
+        with self.assertRaises(SendRejected) as ctx:
+            self.b.send("G", "收到", reply_to="LOOSE", root="B")
+        self.assertEqual((ctx.exception.code, self.replies()), ("REPLY_TARGET_NOT_FOUND", []))
+
+    def test_a_group_that_turned_topics_on_or_off(self):
+        self.srv.conversations["T"]["topic_mode"] = False  # the store still has it as a topic group
+        self.assertEqual(self.live(self.remote("T1", "T")).placement, "chat")
+        self.srv.conversations["G"]["topic_mode"] = True
+        self.b._chat_meta.clear()
+        self.assertEqual(self.live(self.remote("G1", "G")).placement, "")
+
+    def test_the_word_about_a_stop_goes_back_into_the_thread(self):
+        row = {"id": "STOP", "chat_id": "G", "root_id": "ROOT", "placement": "thread_chat"}
+        self.assertEqual(self.app.agent._where_asked(row), {"reply_to": "STOP", "root": "ROOT", "to_chat": False})
+        self.assertEqual(self.app.agent._where_asked(dict(row, chat_id="DM", root_id="", placement="")),
+                         {"reply_to": "STOP", "root": "", "to_chat": False})
+
+    def test_a_thread_a_confirmed_send_names_is_kept_to(self):
+        self.app.platform.inbox_topics = True
+        self.remote("DM_PLAIN", "DM")
+        self.assertTrue(toolmod._into_thread(self.app, {"chat": "DM:DM_PLAIN"}))
+        self.assertFalse(toolmod._into_thread(self.app, {"chat": "DM", "reply_to": "DM_PLAIN"}))
+        with self.assertRaises(RPCError):
+            toolmod.describe(self.app, {"name": "matefeishu_send", "args": {"chat": "DM:DM_PLAIN", "text": "好"}})
+        self.app.backend = type("Legacy", (), {})()
+        self.assertFalse(toolmod._into_thread(self.app, {"chat": "DM:DM_PLAIN"}))
+
     def test_an_answer_whose_at_is_refused_goes_without_it(self):
         agent, ask = self.app.agent, self.remote("ASK", "G", mine=False, text="@Alice 几点开会？")
         self.app.store.autoreply_set("G", True)
@@ -220,6 +252,18 @@ class WhereAReplyGoes(_Base):
             send.side_effect = [SendRejected("撤回了", status=409, code="REPLY_TARGET_RECALLED")]
             with self.assertRaises(RPCError):
                 agent._deliver_reply(run, "agent:%s:9" % run["id"], "", "三点", me, asker, None, "")
+            refused = SendRejected("名单不全", status=409, code="MENTION_MEMBERS_PARTIAL")
+
+            def answered_meanwhile(*a, **kw):
+                self.app.store.run_put(dict(self.app.store.run_get(run["id"]), state="stopped"))
+                raise refused
+            for i, (change, effect) in enumerate((({"asker_kind": "bot"}, [refused, "never"]), ({}, answered_meanwhile))):
+                send.reset_mock()
+                send.side_effect = effect
+                with self.subTest(i=i), self.assertRaises(RPCError):  # a bot reads only its @; the user's own is the last word
+                    agent._deliver_reply(dict(run, **change), "agent:%s:x%d" % (run["id"], i), "", "三点", me, asker,
+                                         None, "")
+                self.assertEqual(send.call_count, 1)
 
     def test_a_topic_group_request(self):
         for in_thread in (False, True):
@@ -336,6 +380,51 @@ class MarksOnARequest(_Base):
         self.assertEqual(len(self.replies()), 1)
         self.assertTrue(_until(lambda: not agent._marks))
 
+    def test_a_request_stopped_or_over_before_its_mark(self):
+        agent, epoch = self.app.agent, self.app.account_epoch()
+        run = self.run_for(self.remote("STOPPED", "DM"))
+        self.app.store.run_put(dict(run, state="stopped"))
+        agent._end_reaction(run["id"], "stopped")  # nothing to swap yet
+        agent._ack_request(run, epoch)
+        self.assertTrue(_until(lambda: not agent._marks))
+        self.assertEqual(self.marks(), [])
+        run = self.run_for(self.remote("OVER", "DM"))
+        self.app.store.run_put(dict(run, state="done", replies=1))
+        agent._ack_request(run, epoch)
+        self.assertTrue(_until(lambda: not agent._marks))
+        self.assertEqual([r["key"] for r in self.srv.reactions["OVER"]], ["DONE"])
+
+    def test_a_mark_left_by_a_restart_is_swapped_at_the_next_start(self):
+        agent = self.app.agent
+        for mid, change in (("LEFT", {}), ("OLD", {"created": time.time() - 7200}), ("SWAPPED", {"ack_end": "done"}),
+                            ("WAITS", {"awaiting": True})):
+            run = self.run_for(self.remote(mid, "DM"), **{k: v for k, v in change.items() if k == "created"})
+            self.srv.reactions[mid] = [{"key": "THINKING", "count": 1, "mine": True}]
+            self.app.store.run_put(dict(run, state="done", replies=1, acked="THINKING", **change))
+        agent._marks_left()
+        self.assertTrue(_until(lambda: not agent._marks))
+        self.assertEqual({m: [r["key"] for r in v] for m, v in self.srv.reactions.items()},
+                         {"LEFT": ["DONE"], "OLD": ["THINKING"], "SWAPPED": ["THINKING"], "WAITS": ["THINKING"]})
+
+    def test_no_thread_for_the_marks_is_no_reason_not_to_answer(self):
+        run = self.run_for(self.remote("REQ", "DM"))
+        with mock.patch.object(agentmod.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            self.app.agent._ack_request(run, self.app.account_epoch())
+        self.assertEqual((self.app.agent._marks, self.marks()), ({}, []))
+
+    def test_nothing_is_marked_for_an_account_signed_out_meanwhile(self):
+        run = self.run_for(self.remote("REQ", "DM"))
+        inspect = self.b._inspect_reply_target
+
+        def leaves(*a, **kw):
+            out = inspect(*a, **kw)
+            self.b.logout()
+            return out
+        with mock.patch.object(self.b, "_inspect_reply_target", side_effect=leaves):
+            self.app.agent._ack_request(run, self.app.account_epoch())
+            self.assertTrue(_until(lambda: not self.app.agent._marks))
+        self.assertEqual(self.marks(), [])
+
     def test_a_mark_refused_for_sure_is_not_swapped(self):
         run = self.run_for(self.remote("REQ", "DM"))
         self.react_status = 403
@@ -392,6 +481,42 @@ class HistoryBeforeThePush(_Base):
         self.app.store.mark_tombstone("U100", "G", "M2", state="recalled", reason="live")
         self.assertEqual(self.app.ingest([self.msg("M2")], live=True), [])
         self.assertEqual(self.taken, [])
+
+    def test_what_was_edited_before_it_was_read_is_never_taken(self):
+        edited = self.msg(text="取消了", edited=True)
+        self.assertEqual(self.both(edited, live=self.msg(text="！查发票")), [])  # the push of what it said first
+        self.assertEqual((self.taken, self.origin()), ([], "edit_update"))
+        self.assertEqual(self.app.store.message("G", "M1")["text"], "取消了")
+        self.app.ingest([self.msg("M2", text="！查发票")], live=False)  # …or read before the edit was heard of
+        self.app.ingest([self.msg("M2", text="取消了", edited=True)], live=False, origin="edit_update")
+        self.assertEqual(self.app.ingest([self.msg("M2", text="！查发票")], live=True), [])
+        self.assertEqual((self.taken, self.app.store.message("G", "M2")["text"]), ([], "取消了"))
+
+    def test_a_send_of_unknown_outcome_is_known_for_one_however_late(self):
+        store = self.app.store
+        store.write_journal_claim("t:1", 0, account_id="U100", tenant_id="T1", backend_id="external", backend_gen=1,
+                                  op_kind="send_text", source="tool", chat_id="G", client_id="cid-1")
+        store.write_journal_finish("t:1", 0, "uncertain", error_code="TIMEOUT", result={"body": "！你好"})
+        store._tx(lambda db: db.execute("UPDATE write_journal SET created_at = ?, updated_at = ?",
+                                        (time.time() - 301, time.time() - 300)))
+        self.assertEqual(self.both(self.msg(age=300)), [])
+        self.assertEqual((self.taken, self.origin()), ([], "unconfirmed"))
+        self.both(self.msg("M2", age=5))  # the same words of the user's own, minutes later, are a request
+        self.assertEqual(self.taken, ["M2"])
+
+    def test_a_copy_in_the_main_stream_is_never_taken(self):
+        self.app.ingest([self.msg(same_as="ORIGINAL")], live=False)
+        self.assertEqual(self.app.ingest([self.msg()], live=True), [])
+        self.assertEqual((self.taken, self.origin()), ([], "sync_copy"))
+
+    def test_a_request_written_on_the_message_page_is_taken_once(self):
+        store = self.app.store
+        store.write_journal_claim("ui:1", 0, account_id="U100", tenant_id="T1", backend_id="external", backend_gen=1,
+                                  op_kind="send_text", source="messaging_ui", chat_id="G", client_id="cid-1")
+        store.write_journal_finish("ui:1", 0, "confirmed", result_message_id="M1")
+        (row,) = self.both(self.msg())
+        self.assertEqual((self.taken, row["first_origin"]), (["M1"], "messaging_manual"))
+        self.assertEqual(self.app.ingest([self.msg()], live=True), [])
 
     def test_an_echo_of_a_send_is_never_taken(self):
         self.app.store.write_journal_claim(
