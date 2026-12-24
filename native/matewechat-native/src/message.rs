@@ -512,24 +512,33 @@ fn find_tag_value(slice: &str, tag: &str) -> Option<String> {
     None
 }
 
+/// Return the longest UTF-8 prefix of `s` whose byte length is at most `max_bytes`.
+fn slice_prefix_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Extract an `<appmsg>` child tag outside `<recorditem>...</recorditem>` with bounded header/footer windows.
 fn extract_appmsg_header_tag(body: &str, tag: &str) -> Option<String> {
     let app_start = body.find("<appmsg")?;
     let app = &body[app_start..];
     if let Some(ri_start) = app.find("<recorditem") {
-        let head = &app[..ri_start.min(APPMSG_HEADER_SCAN_MAX)];
+        let head = slice_prefix_utf8(&app[..ri_start], APPMSG_HEADER_SCAN_MAX);
         if let Some(v) = find_tag_value(head, tag) {
             return Some(v);
         }
         if let Some(ri_end_rel) = app[ri_start..].rfind("</recorditem>") {
             let tail_start = ri_start + ri_end_rel + "</recorditem>".len();
             let tail = &app[tail_start..];
-            let bounded_tail = &tail[..tail.len().min(APPMSG_HEADER_SCAN_MAX)];
+            let bounded_tail = slice_prefix_utf8(tail, APPMSG_HEADER_SCAN_MAX);
             return find_tag_value(bounded_tail, tag);
         }
         return None;
     }
-    let bounded = &app[..app.len().min(APPMSG_HEADER_SCAN_MAX)];
+    let bounded = slice_prefix_utf8(app, APPMSG_HEADER_SCAN_MAX);
     find_tag_value(bounded, tag)
 }
 
@@ -1368,5 +1377,118 @@ mod tests {
             "<msg><appmsg><title>普通链接</title><type>5</type><recorditem><![CDATA[<type>19</type>{filler}]]></recorditem></appmsg></msg>"
         );
         assert!(media_info(49, &non19).is_none());
+    }
+
+    fn pad_crossing_scan_max(prefix_len: usize) -> String {
+        assert!(prefix_len < APPMSG_HEADER_SCAN_MAX);
+        let rem = APPMSG_HEADER_SCAN_MAX - prefix_len;
+        let align = if rem % 3 == 0 { "a" } else { "" };
+        let count = (rem / 3) + 10;
+        format!("{align}{}", "中".repeat(count))
+    }
+
+    #[test]
+    fn slice_prefix_utf8_aligns_multibyte_boundaries() {
+        assert_eq!(slice_prefix_utf8("", 0), "");
+        assert_eq!(slice_prefix_utf8("", 10), "");
+        // 'a' (1B) + 'é' (2B) + '中' (3B) + '😀' (4B) = 10B
+        let s = "aé中😀";
+        assert_eq!(slice_prefix_utf8(s, 0), "");
+        assert_eq!(slice_prefix_utf8(s, 1), "a");
+        assert_eq!(slice_prefix_utf8(s, 2), "a");
+        assert_eq!(slice_prefix_utf8(s, 3), "aé");
+        assert_eq!(slice_prefix_utf8(s, 4), "aé");
+        assert_eq!(slice_prefix_utf8(s, 5), "aé");
+        assert_eq!(slice_prefix_utf8(s, 6), "aé中");
+        assert_eq!(slice_prefix_utf8(s, 7), "aé中");
+        assert_eq!(slice_prefix_utf8(s, 8), "aé中");
+        assert_eq!(slice_prefix_utf8(s, 9), "aé中");
+        assert_eq!(slice_prefix_utf8(s, 10), "aé中😀");
+        assert_eq!(slice_prefix_utf8(s, 99), "aé中😀");
+    }
+
+    #[test]
+    fn extract_appmsg_header_tag_head_branch_utf8_boundary_64kib() {
+        let app_prefix = "<appmsg><title>中文头部标题</title><type>19</type><des>";
+        let pad = pad_crossing_scan_max(app_prefix.len());
+        let xml = format!(
+            "<msg>{app_prefix}{pad}</des><recorditem><![CDATA[<recordinfo><datalist><dataitem datatype=\"1\"><sourcename>张三</sourcename><datadesc>内容</datadesc></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"
+        );
+        let app_start = xml.find("<appmsg").unwrap();
+        let app = &xml[app_start..];
+        let ri_start = app.find("<recorditem").unwrap();
+        assert!(ri_start > APPMSG_HEADER_SCAN_MAX);
+        assert!(!app.is_char_boundary(APPMSG_HEADER_SCAN_MAX), "65536 must land inside a 3-byte Chinese char");
+
+        assert_eq!(extract_appmsg_header_tag(&xml, "title").as_deref(), Some("中文头部标题"));
+        assert_eq!(extract_appmsg_header_tag(&xml, "type").as_deref(), Some("19"));
+        assert!(is_appmsg_type_19(&xml));
+        assert_eq!(extract_appmsg_header_tag(&xml, "des"), None);
+
+        // Malformed outer XML forces the fallback header-tag scan path in both normalize() and media_info().
+        let malformed = format!("{xml}<unclosed");
+        let (ev, _) = normalize(&raw("wxid_alice", "wxid_alice", false, 49, &malformed, None), "wxid_me", "live");
+        assert_eq!(ev["type"], "CARD");
+        assert_eq!(ev["text"], "[聊天记录] 中文头部标题");
+        assert_eq!(ev["media"]["kind"], "record");
+        assert_eq!(ev["media"]["title"], "中文头部标题");
+        assert_eq!(ev["media"]["truncated"], Value::Bool(true));
+        assert_eq!(ev["media"]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn extract_appmsg_header_tag_tail_branch_utf8_boundary_64kib() {
+        let tail_prefix = "<title>中文尾部标题</title><type>19</type><ext>";
+        let pad = pad_crossing_scan_max(tail_prefix.len());
+        let xml = format!(
+            "<msg><appmsg><recorditem><![CDATA[<recordinfo><datalist><dataitem datatype=\"1\"><sourcename>李四</sourcename><datadesc>尾部测试</datadesc></dataitem></datalist></recordinfo>]]></recorditem>{tail_prefix}{pad}</ext></appmsg></msg>"
+        );
+        let ri_end = xml.rfind("</recorditem>").unwrap() + "</recorditem>".len();
+        let tail = &xml[ri_end..];
+        assert!(tail.len() > APPMSG_HEADER_SCAN_MAX);
+        assert!(!tail.is_char_boundary(APPMSG_HEADER_SCAN_MAX), "65536 must land inside a 3-byte Chinese char");
+
+        assert_eq!(extract_appmsg_header_tag(&xml, "title").as_deref(), Some("中文尾部标题"));
+        assert_eq!(extract_appmsg_header_tag(&xml, "type").as_deref(), Some("19"));
+        assert!(is_appmsg_type_19(&xml));
+        assert_eq!(extract_appmsg_header_tag(&xml, "ext"), None);
+
+        let malformed = format!("{xml}<unclosed");
+        let (ev, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 49, &malformed, None), "wxid_me", "live");
+        assert_eq!(ev["type"], "CARD");
+        assert_eq!(ev["text"], "[聊天记录] 中文尾部标题");
+        assert_eq!(ev["media"]["kind"], "record");
+        assert_eq!(ev["media"]["title"], "中文尾部标题");
+        assert_eq!(ev["media"]["truncated"], Value::Bool(true));
+        assert_eq!(ev["media"]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn extract_appmsg_header_tag_no_recorditem_branch_utf8_boundary_64kib() {
+        let app_prefix = "<appmsg><title>无记录项中文标题</title><type>19</type><des>";
+        let pad = pad_crossing_scan_max(app_prefix.len());
+        let xml = format!("<msg>{app_prefix}{pad}</des></appmsg></msg>");
+        let app_start = xml.find("<appmsg").unwrap();
+        let app = &xml[app_start..];
+        assert!(!app.contains("<recorditem"));
+        assert!(app.len() > APPMSG_HEADER_SCAN_MAX);
+        assert!(!app.is_char_boundary(APPMSG_HEADER_SCAN_MAX), "65536 must land inside a 3-byte Chinese char");
+
+        assert_eq!(extract_appmsg_header_tag(&xml, "title").as_deref(), Some("无记录项中文标题"));
+        assert_eq!(extract_appmsg_header_tag(&xml, "type").as_deref(), Some("19"));
+        assert!(is_appmsg_type_19(&xml));
+        assert_eq!(extract_appmsg_header_tag(&xml, "des"), None);
+
+        // Non-19 large Chinese XML without <recorditem> must not panic and must not be misclassified.
+        let non19_prefix = "<appmsg><title>普通中文超长卡片</title><type>5</type><des>";
+        let non19_pad = pad_crossing_scan_max(non19_prefix.len());
+        let non19_xml = format!("<msg>{non19_prefix}{non19_pad}</des></appmsg></msg><unclosed");
+        let non19_app = &non19_xml[non19_xml.find("<appmsg").unwrap()..];
+        assert!(!non19_app.is_char_boundary(APPMSG_HEADER_SCAN_MAX));
+        assert!(!is_appmsg_type_19(&non19_xml));
+        assert!(media_info(49, &non19_xml).is_none());
+        let (ev, _) = normalize(&raw("wxid_bob", "wxid_bob", false, 49, &non19_xml, None), "wxid_me", "live");
+        assert_eq!(ev["type"], "CARD");
+        assert_eq!(ev["text"], "[卡片消息]");
     }
 }
