@@ -2418,6 +2418,7 @@ class WeChatBackend(Backend):
     can_recall = False
     # a live message the core did not take comes again: the cursor stays before it (listen_with_recall's held)
     live_redelivered = True
+    names_per_chat = True  # a member's name is the group's own nickname for them
     # Generic agent tools NEVER expose recalled_archive; use controlled internal list_recalled() instead.
     supports_recalled_archive = False
     # Backend owns independent retention stores (recalled_archive + raw_frames) pruned at startup & periodically.
@@ -2766,7 +2767,8 @@ class WeChatBackend(Backend):
                 else:
                     link.remember_own("", str(u["server"]))
                 continue
-            link.remember_pending(str(u.get("chat") or ""), float(u.get("at") or 0), key[len("hub_unsure:"):])
+            link.remember_pending(str(u.get("chat") or ""), float(u.get("at") or 0), key[len("hub_unsure:"):],
+                                  kind=str(u.get("kind") or ""))
         link.on_settled = lambda k: self.store.drop("hub_unsure:" + k)
         return link
 
@@ -2811,7 +2813,8 @@ class WeChatBackend(Backend):
                 raise CredentialsExpired(EXPIRED if e.kind == "expired" else "微信还没登录")
             raise BackendError(
                 e.message,
-                {"input": "rejected", "unsupported": "unsupported", "config": "config"}.get(e.kind, "unknown"),
+                {"input": "rejected", "unsupported": "unsupported", "config": "config",
+                 "hub_signed_out": "hub_signed_out"}.get(e.kind, "unknown"),
             )
 
     def _persist(self, state: Dict[str, Any], epoch: Optional[int] = None) -> bool:
@@ -3543,12 +3546,15 @@ class WeChatBackend(Backend):
         if len(known) == 1:
             cand.expect = next(iter(known))
         try:
-            r = self._call(cand, "restore", 15)
+            r = self._call(cand, "restore", 15, lookup_name=False)
         except Exception:
             cand.close()
             raise
         raw_acct = r.get("account") or {}
         uid, uname, hub_slot = self._verify_hub_identity_and_slot(cand, raw_acct, known)
+        cached = self.store.name(self._name_key(uid, ""))
+        if cached and cached[1]:
+            raw_acct["name"] = uname = cached[1]
         acct_preview = Account(id=uid, name=uname)
         proof = IdentityProof(
             user_id=uid,
@@ -3598,6 +3604,19 @@ class WeChatBackend(Backend):
                     prev_link.close()
                 except Exception:
                     pass
+            # A nickname is presentation only. The verified account and its listener are ready without it.
+            def refresh_nickname() -> None:
+                name = cand._own_nickname(uid)
+                with self._auth_mu, self._mu:
+                    if (name and not self._closed and not self._signed_out and self._auth_epoch == epoch
+                            and self.me == uid and self._native is cand and self._ready_for is cand
+                            and cand.alive() and not cand.foreign):
+                        self.me_name = adopted.name = name
+
+            try:
+                threading.Thread(target=refresh_nickname, name="matewechat-own-nickname", daemon=True).start()
+            except RuntimeError:
+                log.info("the restored account's nickname lookup could not be started")
             return adopted
 
         def drop() -> None:
@@ -5209,7 +5228,8 @@ class WeChatBackend(Backend):
 
     def send(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
              to_chat: bool = False, mention: bool = True, notice: bool = False, *,
-             client_id: str = "", expected_user: str = "", expected_tenant: str = "") -> str:
+             client_id: str = "", expected_user: str = "", expected_tenant: str = "",
+             before_send: Optional[Callable[[], None]] = None) -> str:
         """Text as the account into chat_id (root names no other chat on WeChat). reply_to is quoted; in a group, its
         sender is @-ed too when it is someone else (unless mention is False). Only a send that surely did not go out
         raises SendRejected."""
@@ -5222,7 +5242,10 @@ class WeChatBackend(Backend):
             self._check_expected_user(expected_user)
         idem_key = ("om-" + str(client_id).strip()) if str(client_id or "").strip() else ("om-" + uuid.uuid4().hex)
         params: Dict[str, Any] = {"chat": chat_id, "text": text, "key": idem_key}
-        if not self.hub_url:
+        if self.hub_url:
+            if before_send is not None:
+                params["before_send"] = before_send
+        else:
             eff_exp = str(expected_user or me or "").strip()
             if eff_exp:
                 params["expected_user"] = eff_exp
@@ -5266,9 +5289,16 @@ class WeChatBackend(Backend):
                 raise SendRejected("登录状态变了（退出或换了账号），没有发送")
             if self.hub_url:  # kept before it goes, in this account's store: an echo after a crash is still ours
                 unsure = "hub_unsure:" + params["key"]
-                self.store.put(unsure, json.dumps({"chat": chat_id, "at": time.time()}, ensure_ascii=False))
+                self.store.put(unsure, json.dumps({"chat": chat_id, "at": time.time(), "kind": "text"},
+                                                  ensure_ascii=False))
         try:
+            if not self.hub_url and before_send is not None:
+                before_send()  # the Python callback cannot cross the native process's JSON protocol
             r = n.call("send", timeout=SEND_WAIT, **params)
+        except SendRejected:
+            if unsure:
+                self.store.drop(unsure)
+            raise
         except NativeGone as e:
             raise UncertainWriteError("发送结果不确定（%s），不会自动重发" % e.message, code="HUB_GONE")
         except NativeError as e:
@@ -5333,7 +5363,8 @@ class WeChatBackend(Backend):
             if self._signed_out or self._auth_epoch != epoch or self.me != me:
                 raise SendRejected("登录状态变了（退出或换了账号），没有发送")
             # kept before it goes, in this account's store: an echo after a crash is still ours
-            self.store.put(unsure, json.dumps({"chat": chat_id, "at": time.time()}, ensure_ascii=False))
+            self.store.put(unsure, json.dumps({"chat": chat_id, "at": time.time(), "kind": "image"},
+                                              ensure_ascii=False))
         try:
             r = n.call("send_image", timeout=IMAGE_SEND_WAIT, chat=chat_id, path=path, key=key)
         except NativeGone as e:

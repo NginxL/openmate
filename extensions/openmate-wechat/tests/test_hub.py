@@ -6,7 +6,9 @@ try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
 except ImportError:  # (started by its path from elsewhere: its directory is not on the path)
     pass
+import datetime
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -25,7 +27,7 @@ for p in (os.path.join(ROOT, "core"), os.path.join(ROOT, "tests"), EXT, HERE):
 
 from fake_hub import FakeHub  # noqa: E402
 from harness import Harness  # noqa: E402
-from openmate_core.backend import BackendError, SendRejected  # noqa: E402
+from openmate_core.backend import BackendError, SendRejected, UncertainWriteError  # noqa: E402
 from openmate_wechat import platform  # noqa: E402
 from openmate_wechat import backend as wb  # noqa: E402
 from openmate_wechat import hub as wh  # noqa: E402
@@ -127,8 +129,34 @@ class SignInTest(Base):
         with self.assertRaises(BackendError) as e:
             b.restore({"v": 1, "state": {"old": "qr sign-in"}})
         self.assertNotIsInstance(e.exception, wb.CredentialsExpired)
+        self.assertEqual(e.exception.kind, "hub_signed_out")
         self.hub.authenticated = True
         self.assertEqual(b.restore({"v": 1, "state": {"old": "qr sign-in"}}).id, "wxid_me")
+
+    def test_restore_does_not_wait_for_own_nickname(self):
+        b = self.backend()
+        started, release = threading.Event(), threading.Event()
+        workers = []
+
+        def nickname(user):
+            self.assertEqual(user, "wxid_me")
+            workers.append(threading.current_thread())
+            started.set()
+            if release.wait(5):
+                return "我自己"
+            return ""
+
+        with patch.object(wh.HubLink, "_own_nickname", side_effect=nickname):
+            try:
+                acct = b.restore({"account": "wxid_me"})
+                self.assertIs(b._link(), b._ready_for)
+                self.assertTrue(started.wait(5))
+                self.assertIsNot(workers[0], threading.current_thread())
+                self.assertEqual(acct.name, "wxid_me")
+            finally:
+                release.set()
+            workers[0].join(5)
+        self.assertEqual((acct.name, b.me_name), ("我自己", "我自己"))
 
     def test_token_missing_or_refused_is_a_setting(self):
         with self.assertRaises(BackendError) as e:
@@ -932,6 +960,155 @@ class LinkRecoveryTest(Base):
         self.assertIn("a send was refused before it went out (hub_no_username)", "\n".join(logs.output))
 
 
+class ScriptedStreamTest(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.link = wh.HubLink(self.client)
+        self.link.account = "account-1"
+        self.link.me = self.link.expect = "wxid_me"
+        self.link._alive = True
+        self.account = {"id": self.link.account, "authenticated": True, "ownUsername": self.link.me,
+                        "connection": "online"}
+        self.client.health.return_value = {"ok": True}
+        self.wall, self.mono = 1000.0, 0.0
+        self.clock = Mock(wraps=time)
+        self.clock.time.side_effect = lambda: self.wall
+        self.clock.monotonic.side_effect = lambda: self.mono
+        self.link.wake = wh.WakeDetector(wall_clock=self.clock.time, mono_clock=self.clock.monotonic)
+        self.li = wh._Listen()
+        self.events = self.link.subscribe(1)
+
+    def advance(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+    def run_stream(self):
+        with patch.object(wh, "time", self.clock), patch.object(self.link, "_head", return_value=(110, [])):
+            self.link._listen(1, "account-1:100", self.li)
+
+    def test_signed_out_backoff_resets_on_stable_keepalive(self):
+        self.client.call.side_effect = [wh.HubError(409, "auth_required")] * 7 + [
+            dict(self.account, connection="connection_unavailable")]
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            self.advance(delay)
+            if len(waits) == 8:
+                self.li.stop.set()
+            return False
+
+        def events(*args, **kwargs):
+            yield wh.OPEN, ""
+            for _ in range(5):
+                self.advance(15)
+                yield wh.KEEPALIVE, ""
+
+        self.client.events.side_effect = events
+        with patch.object(self.li, "wait", side_effect=wait):
+            self.run_stream()
+        self.assertEqual(waits, [1, 2, 4, 5, 5, 5, 5, 1])
+        self.assertEqual(self.link.health_snapshot()["hub_to_wechat"]["upstream_state"], "connection_unavailable")
+
+    def test_after_a_verified_wake_the_stream_goes_on_and_what_comes_is_live(self):
+        self.client.call.side_effect = [wh.HubDown("unavailable")] * 3 + [self.account] * 4
+        waits, paths = [], []
+
+        def wait(delay):
+            waits.append(delay)
+            self.advance(delay)
+            if len(waits) == 4:
+                self.li.stop.set()
+            return False
+
+        def events(path, stop, hold, **kwargs):
+            paths.append(path)
+            if len(paths) == 1:
+                yield wh.OPEN, ""
+                self.wall += wh.WAKE_CLOCK_JUMP_S + 1
+                said = datetime.datetime.fromtimestamp(self.wall, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                yield "101", json.dumps({"cursor": 101, "kind": "message.committed", "createdAt": said,
+                                         "data": {"messageId": "mine", "origin": "live"}})
+            stop.set()
+
+        def get(tail, **kwargs):
+            return {"id": "mine", "threadId": GROUP, "serverId": "101", "type": 1, "body": "！醒来第一句",
+                    "direction": "outgoing"} if tail.startswith("/messages/") else self.client.call()
+
+        self.client.events.side_effect = events
+        with patch.object(self.li, "wait", side_effect=wait), patch.object(self.link, "_get", side_effect=get):
+            self.run_stream()
+        self.assertEqual(waits, [1, 2, 4])
+        self.assertEqual(len(paths), 1, "a new stream would take what came meanwhile for history")
+        self.assertEqual([(e["id"], e["origin"]) for e in self.events.queue if e["event"] == "message"], [("101", "live")])
+
+    def test_foreign_live_and_recall_frames_advance_cursor_without_dispatch(self):
+        messages = {
+            "foreign": {"id": "foreign", "threadId": GROUP, "serverId": "101", "type": 1, "body": "！外号指令",
+                        "direction": "outgoing", "senderId": "wxid_other"},
+            "foreign-recall": {"id": "foreign-recall", "threadId": GROUP, "serverId": "102", "deleted": True,
+                               "accountUsername": "wxid_other"},
+            "mine": {"id": "mine", "threadId": GROUP, "serverId": "104", "type": 1, "body": "！本人指令",
+                     "direction": "outgoing"},
+        }
+
+        def get(tail, **kwargs):
+            return messages[tail.rsplit("/", 1)[1]] if tail.startswith("/messages/") else self.account
+
+        def events(path, stop, hold, **kwargs):
+            yield wh.OPEN, ""
+            for cursor, kind, data in (
+                (101, "message.committed", {"messageId": "foreign", "origin": "live"}),
+                (102, "message.recalled", {"messageId": "foreign-recall", "threadId": GROUP, "serverId": "102"}),
+                (103, "message.recalled", {"accountId": "other-slot", "threadId": GROUP, "serverId": "103"}),
+                (104, "message.committed", {"messageId": "mine", "origin": "live"}),
+            ):
+                yield str(cursor), json.dumps({"cursor": cursor, "kind": kind, "data": data,
+                                               "createdAt": "1970-01-01T00:16:41Z"})
+            stop.set()
+
+        self.client.events.side_effect = events
+        with patch.object(self.link, "_get", side_effect=get) as reads, self.assertLogs(wh.log, "WARNING") as logs:
+            self.run_stream()
+        items = list(self.events.queue)
+        self.assertEqual([(e["id"], e["origin"]) for e in items if e["event"] == "message"], [("104", "live")])
+        self.assertEqual([e["cursor"] for e in items if e["event"] == "cursor"],
+                         ["account-1:%d" % n for n in range(101, 105)])
+        self.assertEqual(sum(call.args == ("",) for call in reads.call_args_list), 4)
+        self.assertEqual(len(logs.records), 3)
+
+    def test_failed_account_recheck_reconnects_past_the_foreign_frame(self):
+        self.client.call.side_effect = [self.account, wh.HubDown("recheck unavailable"), self.account]
+        paths = []
+
+        def events(path, stop, hold, **kwargs):
+            paths.append(path)
+            yield wh.OPEN, ""
+            if len(paths) == 1:
+                yield "101", json.dumps({"cursor": 101, "kind": "message.committed", "data": {
+                    "accountId": "other-slot", "messageId": "foreign", "origin": "live",
+                }})
+            else:
+                stop.set()
+
+        self.client.events.side_effect = events
+        with patch.object(self.li, "wait", return_value=False) as wait, self.assertLogs(wh.log):
+            self.run_stream()
+        self.assertEqual([p.rsplit("=", 1)[1] for p in paths], ["100", "101"])
+        self.assertEqual([e["event"] for e in self.events.queue], ["link", "cursor", "link", "link"])
+        wait.assert_called_once_with(1)
+
+    def test_foreign_catchup_frame_is_skipped_and_valid_message_stays_history(self):
+        good = {"id": "good", "threadId": GROUP, "serverId": "100", "type": 1, "direction": "outgoing"}
+        bad = dict(good, id="bad", serverId="101", ownUsername=self.link.me, accountUsername="wxid_other")
+        threads = [{"id": GROUP, "lastMessage": {"id": "bad"}}]
+        with patch.object(self.link, "_head", return_value=(101, threads)), patch.object(
+                self.link, "_get", side_effect=[{"items": [bad, good]}, self.account]) as reads, self.assertLogs(wh.log):
+            self.assertEqual(self.link._catch_up(1, self.li.stop), 101)
+        self.assertEqual([(e["id"], e["origin"]) for e in self.events.queue], [("100", "catchup")])
+        reads.assert_called_with("", timeout=10)
+
+
 class RecallOperationTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -1173,6 +1350,144 @@ class RecallTest(Base):
 
 
 class SendTest(Base):
+    def test_before_send_runs_after_connect_and_can_cancel_first_post(self):
+        b = self.signed_in()
+        client = b._native.client
+        connect = client._conn
+        order = []
+
+        def connection(timeout):
+            conn = connect(timeout)
+            if getattr(client._gate_tls, "before_send", None) is not None:
+                original = conn.connect
+
+                def connected():
+                    original()
+                    order.append("connected")
+
+                conn.connect = connected
+            return conn
+
+        refused = SendRejected("请求已停止", status=409, code="REQUEST_STOPPED")
+
+        def cancel():
+            order.append("cancel")
+            raise refused
+
+        with patch.object(client, "_conn", side_effect=connection), self.assertRaises(SendRejected) as err:
+            b.send(GROUP, "回复", before_send=cancel)
+        self.assertIs(err.exception, refused)
+        self.assertEqual(order, ["connected", "cancel"])
+        self.assertEqual(self.hub.sent("/sends"), [])
+        self.assertEqual(b.store.keys("hub_unsure:"), [])
+        self.assertFalse(b._native._pending.get(GROUP))
+
+    def test_before_send_rechecks_no_at_retry_and_stops_at_submission(self):
+        b = self.signed_in()
+        b.store.add_message({"id": "123", "chat": GROUP, "sender": "wxid_bob", "at": int(time.time())})
+        self.hub.gone_members.add("wxid_bob")
+
+        def posts():
+            return [r for r in self.hub.sent("/sends") if r[0] == "POST"]
+
+        with patch.object(b, "_mention_name", return_value="Bob"):
+            for cancel_retry in (True, False):
+                with self.subTest(cancel_retry=cancel_retry):
+                    before = len(posts())
+                    calls = []
+
+                    def check():
+                        calls.append(len(posts()) - before)
+                        if cancel_retry and len(calls) == 2:
+                            raise SendRejected("请求已停止", code="REQUEST_STOPPED")
+
+                    if cancel_retry:
+                        with self.assertRaises(SendRejected) as err:
+                            b.send(GROUP, "回复", reply_to="123", before_send=check)
+                        self.assertEqual(err.exception.code, "REQUEST_STOPPED")
+                    else:
+                        self.assertTrue(b.send(GROUP, "回复", reply_to="123", before_send=check))
+                    self.assertEqual(calls, [0, 1])
+                    attempt = posts()[before:]
+                    self.assertEqual(len(attempt), 1 if cancel_retry else 2)
+                    self.assertIn("mentions", attempt[0][2])
+                    if not cancel_retry:
+                        self.assertNotIn("mentions", attempt[1][2])
+                        self.assertEqual(attempt[1][3]["Idempotency-Key"], attempt[0][3]["Idempotency-Key"] + "-no-at")
+                    self.assertEqual(b.store.keys("hub_unsure:"), [])
+
+    def test_posted_send_stops_polling_on_auth_or_permission_loss(self):
+        b = self.signed_in()
+        link = b._native
+        for idx, (status, code) in enumerate(((409, "auth_required"), (409, "profile_keys_missing"),
+                                              (401, "http_401"), (403, "permission_denied"))):
+            with self.subTest(status=status, code=code):
+                clock = Mock(wraps=time)
+                clock.monotonic.return_value = 0
+                clock.sleep.side_effect = lambda delay: None
+                with patch.object(wh, "time", clock), patch.object(
+                        link, "_preflight_write_with_gen", return_value=(None, False, 0)), patch.object(
+                        link, "_post", return_value={"id": "send-1", "state": "queued"}) as post, patch.object(
+                        link, "_get", side_effect=[wh.HubError(status, code), AssertionError("polled after refusal")]
+                ) as poll, self.assertRaises(UncertainWriteError) as err:
+                    b.send(GROUP, "答复", client_id="poll-%d" % idx)
+                self.assertEqual(err.exception.status, status)
+                self.assertEqual(err.exception.code, "HUB_POLL_UNAVAILABLE")
+                post.assert_called_once()
+                poll.assert_called_once_with("/sends/send-1", timeout=10)
+                clock.sleep.assert_called_once_with(0.1)
+                saved = b.store.get("hub_unsure:om-poll-%d" % idx)
+                self.assertEqual(json.loads(saved)["kind"], "text")
+
+    def test_queued_send_polls_early_then_keeps_normal_interval(self):
+        b = self.signed_in()
+        link = b._native
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+        clock.sleep.side_effect = lambda delay: None
+        receipt = {"state": "accepted", "serverId": "123", "threadId": GROUP}
+        with patch.object(wh, "time", clock), patch.object(
+                link, "_preflight_write_with_gen", return_value=(None, False, 0)), patch.object(
+                link, "_post", return_value={"id": "send-1", "state": "queued"}), patch.object(
+                link, "_get", side_effect=[wh.HubError(503, "unavailable"), receipt]) as poll:
+            self.assertEqual(b.send(GROUP, "答复"), "123")
+        self.assertEqual([call.args[0] for call in clock.sleep.call_args_list], [0.1, 0.5])
+        self.assertEqual(poll.call_count, 2)
+
+    def test_only_possible_inflight_echo_waits_and_stays_history_on_timeout(self):
+        b = self.signed_in()
+        link = b._native
+        clock = Mock(wraps=time)
+        clock.time.return_value = clock.monotonic.return_value = 1000
+        own = {"id": "echo", "serverId": "123", "threadId": GROUP, "direction": "outgoing", "senderId": b.me,
+               "type": 1, "body": "扩展回复"}
+
+        def wait(_):
+            clock.time.return_value = clock.monotonic.return_value = clock.time.return_value + wh.OWN_WAIT + 1
+
+        def posted(*args, **kwargs):
+            other = dict(own, id="mine", serverId="124", body="！我自己打的")
+            self.assertEqual(link.message_event(other, "live")["origin"], "live")
+            with patch.object(link, "_get", return_value={"id": "send-1", "state": "queued"}):  # …nor asked of the hub
+                other = dict(other, id="mine2", serverId="126", body="！停")
+                self.assertEqual(link.message_event(other, "live")["origin"], "live")
+            with patch.object(link, "_get", return_value={"id": "send-1", "state": "accepted", "serverId": "999"}):
+                early = dict(own, id="hub-early", serverId="")  # the receipt names it by the id it does not have yet
+                self.assertEqual(link.message_event(early, "live")["origin"], "local_send")
+                self.assertEqual(link.message_event(dict(early, id="hub-mine", serverId="127"), "live")["origin"], "live")
+                waiting.reset_mock()
+            picture = dict(own, id="picture", serverId="125", type=3, body="")
+            self.assertEqual(link.message_event(picture, "live")["origin"], "live")
+            waiting.assert_not_called()
+            self.assertEqual(link.message_event(own, "live")["origin"], "local_send")
+            waiting.assert_called_once()
+            return {"status": "unknown"}
+
+        with patch.object(wh, "time", clock), patch.object(link._sent, "wait", side_effect=wait) as waiting, patch.object(
+                link, "_get", side_effect=wh.HubError(404, "not_found")), patch.object(link, "_send", side_effect=posted):
+            result = link._op_send(1, chat=GROUP, text=own["body"], key="om-inflight")
+        self.assertEqual(result["status"], "unknown")
+
     def test_send_quote_and_mention_and_our_echo_is_not_acted_on(self):
         b = self.signed_in()
         got, *_ = self.listen(b)

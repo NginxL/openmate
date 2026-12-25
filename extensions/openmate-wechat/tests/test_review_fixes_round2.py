@@ -834,7 +834,7 @@ class Round2P1AndP2FixesTest(_Round2Base):
             }
             if ("key=om-" + cid) in path else (_ for _ in ()).throw(wh.HubError(404, "not_found"))
         )
-        self.assertTrue(link._own("wxid_bob", "hub_msg_1", "880099", "hello"))
+        self.assertTrue(link._own("wxid_bob", "hub_msg_1", "880099"))
         self.assertEqual(
             link._confirmed_client_id_of("wxid_bob", "880099"),
             cid,

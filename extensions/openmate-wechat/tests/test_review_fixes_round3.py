@@ -686,11 +686,12 @@ class Round3ClosingFixesTest(_Round3Base):
         orig_post = link._post
         post_count = [0]
 
-        def post_then_wake(tail, body=None, headers=None, timeout=20.0, *, verified_wake_gen=None):
+        def post_then_wake(tail, body=None, headers=None, timeout=20.0, *, verified_wake_gen=None, before_send=None):
             post_count[0] += 1
             if post_count[0] == 1 and tail == "/sends":
                 raise wh.HubError(400, "mention_member_unavailable")
-            return orig_post(tail, body, headers=headers, timeout=timeout, verified_wake_gen=verified_wake_gen)
+            return orig_post(tail, body, headers=headers, timeout=timeout, verified_wake_gen=verified_wake_gen,
+                             before_send=before_send)
 
         sends_before_deg = len([r for r in self.hub.sent("/sends") if r[0] == "POST"])
         with mock.patch.object(link, "_post", side_effect=post_then_wake), arm_wake_on_conn(lambda n: n == 1):
@@ -866,16 +867,16 @@ class Round3ClosingFixesTest(_Round3Base):
             self.assertEqual(cs.write_journal_get(op_key, 0)["state"], "uncertain")
 
             # Step 2: Foreign-account echo with same serverId MUST NEVER confirm ledger or settle pending!
-            foreign_ev = link.message_event(
-                {
-                    "id": "hub-loc-901", "serverId": "900901", "threadId": GROUP,
-                    "accountId": "account-other", "ownUsername": "wxid_other",
-                    "direction": "outgoing", "senderId": "wxid_other", "type": 1,
-                    "body": "异账号伪造回显", "createdAt": "2026-12-24T08:00:01Z",
-                },
-                origin="live",
-            )
-            self.assertFalse(foreign_ev.get("client_id"), "foreign-account echo must NOT attach client_id")
+            with self.assertRaises(wh._ForeignMessage):
+                link.message_event(
+                    {
+                        "id": "hub-loc-901", "serverId": "900901", "threadId": GROUP,
+                        "accountId": "account-other", "ownUsername": "wxid_other",
+                        "direction": "outgoing", "senderId": "wxid_other", "type": 1,
+                        "body": "异账号伪造回显", "createdAt": "2026-12-24T08:00:01Z",
+                    },
+                    origin="live",
+                )
             self.assertEqual(len(link._pending.get(GROUP, [])), 1, "foreign-account echo must NOT remove pending entry")
 
             # Step 3: Core-level negative checks: wrong account / wrong chat / incoming (mine=False) MUST NOT confirm!

@@ -282,6 +282,18 @@ class SendTest(Base):
         self.b.store.add_message(msg("q1", "1@chatroom", "wxid_bob", "@我 问题", at_me=True))
         self.b.store.add_message(msg("q2", "1@chatroom", "wxid_me", "/agent 帮我", mine=True))
 
+    def test_before_send_can_cancel_before_the_native_request(self):
+        refused = SendRejected("请求已停止", code="REQUEST_STOPPED")
+
+        def cancel():
+            self.assertEqual(self.requests("send"), [])
+            raise refused
+
+        with self.assertRaises(SendRejected) as err:
+            self.b.send("1@chatroom", "答复", reply_to="q1", before_send=cancel)
+        self.assertIs(err.exception, refused)
+        self.assertEqual(self.requests("send"), [])
+
     def test_answering_someone_quotes_and_ats_them(self):
         self.assertEqual(self.b.send("1@chatroom", "答复", reply_to="q1"), "srv_%d" % self.requests("send")[-1]["id"])
         r = self.requests("send")[-1]

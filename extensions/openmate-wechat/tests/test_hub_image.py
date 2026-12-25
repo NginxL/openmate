@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_hub import GROUP, Base, wait_until
 from openmate_core.backend import BackendError, SendRejected  # noqa: E402
@@ -61,6 +61,37 @@ class ImageTest(Base):
     def unsure(self, b):
         return [k for k in b.store._db_keys() if k.startswith("hub_unsure:")] if hasattr(b.store, "_db_keys") else \
             [r[0] for r in b.store._db.execute("SELECT key FROM kv WHERE key LIKE 'hub_unsure:%'").fetchall()]
+
+    def test_pending_media_without_ids_leaves_plain_text_live_after_restart(self):
+        b = self.signed_in()
+        with patch.object(b._native, "_send", return_value={"status": "unknown", "code": "NEEDS_REVIEW"}), \
+                self.assertRaises(BackendError):
+            b.send_image(GROUP, self.picture(), client_id="image-unknown")
+        saved = json.loads(b.store.get("hub_unsure:om-image-unknown"))
+        self.assertEqual(saved["kind"], "image")
+        b.store.put("hub_unsure:om-file-unknown", json.dumps(dict(saved, kind="file")))
+        b.close()
+
+        b2 = self.backend()
+        link = b2._hub_link()
+        link.me = "wxid_me"
+        outgoing = {"id": "msg:typed", "serverId": "987", "threadId": GROUP, "direction": "outgoing",
+                    "senderId": link.me, "type": 1, "body": "！本人指令"}
+        with patch.object(link, "_get", return_value={"state": "needs_review"}) as lookup:
+            self.assertEqual(link.message_event(outgoing, "live")["origin"], "live")
+            lookup.assert_not_called()
+            self.assertEqual(link.message_event(outgoing, "catchup")["origin"], "catchup")
+            self.assertEqual(link.message_event(dict(outgoing, type=3), "live")["origin"], "local_send")
+        self.assertEqual(len(b2.store.keys("hub_unsure:")), 2)
+
+        saved.pop("kind")  # older records lack a reliable wire kind
+        b2.store.put("hub_unsure:om-old-unknown", json.dumps(saved))
+        legacy = b2._hub_link()
+        legacy.me = link.me
+        with patch.object(legacy, "_get", return_value={"state": "needs_review"}) as lookup:
+            self.assertEqual(legacy.message_event(outgoing, "live")["origin"], "local_send")
+            lookup.assert_called_once()
+            self.assertIn("om-old-unknown", lookup.call_args.args[0])
 
     def test_staged_then_sent_and_its_echo_is_ours(self):
         b = self.signed_in()
