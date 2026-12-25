@@ -54,6 +54,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from . import cards, images, modelimages, placement, routing, tone, views, write_gate
+from .ahead import Ahead
 from .backend import BackendError, SendRejected, UncertainWriteError
 from .hub import HubError, hub_time, session_busy
 from .store import SENDS_KEEP
@@ -241,6 +242,14 @@ NOTE_RETRY = 60.0  # seconds between tries of a note that surely did not go out
 HELD_NOTE = "；它那台电脑上有个确认还没处理，处理后它才会看到这条"
 BUSY_NOTE = "上一条还在处理中，这条已经接着发给它了"  # agent_busy_notice
 BUSY_NOTICE_AFTER = 60.0  # seconds a follow-up waits without a word before BUSY_NOTE says why
+REPLY_PATIENCE = 20.0  # the reply tool tries a send the network kept from starting again for this long
+FOLLOW_UP_GOING = 180.0  # how long a follow-up on its way keeps its conversation from being read for the one before it
+POLL_AT_ONCE = 6  # conversations read at the same time in a round of polling
+MISSING_AFTER = 60.0  # a conversation the hub does not know this long is gone
+SLEPT_LEAST = 30.0  # the clock went on this much longer than the program ran: the computer slept
+BACKGROUND_WAIT = 6.0  # a request waits this long for what may help it: the knowledge base, the documents linked
+IMAGES_WAIT = 20.0  # …and no further picture is fetched after this long
+HUB_FRESH = 5.0  # the hub answered this long ago at most: a start does not ask it once more whether it is there
 READ_CONTEXT_KEEP = 120.0  # seconds a referenced message read from the service is kept for the same request
 READ_CONTEXT_MOST = 64
 ASK_ASSISTANT = re.compile(r"问\s*(?:persona|助手)", re.IGNORECASE)  # a follow-up the conversation is asked, not the task
@@ -974,9 +983,14 @@ class AgentRunner:
         # and its pictures (agent_context_images) read once
         self._read_context: Dict[Tuple[int, str, str], Tuple[float, dict]] = {}
         self._read_context_lock = threading.Lock()
+        self._gathered: Dict[str, dict] = {}  # run id → what its prompt is written from, read ahead of it (_start_go)
         self._busy_due: Dict[str, float] = {}  # follow-ups sent into a busy turn → when BUSY_NOTE is due (_busy_sweep)
         self._busy_lock = threading.Lock()
         self._asked: Dict[str, float] = {}  # run id → when its session's status was last asked
+        self._polling: set = set()  # the conversations being read now (_poll_all)
+        self._polled: Dict[tuple, float] = {}  # …and when each was last begun to be read (time.monotonic)
+        self._missing: Dict[str, Tuple[float, int]] = {}  # run id → since when, how often its conversation was not known
+        self._slept: deque = deque(maxlen=400)  # (when it woke, the seconds this computer was asleep) (_note_sleep)
         self._ended_seen: Dict[str, int] = {}  # run id → transcript cursor at its first ended-unanswered status read
         self._held_read: Dict[str, float] = {}  # run id → when the conversation of a run held for a card was last read
         self._handing: Dict[str, tuple] = {}  # run id → (chat, thread, asked at) of a follow-up being handed to an Agent
@@ -1074,8 +1088,20 @@ class AgentRunner:
         return not (self._stop.is_set() or self.app.closing.is_set())
 
     def _waited_since(self, at: float) -> float:
-        """The seconds after `at` that the first round waited for the sign-in: not counted in a request's limits."""
-        return max(0.0, self._waited[1] - max(self._waited[0], at))
+        """The seconds after `at` that count in none of a request's limits: those the first round waited for the
+        sign-in, and those this computer slept (its conversations slept with it)."""
+        asleep = sum(min(secs, woke - at) for woke, secs in list(self._slept) if woke > at)
+        return max(0.0, self._waited[1] - max(self._waited[0], at)) + asleep
+
+    def _note_sleep(self, wall: float, ran: float) -> Tuple[float, float]:
+        """The wall clock and the running clock now, given what they were (ran stands still asleep): the difference is
+        how long this computer slept in between."""
+        now, mono = time.time(), time.monotonic()
+        gap = (now - wall) - (mono - ran)
+        if gap >= SLEPT_LEAST:
+            self._slept.append((now, gap))
+            log.info("/agent: this computer slept %s: not counted in how long its requests are waited for", _span(gap))
+        return now, mono
 
     def _tell_cut_off(self, lost: List[dict]) -> None:
         if not self._sign_in_back():
@@ -1802,12 +1828,14 @@ class AgentRunner:
         root = row.get("root_id") or row.get("thread_id") or ""
         if not (parent or mentions or root):
             return
+        if not any(r["chat_id"] == chat_id and self._full_auto(r) for r in self.store.runs_in_state(ACTIVE)):
+            return  # none to stop here: the chat's mode is not asked for (every line of the user's comes this way)
+        topic_mode = getattr(self.app.backend, "topic_mode", None)  # (may ask the service: not under the account's lock)
+        topic = root and ((self.store.get_chat(chat_id) or {}).get("topic")
+                          or (callable(topic_mode) and topic_mode(chat_id)))
         with self.app.owned(epoch) as ok:
             if not ok:
                 return
-            topic_mode = getattr(self.app.backend, "topic_mode", None)
-            topic = root and ((self.store.get_chat(chat_id) or {}).get("topic")
-                              or (callable(topic_mode) and topic_mode(chat_id)))
             runs = [r for r in self.store.runs_in_state(ACTIVE)
                     if r["chat_id"] == chat_id and self._full_auto(r)
                     and (parent == r["request_id"] or r.get("asker_id") in mentions
@@ -2015,7 +2043,8 @@ class AgentRunner:
                 if not bot:
                     strict_orig = bool(getattr(self.app.backend, "strict_origin", False))
                     owner_acct = str(self.store.meta_get("account_id") or getattr(self.app, "_owner", "") or "")
-                    for mine in self.store.recent_own_messages(chat_id, now - OWNER_PRESENT_SECONDS, now):
+                    # …up to now, not to when the @ came: who asked and what they quote took a moment to ask for
+                    for mine in self.store.recent_own_messages(chat_id, now - OWNER_PRESENT_SECONDS, max(now, time.time())):
                         if (self._mark_line_in(mine["text"]) or self._own_echo(mine, all_sends=True)
                                 or self.store.sent_by_a_run(chat_id, mine["id"])
                                 or self.store.sent_message(mine["id"], self.app.cid + "_send")
@@ -2025,8 +2054,11 @@ class AgentRunner:
                             orig = self.store.message_origin_get(owner_acct, chat_id, mine["id"])
                             if orig is not None and str(orig.get("first_origin") or "") not in ("live_new", "messaging_manual"):
                                 continue
-                        log.info("自动代答: not answered (a person's @ after I wrote here %d s ago); left for the user",
-                                 now - mine["sent_at"])
+                        if mine["sent_at"] > now:
+                            log.info("自动代答: not answered (I wrote here meanwhile); left for the user")
+                        else:
+                            log.info("自动代答: not answered (a person's @ after I wrote here %d s ago); left for the user",
+                                     now - mine["sent_at"])
                         return
                 why = self._guest_room(chat_id, "auto", now)
                 if not why and bot and self.auto_used(chat_id, now, 86400, BOT_QUOTA + bot_key) >= BOT_THREAD_MOST:
@@ -2166,7 +2198,8 @@ class AgentRunner:
         if text:
             blocks.append(_block("doc", "文档正文（节选，最多 %d 字）" % DOC_TEXT_MOST, text, run["doc_url"]))
         if not self._guest(run):
-            blocks.extend(self._lookup_context(run["chat_id"], [run.get("request_text") or "", text], prev is None))
+            kb = self._kb_context(run["chat_id"]) if prev is None else ""
+            blocks.extend(self._lookup_context([run.get("request_text") or "", text], kb))
         return "\n".join(blocks) + "\n" + (run.get("request_text") or "（对方只 @ 了我）")
 
     def _new_run(self, row: dict, request_text: str, now: float) -> dict:
@@ -2516,8 +2549,11 @@ class AgentRunner:
         if run.get("send_pending"):
             pending = run["send_pending"]
             fields = pending["fields"]
-            if self._send_seen(run, fields, fields["client_msg_id"], time.monotonic() + self.app.timing.agent_hub_wait):
+            seen = self._send_seen(run, fields, fields["client_msg_id"], time.monotonic() + self.app.timing.agent_hub_wait)
+            if seen:
                 self._finish_start(run, dict(fields, reconciled_at=time.time()), pending["at"])
+            elif seen is None:  # the conversation could not be read: it may be there, so it is watched for, not sent
+                self._watch_send(run, fields, pending["at"], "resume without lookup")
             else:
                 self._start_go(run, row, self.store.run_get(fields["continued"]), epoch)
             return
@@ -3030,6 +3066,22 @@ class AgentRunner:
         pending = run.get("send_pending") or {}
         fields = dict(pending["fields"], reconciled_at=time.time()) if pending else None
         sending = fields is not None or prev is not None
+        began = time.monotonic()
+        # What the request needs before it can be sent, read at the same time: where it starts, its tone card, its
+        # context and its pictures. A start that is resumed has its prompt already.
+        ahead = Ahead()
+        fresh = not pending and not run.get("start_prompt")
+        guest = self._guest(run)
+        if fresh:
+            asked = run
+            ahead.go("tone", lambda: self._with_tone(asked, row))
+            if run.get("kind") != "doc":
+                ahead.go("context", lambda: self._gather(asked, row, prev, epoch))
+            if prev is not None:  # (it also tells that the hub answers: no health request then)
+                ahead.go("seq", lambda: self._latest_seq(prev["machine_id"], prev["session_id"], strict=True))
+        if not guest and row is not None:
+            pictured = run
+            ahead.go("images", lambda: self._request_images(pictured, row))
         if fields is not None:
             run = dict(run, remote=fields["remote"])
         elif prev is None and not run.get("start_op"):
@@ -3059,34 +3111,31 @@ class AgentRunner:
         elif run.get("start_prompt"):
             prompt = run["start_prompt"]  # the very request sent before
         else:
-            run = self._with_tone(run, row)
+            placed_in = time.monotonic() - began
+            toned = ahead.take("tone")
+            run = {k: v for k, v in run.items() if k not in ("tone", "tone_block")}
+            run.update({k: toned[k] for k in ("tone", "tone_block") if k in toned})
             try:
-                prompt = self._doc_prompt(run, prev) if run.get("kind") == "doc" else self.build_prompt(run, row, prev, epoch)
+                if run.get("kind") == "doc":
+                    prompt = self._doc_prompt(run, prev)
+                else:
+                    self._gathered[run["id"]] = ahead.take("context")
+                    prompt = self.build_prompt(run, row, prev, epoch)
             except Exception:
                 log.exception("/agent context could not be gathered")
                 prompt = (self._instructions(run) + "\n" + (run["request_text"] or self._prefix_of(run))
                           + self._tone_block(run))
+            finally:
+                self._gathered.pop(run["id"], None)
+            log.info("/agent %s: ready to send after %.1fs (computer %.1f, tone %.1f, context %.1f)", run["id"],
+                     time.monotonic() - began, placed_in, ahead.took.get("tone", 0.0), ahead.took.get("context", 0.0))
         t = self.app.timing
         deadline = time.time() + t.agent_hub_wait
-        guest = self._guest(run)
-        images = [] if guest or row is None else self._request_images(run, row)
+        images = [] if guest or row is None else ahead.take("images")
         op = ""
         if prev is not None and not pending:
-            # the runs that wait for the conversation's turn (a follow-up handed to the task's Agent waits for none):
-            # prev's, and any other of the thread's waiting on it (one asked while a follow-up was looked up)
-            waiting = [self._asked_last(prev)["id"]] + [
-                r["id"] for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"])
-                if r["id"] != run["id"] and r["state"] == "running" and r.get("session_id") == prev.get("session_id")
-                and not self._is_bound(r)]
-            if run.get("conv_key"):  # a shared conversation: those waiting on it in any chat
-                waiting += [r["id"] for r in self.store.runs_in_state(["running"])
-                            if r["id"] != run["id"] and r.get("conv_key") == run["conv_key"]
-                            and r.get("session_id") == prev.get("session_id")]
-            busy = bool(getattr(self.app.platform, "agent_busy_notice", False)) and self._turn_under_way(waiting)
-            if not all([self._supersede(w, run["id"], epoch) for w in dict.fromkeys(waiting)]):
+            if not self.app.owns(epoch):
                 return  # another account's sign-in took the store: prev may be that account's, never gone on in
-            if busy:
-                self._busy_notice(run)
         elif not sending:
             # The hub answers retries with the receipt for this operation and request body.
             run, op, prompt = self._start_op(run, prompt, epoch)
@@ -3098,6 +3147,19 @@ class AgentRunner:
         reopened = bool(run.get("start_doubt", {}).get("reopens"))
         if reopened and not self._start_uncertain(run):
             deadline = min(deadline, run["created"] + t.agent_fresh)
+        seq = None  # how far the conversation is; read again below when it could not be read ahead
+        if fresh and prev is not None:
+            try:
+                seq = ahead.take("seq")
+            except HubError:
+                pass
+        if (run.get("kind") == "auto" and not sending and not (run.get("start_doubt") or {}).get("op_sent_at")
+                and time.time() - run["created"] > t.agent_fresh):
+            # the computer slept while it was got ready: an answer in the user's name to an @ of long ago is no help
+            log.info("自动代答 %s: not started (the @ is %s old by now); left for the user", run["id"],
+                     _span(time.time() - run["created"]))
+            self._fail(run["id"], "准备期间这台电脑睡眠了，@ 已经过时，留给我处理", silent=True)
+            return
         refused = ""
         last_error = None
         tries = 0  # retries made on this candidate (a run with a retry and fallback policy: run["fo"])
@@ -3118,7 +3180,8 @@ class AgentRunner:
                     if sending:
                         if fields is None:
                             mid, sid = prev["machine_id"], prev["session_id"]
-                            fields = {"machine_id": mid, "session_id": sid, "last_seq": self._latest_seq(mid, sid),
+                            fields = {"machine_id": mid, "session_id": sid,
+                                      "last_seq": seq if seq is not None else self._latest_seq(mid, sid),
                                       "client_msg_id": "openmate-" + run["id"], "ours_seen": False,
                                       "continued": prev["id"], "remote": run["remote"]}
                         if not pending and self._engine(run) in ("cdx", "agy"):
@@ -3320,8 +3383,33 @@ class AgentRunner:
             return False
         return True
 
+    def _take_over(self, run: dict, prev: dict, epoch: Optional[int] = None) -> bool:
+        """A follow-up reached its conversation (or may have): the runs that wait for the conversation's turn stop
+        waiting, their turn's end is this one's to answer. Never before it was sent: one the network kept back, or the
+        hub refused, left the earlier request without an answer as well as itself."""
+        # prev's, and any other of the thread's waiting on it (one asked while a follow-up was looked up); a follow-up
+        # handed to the task's Agent waits for none
+        waiting = [self._asked_last(prev)["id"]] + [
+            r["id"] for r in self.store.runs_in_thread(run["chat_id"], run["thread_key"])
+            if r["id"] != run["id"] and r["state"] == "running" and r.get("session_id") == prev.get("session_id")
+            and not self._is_bound(r)]
+        if run.get("conv_key"):  # a shared conversation: those waiting on it in any chat
+            waiting += [r["id"] for r in self.store.runs_in_state(["running"])
+                        if r["id"] != run["id"] and r.get("conv_key") == run["conv_key"]
+                        and r.get("session_id") == prev.get("session_id")]
+        busy = bool(getattr(self.app.platform, "agent_busy_notice", False)) and self._turn_under_way(waiting)
+        if not all([self._supersede(w, run["id"], epoch) for w in dict.fromkeys(waiting)]):
+            return False
+        if busy:
+            self._busy_notice(run)
+        return True
+
     def _finish_start(self, run: dict, fields: dict, submitted: float) -> None:
         stopped = False
+        if fields.get("continued") and not self._is_bound(run):
+            earlier = self.store.run_get(fields["continued"])
+            if earlier is not None:
+                self._take_over(run, earlier)
         with self._lock(run["id"]):
             cur = self.store.run_get(run["id"])
             if cur is not None:
@@ -3352,14 +3440,20 @@ class AgentRunner:
         log.info("/agent send reconciliation %s: %s", run["id"], outcome)
         self._finish_start(run, dict(fields, send_wait_until=time.time() + self.app.timing.agent_send_wait), submitted)
 
-    def _send_seen(self, run: dict, target: dict, cmid: str, deadline: float) -> bool:
-        """Check for a pending message before resending it under the same delivery ID."""
-        try:
-            items, _ = self._transcript(target["machine_id"], target["session_id"], target.get("last_seq", 0), deadline)
-        except HubError as e:
-            log.info("/agent send resume %s: lookup HTTP %s", run["id"], e.status)
-            return False
-        return any(_matches_send(it, cmid, self._ref(run)) for it in items)
+    def _send_seen(self, run: dict, target: dict, cmid: str, deadline: float) -> Optional[bool]:
+        """Check for a pending message before resending it under the same delivery ID. None: the conversation could
+        not be read by the deadline, which says nothing of whether the message is in it."""
+        while True:
+            try:
+                items, _ = self._transcript(target["machine_id"], target["session_id"], target.get("last_seq", 0), deadline)
+                return any(_matches_send(it, cmid, self._ref(run)) for it in items)
+            except HubError as e:
+                log.info("/agent send resume %s: lookup HTTP %s", run["id"], e.status)
+                if not (e.transient or e.token_refused):
+                    return False
+            left = deadline - time.monotonic()
+            if left <= 0 or self._stop.wait(min(self.app.timing.agent_hub_probe, left)):
+                return None
 
     def _start_needs_lookup(self, run: dict) -> bool:
         doubt = run.get("start_doubt") or {}
@@ -3674,8 +3768,9 @@ class AgentRunner:
                 if ref and ref not in refs:
                     refs.append(ref)
         got: List[Tuple[str, bytes]] = []
+        until = time.monotonic() + IMAGES_WAIT
         for ref in refs[:2 * REQUEST_IMAGES_MOST]:  # the first ones that can be fetched (a few tries more at most)
-            if len(got) >= REQUEST_IMAGES_MOST:
+            if len(got) >= REQUEST_IMAGES_MOST or time.monotonic() > until:
                 break
             try:
                 mime, data = backend.media(ref, REQUEST_IMAGE_MOST)
@@ -3795,6 +3890,8 @@ class AgentRunner:
         while True:
             if self._stop.is_set() or self._state(run_id) in ("stopped", ""):
                 return False
+            if 0 <= time.time() - getattr(self.hub, "answered_at", 0.0) < HUB_FRESH:
+                return True  # it answered this very start's reads a moment ago: one round trip less
             try:
                 self.hub.health(timeout=max(1.0, min(10.0, deadline - time.time())))
                 return True
@@ -3985,7 +4082,8 @@ class AgentRunner:
                 now = routing.label(cand["launcher"], cand["model"], cand["effort"], cand["name"])
                 if was == now:  # (the same launcher on another computer): by their own names
                     was, now = first["name"] or was, cand["name"] or now
-                self._post_once(cur, "agent:%s:fallback" % run["id"],
+                # (its own key: "…:fallback" is the conversation's last words', which this notice kept from going out)
+                self._post_once(cur, "agent:%s:fo-note" % run["id"],
                                 "主路由「%s」当前不可用，已自动降级到「%s」（如需中止请回复 /stop）" % (was, now),
                                 model_effort=("", ""), **self._where(cur))
         except Exception:
@@ -4339,8 +4437,11 @@ class AgentRunner:
         if resumed and (self._stopped_since(run, run["created"]) or self._reporting(conv) == "stopped"):
             self._fail(run_id, "没法确认追问有没有送到 Agent 会话，消息可能已经送达。")
             return True
-        check_delivery = resumed and not self._send_seen(run, target, cmid, time.monotonic() + t.agent_hub_wait)
-        if not resumed or check_delivery:
+        # one whose send was already in doubt is only looked for again: a second send could have it done twice
+        doubted = resumed and bool(run.get("forward_wait_until"))
+        seen = self._send_seen(run, target, cmid, time.monotonic() + t.agent_hub_wait) if resumed and not doubted else None
+        check_delivery = resumed and not seen
+        if not resumed or (check_delivery and not doubted and seen is False):
             if resumed:
                 deadline = time.time() + t.agent_hub_wait
             pictures = self._request_images(run, row or {})
@@ -4410,6 +4511,8 @@ class AgentRunner:
                 if cur is None or cur["state"] != "starting":
                     until = time.time()  # confirm handles cleanup if it was stopped or wiped
                 else:
+                    if doubted:  # its time ran out while this was stopped, or asleep: looked for anew, never sent
+                        cur.pop("forward_wait_until", None)
                     until = cur.setdefault("forward_wait_until", time.time() + t.agent_send_wait)
                     self.store.run_put(cur)
             if not self._confirm_forward(run, target, cmid, epoch, until):
@@ -4765,6 +4868,8 @@ class AgentRunner:
         row = self.store.message(chat_id, message_id)
         if row is not None:
             return row
+        if self._recalled(chat_id, message_id):
+            return None  # …since it was read, too: what is kept below is from before that
         key = (self.app.account_epoch() if epoch is None else epoch, chat_id, message_id)
         now = time.time()
         with self._read_context_lock:
@@ -4789,14 +4894,13 @@ class AgentRunner:
         return dict(row)
 
     def _with_topic_cards(self, chat_id: str, root_id: str, row: dict, rows: List[dict], since: Optional[float],
-                          epoch: Optional[int]) -> List[dict]:
-        """A thread's rows with its cards' text read just now (app.read_topic_cards), for this prompt only: a row's copy
+                          cards: List) -> List[dict]:
+        """A thread's rows with its cards' text read just now (cards: app.read_topic_cards), for this prompt only: a row's copy
         takes the card's text (not a reading that lacks its body: the stored text stays), a card the store does not have
         comes in by its time, before the request (one after since, when the context starts after an earlier request;
         never the root, which has a block of its own). Nothing is stored; the rows as they were when no card was read.
         After nwverse/persona-extensions extensions/larkx/src/larkx_persona/connector.py (_topic_context), PR #2037,
         merged as 41a69e18c4a7c4bda3d1c9d0c0168e0460631c8e."""
-        cards = self.app.read_topic_cards(chat_id, root_id, row.get("at") or 0, row["id"], epoch)
         if not cards:
             return rows
         out = list(rows)
@@ -4831,48 +4935,36 @@ class AgentRunner:
         if run["root_id"]:
             loc += "，在话题里（根消息 id=%s）" % run["root_id"]
         blocks.append(_block("context", "位置", loc))
-        # the chat: the thread, or the last 40 messages up to the request
-        if run["root_id"]:
-            rows = store.thread_messages(chat_id, run["root_id"], CONTEXT_MESSAGES + 10)
-            title = "话题里的消息"
-        else:
-            upto = int(row["position"]) + 1
-            rows = store.messages_before(chat_id, upto, CONTEXT_MESSAGES + 1)
-            main = views.main_stream(rows)
-            if len(main) < CONTEXT_MESSAGES + 1 and not (main and main[0]["position"] <= 1):  # (1: the chat's first)
-                app.fill_older(chat_id, main[0]["position"] if main else upto, CONTEXT_MESSAGES + 1 - len(main), epoch)
-                rows = store.messages_before(chat_id, upto, CONTEXT_MESSAGES + 1)
-            title = "最近 %d 条消息" % CONTEXT_MESSAGES
-        since = None  # the context starts after an earlier request: its time
-        if prev is not None:
-            prev_row = store.message(chat_id, self._asked_last(prev)["request_id"])
-            if prev_row is not None:
-                rows = [r for r in rows if r["position"] > prev_row["position"]]
-                title = "上次请求之后的消息"
-                since = prev_row.get("at") or 0
-        rows = [r for r in rows if views.has_content(r) and r["position"] <= int(row["position"]) or r["id"] == row["id"]]
-        if run["root_id"] and not self._guest(run):
-            rows = self._with_topic_cards(chat_id, run["root_id"], row, rows, since, epoch)
+        got = self._gathered.pop(run["id"], None) or self._gather(run, row, prev, epoch)
+        rows, title, quoted, root, root_id = got["rows"], got["title"], got["quoted"], got["root"], run["root_id"]
+        # (taken back while the documents and the knowledge base were asked: nothing of it goes along)
+        rows = [r for r in (self._as_it_is(chat_id, r) for r in rows) if r is not None]
+        quoted, root = (self._as_it_is(chat_id, m) for m in (quoted, root))
         hint = self._hint_tool(run)
-        parent_id, root_id = row.get("parent_id"), run["root_id"]
-        quoted = self._message_context(chat_id, parent_id, epoch) if parent_id else None
-        root = None
-        if root_id and root_id != parent_id and store.message(chat_id, root_id) is None:
-            root = self._message_context(chat_id, root_id, epoch)
-        app.mark_senders(rows + [quoted, root], epoch)  # sender_kinds: a program's line says so
         if root is not None:
             blocks.append(_block("context", "话题根消息", clip(views.log_line(root, tz, me, media_tool=hint(root)), 2000)))
-        lines = [clip(views.log_line(r, tz, me, mark if r["id"] == row["id"] else "", hint(r)), 2000) for r in rows]
+        # among the chat's own lines a thread's reply says which it was said in; in a topic group every line does: the
+        # topics are about different things
+        def where_said(r: dict) -> str:
+            if r["id"] == row["id"]:
+                return mark
+            if root_id or not (r.get("root_id") or (chat or {}).get("topic")):
+                return ""
+            return "（话题 %s%s）" % (r.get("root_id") or r["id"], " 里的回复" if r.get("root_id") else "")
+
+        lines = [clip(views.log_line(r, tz, me, "", hint(r)), 2000) + where_said(r) for r in rows]
         tail: List[str] = []
         if quoted is not None:
+            part = "" if quoted.get("blocked") else str(row.get("quote_part") or "")  # (recalled since: nor its words)
             tail.append(_block("context", "引用的消息",
-                               clip(views.log_line(quoted, tz, me, media_tool=hint(quoted)), 4000) + "（id=%s）" % quoted["id"]))
-        if not self._guest(run):
-            sources = [r.get("text") or "" for r in [row, quoted or {}, root or {}] + rows[-10:]]
-            tail.extend(self._lookup_context(chat_id, sources, prev is None))
+                               clip(views.log_line(quoted, tz, me, media_tool=hint(quoted)), 4000) + "（id=%s）" % quoted["id"]
+                               + ("\n引用时选中的是其中这一段，问的就是它：「%s」" % clip(part, 1500) if part else "")))
+        tail.extend(got["lookup"])
         sentence = run["request_text"] or ("（对方只 @ 了我）" if run.get("kind") == "auto" else self._prefix_of(run))
         card = self._tone_block(run)
         fixed = sum(len(b) + 1 for b in blocks + tail) + len(sentence) + len(card) + 200
+        if root is None and rows and rows[0]["id"] == root_id:
+            fixed += len(lines[0]) + 100  # (room for it, should it be cut from the lines)
         budget = max(2000, PROMPT_MOST - fixed)
         kept: List[str] = []
         used = 0
@@ -4882,13 +4974,109 @@ class AgentRunner:
             kept.append(line)
             used += len(line) + 1
         kept.reverse()
+        cut = len(lines) - len(kept)
+        if root is None and root_id and cut and rows and rows[0]["id"] == root_id:
+            # the thread's first message, what it is about, went with the oldest lines: said on its own
+            blocks.append(_block("context", "话题根消息", lines[0]))
         if kept:
             blocks.append(_block("context", title, "\n".join(kept)))
         blocks += tail
         return "\n".join(blocks) + "\n" + sentence + card
 
-    def _lookup_context(self, chat_id: str, texts: List[str], include_kb: bool) -> List[str]:
-        kb = self._kb_context(chat_id) if include_kb else ""
+    def _gather(self, run: dict, row: dict, prev: Optional[dict], epoch: Optional[int] = None) -> dict:
+        """What build_prompt writes the request's context from, read from the store and the service: the chat's or the
+        thread's messages before it, the message it quotes, the thread's first message, the knowledge base's
+        background and the documents linked. Nothing here depends on where the conversation starts or on its tone
+        card, so _start_go reads it while those two are asked for."""
+        app, store, chat_id, root_id = self.app, self.app.store, run["chat_id"], run["root_id"]
+        guest = self._guest(run)
+        reads = Ahead()
+        if prev is None and not guest:
+            reads.go("kb", lambda: self._kb_context(chat_id))
+        # (a line in a thread names its root without quoting it, unless words of it were picked out)
+        parent_id = (row.get("parent_id") or "") if row.get("quote_part") else _bound_quote_id(row)
+        if parent_id:
+            reads.go("quoted", lambda: self._message_context(chat_id, parent_id, epoch))
+        # the chat: the thread, or the last 40 messages up to the request
+        prev_row = store.message(chat_id, self._asked_last(prev)["request_id"]) if prev is not None else None
+        since = None  # the context starts after an earlier request: its time
+        title = "最近 %d 条消息" % CONTEXT_MESSAGES
+        if root_id:
+            if not guest:
+                # A reply no push brought (a link that was down, a thread opened long ago) is read before the store is.
+                reads.go("cards", lambda: self.app.read_topic_cards(chat_id, root_id, row.get("at") or 0, row["id"], epoch))
+                try:
+                    app.fill_thread(chat_id, root_id, epoch)
+                except Exception:
+                    log.exception("/agent: the thread could not be read back: what the store has is used")
+            # A thread's replies go by when they were said: their places in the chat are its main stream's, shared by
+            # many (or none), so an answer and the lines after it were taken for ones before the last request.
+            when = lambda r: (float(r.get("at") or 0) or float(r.get("received") or 0), int(r.get("seq") or 0))  # noqa: E731
+            rows = store.thread_messages(chat_id, root_id, CONTEXT_MESSAGES + 10, by_time=True)
+            title = "话题里的消息"
+            if prev_row is not None:
+                rows = [r for r in rows if when(r) > when(prev_row)]
+            rows = [r for r in rows if views.has_content(r) and when(r)[0] <= when(row)[0] or r["id"] == row["id"]]
+        else:
+            upto, most = int(row["position"]) + 1, CONTEXT_MESSAGES + 1
+            if not app.caught_up():
+                # Asked right after the link came back: the lines just before it may not be in yet, and forty older
+                # ones hid that. The newest page is read first (the catch-up gets to this chat in its own time).
+                app.fill_older(chat_id, upto, most, epoch)
+            rows = store.own_places_before(chat_id, upto, most)
+            if len(rows) < most and not (rows and rows[0]["position"] <= 1):  # (1: the chat's first)
+                app.fill_older(chat_id, rows[0]["position"] if rows else upto, most - len(rows), epoch)
+                rows = store.own_places_before(chat_id, upto, most)
+            if len(rows) < most:  # room left: the threads' replies of that time too, each said to be one
+                have = {r["id"] for r in rows}
+                more = [r for r in store.messages_before(chat_id, upto, 2 * most) if r["id"] not in have]
+                rows = sorted(rows + more[len(rows) - most:], key=views.place)
+            if prev_row is not None:
+                rows = [r for r in rows if r["position"] > prev_row["position"]]
+            rows = [r for r in rows if views.has_content(r) and r["position"] <= int(row["position"])
+                    or r["id"] == row["id"]]
+        if prev_row is not None:
+            title = "上次请求之后的消息"
+            since = prev_row.get("at") or 0
+        if root_id and not guest:
+            rows = self._with_topic_cards(chat_id, root_id, row, rows, since, reads.take("cards"))
+        quoted = reads.take("quoted") if parent_id else None
+        if quoted is not None:  # (a card read just now: one text of it, not an older one beside it)
+            quoted = next((r for r in rows if r["id"] == quoted["id"] and r.get("text")), quoted)
+        root = None
+        if root_id and root_id != parent_id and not any(r["id"] == root_id for r in rows) and (
+                prev_row is None or prev_row.get("root_id") != root_id):
+            # The thread's first message is what it is about: said apart when it is not among the lines (a long
+            # thread's newest are), unless the conversation was already asked in this thread.
+            root = self._message_context(chat_id, root_id, epoch)
+        # (taken back while the rest was read: nor what was read of it before)
+        quoted, root = (self._as_it_is(chat_id, m) for m in (quoted, root))
+        app.mark_senders(rows + [quoted, root], epoch)  # sender_kinds: a program's line says so
+        lookup: List[str] = []
+        if parent_id and quoted is None:
+            lookup.append(_block("context", "引用的消息", "没能读到（消息 id=%s）：可能已撤回，或暂时读不到。"
+                                 "请求里说的「这条」「这个」指的多半是它；要靠它才能回答时，先说明没看到。" % parent_id))
+        if not guest:
+            sources = [r.get("text") or "" for r in [row, quoted or {}, root or {}] + rows[-10:]]
+            kb = ""
+            if prev is None:
+                try:
+                    kb = reads.take("kb", BACKGROUND_WAIT)
+                except TimeoutError:
+                    log.info("/agent %s: the knowledge base did not answer in time: without its background", run["id"])
+            lookup += self._lookup_context(sources, kb)
+        return {"rows": rows, "title": title, "quoted": quoted, "root": root, "lookup": lookup}
+
+    def _as_it_is(self, chat_id: str, m: Optional[dict]) -> Optional[dict]:
+        """A message read a moment ago, as it may be shown now: what is left of one taken back or closed since."""
+        if m is None:
+            return None
+        now = self.app.store.message(chat_id, m["id"])
+        if now is not None and now.get("blocked"):
+            return now
+        return None if self._recalled(chat_id, m["id"]) else m
+
+    def _lookup_context(self, texts: List[str], kb: str) -> List[str]:
         blocks = [_block("context", "知识库里的会话背景", kb)] if kb else []
         blocks.extend(_block("doc", title, body, url) for title, url, body in self._doc_blocks(texts))
         return blocks
@@ -4912,10 +5100,13 @@ class AgentRunner:
     def _doc_links(self, texts: List[str]) -> List[str]:
         hosts = tuple(h.lower() for h in getattr(self.app.platform, "doc_hosts", ()) or ())
         out: List[str] = []
-        for t in texts:
+        for t in texts if hosts else ():
             for url in _URL.findall(t or ""):
-                parts = urlsplit(url)
-                host = (parts.hostname or "").lower()
+                try:
+                    parts = urlsplit(url)
+                    host = (parts.hostname or "").lower()
+                except ValueError:
+                    continue  # no address ("http://[::1" of an address with brackets): only this one is left out
                 if not any(host == h or host.endswith("." + h) for h in hosts):
                     continue
                 if not any(seg in parts.path + "/" for seg in _DOC_PATHS):
@@ -4930,22 +5121,26 @@ class AgentRunner:
         from .tools import cli_search_docs  # here: tools imports nothing of this module
 
         out = []
-        cli_ok = True
-        for url in self._doc_links(texts):
-            token = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+        links = [(url, urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]) for url in self._doc_links(texts)]
+        reads, until = Ahead(), time.monotonic() + BACKGROUND_WAIT
+        for url, token in links:
+            if token:
+                reads.go(url, lambda token=token: cli_search_docs(self.app, token, 5))
+        for url, token in links:
             found = None
             note = ""
-            if cli_ok and token:
+            if token:
                 try:
-                    for d in cli_search_docs(self.app, token, 5):
+                    for d in reads.take(url, until - time.monotonic()):
                         if token in d.get("url", ""):
                             found = d
                             break
                     if found is None:
                         note = "lark-cli 没有搜到这篇文档，需要的话请自己打开链接读。"
                 except RPCError as e:
-                    cli_ok = False
                     note = "%s；需要的话请自己打开链接读。" % e.message
+                except TimeoutError:  # the request does not wait for what it may not even need
+                    note = "还没来得及查这篇文档，需要的话请自己打开链接读。"
             if found is not None:
                 body = "标题：%s\n%s" % (found["title"], found.get("summary") or "（没有摘要，需要全文请自己打开链接）")
                 out.append((found["title"], url, body))
@@ -4966,9 +5161,11 @@ class AgentRunner:
         failed = 0
         wait = 0.0
         first = True
+        clocks = (time.time(), time.monotonic())
         while not self._stop.is_set():
             self._wake.wait(self.app.timing.agent_poll)
             self._wake.clear()
+            clocks = self._note_sleep(*clocks)
             if self._stop.is_set():
                 return
             if not self.enabled:
@@ -4978,6 +5175,7 @@ class AgentRunner:
                 return
             if first:
                 first, self._waited = False, (since, time.time())
+                clocks = (self._waited[1], time.monotonic())  # (asleep while it waited: counted in _waited)
                 try:
                     self._marks_left()  # signed in by now: a mark cannot be put before
                 except Exception:
@@ -5016,18 +5214,70 @@ class AgentRunner:
                 self._busy_sweep()
             except Exception:
                 log.exception("/agent: the notes of follow-ups waiting on a busy turn could not be posted")
-        for run in self.store.runs_in_state(["running"]):
-            if self._stop.is_set():
-                return
-            try:
-                self._poll(run)
-            except HubError as e:
-                log.info("/agent poll: HTTP %s", e.status)
-            except Exception:
-                log.exception("/agent poll failed")
+        self._poll_all(self.store.runs_in_state(["running"]))
+        if self._stop.is_set():
+            return
         if getattr(self.app.platform, "agent_session_bindings", False) and not self._stop.is_set():
             self._start_bound_heads()
         self._prune()
+
+    def _poll_all(self, runs: List[dict]) -> None:
+        """Each running request's conversation read once, POLL_AT_ONCE of them at the same time and one conversation's
+        requests one after the other: read in turn, one slow answer (a minute, on a network that loses packets) held
+        up every other request's. The round goes on after agent_poll; a conversation still being read then is left out
+        of the next rounds until it is done."""
+        groups: Dict[tuple, List[dict]] = {}
+        for run in runs:
+            groups.setdefault((run.get("machine_id") or "", run.get("session_id") or run["id"]), []).append(run)
+        started = []
+        with self._mu:  # the one read longest ago first: with more than fit, each has its turn
+            self._polled = {k: at for k, at in self._polled.items() if k in groups}
+            order = sorted(groups, key=lambda k: self._polled.get(k, 0.0))
+        for key in order:
+            group = groups[key]
+            with self._mu:
+                if key in self._polling or len(self._polling) >= POLL_AT_ONCE:
+                    continue  # (it is read in a later round, as soon as one of those under way is done)
+                self._polling.add(key)
+                self._polled[key] = time.monotonic()
+            t = threading.Thread(target=self._poll_group, args=(key, group), name="openmate-agent-poll", daemon=True)
+            t.start()
+            started.append(t)
+        until = time.monotonic() + max(self.app.timing.agent_poll, 0.05)
+        for t in started:
+            t.join(max(0.0, until - time.monotonic()))
+
+    def _poll_group(self, key: tuple, group: List[dict]) -> None:
+        try:
+            for run in group:
+                if self._stop.is_set():
+                    return
+                try:
+                    self._poll(run)
+                except HubError as e:
+                    log.info("/agent poll: HTTP %s", e.status)
+                    if e.status in (404, 410) and not self._is_bound(run):
+                        self._conversation_missing(run)
+                except Exception:
+                    if not self._stop.is_set():
+                        log.exception("/agent poll failed")
+        finally:
+            with self._mu:
+                self._polling.discard(key)
+
+    def _conversation_missing(self, run: dict) -> None:
+        """The hub says it knows no such conversation: it was waited for until agent_timeout, hours, with nothing said.
+        Said for MISSING_AFTER seconds in a row (a computer that just came back lists its sessions a little later) it is
+        the end of it."""
+        now = time.time()
+        with self._mu:
+            since, times = self._missing.get(run["id"], (now, 0))
+            self._missing[run["id"]] = (since, times + 1)
+            for k in [k for k, (at, _) in self._missing.items() if now - at > 86400]:
+                del self._missing[k]
+        if times >= 2 and now - since - self._waited_since(since) >= MISSING_AFTER:
+            self._fail(run["id"], "这个请求的会话在 Persona 里已经找不到了，不再等待。需要的话请重新发送。",
+                       require_unanswered=True)
 
     def _transcript(self, mid: str, sid: str, after: int, deadline: Optional[float] = None) -> tuple:
         items: List[dict] = []
@@ -5097,6 +5347,8 @@ class AgentRunner:
             if now - started - self._waited_since(started) > t.agent_timeout:
                 self._timeout(run["id"])
                 return
+        if not bound and self._follow_up_going(run):
+            return
         mid, sid = run["machine_id"], run["session_id"]
         try:
             deadline = time.monotonic() + max(0.1, send_until - time.time()) if send_until else None
@@ -5111,6 +5363,10 @@ class AgentRunner:
                 self._send_unseen(run)
                 return
             raise
+        with self._mu:
+            self._missing.pop(run["id"], None)  # it is known after all
+        if items and not bound and self._follow_up_going(run):
+            return  # (one began while this was read)
         ended = interrupted = False
         interrupted_at = 0.0
         if items:
@@ -5124,6 +5380,11 @@ class AgentRunner:
                 alternate = self._engine(cur) in ("cdx", "agy")
                 for it in items:
                     kind, role = it.get("kind") or "", it.get("role") or ""
+                    if ended and role == "user" and not bound and not _card_outcome(it):
+                        # the next turn (asked in Persona, say, while this computer slept): its words are not this
+                        # request's answer, nor is its stop this request's
+                        after = min(after, max(int(cur.get("last_seq") or 0), int(it.get("seq") or 1) - 1))
+                        break
                     if not ours:
                         if (not bound or role == "user") and _matches_send(it, cur.get("client_msg_id") or "", self._ref(cur)):
                             ours = True
@@ -5473,6 +5734,19 @@ class AgentRunner:
         log.info("/agent: whether a card waits in the conversation could not be read (%s)", e.code or e.status)
         return refused if last or e.status in (403, 404) else None
 
+    def _follow_up_going(self, run: dict) -> bool:
+        """A follow-up to run's conversation is on its way there, its send not answered yet: what comes now may answer
+        it too, so none of it is read before it is known whose it is (_take_over, or refused). A send whose outcome
+        stays unknown for longer than FOLLOW_UP_GOING holds nothing up."""
+        for r in self.store.runs_in_state(["starting"]):
+            pending = r.get("send_pending") or {}
+            at = float(pending.get("at") or 0)
+            if (r["id"] != run["id"] and not self._is_bound(r)
+                    and (pending.get("fields") or {}).get("session_id") == run.get("session_id")
+                    and time.time() - at - self._waited_since(at) < FOLLOW_UP_GOING):
+                return True
+        return False
+
     def _turn_ended(self, run_id: str) -> None:
         first = self.store.run_get(run_id)
         if first is not None and self._is_bound(first):
@@ -5678,7 +5952,8 @@ class AgentRunner:
         if run.get("model"):
             if not run.get("agent") and "{agent}" in header and mid and sid:  # not known yet (or a run from before)
                 try:
-                    self._keep_agent(run, str((self.hub.session_row(mid, sid) or {}).get("agent") or ""))
+                    row = self.hub.session_row(mid, sid, timeout=self.app.timing.agent_model_wait) or {}
+                    self._keep_agent(run, str(row.get("agent") or ""))
                 except Exception:
                     pass
             return run["model"], run.get("effort") or ""
@@ -5688,7 +5963,7 @@ class AgentRunner:
         model = effort = agent = ""
         while True:
             try:
-                srow = self.hub.session_row(mid, sid) or {}
+                srow = self.hub.session_row(mid, sid, timeout=max(0.5, deadline - time.monotonic())) or {}
                 model, effort = str(srow.get("model") or ""), str(srow.get("effort") or "")
                 agent = str(srow.get("agent") or "")
             except Exception:
@@ -5984,13 +6259,14 @@ class AgentRunner:
                 if final:
                     self._check_final_request(run["chat_id"], run["request_id"], epoch)
                     self._still_ours(run)
-                if ((self._is_bound(run) and (final or key.startswith("agent:%s:progress:" % run["id"])))
-                        or (final and run.get("kind") == "auto")):  # the user may have answered while it was checked
+                if final or (self._is_bound(run) and key.startswith("agent:%s:progress:" % run["id"])):
+                    # a /stop, or the user's own answer to an @, may have come while it was checked
                     self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
                 self._reject_recalled(run["chat_id"], run["request_id"])
 
             def still_asked() -> None:
-                """The backend has asked the service all it needs, which took a moment: the user may have answered."""
+                """The backend has asked the service all it needs, which took a moment: the user may have answered, or
+                stopped it."""
                 try:
                     self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
                 except RPCError as e:
@@ -6003,7 +6279,7 @@ class AgentRunner:
                 mid = self.app.send_as_user(
                     run["chat_id"], body, reply_to or None, root or None, to_chat=to_chat,
                     client_id=client_id, source=src, gate_checked=True,
-                    before_send=still_asked if final and run.get("kind") == "auto" else None, **extra
+                    before_send=still_asked if final else None, **extra
                 )
                 chat = self.store.get_chat(run["chat_id"])
                 self.app.record_sent(run["chat_id"], body, str(mid or ""), reply_to=reply_to, root=root,
@@ -6033,7 +6309,7 @@ class AgentRunner:
             if final:
                 self._check_final_request(run["chat_id"], run["request_id"], epoch)
                 self._still_ours(run)
-            if self._is_bound(run) and (final or key.startswith("agent:%s:progress:" % run["id"])):
+            if final or (self._is_bound(run) and key.startswith("agent:%s:progress:" % run["id"])):
                 self._check_reply_state(self.store.run_get(run["id"]) or dict(run, state="stopped"))
             self._reject_recalled(run["chat_id"], run["request_id"])
             if not self._remember_post(body, run):
@@ -6091,6 +6367,24 @@ class AgentRunner:
         if self._gone(run["id"]):
             raise RPCError("换了%s账号，这个 /agent 请求是之前那个账号的，不再以你的身份发出" % self.app.platform.name)
 
+    def _send_when_reachable(self, patience: float, run: dict, *args, **kw) -> dict:
+        """_send; a refusal that says only that the service could not be asked something before the message was handed
+        over (SendRejected.unsent, a request whose recall could not be checked) is tried again for up to patience
+        seconds: on a network that loses packets one lost read must not cost the answer. Nothing whose outcome is in
+        doubt is ever tried again."""
+        until, wait = time.monotonic() + patience, 2.0
+        while True:
+            try:
+                return self._send(run, *args, **kw)
+            except RPCError as e:
+                left = until - time.monotonic()
+                if not (getattr(e, "unsent", False) or e.code == "recall_unverified") or left <= 0:
+                    raise
+                log.info("/agent %s: not sent yet (%s): tried again shortly", run["id"], e.code or "error")
+                if self._stop.wait(min(wait, left)):
+                    raise
+                wait = min(wait * 2, 20.0)
+
     def _post_once(self, run: dict, key: str, text: str, reply_to: str = "", root: str = "", to_chat: bool = False,
                    model_effort: Optional[tuple] = None, *, final: bool = False, model: bool = False) -> str:
         """Send text (with the header / end mark) into the run's chat once per key; the new message's id, "" when it
@@ -6101,7 +6395,8 @@ class AgentRunner:
             return ""
         body = self.with_suffix(text, run, model_effort)
         try:
-            res = self._send(run, key, body, reply_to, root, to_chat, final=final, model=model)
+            res = self._send_when_reachable(self.app.timing.agent_hub_wait if final else 0.0, run, key, body, reply_to,
+                                            root, to_chat, final=final, model=model)
             return str(res.get("message_ref") or "")
         except RPCError as e:
             if e.code != "request_recalled":
@@ -6522,7 +6817,8 @@ class AgentRunner:
                     else:
                         at_note = "；at 没有生效（正文里的「@名字」被 AI 标记行改掉了），发出的是普通文字"
                 try:
-                    res = self._send(cur, key, body, mentions=mentions, final=True, model=True, **self._where(cur))
+                    res = self._send_when_reachable(REPLY_PATIENCE, cur, key, body, mentions=mentions, final=True,
+                                                    model=True, **self._where(cur))
                 except RPCError as e:
                     # An external backend checks an @ against the group's members before anything goes out (a list it
                     # could not read whole, two members of one name, the name written twice). The @ of the asker is
@@ -6536,7 +6832,8 @@ class AgentRunner:
                     log.info("自动代答: sent without the @ of its asker (%s)", e.code)
                     body = self._marked(text, cur, me, cleaned=cleaned)[0]
                     at_note = "；没有 @ 提问人（@ 的核验没有通过）"
-                    res = self._send(cur, key, body, final=True, model=True, **self._where(cur))
+                    res = self._send_when_reachable(REPLY_PATIENCE, cur, key, body, final=True, model=True,
+                                                    **self._where(cur))
             sent_id = str(res.get("message_ref") or "")
             went = True
         except RPCError:

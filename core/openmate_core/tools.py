@@ -609,7 +609,13 @@ def _messages_read(app, a: dict, epoch: int, *, snap_acct: Optional[str] = None,
     if filtered:
         rows, more, scanned = _scan(app, chat_id, thread, place, since, until, words, limit, epoch)
     elif thread:
-        rows = app.store.thread_messages(chat_id, thread, limit)
+        till = _thread_place(app, chat_id, thread, place)
+        rows = app.store.thread_messages(chat_id, thread, limit + 1, by_time=True, before=till)
+        if till is not None and len(rows) <= limit and app.fill_thread_back(chat_id, thread, till[0], limit, epoch):
+            rows = app.store.thread_messages(chat_id, thread, limit + 1, by_time=True, before=till)
+        if len(rows) > limit:
+            rows = rows[-limit:]
+            older = _thread_before(rows[0])
     else:
         page = app.read_history_page(chat_id, place, limit, epoch)
         rows = page.rows
@@ -688,6 +694,22 @@ def _filter_words(app, since: Optional[float], until: Optional[float], query: An
     return "，".join(bits)
 
 
+def _thread_before(r: dict) -> str:
+    """The `before` of what a thread holds before this message: by when it was said (many share a place in the chat)."""
+    return paging.Place(0, 0, float(r.get("at") or 0) or float(r.get("received") or 0), int(r["seq"])).text()
+
+
+def _thread_place(app, chat_id: str, thread: str, place: Optional[paging.Place]) -> Optional[Tuple[float, int]]:
+    """(at, seq) of the message a thread's `before` names; one handed out before they went by time names a place."""
+    if place is None:
+        return None
+    if place.at is not None:
+        return place.at, place.at_seq
+    older = [r for r in app.store.thread_messages(chat_id, thread, SCAN_MOST)
+             if (r["position"], r["seq"]) < (place.position, place.seq)]
+    return max(((float(r.get("at") or 0), int(r["seq"]) + 1) for r in older), default=(0.0, 0))
+
+
 def _scan(app, chat_id: str, thread: str, place: Optional[paging.Place], since: Optional[float], until: Optional[float],
           words: List[str], limit: int, epoch: Optional[int] = None):
     """The newest limit messages that fit, oldest first, looking back from place (the store first, then older
@@ -702,15 +724,12 @@ def _scan(app, chat_id: str, thread: str, place: Optional[paging.Place], since: 
         return all(w in hay for w in words)
 
     if thread:
-        rows = [r for r in app.store.thread_messages(chat_id, thread, SCAN_MOST)
-                if place is None or (r["position"], r["seq"]) < (place.position, place.seq)]
+        rows = app.store.thread_messages(chat_id, thread, SCAN_MOST, by_time=True,
+                                         before=_thread_place(app, chat_id, thread, place))
         hits = [r for r in rows if fits(r)]
         more = ""
         if len(hits) > limit:
-            pos, seq = hits[-limit]["position"], hits[-limit]["seq"]
-            # its replies may have no place of their own in the chat, the same position for all: then the row says which
-            shared = sum(1 for r in rows if r["position"] == pos) > 1
-            more = "更早的符合消息：before=%s" % paging.Place(pos, seq if shared else 0).text()
+            more = "更早的符合消息：before=%s" % _thread_before(hits[-limit])
         return hits[-limit:], more, len(rows)
     topic = bool((app.store.get_chat(chat_id) or {}).get("topic"))
     # a thread's reply may stand at another message's position (or at none): its time says nothing of what comes next

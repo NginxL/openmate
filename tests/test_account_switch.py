@@ -442,7 +442,7 @@ class NamesAndChatsAcrossSwitchTest(unittest.TestCase):
         self.assertEqual(reading.out.get("result"), [])
         self.assertEqual(app.store.name("user_example_named"), "", "a name A's message carried, in the other's store")
         self.assertEqual(app.store.name("user_example_d"), "", "a name looked up for A, in the other's store")
-        self.assertNotIn("user_example_d", app._names, "a name looked up for A, in the names the next one uses")
+        self.assertNotIn(("", "user_example_d"), app._names, "a name looked up for A, in the names the next one uses")
         # the other account's next message from that person, without a name: its own service is asked
         nxt = Message(id="msg_example_b_next", chat_id=OWN, position=5, sender_id="user_example_d", sender_name="",
                       text="另一个账号收到的消息", at=time.time())
@@ -468,7 +468,7 @@ class NamesAndChatsAcrossSwitchTest(unittest.TestCase):
         reading.join(5)
         self.assertEqual(len(reading.out.get("result") or []), 2)
         self.assertEqual(app.store.name("user_example_u"), "新名字", "an older read put back the name before")
-        self.assertEqual(app._names.get("user_example_u"), "新名字")
+        self.assertEqual(app._names.get(("", "user_example_u")), "新名字")
 
     def test_a_name_learnt_while_the_same_one_was_asked_stays(self):
         h = signed_in(self)  # one account
@@ -485,7 +485,7 @@ class NamesAndChatsAcrossSwitchTest(unittest.TestCase):
         held.go.set()
         reading.join(5)
         self.assertEqual(app.store.name("user_example_w"), "新名字", "the name asked before put back the old one")
-        self.assertEqual(app._names.get("user_example_w"), "新名字")
+        self.assertEqual(app._names.get(("", "user_example_w")), "新名字")
         self.assertEqual(app.store.message("chat_example_team", unnamed.id)["sender_name"], "新名字")
 
     def test_a_chat_asked_about_across_the_switch_says_so(self):

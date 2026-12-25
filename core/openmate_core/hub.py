@@ -135,6 +135,8 @@ class HubAPI:
         if host in _LOOPBACK:  # the hub on this machine: never through a proxy
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
+        self.answered_at = 0.0  # when the hub last answered a request with a result (the wall clock: it goes on asleep)
+        self.home = ""  # the assistant's computer as the hub last said (placement asks again behind the start it is for)
 
     @property
     def available(self) -> bool:
@@ -142,6 +144,15 @@ class HubAPI:
 
     def request(self, method: str, path: str, body: Optional[dict] = None, query: Optional[Dict[str, Any]] = None,
                 timeout: Optional[float] = None, op_id: str = "") -> Any:
+        try:
+            return self._request(method, path, body, query, timeout, op_id)
+        except HubError as e:
+            if not 400 <= e.status < 500:
+                self.answered_at = 0.0  # it is not all well with it: asked whether it is there before the next start
+            raise
+
+    def _request(self, method: str, path: str, body: Optional[dict], query: Optional[Dict[str, Any]],
+                 timeout: Optional[float], op_id: str) -> Any:
         if not self.available:
             raise HubError(0, "没有 Persona hub 的地址或令牌")
         url = self.base + path
@@ -201,6 +212,7 @@ class HubAPI:
             refused = isinstance(cause, (ConnectionRefusedError, socket.gaierror))  # not connected: nothing was sent
             raise HubError(0, "连不上 Persona hub（%s）" % type(cause).__name__, NOT_CONNECTED if refused else NETWORK,
                            timed_out=isinstance(cause, (socket.timeout, TimeoutError)))
+        self.answered_at = time.time()
         if not raw:
             return {}
         try:
@@ -269,7 +281,8 @@ class HubAPI:
         """The computer the assistant runs on (assistant.ask): where a conversation started without a machine goes."""
         doc = self.request("GET", "/api/v1/assistant", timeout=timeout)
         a = (doc.get("assistant") if isinstance(doc, dict) and isinstance(doc.get("assistant"), dict) else doc) or {}
-        return str(a.get("machine_id") or "") if isinstance(a, dict) else ""
+        self.home = str(a.get("machine_id") or "") if isinstance(a, dict) else ""
+        return self.home
 
     def machines(self, timeout: float = 10.0) -> List[dict]:
         """The user's computers (machines.read), in their configured order."""

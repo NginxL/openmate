@@ -140,6 +140,12 @@ TAIL_SWEEP_WAIT = 300.0  # a chat a sweep could not read waits this long before 
 MISSED = "missed_ats"  # meta: @s a catch-up read in that 自动代答 never saw, waiting to be told (_missed_flush)
 UNFINISHED = "catchup_unfinished"  # meta: the chats a catch-up not over read part way, bounds and cursor (_keep_unfinished)
 MISSED_AT_EVERY = 3600.0  # one notice of them an hour at most
+SIGNED_OUT_WAIT = 5.0  # a local service whose own client is signed out for now is asked again this often at least
+FULL_ROUND_EVERY = 6  # rounds of reading back (tail_sweep apart) from one that reads every recent chat and thread to the next
+THREADS_A_ROUND = 10  # the newest threads one in between reads
+THREADS_TOGETHER = 1.0  # seconds a changed thread waits for others said with it
+CHATS_AT_ONCE = 20  # chats of the list written in one transaction
+OWED_CHATS_A_ROUND = 5  # chats a read failed for that are not among the recent ones any more
 OWED_THREADS_A_ROUND = 10  # threads a read failed for, tried again beside a round's most recent ones
 MISSED_MOST = 200  # kept at most
 MISSED_TRIES = 3  # a notice the hub did not deliver is tried this many times, then let go
@@ -269,6 +275,12 @@ class ConnectorApp:
         self._switching = False  # True while switching backends: freezes in-flight/new writes
         self.backend_generation = 0
         self._reconcile_mu = threading.Lock()
+        self._reconcile_lock = threading.Lock()  # held through a round: two at once asked the service everything twice
+        self._reconcile_full = False  # the next round reads everything
+        self._reconcile_rounds = 0
+        self._full_round_at = -1.0  # when the last round that reads everything began (time.monotonic)
+        self._threads_due: Dict[Tuple[str, str], None] = {}  # threads said to have changed, still to be read
+        self._threads_running = False
         self._reconcile_running = False
         self._reconcile_pending = False
         self.account: Optional[Account] = None
@@ -347,7 +359,7 @@ class ConnectorApp:
         self._aux_stop = threading.Event()  # independent stop signal for spill & backend-retention sweeps
         self.reaction_archive = archive_reactions.ReactionArchive(self)  # (Platform.archive_reactions only)
         self._inflight: set = set()
-        self._names: Dict[str, str] = {}
+        self._names: Dict[Tuple[str, str], str] = {}  # (the chat where names are its own, else "", user id) → name
         self.changed: Optional[Changed] = None
         self.agent: Optional[AgentRunner] = None
         self.channel: Optional[ChannelBridge] = None  # Persona's 渠道 (channel.py), made at the start with the agent
@@ -534,6 +546,7 @@ class ConnectorApp:
                 self.backend.on_history_checked = self.ingest_checked
                 self.backend.on_projection_update = self._projection_update_from_backend
                 self.backend.on_resync_required = self._on_resync_required
+                self.backend.on_threads_changed = self._on_threads_changed
                 self.backend.on_people_kinds = self._people_kinds_from_backend
                 self.backend.on_chat_gone = self._chat_gone
                 self.backend.on_doc_mention = self._doc_mention
@@ -1071,7 +1084,10 @@ class ConnectorApp:
     def _history_for_account(self, msgs: list, account: str) -> None:
         """History the adapter says is this account's: kept only while it is the one signed in here."""
         try:
-            self.ingest(list(msgs), live=False, account=account)
+            epoch = self.account_epoch()
+            new = self.ingest(list(msgs), live=False, account=account, epoch=epoch)
+            if new and self.store.meta_get("initial_history_done") == "1":
+                self._missed_note(new, time.time(), epoch)  # an @ that came while this was away: 自动代答 never saw it
         except Exception:
             if not self.closing.is_set():
                 log.exception("the adapter's history could not be kept")
@@ -1637,7 +1653,7 @@ class ConnectorApp:
                         self._set_link(gen, kind, e.message)
                         self._recheck_over(marker)  # a link down now; the next restore still checks the account
                         marker = None
-                        stop.wait(backoff)
+                        self._rest(stop, min(backoff, SIGNED_OUT_WAIT) if e.kind == "hub_signed_out" else backoff)
                         backoff = min(backoff * 2, t.backoff_max)
                         continue
                     except Exception:
@@ -1645,7 +1661,7 @@ class ConnectorApp:
                         self._set_link(gen, "down", "恢复登录时出错")
                         self._recheck_over(marker)
                         marker = None
-                        stop.wait(backoff)
+                        self._rest(stop, backoff)
                         backoff = min(backoff * 2, t.backoff_max)
                         continue
                 self._set_link(gen, "connecting")
@@ -1695,11 +1711,22 @@ class ConnectorApp:
                 if expired:
                     return
                 self._set_link(gen, kind, reason)
-                stop.wait(backoff)
+                self._rest(stop, backoff)
                 backoff = min(backoff * 2, t.backoff_max)
         finally:
             self.restored.set()  # taken above, or given up (an expired sign-in, another link's now)
             self._recheck_over(marker)
+
+    @staticmethod
+    def _rest(stop: threading.Event, seconds: float) -> None:
+        """Wait before the next try to connect; no longer once this computer slept meanwhile (its clock went on, the
+        program did not): awake for a few seconds only, it would be asleep again before the wait was over."""
+        wall, ran = time.time(), time.monotonic()
+        while not stop.is_set():
+            left = seconds - (time.monotonic() - ran)
+            if left <= 0 or (time.time() - wall) - (time.monotonic() - ran) > 10.0:
+                return
+            stop.wait(min(left, 1.0))
 
     @staticmethod
     def _drop_restore(ready) -> None:
@@ -2530,7 +2557,8 @@ class ConnectorApp:
     def _catch_up(self, gen: int, link: int, resume: bool) -> None:
         if getattr(self.backend, "reconcile_provider", False):
             try:
-                self.reconcile_now(gen=gen, epoch=self.account_epoch(), include_audit=True)
+                with self._reconcile_lock:
+                    self.reconcile_now(gen=gen, epoch=self.account_epoch(), include_audit=True)
             except CredentialsExpired as e:
                 self._set_link(gen, "expired", e.message)
             except Exception:
@@ -3245,23 +3273,100 @@ class ConnectorApp:
     def _on_resync_required(self, reason: str = "") -> None:
         """Called by an external event stream on resync_required: schedule full three-chain reconcile (live=False)."""
         log.info("external stream requested resync (%s)", reason or "unspecified")
-        self._reconcile_soon()
+        if reason == "upstream_reconnected":
+            return  # the link that came up with it reads everything back already (_catch_up): once, not twice at once
+        self._reconcile_soon(full=True)
 
-    def _reconcile_soon(self) -> None:
+    def _newest_place(self, chat: Chat) -> int:
+        """The position of the chat's newest message as the list of chats tells it: itself, or by the message's id when
+        that one is stored. 0 when it cannot be told. (Stored is not enough: a push may have come past a gap.)"""
+        if chat.last_position:
+            return int(chat.last_position)
+        row = self.store.message(chat.id, chat.last_message_id) if chat.last_message_id else None
+        return int(row["position"]) if row is not None else 0
+
+    def _on_threads_changed(self, targets: List[Tuple[str, str]], unknown: Sequence[str] = ()) -> None:
+        """The external stream says these threads ((chat id, root id); unknown: root ids alone) have something new:
+        they are read, a moment later and each once however often it is said, never the whole of every chat."""
+        found = [(str(c), str(r)) for c, r in targets or () if c and r]
+        lost = False
+        for name in dict.fromkeys(str(r) for r in unknown or () if r):
+            place = self.store.thread_place(name) if self.store is not None else None
+            if place is not None:
+                found.append(place)
+            else:
+                lost = True
+        if lost:
+            self._reconcile_soon()  # which one it is cannot be told here: the newest are looked at
+        with self._reconcile_mu:
+            if self.closing.is_set() or not found:
+                return
+            self._threads_due.update(dict.fromkeys(found))
+            if self._threads_running:
+                return
+            self._threads_running = True
+            gen = self._gen
+        threading.Thread(target=self._read_threads_due, args=(gen,), name="openmate-threads", daemon=True).start()
+
+    def _read_threads_due(self, gen: int) -> None:
+        while True:
+            self.closing.wait(THREADS_TOGETHER)  # a burst says the same thread several times
+            with self._reconcile_mu:
+                due, self._threads_due = list(self._threads_due), {}
+                if not due or self.closing.is_set():
+                    self._threads_running = False
+                    return
+            try:
+                epoch = self.account_epoch()
+                self._owe_threads(due, epoch)
+                with self._reconcile_lock:
+                    for i in range(0, len(due), 50):
+                        self.reconcile_now(gen=gen, epoch=epoch, include_audit=False, only_threads=due[i:i + 50])
+            except CredentialsExpired as e:
+                self._set_link(gen, "expired", e.message)
+            except Exception:
+                if not self.closing.is_set():
+                    log.exception("reading the threads that changed failed")
+
+    def _owe_threads(self, threads: List[Tuple[str, str]], epoch: int) -> None:
+        """Written down before they are read: one that cannot be now (the link, a restart) is read by a later round,
+        though the store holds nothing of it yet that would name it."""
+        bid = self._backend_id()
+        with self.owned(epoch) as ok:
+            if not ok:
+                return
+            owner, now = self.store.meta_get("account_id") or self._owner, time.time()
+            for chat_id, root_id in threads:
+                scope = "%s:%s" % (chat_id, root_id)
+                left = dict((self.store.sync_state_get(bid, owner, "chat_thread", scope) or {}).get("cursor") or {})
+                left.update({"owed": True, "asked": now})
+                left.setdefault("reason", "fetch_failed")
+                self.store.sync_state_set(bid, owner, "chat_thread", scope, cursor=left, now=now)
+
+    def _reconcile_soon(self, full: bool = False) -> None:
+        """A round of reading back what the service has and the store lacks, on its own thread. full: every recent chat
+        and thread; else those with something new, and everything each FULL_ROUND_EVERY rounds."""
         with self._reconcile_mu:
             if self.closing.is_set():
                 return
+            self._reconcile_full = self._reconcile_full or full
             if self._reconcile_running:
                 self._reconcile_pending = True
                 return
             self._reconcile_running = True
-            gen = self._gen
+            gen, asked = self._gen, time.monotonic()
 
         def run():
-            cur_gen = gen
+            cur_gen, since = gen, asked
             while True:
                 try:
-                    self.reconcile_now(gen=cur_gen, epoch=self.account_epoch(), include_audit=True)
+                    with self._reconcile_lock:  # never beside a catch-up's
+                        with self._reconcile_mu:
+                            self._reconcile_rounds += 1
+                            whole = self._reconcile_full or self._reconcile_rounds % FULL_ROUND_EVERY == 1
+                            self._reconcile_full = False
+                        if self._full_round_at < since:  # (else one that read everything began since this was asked for)
+                            self.reconcile_now(gen=cur_gen, epoch=self.account_epoch(), include_audit=True, full=whole)
                 except CredentialsExpired as e:
                     self._set_link(cur_gen, "expired", e.message)
                 except Exception:
@@ -3270,7 +3375,7 @@ class ConnectorApp:
                 with self._reconcile_mu:
                     if self._reconcile_pending and not self.closing.is_set():
                         self._reconcile_pending = False
-                        cur_gen = self._gen
+                        cur_gen, since = self._gen, time.monotonic()
                         continue
                     self._reconcile_running = False
                     return
@@ -3287,11 +3392,15 @@ class ConnectorApp:
         thread_limit: int = 50,
         audit_chat_limit: int = 20,
         audit_msg_limit: int = 50,
+        full: bool = True,
+        only_threads: Optional[List[Tuple[str, str]]] = None,
     ) -> dict:
         """Unified three-chain reconcile (live=False) driven by core:
         Chain 1 (chat_main): main-stream paged watermarks with overlap, advancing only after confirmed ingest + sync_state=='ready'.
         Chain 2 (chat_thread): active/known threads paged independently by thread_position watermark.
-        Chain 3 (audit): periodic recall/edit/metadata verification within bounded budget."""
+        Chain 3 (audit): periodic recall/edit/metadata verification within bounded budget.
+        Not full: a chat whose newest message (as the list says it) is in already is not read, and of the threads the
+        newest THREADS_A_ROUND. only_threads: those threads alone."""
         stats = {"chats": 0, "main_stored": 0, "threads": 0, "thread_stored": 0, "audited_msgs": 0, "recalled": 0, "owed": 0}
         if self.store is None or self.backend is None or self.closing.is_set():
             return stats
@@ -3305,14 +3414,21 @@ class ConnectorApp:
         t = self.timing
         overlap = 5
 
+        link = self._catchup_link  # a round of a link that went down ends: the next link's reads what it did not
+
         def still_valid() -> bool:
-            return not self.closing.is_set() and self.owns(epoch) and gen == self._gen
+            return (not self.closing.is_set() and self.owns(epoch) and gen == self._gen and link == self._catchup_link)
+
+        if full and only_threads is None:
+            self._full_round_at = time.monotonic()
+        missed: List[dict] = []  # what came in and no push brought (_missed_note)
+        first = self.store.sync_state_get(bid, owner, "global", "") is None  # (its history is no gap)
 
         # ---- Chain 1: main stream ----
         chats: List[Chat] = []
         cursor: Optional[str] = None
         seen_cursors = set()
-        while len(chats) < chat_limit and still_valid():
+        while only_threads is None and len(chats) < chat_limit and still_valid():
             page = self.backend.recent_chats_page(min(100, chat_limit - len(chats)), cursor)
             if page is None:
                 chats = self.backend.recent_chats(chat_limit)[:chat_limit]
@@ -3322,20 +3438,30 @@ class ConnectorApp:
                 break
             seen_cursors.add(page.cursor)
             cursor = page.cursor
-        with self.owned(epoch) as ok:
-            if not ok:
-                return stats
-            for c in chats:
-                self.store.upsert_chat(c)
-                if getattr(self.backend, "archive_mute_fail_closed", False) and (c.kind or "group") == "group":
-                    mstate = "unknown" if not getattr(c, "muted_known", True) else ("muted" if c.muted else "normal")
-                    self.store.set_mute(c.id, mstate, owner)
+        said_mutes = getattr(self.backend, "archive_mute_fail_closed", False)
+        for i in range(0, len(chats), CHATS_AT_ONCE):  # (a new message waits for one part at most, not for the list)
+            part = chats[i:i + CHATS_AT_ONCE]
+            with self.owned(epoch) as ok:
+                if not ok:
+                    return stats
+                self.store.upsert_chats(part, {
+                    c.id: "unknown" if not getattr(c, "muted_known", True) else "muted" if c.muted else "normal"
+                    for c in part if said_mutes and (c.kind or "group") == "group"}, owner)
 
+        if only_threads is None:
+            # those a read failed for (or stopped in the middle of) that others pushed off the list since
+            listed = {c.id for c in chats}
+            chats += [Chat(id=cid, kind="group") for cid in self.store.owed_chats(bid, owner, now - 7 * 86400)
+                      if cid not in listed][:OWED_CHATS_A_ROUND]
         for chat in chats:
             if not still_valid():
                 return stats
             st = self.store.sync_state_get(bid, owner, "chat_main", chat.id) or {}
             prev_wm = int(st.get("watermark_pos") or 0)
+            if (not full and prev_wm > 0 and not (st.get("cursor") or {}).get("owed")
+                    and 0 < self._newest_place(chat) <= prev_wm):
+                stats["unchanged"] = stats.get("unchanged", 0) + 1
+                continue
             target_floor = max(1, prev_wm - overlap) if prev_wm > 0 else 0
             before: Optional[int] = None
             highest_pos = prev_wm
@@ -3344,7 +3470,7 @@ class ConnectorApp:
             left = st.get("cursor") or {}
             gap_top, gap_next = int(left.get("top") or 0), int(left.get("next") or 0)
             sync_ready = True
-            covered = prev_wm == 0
+            covered = False  # (one never read before is read back to the Inbox window, over several rounds if it must)
             pages_read = 0
             failed_chat = False
             while pages_read < max(1, t.catchup_pages) and still_valid():
@@ -3371,6 +3497,7 @@ class ConnectorApp:
                 if not res.accepted:
                     return stats
                 stats["main_stored"] += res.stored_count
+                missed.extend(res.new_rows)
                 if res.max_main_pos > highest_pos:
                     highest_pos = res.max_main_pos
                 if not hp.get("has_older"):
@@ -3424,12 +3551,15 @@ class ConnectorApp:
         # ---- Chain 2: active & known threads ----
         thread_targets: List[Tuple[str, str]] = []
         seen_threads = set()
-        for pair in self.store.recent_active_threads(now - 7 * 86400, limit=thread_limit):
+        if not full:
+            thread_limit = min(thread_limit, THREADS_A_ROUND)
+        for pair in (self.store.recent_active_threads(now - 7 * 86400, limit=thread_limit) if only_threads is None
+                     else only_threads):
             if pair not in seen_threads:
                 seen_threads.add(pair)
                 thread_targets.append(pair)
         try:
-            extra_threads = self.backend.active_thread_targets() or []
+            extra_threads = (self.backend.active_thread_targets() or []) if only_threads is None else []
         except CredentialsExpired:
             raise
         except BackendError:
@@ -3442,15 +3572,20 @@ class ConnectorApp:
                     thread_targets.append(key_pair)
 
         # first those a read failed for: once others are more recent, nothing else would come back to them
-        owed_threads = self.store.owed_threads(bid, owner, now - 7 * 86400, limit=OWED_THREADS_A_ROUND)
+        owed_threads = (self.store.owed_threads(bid, owner, now - 7 * 86400, limit=OWED_THREADS_A_ROUND)
+                        if only_threads is None else [])
         for chat_id, root_id in owed_threads + [p for p in thread_targets[:thread_limit] if p not in owed_threads]:
             if not still_valid():
                 return stats
             scope_id = "%s:%s" % (chat_id, root_id)
             st = self.store.sync_state_get(bid, owner, "chat_thread", scope_id) or {}
+            began = time.time()
             prev_twm = int(st.get("watermark_pos") or 0)
             highest_tpos = prev_twm
             before_tp: Optional[int] = None
+            # as for a chat: the gap the last round's pages did not get through is gone on with from where it stopped
+            left = st.get("cursor") or {}
+            gap_top, gap_next = int(left.get("top") or 0), int(left.get("next") or 0)
             t_pages = 0
             t_ok = True
             thread_complete = False
@@ -3469,16 +3604,22 @@ class ConnectorApp:
                         thread_complete = True
                         break
                     tp = {"root": None, "items": replies, "has_older": False}
+                if str(tp.get("sync_state") or "ready") != "ready":
+                    t_ok = False  # what the external service had kept, not what the thread holds now: read again later
                 batch: List[Message] = []
                 root_msg = tp.get("root")
                 if isinstance(root_msg, Message):
                     batch.append(root_msg)
                 t_items = [m for m in (tp.get("items") or []) if isinstance(m, Message) and m.id != root_id]
                 batch.extend(t_items)
-                res = self.ingest_checked(batch, live=False, epoch=epoch, thread_history=True, origin="history_backfill")
+                res = self.ingest_checked(batch, live=False, epoch=epoch, catchup=True, thread_history=True,
+                                          origin="history_backfill")
                 if not res.accepted:
                     return stats
                 stats["thread_stored"] += res.stored_count
+                missed.extend(res.new_rows)
+                if not t_ok:
+                    break
                 if res.max_thread_pos > highest_tpos:
                     highest_tpos = res.max_thread_pos
                 t_positions = [int(m.thread_position) for m in t_items if isinstance(m.thread_position, int) and m.thread_position > 0]
@@ -3495,25 +3636,35 @@ class ConnectorApp:
                 if before_tp is not None and oldest_tp >= before_tp:
                     # Cursor stalled without reaching older replies: mark owed instead of advancing watermark.
                     break
-                before_tp = oldest_tp
-            if t_ok and thread_complete:
-                stats["threads"] += 1
-                self.store.sync_state_set(
-                    bid, owner, "chat_thread", scope_id,
-                    watermark_pos=highest_tpos,
-                    watermark_at=now,
-                    cursor={"owed": False},
-                    now=now,
-                )
-            else:
-                stats["owed"] += 1
-                self.store.sync_state_set(
-                    bid, owner, "chat_thread", scope_id,
-                    watermark_pos=prev_twm,
-                    watermark_at=float(st.get("watermark_at") or 0),
-                    cursor={"owed": True, "reason": "fetch_failed" if not t_ok else "incomplete"},
-                    now=now,
-                )
+                before_tp = gap_next if gap_next and gap_next < oldest_tp <= max(1, gap_top - 2) else oldest_tp
+            with self.owned(epoch) as ok:  # (as in _owe_threads: neither writes over what the other just did)
+                if not ok:
+                    return stats
+                # said to have something new since this read began (_owe_threads): that is still to be read
+                asked = ((self.store.sync_state_get(bid, owner, "chat_thread", scope_id) or {}).get("cursor")
+                         or {}).get("asked")
+                if t_ok and thread_complete and float(asked or 0) < began:
+                    stats["threads"] += 1
+                    self.store.sync_state_set(
+                        bid, owner, "chat_thread", scope_id,
+                        watermark_pos=highest_tpos,
+                        watermark_at=now,
+                        cursor={"owed": False},
+                        now=now,
+                    )
+                else:
+                    stats["owed"] += 1
+                    self.store.sync_state_set(
+                        bid, owner, "chat_thread", scope_id,
+                        watermark_pos=prev_twm,
+                        watermark_at=float(st.get("watermark_at") or 0),
+                        cursor=dict({"owed": True,
+                                     "reason": "fetch_failed" if not t_ok or thread_complete else "incomplete"},
+                                    **({"asked": asked} if asked else {}),
+                                    **({"top": highest_tpos, "next": before_tp} if t_ok and before_tp
+                                       else {"top": gap_top, "next": gap_next} if gap_next else {})),
+                        now=now,
+                    )
 
         # ---- Chain 3: periodic audit (recalls, edits, conversation metadata) ----
         if include_audit and still_valid():
@@ -3581,8 +3732,12 @@ class ConnectorApp:
                     now=now,
                 )
 
-        self.store.sync_state_set(bid, owner, "global", "", watermark_at=now, cursor={"stats": stats}, now=now)
-        self.last_sync = now
+        if not first and any(r.get("at_me") for r in missed):
+            self._missed_note(missed, now, epoch)  # an @ no push brought: 自动代答 never saw it, so the user is told
+            self._missed_flush()
+        if only_threads is None:
+            self.store.sync_state_set(bid, owner, "global", "", watermark_at=now, cursor={"stats": stats}, now=now)
+            self.last_sync = now
         if stats["main_stored"] or stats["thread_stored"] or stats["recalled"]:
             self.mark_changed("inbox", "chats")
         return stats
@@ -3641,18 +3796,21 @@ class ConnectorApp:
                 except Exception:
                     log.exception("chat_info failed")
         me = self.account
+        per_chat = bool(getattr(self.backend, "names_per_chat", False))  # a person has another name in each group
+        where = lambda m: m.chat_id if per_chat else ""  # noqa: E731
 
         def learn(m: Message, looked_up: bool = False) -> bool:
             """A name, as it is learnt (a newer one learnt meanwhile is not undone later). looked_up: asked of the
             service because none was known; one learnt while it was asked is newer, and the message takes it."""
             with self.owned(epoch, account) as ok:
                 if ok:
-                    newer = self._names.get(m.sender_id) if looked_up else None
+                    key = (where(m), m.sender_id)
+                    newer = self._names.get(key) if looked_up else None
                     if newer:
                         m.sender_name = newer
                     else:
-                        self._names[m.sender_id] = m.sender_name
-                        self.store.put_name(m.sender_id, m.sender_name)
+                        self._names[key] = m.sender_name
+                        self.store.put_name(m.sender_id, m.sender_name, where(m))
                 return ok
         for m in msgs:
             if m.mine:
@@ -3662,10 +3820,11 @@ class ConnectorApp:
             if not m.sender_id:
                 continue
             if m.sender_name:
-                if self._names.get(m.sender_id) != m.sender_name and not learn(m):
+                if self._names.get((where(m), m.sender_id)) != m.sender_name and not learn(m):
                     return stale()
                 continue
-            m.sender_name = self._names.get(m.sender_id) or self.store.name(m.sender_id, m.chat_id)
+            m.sender_name = (self._names.get((where(m), m.sender_id))
+                             or self.store.name(m.sender_id, m.chat_id, here_only=per_chat))
             if not m.sender_name and self.backend is not None:
                 try:
                     m.sender_name = self.backend.user_name(m.sender_id, m.chat_id) or ""
@@ -3678,6 +3837,8 @@ class ConnectorApp:
             if (m.type or "") != "SYSTEM" and (m.at or 0) > latest.get(m.chat_id, 0):
                 latest[m.chat_id] = float(m.at or 0)
         strict_origin = bool(getattr(self.backend, "strict_origin", False))
+        chat_ids = sorted({m.chat_id for m in msgs})
+        kept = self.store.chat_versions(chat_ids)
         with self.owned(epoch, account) as ok:
             if not ok:
                 return stale()
@@ -3701,8 +3862,9 @@ class ConnectorApp:
                 if own:
                     self.store.note_read_states({c: {"read_position": p} for c, p in own.items()},
                                                 self.store.meta_get("account_id"))
-        if new:
+        if new or self.store.chat_versions(chat_ids) != kept:  # (an edit, a recall: a kept line reads otherwise now)
             self.mark_changed("inbox", "chats")
+        if new:
             if live and self.agent is not None:
                 for row in new:
                     if strict_origin:
@@ -4238,7 +4400,9 @@ class ConnectorApp:
                 self.store.send_release(key)
                 status = getattr(e, "status", 0)  # only a status: a reason may quote the text
                 log.info("a %s send was refused, nothing went out%s", kind, " (HTTP %d)" % status if status else "")
-                raise RPCError("没有发出去：%s" % e.message)
+                refused = RPCError("没有发出去：%s" % e.message)
+                refused.unsent = getattr(e, "unsent", False) is True and getattr(e, "transient", True) is not False
+                raise refused
             except RPCError:
                 self.store.send_release(key)
                 raise
@@ -4382,7 +4546,8 @@ class ConnectorApp:
                 # Definite-failure HTTP status whitelist: HTTP 408 / 429 / 5xx / unknown statuses after dispatch
                 # MUST NEVER be downgraded to failed_definite (which would permit retries/resends).
                 definite_statuses = (0, 400, 401, 403, 404, 405, 409, 410, 413, 415, 422)
-                if status not in definite_statuses:
+                unsent = getattr(e, "unsent", False) is True  # a check before the write failed: nothing was handed over
+                if status not in definite_statuses and not unsent:
                     fin = self.store.write_journal_finish(
                         op_key, part_index, "uncertain",
                         http_status=status, error_code=code or ("HTTP_%d" % status),
@@ -4405,7 +4570,9 @@ class ConnectorApp:
                     mirror_legacy_key=mkey,
                 )
                 log.info("a %s write was refused, nothing went out%s", op_kind, " (HTTP %d)" % status if status else "")
-                raise RPCError("没有发出去：%s" % e.message, code or "rejected")
+                refused = RPCError("没有发出去：%s" % e.message, code or "rejected")
+                refused.unsent = unsent and getattr(e, "transient", True) is not False
+                raise refused
             except RPCError as e:
                 err_code = str(getattr(e, "code", "") or "RPC_ERROR")
                 j_st = "uncertain" if err_code == "uncertain" else "failed_definite"
@@ -4581,13 +4748,15 @@ class ConnectorApp:
         if client_id and self._accepts_kw(send_fn, "client_id", allow_var_kw=allow_var):
             extra["client_id"] = client_id
         if before_send is not None and self._accepts_kw(send_fn, "before_send", allow_var_kw=False):
-            extra["before_send"] = before_send
+            extra["before_send"], before_send = before_send, None
         sc = write_gate.current_scope(self)
         if sc.account_id and self._accepts_kw(send_fn, "expected_user", allow_var_kw=allow_var):
             extra["expected_user"] = sc.account_id
         if sc.tenant_id and self._accepts_kw(send_fn, "expected_tenant", allow_var_kw=allow_var):
             extra["expected_tenant"] = sc.tenant_id
         try:
+            if before_send is not None:  # (a backend that does not take it: right before it is handed the message)
+                before_send()
             mid = send_fn(chat_id, text, reply_to or None, root or None, **extra)
         except SendRejected:
             if self.channel is not None:
@@ -5209,6 +5378,10 @@ class ConnectorApp:
         out.sort(key=lambda m: (m.at, m.id))
         return out
 
+    def caught_up(self) -> bool:
+        """The read back that follows each link-up is done: what the store holds of a chat goes up to its newest."""
+        return self._catchup_done.is_set()
+
     def fill_older(self, chat_id: str, before: Optional[int], want: int, epoch: Optional[int] = None) -> Optional[bool]:
         """Read older messages into the store. True at the start of history, None when the read is unavailable."""
         return self._fill_back(chat_id, before, want, epoch)[0]
@@ -5372,6 +5545,32 @@ class ConnectorApp:
         if new:
             log.info("a thread read back: %d message(s) new here", len(new))
         return len(new)
+
+    def fill_thread_back(self, chat_id: str, root_id: str, before: float, want: int,
+                         epoch: Optional[int] = None) -> int:
+        """Read a thread's older messages, said before `before`, from the service into the store: from its newest page
+        back until want of them came, FILL_ROUNDS pages at most; how many new ones came. History, never acted on."""
+        read = getattr(self.backend, "thread_history_page", None)
+        if read is None or not self.signed_in or self.link == "expired" or not chat_id or not root_id:
+            return 0
+        if epoch is None:
+            epoch = self.account_epoch()
+        came, older, at = 0, 0, None
+        try:
+            for _ in range(FILL_ROUNDS):
+                page = read(chat_id, root_id, before_thread_position=at, limit=100)
+                items = [m for m in (page or {}).get("items") or [] if isinstance(m, Message) and m.chat_id == chat_id]
+                if not items or not self.owns(epoch):
+                    break
+                came += len(self.ingest(items, live=False, epoch=epoch, thread_history=True))
+                older += sum(1 for m in items if 0 < float(m.at or 0) < before)
+                low = min((int(m.thread_position) for m in items if int(m.thread_position or 0) > 0), default=None)
+                if not page.get("has_older") or low is None or (at is not None and low >= at) or older > want:
+                    break
+                at = low
+        except BackendError as e:
+            log.info("a thread's older messages could not be read: %s", e.kind)
+        return came
 
     def chat_from_service(self, chat_id: str, epoch: Optional[int] = None) -> Optional[dict]:
         """A chat the store does not have: asked of the service (BackendError when it cannot say) and kept. epoch: the

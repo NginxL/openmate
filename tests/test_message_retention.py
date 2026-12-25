@@ -456,7 +456,7 @@ class ConnectorRetentionTest(unittest.TestCase):
         with patch.object(self.app.backend, "quoted_message", side_effect=BackendError("down", "unreachable")) as lookup:
             prompt = self.app.agent.build_prompt(run, row, None)
         self.assertTrue(prompt.endswith("check"))
-        self.assertNotIn("引用的消息", prompt)
+        self.assertIn("没能读到（消息 id=502）", prompt)  # …and says so, rather than leave "this one" to be guessed
         self.assertEqual([call.args for call in lookup.call_args_list], [(CHAT, "502"), (CHAT, "501")])
 
     def test_recalled_quote_is_not_used_as_prompt_context(self):

@@ -77,6 +77,7 @@ class Message:
     placement: str = ""
     same_as: str = ""
     text_after_mentions: Optional[str] = None
+    quote_part: str = ""  # the words of the quoted message (parent_id) its sender picked out, when only some; live-only
     edited: Optional[bool] = False
     #: the message as safe Markdown, for the thread page only ("" when it has no formatting: the page shows text).
     #: Commands, @s, the archive, quotes and models read text, as always. Stored.
@@ -300,10 +301,16 @@ class SignInRefused(CredentialsExpired):
 
 class SendRejected(BackendError):
     """A send that certainly did not go out (refused before anything was transmitted, or refused by the service). Any
-    other exception from send() is taken as "it may have gone out", and the core will never send it again."""
+    other exception from send() is taken as "it may have gone out", and the core will never send it again.
+    unsent: it was refused by a check of ours made before the write was handed over at all (the service could not be
+    asked something first, say): whatever status it carries, trying again cannot do it twice."""
 
-    def __init__(self, message: str, status: int = 0, *, code: str = ""):
+    unsent = False
+    transient = True  # …and what it failed with may pass (unsent only): False for a refusal, which would only come again
+
+    def __init__(self, message: str, status: int = 0, *, code: str = "", unsent: bool = False):
         super().__init__(message, "rejected")
+        self.unsent = bool(unsent)
         self.status = status  # the service's HTTP status when it refused (0: none), for the log
         self.code = str(code or "")
 

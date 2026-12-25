@@ -33,6 +33,8 @@ import logging
 import time
 from typing import Dict, List, Optional, Tuple
 
+from .ahead import Ahead
+
 log = logging.getLogger("openmate.placement")
 
 BUSY_LOAD_PER_CORE = 1.0
@@ -105,14 +107,50 @@ def _words(r: Reading, working: Optional[int] = None) -> str:
 def choose(hub, sticky: str = "", clock=time.monotonic) -> Tuple[str, str]:
     """(machine id to start on, "" for the assistant's own computer as before; why, for the log)."""
     deadline = clock() + BUDGET
+    # Read at once: one after the other they took two to three seconds of every new request. The assistant's computer
+    # is taken as the hub last said it (hub.home), its readings with it, and asked again meanwhile for the next one.
+    known = str(getattr(hub, "home", "") or "")
+    reads = Ahead()
+    reads.go("home", lambda: hub.assistant_machine(timeout=ASK_TIMEOUT))
+    reads.go("machines", lambda: hub.machines(timeout=ASK_TIMEOUT))
+    reads.go("working", lambda: hub.working_sessions(timeout=WORKING_TIMEOUT))
+    if known:
+        reads.go("metrics", lambda: hub.machine_metrics(known, timeout=ASK_TIMEOUT))
+    ahead: Dict[str, Optional[dict]] = {}
+
+    def working_counts() -> Optional[Dict[str, int]]:
+        try:
+            return reads.take("working")
+        except Exception:  # an older hub, no agents.read, a list too long, a slow hub: the other lines alone
+            return None
+
+    def busiest(mid: str, m: Optional[dict], counts: Optional[Dict[str, int]]) -> Optional[int]:
+        now_id = str((m or {}).get("machine_id") or "") or mid
+        return None if counts is None else max(counts.get(mid, 0), counts.get(now_id, 0))
+
+    working: Optional[Dict[str, int]] = None
+    counted = False
+    if known:
+        try:
+            ahead[known] = reads.take("metrics")
+        except Exception:
+            ahead[known] = None
+        r = reading(ahead[known]) if ahead[known] is not None else None
+        if r is not None and not sticky:
+            working, counted = working_counts(), True
+            n = busiest(known, ahead[known], working)
+            if not busy(r, n):
+                return "", "%s 不忙（%s）" % (known, _words(r, n))
     try:
-        home = hub.assistant_machine(timeout=ASK_TIMEOUT)
-        machines: List[dict] = hub.machines(timeout=ASK_TIMEOUT)
+        home = reads.take("home")
+        machines: List[dict] = reads.take("machines")
     except Exception as e:  # an older hub, or the extension without machines.read: where it always went
         return "", "读不到电脑列表（%s）：用助手所在的电脑" % (getattr(e, "code", "") or e.__class__.__name__)
     online = [str(m["id"]) for m in machines if m.get("online") and eligible(m)]
 
     def metrics(mid: str) -> Optional[dict]:
+        if ahead.get(mid) is not None:
+            return ahead[mid]
         left = deadline - clock()
         if left < 0.5:  # not worth asking: the budget is spent
             return None
@@ -124,15 +162,6 @@ def choose(hub, sticky: str = "", clock=time.monotonic) -> Tuple[str, str]:
     def read(mid: str) -> Optional[Reading]:
         m = metrics(mid)
         return reading(m) if m is not None else None
-
-    def working_counts() -> Optional[Dict[str, int]]:
-        left = deadline - clock()
-        if left < 0.5:
-            return None
-        try:
-            return hub.working_sessions(timeout=min(WORKING_TIMEOUT, left))
-        except Exception:  # an older hub, no agents.read, a list too long, a slow hub: the other lines alone
-            return None
 
     if not home:
         return "", "不知道助手在哪台电脑上：照旧交给 Persona"
@@ -152,12 +181,13 @@ def choose(hub, sticky: str = "", clock=time.monotonic) -> Tuple[str, str]:
     here = reading(home_m) if home_m is not None else None
     if here is None:
         return "", "%s 没有最近的负载读数（或不在线）：照旧用它" % home
-    working = working_counts()  # every computer's, one read: a computer missing from a read list has none working
+    if not counted:
+        working = working_counts()  # every computer's, one read: a computer missing from a read list has none working
 
     def at(mid: str) -> Optional[int]:
         return None if working is None else working.get(mid, 0)
 
-    here_working = None if working is None else max(working.get(home, 0), working.get(home_now or home, 0))
+    here_working = busiest(home, home_m, working)
     if not busy(here, here_working):
         return "", "%s 不忙（%s）" % (home, _words(here, here_working))
     best: Optional[Tuple[float, str, Reading]] = None

@@ -419,7 +419,8 @@ class FakeHubHTTP:
 
     def session_rows(self) -> List[dict]:
         with self.lock:
-            return [r for r in self.requests if r["method"] == "GET" and r["path"] == "/api/v1/sessions"]
+            return [r for r in self.requests if r["method"] == "GET" and r["path"] == "/api/v1/sessions"
+                    and (r.get("query") or {}).get("state") != "working"]  # (placement's count is no session's status)
 
     def interactions_asked(self) -> int:
         with self.lock:

@@ -352,6 +352,7 @@ class AfterAPrune(PagingBase):
                 store._tx(lambda db: [db.execute("DELETE FROM " + t) for t in ("messages", "meta")])
                 old = [self.main(p) for p in range(1, 402 if main_too else 301)] + [self.reply(1, 5), self.reply(2, 7)]
                 store.add_messages(old, from_history=True, now=now - 80 * day)
+                store._tx(lambda db: db.execute("UPDATE messages SET position = -3 WHERE root_id != ''"))  # as kept once
                 store.observe_message_retention(now - 200 * day)
                 store.prune_messages(30, now=now)
                 gone = {m.id for m in old} - {r["id"] for r in store.messages_before(C, None, 1000)}

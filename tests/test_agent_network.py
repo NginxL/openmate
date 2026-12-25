@@ -365,7 +365,7 @@ class StartNetworkTest(unittest.TestCase):
         h.http.start_doubts = [("assistant_in_doubt", False)]
         msg = ask(h, "/agent bus 掉线")
         self.assertIn("还没法确认", self.settle(h, msg, "failed")["error"])
-        self.assertTrue(any(r["path"] == "/api/v1/health" for r in h.http.requests))
+        h.app.hub.health()  # (the hub itself answers all the while)
         self.assertTrue(any(r["path"] == "/api/v1/assistant" for r in h.http.requests))
         self.assertEqual(list_lookups(h), [])
         self.assertEqual(len(h.http.starts()), 1)

@@ -1433,7 +1433,8 @@ class TimeoutRestartTest(unittest.TestCase):
         def broken():
             raise RuntimeError("the store cannot be read")
 
-        me = Mock(enabled=True, _stop=Stop(), _wake=Mock(wait=Mock(return_value=False)), _round=broken)
+        me = Mock(enabled=True, _stop=Stop(), _wake=Mock(wait=Mock(return_value=False)), _round=broken,
+                  _note_sleep=lambda *clocks: clocks)
         me.app.timing.agent_poll = 4.0
         with patch("openmate_core.agent.log"):
             AgentRunner._loop(me)  # returns once stopped; an OverflowError would come out of it
