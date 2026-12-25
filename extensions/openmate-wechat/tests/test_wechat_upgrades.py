@@ -680,6 +680,9 @@ class HealthAndWakeUpgradeTest(_HubHarnessBase):
         self.assertTrue(wait_until(lambda: self.hub.streams > before_streams, timeout=10))
         m2 = self.hub.message("wxid_friend", "重连后的消息")
         self.assertTrue(wait_until(lambda: h.app.store.message("wxid_friend", m2["serverId"]) is not None))
+        # The cursor moves after its message is kept: a "cursor" event of its own, saved, then acknowledged.
+        self.assertTrue(wait_until(lambda: b.health_snapshot()["hub_to_wechat"]["cursor_current"] >= 2),
+                        "the cursor never followed the second message")
 
         snap = b.health_snapshot(probe=True)
         self.assertEqual(snap["mode"], "hub")

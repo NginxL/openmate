@@ -679,15 +679,19 @@ class CoreFixesTest(unittest.TestCase):
         h = wechat(self, auto_reply_daily_most=1)
         h.app.store.autoreply_set(TEAM, True)
         m1 = h.world.push(TEAM, "user_example_b", "@示例用户 一", at_me=True)
-        running(h, m1)
-        for r in h.app.store.runs_in_chat(TEAM, 50):
-            r["state"] = "done"
-            h.app.store.run_put(r)
+        run = running(h, m1)
+        # ended as the agent does it: read again and written under the run's lock. The poller still writes this run
+        # (what it read of the conversation); without the lock its write puts "running" back, which is never pruned
+        with h.app.agent._lock(run["id"]):
+            cur = h.app.store.run_get(run["id"])
+            cur["state"] = "done"
+            h.app.store.run_put(cur)
         h.app.store.runs_prune(time.time() + 1, 0)  # every finished run gone
         self.assertEqual([r for r in h.app.store.runs_in_chat(TEAM, 50) if r.get("kind") == "auto"], [])
         self.assertEqual(h.app.agent.auto_used(TEAM), 1)
-        h.world.push(TEAM, "user_example_b", "@示例用户 二", at_me=True)
-        time.sleep(0.5)
+        with self.assertLogs("openmate.agent", "INFO") as logs:
+            h.world.push(TEAM, "user_example_b", "@示例用户 二", at_me=True)
+            wait_until(lambda: any("the day's most (1)" in r.getMessage() for r in logs.records), what="the refusal")
         self.assertEqual(h.app.agent.auto_used(TEAM), 1, "the day's most holds")
 
     def test_the_hourly_most_holds_for_two_at_once(self):

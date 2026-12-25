@@ -47,6 +47,39 @@ PNG_1PX = (
 )
 
 
+class _OwnedLock:
+    """A plain (non-reentrant) lock that also says whether the CALLING thread holds it. threading.Lock cannot: a failed
+    acquire(blocking=False) only says that some thread does."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        got = self._lock.acquire(blocking, timeout)
+        if got:
+            self._held.mine = True
+        return got
+
+    def release(self) -> None:
+        self._held.mine = False
+        self._lock.release()
+
+    def locked(self) -> bool:  # threading.Condition takes it over from its lock since Python 3.14
+        return self._lock.locked()
+
+    def mine(self) -> bool:
+        return getattr(self._held, "mine", False)
+
+    _is_owned = mine  # what threading.Condition asks before wait() and notify()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
 class _Round3Base(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = tempfile.mkdtemp(prefix="om-wx-r3-")
@@ -396,65 +429,139 @@ class Round3ClosingFixesTest(_Round3Base):
     # 5. wx-media-lock-order: high-frequency concurrent media enqueue/work vs account switch reset -> zero deadlock
     def test_05_wx_media_lock_order_high_frequency_concurrent_no_deadlock(self):
         b = self.make_native_backend(subdir="lock_order")
-        b._adopt({"id": "wxid_A", "name": "A"})
+        self.assertEqual(b.fetcher._workers, 0, "the lock is swapped before anything uses it")
+        mu = b.fetcher._mu = _OwnedLock()
+        b.fetcher._cv = threading.Condition(mu)
+
+        def end_workers():
+            b.fetcher.close()
+            return wait_until(lambda: b.fetcher._workers == 0, timeout=30.0)
+
+        self.addCleanup(end_workers)  # before b.close() closes the database under them, after a failure too
 
         reverse_order_violations = []
+        fetched = []
+        progress = threading.Condition()
+        fetched_gens, refused_gens = set(), set()  # sign-ins with a fetch run for them, and with a check refused
         orig_check = b._is_active_owner
 
         def guarded_owner_check(owner, auth_gen):
-            # If Fetcher EVER invokes owner_check while holding fetcher._mu (_cv), fail immediately!
-            if b.fetcher._mu.acquire(blocking=False):
-                b.fetcher._mu.release()
-            else:
-                reverse_order_violations.append((owner, auth_gen))
-            return orig_check(owner, auth_gen)
+            # If the CALLING thread holds fetcher._mu (_cv) here, _auth_mu would be taken in reverse order. Another
+            # thread holding it at this moment is ordinary contention, which the order allows.
+            if mu.mine():
+                if len(reverse_order_violations) < 10:
+                    reverse_order_violations.append((threading.current_thread().name, owner, auth_gen))
+                return False  # never go on to _auth_mu: a real deadlock would hang the clean-up, not fail the test
+            ok = orig_check(owner, auth_gen)
+            if not ok:
+                with progress:
+                    refused_gens.add(auth_gen)
+                    progress.notify_all()
+            return ok
 
         b.fetcher._owner_check = guarded_owner_check
-        # Stub out actual network fetch so worker threads spin rapidly under contention.
-        b.fetcher.fetch = lambda mid, media: ({}, "stub", False)
 
-        stop = threading.Event()
+        # Stub out actual network fetch so worker threads spin rapidly under contention.
+        def stub_fetch(mid, media):
+            with progress:
+                fetched.append(mid)
+                fetched_gens.add(media["gen"])
+                progress.notify_all()
+            if media.get("broken"):
+                raise RuntimeError("stub")
+            return {}, "stub", False
+
+        b.fetcher.fetch = stub_fetch
+
+        def wait_for(gen, seen, what):
+            with progress:
+                if not progress.wait_for(lambda: gen in seen, 30.0):
+                    raise AssertionError("%s (sign-in %d)" % (what, gen))
+
+        def sign_in(acct):
+            b._adopt({"id": acct, "name": acct})
+            b._begin_sign_in(mock.Mock())  # only a sign-in ends a sign-out: without it every later check is refused
+
+        def session():
+            with b._auth_mu:
+                return b.me, b._auth_generation
+
+        def want(mid, owner, gen, **media):
+            b.fetcher.want(mid, dict(media, kind="image", gen=gen), force=True, owner=owner, auth_gen=gen)
+
+        sign_in("wxid_A")
+        first_session = session()
         errors = []
-        rounds = 150
+        switched = threading.Event()
 
         def media_hammer():
             try:
-                for i in range(rounds):
-                    with b._auth_mu:
-                        cur_owner = b.me
-                        cur_gen = b._auth_generation
+                i = 0
+                while not switched.is_set():  # always set in the end: every wait of the switching thread is bounded
+                    owner, gen = session()
                     mid = "m_conc_%d" % (i % 12)
-                    b.fetcher.want(mid, {"kind": "image"}, force=True, owner=cur_owner, auth_gen=cur_gen)
+                    want(mid, owner, gen)
                     if i % 3 == 0:
-                        b.fetcher.forget(mid, owner=cur_owner, auth_gen=cur_gen)
+                        b.fetcher.forget(mid, owner=owner, auth_gen=gen)
+                    i += 1
             except Exception as e:
                 errors.append(e)
 
         def switch_hammer():
+            deadline = time.monotonic() + 60.0
             try:
-                for i in range(rounds):
-                    acct = "wxid_A" if (i % 2 == 0) else "wxid_B"
-                    b._adopt({"id": acct, "name": acct})
+                for i in range(150):
+                    if i >= 30 and time.monotonic() > deadline:
+                        break  # a slow machine: fewer rounds, yet both accounts and two sign-outs in them
                     if i % 15 == 0:
                         b.logout()
+                        wait_for(session()[1], refused_gens, "nothing was refused while signed out")
+                    sign_in("wxid_A" if (i % 2 == 0) else "wxid_B")
+                    if i % 5 == 0:
+                        # Switched back to back, an account is gone before a worker gets to its requests, and every one
+                        # is refused as stale. Here the next switch comes while a worker is finishing a fetch for it.
+                        wait_for(session()[1], fetched_gens, "no fetch ran for the account")
             except Exception as e:
                 errors.append(e)
+            finally:
+                switched.set()
 
-        t1 = threading.Thread(target=media_hammer, daemon=True)
-        t2 = threading.Thread(target=switch_hammer, daemon=True)
+        t1 = threading.Thread(target=media_hammer, name="media-hammer", daemon=True)
+        t2 = threading.Thread(target=switch_hammer, name="switch-hammer", daemon=True)
         t1.start()
         t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
-        stop.set()
+        t2.join(timeout=150.0)
+        t1.join(timeout=30.0)
 
         self.assertFalse(t1.is_alive(), "DEADLOCK detected: media thread hung waiting for lock!")
         self.assertFalse(t2.is_alive(), "DEADLOCK detected: account-switch thread hung waiting for lock!")
+
+        def in_order():
+            self.assertEqual(
+                reverse_order_violations, [],
+                f"lock-order violation: _owner_check invoked while holding fetcher._cv: {reverse_order_violations}",
+            )
+
+        in_order()
+        # The session of before the switches gets nothing in; the current one is served, through a worker's own checks:
+        # after a fetch that worked and after one that raised.
+        want("m_stale", *first_session)
+        stale = b.fetcher.state("m_stale")
+        owner, gen = session()
+        want("m_current", owner, gen)
+        served = b.fetcher.wait("m_current", 30.0) or {}
+        with self.assertLogs(wm.log, "ERROR"):
+            want("m_broken", owner, gen, broken=True)
+            broken = b.fetcher.wait("m_broken", 30.0) or {}
+        self.assertTrue(end_workers(), "a worker did not end")
+
+        in_order()
         self.assertEqual(errors, [], f"unexpected errors during concurrent stress: {errors}")
-        self.assertEqual(
-            reverse_order_violations, [],
-            f"lock-order violation: _owner_check invoked while holding fetcher._cv: {reverse_order_violations}",
-        )
+        self.assertNotEqual((owner, gen), first_session)
+        self.assertIsNone(stale, "a request of an earlier session must never be queued")
+        self.assertNotIn("m_stale", fetched)
+        self.assertEqual(served.get("note"), "stub", "the current session's request is fetched")
+        self.assertEqual((broken.get("state"), broken.get("note")), ("failed", "下载出错：RuntimeError"))
 
     # 6. wx-reproject-race: late older history snapshot MUST NOT revert newer projected core text or move archive seq
     def test_06_wx_reproject_race_late_older_history_cannot_revert_newer_projection(self):
