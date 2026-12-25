@@ -140,6 +140,7 @@ TAIL_SWEEP_WAIT = 300.0  # a chat a sweep could not read waits this long before 
 MISSED = "missed_ats"  # meta: @s a catch-up read in that 自动代答 never saw, waiting to be told (_missed_flush)
 UNFINISHED = "catchup_unfinished"  # meta: the chats a catch-up not over read part way, bounds and cursor (_keep_unfinished)
 MISSED_AT_EVERY = 3600.0  # one notice of them an hour at most
+OWED_THREADS_A_ROUND = 10  # threads a read failed for, tried again beside a round's most recent ones
 MISSED_MOST = 200  # kept at most
 MISSED_TRIES = 3  # a notice the hub did not deliver is tried this many times, then let go
 
@@ -3440,7 +3441,9 @@ class ConnectorApp:
                     seen_threads.add(key_pair)
                     thread_targets.append(key_pair)
 
-        for chat_id, root_id in thread_targets[:thread_limit]:
+        # first those a read failed for: once others are more recent, nothing else would come back to them
+        owed_threads = self.store.owed_threads(bid, owner, now - 7 * 86400, limit=OWED_THREADS_A_ROUND)
+        for chat_id, root_id in owed_threads + [p for p in thread_targets[:thread_limit] if p not in owed_threads]:
             if not still_valid():
                 return stats
             scope_id = "%s:%s" % (chat_id, root_id)

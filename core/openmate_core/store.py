@@ -3387,6 +3387,27 @@ class Store:
         )
         return [(str(r["chat_id"]), str(r["root_id"])) for r in rows]
 
+    def owed_threads(self, backend_id: str, account_id: str, since: float, limit: int = 10) -> List[Tuple[str, str]]:
+        """(chat_id, root_id) of the threads whose last read failed, the one tried longest ago first (one read as far as
+        a round goes would only be read that far again). One with no reply since `since` is let go: some can never be
+        read."""
+        rows = self._all(
+            "SELECT scope_id FROM backend_sync_state WHERE backend_id = ? AND account_id = ? "
+            "AND scope_type = 'chat_thread' AND cursor_json LIKE '%\"reason\":\"fetch_failed\"%' ORDER BY updated",
+            (backend_id, account_id),
+        )
+        out: List[Tuple[str, str]] = []
+        for r in rows:
+            chat_id, _, root_id = str(r["scope_id"]).rpartition(":")
+            if chat_id and root_id and self._one(
+                    f"SELECT 1 FROM messages INDEXED BY messages_chat_root_pos "
+                    f"WHERE chat_id = ? AND root_id = ? AND {_WHEN} >= ? LIMIT 1",
+                    (chat_id, root_id, float(since))):
+                out.append((chat_id, root_id))
+                if len(out) >= limit:
+                    break
+        return out
+
     def recent_key_messages(self, since: float, limit: int = 50) -> List[dict]:
         """Recent non-system messages eligible for periodic recall/edit audit."""
         rows = self._all(

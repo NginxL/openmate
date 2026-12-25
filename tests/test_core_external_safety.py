@@ -460,6 +460,78 @@ class CoreExternalSafetyTest(unittest.TestCase):
         finally:
             app.store.add_messages = orig_add
 
+    def test_a_thread_that_failed_is_read_again_though_others_are_more_recent(self):
+        backend = _FakeExternalBackend()
+        app = _make_app(self.tmp, backend)
+        self.addCleanup(app.store.close)
+        app.store.meta_set("account_id", "U100")
+        now = time.time()
+
+        def reply(root, at):
+            return Message(id="R" + root, chat_id="C1", position=-3, root_id=root, thread_id=root, thread_position=1,
+                           text="r", at=at)
+
+        def owe(root, at):
+            app.store.sync_state_set("external", "U100", "chat_thread", "C1:" + root,
+                                     cursor={"owed": True, "reason": "fetch_failed"}, now=at)
+        roots = ["N%d" % i for i in range(3)] + ["OLD", "QUIET"]
+        app.store.add_messages([reply(r, now - 60 - i) for i, r in enumerate(roots[:3])]
+                               + [reply("OLD", now - 86400), reply("QUIET", now - 9 * 86400)], from_history=True)
+        owe("OLD", now - 80000)
+        owe("QUIET", now - 90000)
+        asked = []
+        failing = {"OLD"}
+
+        def page(chat_id, root_id, *, before_thread_position=None, limit=100):
+            asked.append(root_id)
+            if root_id in failing:
+                raise BackendError("not there", "not_found")
+            return {"root": None, "items": [reply(root_id, now - 60)], "has_older": False}
+        backend.thread_history_page = page
+
+        app.reconcile_now(include_audit=False, thread_limit=2)
+        self.assertEqual(asked, ["OLD", "N0", "N1"])  # beside the most recent ones, and not in their place
+        self.assertTrue(app.store.sync_state_get("external", "U100", "chat_thread", "C1:OLD")["cursor"]["owed"])
+        failing.clear()
+        asked.clear()
+        app.reconcile_now(include_audit=False, thread_limit=2)
+        self.assertEqual(asked[0], "OLD")
+        self.assertFalse(app.store.sync_state_get("external", "U100", "chat_thread", "C1:OLD")["cursor"]["owed"])
+        asked.clear()
+        app.reconcile_now(include_audit=False, thread_limit=2)
+        self.assertNotIn("OLD", asked)  # (nor the one quiet for more than a week, ever)
+        self.assertNotIn("QUIET", asked)
+
+    def test_the_threads_that_failed_take_turns(self):
+        backend = _FakeExternalBackend()
+        app = _make_app(self.tmp, backend)
+        self.addCleanup(app.store.close)
+        app.store.meta_set("account_id", "U100")
+        now = time.time()
+        roots = ["T%d" % i for i in range(12)]
+        app.store.add_messages([Message(id="R" + r, chat_id="C:1", position=-3, root_id=r, text="r", at=now - 3600)
+                                for r in roots]
+                               + [Message(id="RNEW", chat_id="C:1", position=-3, root_id="NEW", text="r", at=now)],
+                               from_history=True)
+        for i, r in enumerate(roots):  # T11 waits longest; T0 was only read as far as a round goes
+            app.store.sync_state_set("external", "U100", "chat_thread", "C:1:" + r, now=now - 100 - i,
+                                     cursor={"owed": True, "reason": "fetch_failed" if i else "incomplete"})
+        asked = []
+
+        def page(chat_id, root_id, *, before_thread_position=None, limit=100):
+            asked.append((chat_id, root_id))
+            raise BackendError("down", "unreachable")
+        backend.thread_history_page = page
+        backend.active_thread_targets = lambda: [("C:1", "QUIET")]
+
+        app.reconcile_now(include_audit=False, thread_limit=1)  # (ten of them, and the one place of the others)
+        self.assertEqual(asked, [("C:1", "T%d" % i) for i in range(11, 1, -1)] + [("C:1", "NEW")])
+        asked.clear()
+        app.reconcile_now(include_audit=False, thread_limit=1)
+        self.assertEqual(asked[0], ("C:1", "T1"))
+        self.assertNotIn(("C:1", "T0"), asked)
+        self.assertEqual(app.store.owed_threads("external", "U200", now - 7200), [])
+
     def test_external_disables_own_msg_read_state_and_auto_settle(self):
         backend = _FakeExternalBackend()
         app = _make_app(self.tmp, backend, read_states=True)
