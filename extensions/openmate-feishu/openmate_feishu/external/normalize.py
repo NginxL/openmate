@@ -133,6 +133,7 @@ def normalize_conversation(obj: Dict[str, Any]) -> Tuple[Chat, Dict[str, Any]]:
     done_at = parse_timestamp(d.get("done_at") if d.get("done_at") is not None else d.get("done_at_ms"))
     meta = {
         "kind": kind,
+        "name": name,
         "pinned": bool(d.get("pinned", False)),
         "pinned_rank_ms": _parse_int(d.get("pinned_rank_ms"), 0),
         "done": bool(d.get("done", False)),
@@ -259,7 +260,7 @@ def normalize_message(
 
     text = str(obj.get("text") or "")
     if not text.strip() and rendered is not None and rendered.text:
-        text = rendered.text
+        text = title + "\n" + rendered.text if title else rendered.text
     # Never trust unsanitized raw markdown from an external service: only emit safe Markdown produced by render_parts().
     markdown = rendered.markdown if (rendered is not None and rendered.markdown) else ""
 
@@ -340,6 +341,7 @@ def normalize_message(
         starts_code=bool(rendered.starts_code) if rendered is not None else False,
         has_code=bool(rendered.has_code) if rendered is not None else False,
         mention_ids=mention_ids,
+        quote_part=str(obj.get("quote_part") or "").strip(),
         keep_text=keep_text,
         unreadable=unreadable,
         thread_position=thread_pos,

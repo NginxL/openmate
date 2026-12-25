@@ -1452,7 +1452,8 @@ def _newest_recall(store, since: float, named: Set[str]) -> Tuple[Set[str], floa
 def _rows_since(store, seq: int) -> Tuple[Set[str], int]:
     """The chats with messages stored (or stored again) after seq, and the newest seq; at most CHANGED_MOST + 1."""
     try:
-        rows = store._all("SELECT chat_id, MAX(seq) AS s FROM messages WHERE seq > ? GROUP BY chat_id LIMIT ?",
+        rows = store._all("SELECT chat_id, MAX(seq) AS s FROM messages NOT INDEXED WHERE seq > ? "
+                          "GROUP BY chat_id LIMIT ?",  # (by seq, the few new ones: an index had it walk them all)
                           (int(seq), CHANGED_MOST + 1))
     except Exception:
         return set(), seq

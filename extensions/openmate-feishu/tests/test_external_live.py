@@ -635,6 +635,7 @@ class ContextBesideThreads(_Base):
                                     sender_id="U200", text="话题回复 %d" % i, at=self.now - 60 + i) for i in range(45)],
                            from_history=True)
         self.asked = []
+        self.app.caught_up = lambda: True
 
         def history_page(chat, *, before_position=None, around_position=None, tail=False, limit=100):
             if chat != "G":
@@ -658,6 +659,15 @@ class ContextBesideThreads(_Base):
             self.assertIn("第 %d 条" % p, prompt)
         self.assertNotIn("话题回复", prompt)
 
+    def test_right_after_a_reconnect_the_newest_page_is_read_first(self):
+        self.app.store.add_messages(self.main[:45], from_history=True)  # forty and more are here, the last few are not
+        self.app.store._tx(lambda db: db.execute("DELETE FROM messages WHERE chat_id = 'G' AND position BETWEEN 56 AND 60"))
+        self.app.caught_up = lambda: False
+        run = self.run_for(self.remote("REQ", "G", position=61))
+        prompt = self.app.agent.build_prompt(run, self.app.store.message("G", "REQ"), None)
+        for p in (60, 58, 56, 55):
+            self.assertIn("第 %d 条" % p, prompt)
+
     def test_a_small_groups_context_keeps_the_replies_too(self):
         del self.main[:45]  # the service has 46..60 in all: with room left, the replies are still shown
         run = self.run_for(self.remote("REQ", "G", position=61))
@@ -665,6 +675,7 @@ class ContextBesideThreads(_Base):
         self.assertEqual(len(self.asked), 1)
         self.assertIn("第 46 条", prompt)
         self.assertIn("话题回复", prompt)
+        self.assertIn("（话题 G60 里的回复）", prompt, "…each said to be one")
 
     def test_a_chat_kept_from_its_first_message_is_not_read_again(self):
         self.app.store.add_messages(self.main[:12], from_history=True)

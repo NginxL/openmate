@@ -71,6 +71,9 @@ log = logging.getLogger("openmate.feishu.external")
 PROTOCOL_VERSION = 1
 MEMBERS_CACHE_TTL = 300.0
 CHAT_META_CACHE_TTL = 300.0
+CACHE_MAX = 512
+CURSOR_FLUSH_INTERVAL = 2.0
+FRAME_ATTEMPTS = 3
 OP_CONFIG_CACHE_TTL = 60.0
 BUFFER_LIMIT = 5000
 HISTORY_WINDOWS = 20  # empty ones passed over in one read
@@ -79,6 +82,22 @@ READONLY_MSG = "当前外部飞书后端处于只读模式（或未配置写入�
 
 def _url_hash(url: str) -> str:
     return "sha256:" + hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:24]
+
+
+def _cache_put(cache: dict, key: Any, value: Any) -> None:
+    # Refresh insertion order when replacing an entry so a fresh read survives eviction.
+    cache.pop(key, None)
+    cache[key] = value
+    if len(cache) > CACHE_MAX:
+        cache.pop(next(iter(cache)))
+
+
+def _unsent(message: str, *, status: int, code: str, kind: str = "unreachable") -> SendRejected:
+    """Refused by a check made before the write. kind: what the check failed with (BackendError.kind): asked again only
+    where that may pass, never a refusal."""
+    error = SendRejected(message, status=status, code=code, unsent=True)
+    error.transient = kind in ("unreachable", "rate_limited", "unknown")
+    return error
 
 
 def _translate_error(err: Exception) -> BackendError:
@@ -90,6 +109,8 @@ def _translate_error(err: Exception) -> BackendError:
         code = err.code.upper()
         if err.status == 401 or code == "AUTH_REQUIRED":
             return CredentialsExpired("外部飞书服务认证已失效，请先在外部服务侧重新登录")
+        if code == "CURSOR_EXPIRED":
+            return BackendError(err.message or "外部服务的分页已失效，请重新读取", "unreachable")
         if err.status == 409 or code in ("IDENTITY_MISMATCH", "ACCOUNT_SLOT_MISMATCH"):
             return BackendError(err.message or "外部服务账号或槽位与本地绑定不一致", "config")
         if err.status == 403 or code in ("READ_ONLY_FORBIDDEN", "REJECTED"):
@@ -129,6 +150,8 @@ def _translate_write_error(err: Exception) -> BackendError:
                 status=err.status,
                 code=code or ("HTTP_%d" % err.status),
             )
+        if err.status == 409 and code == "TARGET_UNVERIFIED":  # it could not check the message answered: nothing written
+            return _unsent("暂时无法核验目标消息状态，未发出", status=409, code=code)
         if err.status == 409:
             return SendRejected(
                 err.message or "外部服务账号或租户身份核验不一致，未发出",
@@ -215,6 +238,7 @@ class ExternalBackend(Backend):
     render_version = "ext1"
 
     on_reactions_changed: Optional[Callable[[List[str]], None]] = None
+    on_threads_changed: Optional[Callable[[List[Tuple[str, str]], List[str]], None]] = None
 
     def __init__(self, config: Dict[str, Any], data_dir: str = "", *, clock: Callable[[], float] = time.time):
         self.config = dict(config or {})
@@ -245,6 +269,12 @@ class ExternalBackend(Backend):
         self._closed: bool = False
         self._active_conn: Optional[http.client.HTTPConnection] = None
         self._last_event_id: str = ""
+        self._event_stream_id = ""
+        self._event_cursor_key = ""
+        self._event_cursor_dirty = False
+        self._event_cursor_written_at = float("-inf")
+        self._failed_frame: Tuple[str, str, str] = ("", "", "")
+        self._frame_failures = 0
         self._upstream_state: str = "unknown"
         self._chat_meta: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._members_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
@@ -481,14 +511,17 @@ class ExternalBackend(Backend):
 
     def _set_bound(self, proof: IdentityProof) -> None:
         with self._lock:
-            self._bound_user_id = proof.user_id
+            previous = self._bound_ids()
             # Never erase an already bound tenant or slot with an empty string.
-            if proof.tenant_id:
-                self._bound_tenant_id = proof.tenant_id
-            if proof.account_slot:
-                self._bound_slot = proof.account_slot
-            elif not self._bound_slot:
-                self._bound_slot = self.hub_account
+            binding = (proof.user_id, proof.tenant_id or previous[1], proof.account_slot or previous[2] or self.hub_account)
+            if previous[0] and previous != binding:
+                self._reset_event_cursor(clear=True)
+                self._sign_in += 1
+                self._chat_meta.clear()
+                self._members_cache.clear()
+                self._user_cache.clear()
+                self._active_threads.clear()
+            self._bound_user_id, self._bound_tenant_id, self._bound_slot = binding
             self._bound_name = proof.display_name or proof.user_id
             self._signed_in = True
             if self._client is not None:
@@ -496,8 +529,57 @@ class ExternalBackend(Backend):
             if self._write_client is not None:
                 self._write_client.set_expected_identity(self._bound_user_id, self._bound_tenant_id, self._bound_slot)
 
-    def _clear_local_state(self) -> None:
+    def _load_event_cursor(self, uid: str, tid: str, slot: str) -> None:
+        scope = json.dumps((self.hub_url, slot, tid, uid), separators=(",", ":"))
+        key = "external.sse." + _url_hash(scope)
+        if key == self._event_cursor_key:
+            return
+        self._event_cursor_key = key
+        if not hasattr(self._store, "meta_get"):
+            return
+        try:
+            saved = json.loads(self._store.meta_get(key) or "{}")
+            if isinstance(saved, dict):
+                self._last_event_id = str(saved.get("event_id") or "")
+                self._event_stream_id = str(saved.get("stream_id") or "")
+        except Exception:
+            log.warning("external SSE cursor could not be loaded")
+
+    def _flush_event_cursor(self, *, force: bool = False) -> None:
+        if not self._event_cursor_dirty or not hasattr(self._store, "meta_set"):
+            return
+        now = float(self._clock())
+        if not force and now - self._event_cursor_written_at < CURSOR_FLUSH_INTERVAL:
+            return
+        self._event_cursor_written_at = now
+        try:
+            self._store.meta_set(self._event_cursor_key, json.dumps({
+                "event_id": self._last_event_id, "stream_id": self._event_stream_id,
+            }, separators=(",", ":")))
+        except Exception:
+            log.warning("external SSE cursor could not be saved")
+        else:
+            self._event_cursor_dirty = False
+
+    def _reset_event_cursor(self, *, clear: bool) -> None:
+        if clear and self._bound_user_id and not self._event_cursor_key:
+            self._load_event_cursor(*self._bound_ids())
+        if clear and self._event_cursor_key and hasattr(self._store, "meta_set"):
+            try:
+                self._store.meta_set(self._event_cursor_key, "")
+            except Exception:
+                log.warning("external SSE cursor could not be cleared")
+        else:
+            self._flush_event_cursor(force=True)
+        self._event_cursor_key = self._last_event_id = self._event_stream_id = ""
+        self._event_cursor_dirty = False
+        self._event_cursor_written_at = float("-inf")
+        self._failed_frame = ("", "", "")
+        self._frame_failures = 0
+
+    def _clear_local_state(self, *, clear_cursor: bool) -> None:
         with self._lock:
+            self._reset_event_cursor(clear=clear_cursor)
             conn = self._active_conn
             self._active_conn = None
             self._sign_in += 1
@@ -505,7 +587,6 @@ class ExternalBackend(Backend):
             self._bound_user_id = ""
             self._bound_tenant_id = ""
             self._bound_name = ""
-            self._last_event_id = ""
             self._chat_meta.clear()
             self._members_cache.clear()
             self._user_cache.clear()
@@ -646,11 +727,11 @@ class ExternalBackend(Backend):
 
     def logout(self) -> None:
         """Unbind locally only. NEVER calls any remote logout endpoint."""
-        self._clear_local_state()
+        self._clear_local_state(clear_cursor=True)
 
     def close(self) -> None:
         self._closed = True
-        self._clear_local_state()
+        self._clear_local_state(clear_cursor=False)
 
     # ------------------------------------------------------------------ live SSE link
 
@@ -670,6 +751,8 @@ class ExternalBackend(Backend):
         proof = self.verify_identity()
         if not proof.bootstrapped:
             raise BackendError("外部服务正在同步账号身份，暂未建立订阅", "unreachable")
+        if proof.session_user_id and proof.session_user_id != proof.user_id:
+            raise CredentialsExpired("外部服务会话账号与缓存身份不一致，已停止订阅")
         bound_uid, bound_tid, bound_slot = self._bound_ids()
         if bound_uid and proof.user_id != bound_uid:
             raise CredentialsExpired("外部服务当前账号已变化，已停止订阅以保护本地数据")
@@ -684,9 +767,17 @@ class ExternalBackend(Backend):
                 self._set_bound(proof)
             bound_uid, bound_tid, bound_slot = self._bound_ids()
 
+        connection: Optional[http.client.HTTPConnection] = None
+
         def hold(conn: Optional[http.client.HTTPConnection]) -> None:
+            nonlocal connection
             with self._lock:
-                self._active_conn = conn
+                if conn is None:
+                    if self._active_conn is connection:
+                        self._active_conn = None
+                elif self._sign_in == sign_in:
+                    self._active_conn = conn
+                connection = conn
 
         # Watch stop event so closing the socket wakes readline immediately.
         done_watching = threading.Event()
@@ -695,7 +786,7 @@ class ExternalBackend(Backend):
             while not done_watching.is_set():
                 if stop.wait(0.2):
                     with self._lock:
-                        c = self._active_conn
+                        c = connection
                     if c is not None:
                         try:
                             c.close()
@@ -706,11 +797,7 @@ class ExternalBackend(Backend):
         watcher = threading.Thread(target=_stop_watcher, name="openmate-ext-sse-stop", daemon=True)
         watcher.start()
 
-        buffering = False
-        buffer_queue: List[Tuple[str, Dict[str, Any]]] = []
-        buffer_overflow = False
-
-        def _dispatch_message_payload(payload: Dict[str, Any]) -> None:
+        def _dispatch_message_payload(payload: Dict[str, Any], *, history: bool) -> None:
             cid = str(payload.get("chat_id") or "").strip()
             mid = str(payload.get("message_id") or "").strip()
             if mid.startswith("local:"):
@@ -731,56 +818,157 @@ class ExternalBackend(Backend):
             sec = str(getattr(msg, "security_state", "normal") or "normal")
             if sec in ("recalled", "recalled_retained"):
                 on_recalled(msg.chat_id, msg.id)
-                self._deliver_history([msg], origin="history_backfill")
+                self._deliver_history([msg], origin="history_backfill", account=bound_uid)
                 return
             if sec != "normal":
-                self._deliver_history([msg], origin="history_backfill")
+                self._deliver_history([msg], origin="history_backfill", account=bound_uid)
                 return
             if msg.edited is True:
                 msg.origin_hint = "edit_update"
-                self._deliver_history([msg], origin="edit_update")
+                self._deliver_history([msg], origin="edit_update", account=bound_uid)
                 return
-            # A copy the catch-up stored first is the store's to judge (add_messages, claim_fresh).
-            on_message(msg)
+            if history:
+                self._deliver_history([msg], origin="history_backfill", account=bound_uid)
+            else:
+                # A replay of a live event is still subject to the store's dedup and freshness checks.
+                on_message(msg)
 
-        def _drain_buffer() -> None:
-            nonlocal buffering, buffer_overflow
-            queued = list(buffer_queue)
-            buffer_queue.clear()
-            overflowed = buffer_overflow
-            buffer_overflow = False
-            buffering = False
-            if overflowed and self.on_resync_required is not None:
-                self.on_resync_required("buffer_overflow")
-            for ev_type, pl in queued:
-                if stop.is_set():
-                    return
-                if ev_type == "message.upserted":
-                    _dispatch_message_payload(pl)
+        def _dispatch(ev_type: str, payload: Dict[str, Any]) -> None:
+            if ev_type == "resync_required":
+                reason = str(payload.get("reason") or "resync_required")
+                if self.on_resync_required is not None:
+                    self.on_resync_required(reason)
+                return
 
+            if ev_type in ("message.upserted", "message.history"):
+                _dispatch_message_payload(payload, history=ev_type == "message.history")
+                return
+
+            if ev_type == "message.recalled":
+                cid = str(payload.get("chat_id") or "").strip()
+                mid = str(payload.get("message_id") or "").strip()
+                if cid and mid:
+                    on_recalled(cid, mid)
+                return
+
+            if ev_type == "message.deleted":
+                cid = str(payload.get("chat_id") or "").strip()
+                mid = str(payload.get("message_id") or "").strip()
+                if cid and mid:
+                    self._handle_deleted_event(cid, mid, on_recalled, account=bound_uid)
+                return
+
+            if ev_type == "reaction.updated":
+                mid = str(payload.get("message_id") or "").strip()
+                if mid:
+                    cb = self.on_reactions_changed
+                    if cb is not None:
+                        try:
+                            cb([mid])
+                        except Exception:
+                            log.exception("on_reactions_changed failed")
+                    own_cb = self.on_own_reactions
+                    if own_cb is not None:
+                        try:
+                            own_cb([mid])
+                        except Exception:
+                            log.exception("on_own_reactions failed")
+                return
+
+            if ev_type == "conversation.updated":
+                self._handle_conversation_update(payload)
+                return
+
+            if ev_type == "upstream.state":
+                new_state = str(payload.get("state") or "offline").strip().lower()
+                with self._lock:
+                    prev_state = self._upstream_state
+                if new_state != "live":
+                    on_link("down", "外部服务上游链路状态：%s" % new_state)
+                elif prev_state != "live":
+                    # Verify full identity tuple and bootstrap status on upstream recovery before resuming.
+                    re_proof = self.verify_identity()
+                    if (not re_proof.bootstrapped
+                            or (re_proof.session_user_id and re_proof.session_user_id != re_proof.user_id)
+                            or (bound_uid and re_proof.user_id != bound_uid)
+                            or (bound_tid and re_proof.tenant_id != bound_tid)
+                            or (bound_slot and re_proof.account_slot != bound_slot)):
+                        raise CredentialsExpired("外部服务上游重连后账号身份缺失或已变化，已停止订阅")
+                    on_link("up", "")
+                    if self.on_resync_required is not None:
+                        self.on_resync_required("upstream_reconnected")
+                with self._lock:
+                    self._upstream_state = new_state
+                return
+
+        stream_id = ""
+
+        def _advance(ev_id: str) -> None:
+            if not ev_id:
+                return
+            with self._lock:
+                if self._sign_in == sign_in and (ev_id, stream_id) != (self._last_event_id, self._event_stream_id):
+                    self._last_event_id, self._event_stream_id = ev_id, stream_id
+                    self._event_cursor_dirty = True
+                    self._flush_event_cursor()
+
+        def _consume(ev_type: str, ev_id: str, payload: Optional[Dict[str, Any]]) -> None:
+            frame = (stream_id, ev_id, ev_type)
+            try:
+                if payload is not None:
+                    _dispatch(ev_type, payload)
+            except CredentialsExpired:
+                raise
+            except Exception:
+                # Reconnect before retrying: the service may have superseded the frame since we read it.
+                with self._lock:
+                    if self._sign_in != sign_in:
+                        raise
+                    if self._failed_frame != frame:
+                        self._failed_frame, self._frame_failures = frame, 0
+                    self._frame_failures += 1
+                    if self._frame_failures < FRAME_ATTEMPTS:
+                        raise
+                log.exception("external SSE abandoned a frame after repeated failures (%s)", ev_type)
+                if self.on_resync_required is not None:
+                    try:
+                        self.on_resync_required("frame_failed")
+                    except Exception:
+                        log.exception("external SSE resync callback failed")
+            with self._lock:
+                if self._sign_in == sign_in and self._failed_frame == frame:
+                    self._failed_frame, self._frame_failures = ("", "", ""), 0
+            _advance(ev_id)
+
+        pending: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+        overflow_id: Optional[str] = None
+        ready = False
         try:
             with self._lock:
-                last_id = self._last_event_id
-            for ev_type, ev_id, data_str in client.events(
-                "/v1/events", last_event_id=last_id, stop=stop, hold=hold
-            ):
-                if stop.is_set():
+                if self._sign_in != sign_in or self._closed:
                     return
+                self._load_event_cursor(bound_uid, bound_tid, bound_slot)
+                last_id = self._last_event_id
+                headers = {"X-OpenMate-Event-Stream": self._event_stream_id} if last_id and self._event_stream_id else {}
+            for ev_type, ev_id, data_str in client.events(
+                "/v1/events", last_event_id=last_id, stop=stop, hold=hold, headers=headers,
+            ):
+                with self._lock:
+                    if self._sign_in != sign_in or stop.is_set():
+                        return
                 if ev_type == EVENT_OPEN:
-                    buffering = True
                     continue
-                if ev_id:
-                    with self._lock:
-                        self._last_event_id = ev_id
                 try:
                     payload = json.loads(data_str) if data_str else {}
                 except ValueError:
                     log.info("external SSE dropped invalid JSON frame (%s)", ev_type)
-                    continue
+                    payload = None
                 if not isinstance(payload, dict):
-                    continue
+                    payload = None
 
                 if ev_type == "ready":
+                    if payload is None:
+                        raise BackendError("外部事件流返回了无效的就绪帧，已断开订阅", "unreachable")
                     r_uid = str(payload.get("user_id") or "").strip()
                     r_tid = str(payload.get("tenant_id") or "").strip()
                     r_slot = str(payload.get("account_slot") or "").strip()
@@ -788,133 +976,136 @@ class ExternalBackend(Backend):
                             or (bound_tid and r_tid != bound_tid)
                             or (bound_slot and r_slot != bound_slot)):
                         raise CredentialsExpired("外部事件流返回了缺失或不一致的账号身份，已断开订阅")
-                    up_state = str(payload.get("upstream_state") or "live")
+                    stream_id = str(payload.get("stream_id") or "")
+                    if len(stream_id) > 64 or not stream_id.isascii() or not stream_id.replace("-", "").isalnum():
+                        stream_id = ""
+                    up_state = str(payload.get("upstream_state") or "offline").strip().lower()
+                    if up_state == "live":
+                        on_link("up", "")
+                    else:
+                        on_link("down", "外部服务上游链路状态：%s" % up_state)
                     with self._lock:
                         self._upstream_state = up_state
-                    on_link("up", "")
-                    _drain_buffer()
-                    continue
-
-                if ev_type == "resync_required":
-                    reason = str(payload.get("reason") or "resync_required")
-                    if self.on_resync_required is not None:
-                        self.on_resync_required(reason)
-                    continue
-
-                if ev_type == "message.upserted":
-                    if buffering:
-                        if len(buffer_queue) < BUFFER_LIMIT:
-                            buffer_queue.append((ev_type, payload))
-                        else:
-                            buffer_overflow = True
-                    else:
-                        _dispatch_message_payload(payload)
-                    continue
-
-                if ev_type == "message.recalled":
-                    cid = str(payload.get("chat_id") or "").strip()
-                    mid = str(payload.get("message_id") or "").strip()
-                    if cid and mid:
-                        on_recalled(cid, mid)
-                    continue
-
-                if ev_type == "message.deleted":
-                    cid = str(payload.get("chat_id") or "").strip()
-                    mid = str(payload.get("message_id") or "").strip()
-                    if cid and mid:
-                        self._handle_deleted_event(cid, mid, on_recalled)
-                    continue
-
-                if ev_type == "reaction.updated":
-                    mid = str(payload.get("message_id") or "").strip()
-                    if mid:
-                        cb = self.on_reactions_changed
-                        if cb is not None:
-                            try:
-                                cb([mid])
-                            except Exception:
-                                log.exception("on_reactions_changed failed")
-                        own_cb = self.on_own_reactions
-                        if own_cb is not None:
-                            try:
-                                own_cb([mid])
-                            except Exception:
-                                log.exception("on_own_reactions failed")
-                    continue
-
-                if ev_type == "conversation.updated":
-                    cid = str(payload.get("chat_id") or "").strip()
-                    reason = str(payload.get("reason") or "meta").strip().lower()
-                    if cid:
+                    ready = True
+                    for queued in pending:
                         with self._lock:
-                            self._chat_meta.pop(cid, None)
-                            if reason == "members":
-                                self._members_cache.pop(cid, None)
-                    if reason == "thread_cards" and self.on_resync_required is not None:
-                        self.on_resync_required("thread_cards")
+                            if self._sign_in != sign_in or stop.is_set():
+                                return
+                        _consume(*queued)
+                    if overflow_id is not None:
+                        if self.on_resync_required is not None:
+                            self.on_resync_required("buffer_overflow")
+                        _advance(overflow_id)
+                    elif not pending and not last_id:
+                        _advance(ev_id)
+                    pending.clear()
+                    overflow_id = None
                     continue
 
-                if ev_type == "upstream.state":
-                    new_state = str(payload.get("state") or "offline").strip().lower()
-                    with self._lock:
-                        prev_state = self._upstream_state
-                        self._upstream_state = new_state
-                    if new_state != "live":
-                        on_link("down", "外部服务上游链路状态：%s" % new_state)
-                    elif prev_state != "live":
-                        # Verify full identity tuple and bootstrap status on upstream recovery before resuming.
-                        re_proof = self.verify_identity()
-                        if (not re_proof.bootstrapped
-                                or (re_proof.session_user_id and re_proof.session_user_id != re_proof.user_id)
-                                or (bound_uid and re_proof.user_id != bound_uid)
-                                or (bound_tid and re_proof.tenant_id != bound_tid)
-                                or (bound_slot and re_proof.account_slot != bound_slot)):
-                            raise CredentialsExpired("外部服务上游重连后账号身份缺失或已变化，已停止订阅")
-                        on_link("up", "")
-                        if self.on_resync_required is not None:
-                            self.on_resync_required("upstream_reconnected")
-                    continue
+                if ready:
+                    _consume(ev_type, ev_id, payload)
+                elif len(pending) < BUFFER_LIMIT:
+                    pending.append((ev_type, ev_id, payload))
+                else:
+                    overflow_id = ev_id
         except (ExternalClientError, ExternalDown) as e:
             if not stop.is_set():
                 raise _translate_error(e)
         finally:
             done_watching.set()
+            with self._lock:
+                if self._sign_in == sign_in:
+                    self._flush_event_cursor(force=True)
             hold(None)
 
-    def _deliver_history(self, msgs: List[Message], *, origin: str = "history_backfill") -> None:
+    def _deliver_history(self, msgs: List[Message], *, origin: str = "history_backfill", account: str = "") -> None:
         if not msgs:
             return
         if self.on_history_checked is not None:
-            self.on_history_checked(msgs, live=False, account=self._bound_user_id, origin=origin)
+            self.on_history_checked(msgs, live=False, account=account or self._bound_user_id, origin=origin)
         elif self.on_history_for is not None:
-            self.on_history_for(msgs, self._bound_user_id)
+            self.on_history_for(msgs, account or self._bound_user_id)
         elif self.on_history is not None:
             self.on_history(msgs)
 
-    def _handle_deleted_event(self, chat_id: str, message_id: str, on_recalled: OnRecalled) -> None:
+    def _handle_deleted_event(self, chat_id: str, message_id: str, on_recalled: OnRecalled, *, account: str = "") -> None:
         """Verify message.deleted via GET /v1/messages/:id instead of blindly assuming recall.
         An authoritative 404 NOT_FOUND clears local content with a 'deleted' tombstone; transient errors wait."""
         status, detail = self._fetch_message_detail_status(chat_id, message_id)
         if status == "not_found":
-            acct = self._bound_user_id or self.core_account
+            acct = account or self._bound_user_id or self.core_account
             if self._store is not None and hasattr(self._store, "mark_tombstone"):
                 self._store.mark_tombstone(acct, chat_id, message_id, state="deleted", reason="deleted_404")
             else:
                 self._deliver_history([Message(
                     id=message_id, chat_id=chat_id, position=0, type="SYSTEM", text="[这条消息已删除]",
                     blocked=True, security_state="deleted",
-                )], origin="history_backfill")
+                )], origin="history_backfill", account=account)
             return
-        if status != "ok" or detail is None:
+        if status in ("error", "refused"):
+            raise BackendError("暂时无法核验已删除的消息", "unreachable")
+        if detail is None:
             return
         sec = str(getattr(detail, "security_state", "normal") or "normal")
         if sec in ("recalled", "recalled_retained"):
             on_recalled(chat_id, message_id)
-            self._deliver_history([detail], origin="history_backfill")
+            self._deliver_history([detail], origin="history_backfill", account=account)
         elif sec == "deleted":
-            self._deliver_history([detail], origin="history_backfill")
+            self._deliver_history([detail], origin="history_backfill", account=account)
 
     # ------------------------------------------------------------------ conversations & metadata
+
+    def _handle_conversation_update(self, payload: Dict[str, Any]) -> None:
+        cid = str(payload.get("chat_id") or "").strip()
+        reason = str(payload.get("reason") or "meta").strip().lower()
+        if reason == "thread_cards":
+            targets: List[Tuple[str, str]] = []
+            unknown: List[str] = []
+            threads = payload.get("threads")
+            if isinstance(threads, list):
+                for item in threads:
+                    if not isinstance(item, dict) or not isinstance(item.get("root_id"), str):
+                        continue
+                    root = item["root_id"].strip()
+                    chat = str(item.get("chat_id") or cid).strip()
+                    if root:
+                        if chat:
+                            targets.append((chat, root))
+                        else:
+                            unknown.append(root)
+            callback = self.on_threads_changed
+            if callback is not None and (targets or unknown):
+                known = {root for _, root in targets}
+                callback(list(dict.fromkeys(targets)), list(dict.fromkeys(root for root in unknown if root not in known)))
+            elif self.on_resync_required is not None:
+                self.on_resync_required("thread_cards")
+            return
+
+        if not cid:
+            return
+        with self._lock:
+            if reason == "members":
+                self._members_cache.pop(cid, None)
+                if cid in self._chat_meta:
+                    self._chat_meta[cid][1].pop("member_count", None)
+            elif reason == "meta":
+                meta = payload.get("meta")
+                if (not isinstance(meta, dict) or meta.get("kind") not in ("dm", "group")
+                        or type(meta.get("topic_mode")) is not bool):
+                    self._chat_meta.pop(cid, None)
+                    return
+                entry = self._chat_meta.get(cid)
+                current = entry[1] if entry is not None else {}
+                update = {"kind": meta["kind"], "topic_mode": meta["topic_mode"]}
+                if isinstance(meta.get("name"), str):
+                    update["name"] = meta["name"]
+                if type(meta.get("member_count")) is int:
+                    update["member_count"] = meta["member_count"]
+                expired = entry is None or self._clock() - entry[0] >= CHAT_META_CACHE_TTL
+                if "member_count" in update and current.get("member_count") != update["member_count"]:
+                    self._members_cache.pop(cid, None)
+                if expired or payload.get("meta_changed") is True or any(current.get(k) != v for k, v in update.items()):
+                    self._remember_chat_meta(cid, {**({} if expired else current), **update})
 
     def _live_chat_kind(self, chat_id: str) -> Tuple[str, bool]:
         """("dm" | "group" | "" when not known, topic mode) of a live message's chat: what is known of it here, else
@@ -946,7 +1137,7 @@ class ExternalBackend(Backend):
         if not chat_id:
             return
         with self._lock:
-            self._chat_meta[chat_id] = (float(self._clock()), dict(meta))
+            _cache_put(self._chat_meta, chat_id, (float(self._clock()), dict(meta)))
 
     def recent_chats_page(self, limit: int, cursor: Optional[str] = None) -> RecentChatsPage:
         client = self._require_client()
@@ -965,13 +1156,13 @@ class ExternalBackend(Backend):
             c, meta = normalize_conversation(raw)
             if c.id:
                 self._remember_chat_meta(c.id, meta)
+                if meta.get("last_position"):  # the newest there: a chat with nothing newer is not read again
+                    c.last_position = int(meta["last_position"])
                 if (self.settle_remote_read or self.settle_done_mark) and meta.get("is_marked_unread"):
                     c.marked_unread = True
                 elif self.settle_remote_read and meta.get("remote_read_verified") and meta.get("verified_read_position"):
                     c.read_position = int(meta["verified_read_position"])
                     c.remote_read_verified = True
-                    if meta.get("last_position"):
-                        c.last_position = int(meta["last_position"])
                 chats.append(c)
         next_cur = str(doc.get("next_cursor") or "").strip() if isinstance(doc, dict) and doc.get("has_more") else None
         return RecentChatsPage(chats=chats, cursor=next_cur or None, card_types={"chat": len(chats)})
@@ -1151,6 +1342,7 @@ class ExternalBackend(Backend):
         return {
             "root": root_msg,
             "items": replies,
+            "sync_state": "partial" if isinstance(doc, dict) and doc.get("synced") is False else "ready",
             "has_older": bool(doc.get("has_older", False)) if isinstance(doc, dict) else False,
             "next_older_cursor": str(doc.get("next_older_cursor") or "") if isinstance(doc, dict) else "",
         }
@@ -1202,14 +1394,15 @@ class ExternalBackend(Backend):
         return out[:limit]
 
     def _fetch_message_detail_status(self, chat_id: str, message_id: str) -> Tuple[str, Optional[Message]]:
-        """Return ('ok', Message|None), ('not_found', None), or ('error', None) without conflating 404 with errors."""
+        """Return ('ok', Message|None), ('not_found', None), ('refused', None) or ('error', None) without conflating
+        404 with errors, nor a refusal with what may pass."""
         client = self._require_client()
         try:
             doc = client.get_json("/v1/messages/%s" % quote_segment(message_id))
         except ExternalClientError as e:
             if e.status == 404 or e.code.upper() == "NOT_FOUND":
                 return "not_found", None
-            return "error", None
+            return ("refused" if _translate_error(e).kind in ("rejected", "config", "expired") else "error"), None
         except ExternalDown:
             return "error", None
         if not isinstance(doc, dict):
@@ -1512,6 +1705,33 @@ class ExternalBackend(Backend):
             if cached is not None and (now - cached[0]) < MEMBERS_CACHE_TTL:
                 return [dict(x) for x in cached[1]]
 
+        try:
+            roster, partial = self._read_roster(chat_id)
+        except ExternalClientError as e:
+            if e.code.upper() != "CURSOR_EXPIRED":
+                raise _translate_error(e)
+            try:  # the group changed while it was read: once more from its first page
+                roster, partial = self._read_roster(chat_id)
+            except (ExternalClientError, ExternalDown) as again:
+                raise _translate_error(again)
+        except ExternalDown as e:
+            raise _translate_error(e)
+
+        with self._lock:
+            meta_entry = self._chat_meta.get(chat_id)
+        if meta_entry is not None:
+            mc = int(meta_entry[1].get("member_count") or 0)
+            if mc > 0 and len(roster) < mc:
+                partial = True
+
+        for item in roster:
+            item["partial"] = partial
+        with self._lock:
+            _cache_put(self._members_cache, chat_id, (now, [dict(x) for x in roster]))
+        return roster
+
+    def _read_roster(self, chat_id: str) -> Tuple[List[Dict[str, Any]], bool]:
+        """The members, and whether some may be missing."""
         client = self._require_client()
         roster: List[Dict[str, Any]] = []
         seen_ids = set()
@@ -1522,10 +1742,7 @@ class ExternalBackend(Backend):
             q: Dict[str, Any] = {"limit": 500}
             if cursor:
                 q["cursor"] = cursor
-            try:
-                doc = client.get_json("/v1/conversations/%s/members" % quote_segment(chat_id), query=q)
-            except (ExternalClientError, ExternalDown) as e:
-                raise _translate_error(e)
+            doc = client.get_json("/v1/conversations/%s/members" % quote_segment(chat_id), query=q)
             if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
                 partial = True
                 break
@@ -1553,19 +1770,7 @@ class ExternalBackend(Backend):
             cursor = nxt
         else:
             partial = True
-
-        with self._lock:
-            meta_entry = self._chat_meta.get(chat_id)
-        if meta_entry is not None:
-            mc = int(meta_entry[1].get("member_count") or 0)
-            if mc > 0 and len(roster) < mc:
-                partial = True
-
-        for item in roster:
-            item["partial"] = partial
-        with self._lock:
-            self._members_cache[chat_id] = (now, [dict(x) for x in roster])
-        return roster
+        return roster, partial
 
     def _fetch_user(self, user_id: str, chat_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         key = (user_id, chat_id or "")
@@ -1587,7 +1792,7 @@ class ExternalBackend(Backend):
         if not isinstance(doc, dict):
             return None
         with self._lock:
-            self._user_cache[key] = (now, dict(doc))
+            _cache_put(self._user_cache, key, (now, dict(doc)))
         return doc
 
     def user_name(self, user_id: str, chat_id: Optional[str] = None) -> str:
@@ -1689,6 +1894,8 @@ class ExternalBackend(Backend):
         for x in raw_items:
             h = normalize_search_hit(x)
             if h is None:
+                continue
+            if at_me and ((chat and h["chat"] != chat) or (sender and h["sender"] != sender)):
                 continue
             if self._store is not None:
                 if hasattr(self._store, "is_tombstoned") and self._store.is_tombstoned(acct, h["chat"], h["id"]):
@@ -1823,10 +2030,11 @@ class ExternalBackend(Backend):
             return str(chat.kind or "").strip().lower(), bool(chat.topic)
         except BackendError as e:
             status = 404 if e.kind == "not_found" else (403 if e.kind == "rejected" else 503)
-            raise SendRejected(
+            raise _unsent(
                 "无法核验目标会话类型（%s），为避免误发已拒绝发送" % (e.message or e.kind),
                 status=status,
                 code="CHAT_TYPE_UNVERIFIED",
+                kind=e.kind,
             )
 
     def _is_topic_chat_for_write(self, chat_id: str, *, fetch_remote: bool = True) -> bool:
@@ -1850,10 +2058,11 @@ class ExternalBackend(Backend):
             return self.chat_members(chat_id)
         except BackendError as e:
             status = 404 if e.kind == "not_found" else (403 if e.kind == "rejected" else 503)
-            raise SendRejected(
+            raise _unsent(
                 "无法获取群成员列表以核验 @ 身份（%s），已拒绝发送" % (e.message or e.kind),
                 status=status,
                 code="MENTION_MEMBERS_UNVERIFIED",
+                kind=e.kind,
             )
 
     def _inspect_reply_target(self, chat_id: str, target_id: str, *, fetch_remote: bool = True) -> Tuple[Any, bool, bool]:
@@ -1899,8 +2108,9 @@ class ExternalBackend(Backend):
                 if not detail.at and float(local_row.get("at") or 0) > 0:
                     detail.at = float(local_row["at"])
             return detail, False, False
-        # Remote verification failed transiently -> fail closed (do not send blindly).
-        raise SendRejected("暂时无法核验目标消息状态，未发出", status=503, code="REPLY_TARGET_UNVERIFIED")
+        # Remote verification failed -> fail closed (do not send blindly).
+        raise _unsent("暂时无法核验目标消息状态，未发出", status=503, code="REPLY_TARGET_UNVERIFIED",
+                      kind="rejected" if status == "refused" else "unreachable")
 
     def check_write_describe(self, op_kind: str, params: Dict[str, Any]) -> None:
         """Pre-confirmation validation called by write_gate.check_describe before showing a confirmation card."""
@@ -2202,6 +2412,8 @@ class ExternalBackend(Backend):
                 "reply_mode": validated["reply_mode"],
                 "expected_sender_id": validated["expected_sender_id"],
             }
+            if validated["reply_mode"] == "thread" and validated["root_id"]:
+                body["expected_root_id"] = validated["root_id"]
         if validated.get("mentions"):
             body["mentions"] = validated["mentions"]
         if before_send is not None:  # all that is asked first was asked: whether it is still to go
@@ -2457,6 +2669,8 @@ class ExternalBackend(Backend):
                 "expected_sender_id": uid,
                 "images": images_wire,
             }
+            if validated["reply_mode"] == "thread" and validated["root_id"]:
+                body["expected_root_id"] = validated["root_id"]
         try:
             status, doc = wclient.write_json(
                 req_path,

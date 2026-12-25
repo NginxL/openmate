@@ -637,6 +637,7 @@ class ExternalPhase2CContractTest(unittest.TestCase):
         req2 = self.srv.write_requests[-1]
         self.assertEqual(req2["path"], "/v1/messages/M_SUB/replies")
         self.assertEqual(req2["body"]["reply_mode"], "thread")
+        self.assertEqual(req2["body"]["expected_root_id"], "M_ROOT")
 
         # (c) Thread reply with only root (no reply_to) -> targets root with reply_mode="thread"
         mid3 = b.send("C_GROUP", "按根回复话题", root="M_ROOT", client_id="cid-root-only")
@@ -673,6 +674,7 @@ class ExternalPhase2CContractTest(unittest.TestCase):
                 with self.assertRaises(SendRejected) as ctx:
                     b.send("C_GROUP", "不能降级", reply_to="M_SUB", root="M_ROOT", client_id="cid-nodown-%d" % status)
                 self.assertEqual(ctx.exception.status, status)
+                self.assertFalse(getattr(ctx.exception, "unsent", False))
                 new_reqs = self.srv.write_requests[before:]
                 self.assertEqual(len(new_reqs), 1, "MUST NEVER retry with direct or main-stream fallback")
                 self.assertEqual(new_reqs[0]["path"], "/v1/messages/M_SUB/replies")
@@ -903,6 +905,7 @@ class ExternalPhase2CContractTest(unittest.TestCase):
         self.assertEqual(up_req2["body"]["mime_type"], "image/jpeg")
         self.assertEqual(rep_req2["path"], "/v1/messages/M_SUB/replies")
         self.assertEqual(rep_req2["body"]["reply_mode"], "thread")
+        self.assertEqual(rep_req2["body"]["expected_root_id"], "M_ROOT")
         self.assertEqual(rep_req2["body"]["text"], "\uFFFCimg_1\uFFFC")
         self.assertEqual(rep_req2["body"]["images"][0]["id"], "img_1")
 

@@ -705,9 +705,26 @@ class ExternalPhase2BContractTest(unittest.TestCase):
             with self.assertRaises(SendRejected) as ctx_unv:
                 b.send("C_GROUP", "无法核验群模式")
             self.assertEqual(ctx_unv.exception.code, "CHAT_TYPE_UNVERIFIED")
+            self.assertIs(ctx_unv.exception.unsent, True)
         finally:
             self.srv.force_read_503.discard("/v1/conversations/C_GROUP")
         self.assertEqual(len(self.srv.write_requests), before_w)
+
+        for path, invoke, code in (
+            ("/v1/conversations/C_GROUP/members",
+             lambda: b._members_for_mentions("C_GROUP", "group"), "MENTION_MEMBERS_UNVERIFIED"),
+            ("/v1/messages/M_MAIN", lambda: b.send("C_GROUP", "回复", reply_to="M_MAIN"), "REPLY_TARGET_UNVERIFIED"),
+        ):
+            with self.subTest(path=path):
+                self.srv.force_read_503.add(path)
+                try:
+                    with self.assertRaises(SendRejected) as ctx_unv:
+                        invoke()
+                    self.assertEqual(ctx_unv.exception.code, code)
+                    self.assertIs(ctx_unv.exception.unsent, True)
+                finally:
+                    self.srv.force_read_503.discard(path)
+                self.assertEqual(len(self.srv.write_requests), before_w)
 
         # ExternalWriteClient static allowlist blocks forbidden paths and disallowed methods client-side
         wc = ExternalWriteClient(self.srv.url, self.srv.write_token, account_slot="primary",
