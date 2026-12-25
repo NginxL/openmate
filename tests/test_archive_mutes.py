@@ -10,7 +10,7 @@ except ImportError:  # (started by its path from elsewhere: its directory is not
 import unittest
 
 from harness import wait_until
-from test_inbox_topics import CHATTER, DM_A, TEAM, mutes, signed_in
+from test_inbox_topics import CHATTER, DM_A, TEAM, mutes, signed_in, things
 
 
 def batches(h) -> dict:
@@ -26,8 +26,11 @@ def batches(h) -> dict:
 
 
 def settled(h) -> None:
-    """The Inbox's own background round of mute reads (started at sign-in) is over: it writes no state after this."""
-    wait_until(lambda: len(mutes(h, [TEAM, CHATTER])) == 2 and h.app._mutes_by is None, what="the Inbox's mute round")
+    """The Inbox's own background rounds of mute reads (started by reading it) are over: none asks or writes a state
+    after this. The Inbox is read again meanwhile: a round begun before both groups were stored asks about one only, and
+    the other is asked about by the next read after that round."""
+    wait_until(lambda: things(h) and len(mutes(h, [TEAM, CHATTER])) == 2 and h.app._mutes_by is None,
+               what="the Inbox's mute rounds")
 
 
 class ArchiveMuteTest(unittest.TestCase):
@@ -58,10 +61,16 @@ class ArchiveMuteTest(unittest.TestCase):
 
     def test_a_fresh_state_is_not_asked_again(self):
         h = signed_in(self, mute_ok=True, mutes={CHATTER: True, TEAM: False})
-        batches(h)
+        settled(h)  # (its own reads would be counted as the archive's)
         asked = len(h.world.mute_asked)
         batches(h)
-        self.assertEqual(len(h.world.mute_asked), asked)
+        self.assertEqual(h.world.mute_asked[asked:], [], "the Inbox read them just now")
+        for c in (TEAM, CHATTER):
+            h.app.store.set_mute(c, "normal", h.app.store.meta_get("account_id"), now=1.0)  # both stale
+        batches(h)
+        self.assertEqual(sorted(h.world.mute_asked[asked:]), sorted([TEAM, CHATTER]), "stale: each asked once")
+        batches(h)
+        self.assertEqual(len(h.world.mute_asked), asked + 2, "the archive's own read is kept")
 
     def test_a_group_not_read_yet_waits_for_a_later_read(self):
         import openmate_core.app as appmod
