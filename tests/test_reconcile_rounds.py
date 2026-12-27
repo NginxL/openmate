@@ -87,6 +87,22 @@ class RoundsTest(unittest.TestCase):
         _, asked = self.round(include_audit=False)
         self.assertEqual([a for a in asked if "-" not in a], ["C1", "C2", "C3"], "a full one looks everywhere")
 
+    def test_a_thread_misfiled_under_one_of_its_replies_is_read_whole_and_put_together(self):
+        """Its first message could not be had when T2 came, so T2 was filed under T1, the reply it answers, which is not
+        here: read by T1's name, the thread comes as its first message's, T1 in it."""
+        self.app.backend.strict_origin = True
+        self.app.store.add_messages([Message("T2", "C1", -3, root_id="T1", thread_id="C1-1", parent_id="T1", text="回复 2",
+                                             at=NOW - 498)], from_history=False)
+        for m in self.s.thread:
+            m.thread_id, m.parent_id = "C1-1", "C1-1"
+        read = self.s.thread_page
+        self.app.backend.thread_history_page = lambda chat, root, **kw: dict(
+            read(chat, root, **kw), root=self.s.line("C1", 1))
+        _, asked = self.round()
+        self.assertIn("T1", asked)
+        self.assertEqual([r["id"] for r in self.app.store.thread_messages("C1", "C1-1", 50, by_time=True)],
+                         ["C1-1", "T1", "T2", "T3"])
+
     def test_a_gap_before_the_newest_is_read_though_the_newest_is_here(self):
         self.round()
         self.s.chats["C2"] += [self.s.line("C2", 4), self.s.line("C2", 5)]

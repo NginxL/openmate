@@ -1834,6 +1834,21 @@ class Store:
                         db.execute("UPDATE messages SET root_id = ?, thread_id = CASE WHEN thread_id = '' THEN ? "
                                    "ELSE thread_id END WHERE chat_id = ? AND id = ? AND root_id = '' AND parent_id != ''",
                                    (m.root_id, m.thread_id or "", m.chat_id, m.id))
+                        if m.thread_id:
+                            # …or have named the thread after another reply, or by an id no message has, when its first
+                            # message was not to be had: that makes one thread as many as there are replies answered in
+                            # it. A first message at hand settles it, and is never given up for a guess.
+                            first, reply = [
+                                "EXISTS (SELECT 1 FROM messages r WHERE r.chat_id = messages.chat_id AND r.id = %s "
+                                "AND r.root_id " + known for known in ("IN ('', r.id))", "NOT IN ('', r.id))")]
+                            db.execute(
+                                "UPDATE messages SET root_id = :root, "
+                                "thread_id = CASE WHEN thread_id = root_id THEN :thread ELSE thread_id END "
+                                "WHERE chat_id = :chat AND id = :id AND root_id NOT IN ('', :root) "
+                                "AND thread_id IN (:thread, root_id) AND NOT " + first % "messages.root_id"
+                                + " AND (" + first % ":root" + " OR (" + reply % "messages.root_id"
+                                + " AND NOT " + reply % ":root" + "))",
+                                {"root": m.root_id, "thread": m.thread_id, "chat": m.chat_id, "id": m.id})
                     if m.at_me or m.at_all:  # a history read may not know whom a message mentions (Feishu)
                         db.execute("UPDATE messages SET at_me = MAX(at_me, ?), at_all = MAX(at_all, ?) "
                                    "WHERE chat_id = ? AND id = ? AND (at_me < ? OR at_all < ?)",
@@ -2106,7 +2121,19 @@ class Store:
                         before: Optional[Tuple[float, int]] = None) -> List[dict]:
         """The thread rooted at root_id (its root first), the newest limit messages, oldest first. by_time: by when they
         were said, not by their place in the chat: replies share one, and one read back late was stored after newer
-        ones; before (at, seq): of those said before it."""
+        ones; before (at, seq): of those said before it. Asked for by one of its replies (some were filed under it while
+        the first message was not to be had), it is the thread that reply is in."""
+        rows = self._thread_rows(chat_id, root_id, limit, by_time, before)
+        r = self._one("SELECT root_id FROM messages WHERE chat_id = ? AND id = ? AND root_id NOT IN ('', id)",
+                      (chat_id, root_id))
+        if r is None:
+            return rows
+        when = lambda m: float(m.get("at") or 0) or float(m.get("received") or 0)  # noqa: E731  (as _WHEN)
+        both = {m["seq"]: m for m in rows + self._thread_rows(chat_id, str(r["root_id"]), limit, by_time, before)}
+        return sorted(both.values(), key=lambda m: (when(m) if by_time else m["position"], m["seq"]))[-limit:]
+
+    def _thread_rows(self, chat_id: str, root_id: str, limit: int, by_time: bool,
+                     before: Optional[Tuple[float, int]]) -> List[dict]:
         if by_time:
             at, seq = before if before is not None else (math.inf, 0)
             until = f"AND ({_WHEN} < ? OR ({_WHEN} = ? AND seq < ?)) "

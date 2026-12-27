@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -811,6 +812,112 @@ class ExternalBackendContractTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in trows2], ["ROOT_T1", "REPLY_REC_1"])
         self.assertEqual(trows2[1]["text"], "[这条消息已撤回]")
         self.assertEqual(trows2[1]["parent_id"], "")
+
+    def _thread_store(self):
+        b = self._make_backend()
+        app = self._make_app(b)
+        self.addCleanup(app.store.close)
+        done = b.login_direct()
+        app._bind_account(done.account)
+        app._remember_account(done.account)
+
+        def add(mid, root, parent, thread, at, **kw):
+            m = normalize_message({
+                "id": mid, "chat_id": "C1", "sender_id": "U1", "position": 60 if root else 50, "root_id": root,
+                "thread_id": thread, "parent_id": parent, "thread_message_type": "reply" if root else "root",
+                "placement": "thread" if root else "", "type": "TEXT", "text": "说 " + mid, "at": 1700000000 + at,
+            }, bound_user_id="7098135078504611868")
+            app.store.add_messages([m], strict_origin=True, account_id=app.account.id, **dict({"from_history": False}, **kw))
+        return app.store, add
+
+    def test_replies_filed_under_another_reply_come_together_once_the_first_message_is_known(self):
+        store, add = self._thread_store()
+        # R could not be had when these came: each was named after the reply it answers
+        add("A", "R", "R", "R", 1)
+        add("B", "A", "A", "R", 2)
+        add("C", "B", "B", "R", 3)
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "R", 50)], ["A"])
+        again = dict(from_history=True, thread_history=True)
+        add("R", "", "", "", 0, **again)
+        for mid, parent, at in (("A", "R", 1), ("B", "A", 2), ("C", "B", 3)):
+            add(mid, "R", parent, "R", at, **again)
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "R", 50)], ["R", "A", "B", "C"])
+        self.assertEqual(store.message("C1", "C")["parent_id"], "B")
+
+    def test_a_thread_named_by_no_message_is_mended_by_its_first_message_only(self):
+        store, add = self._thread_store()
+        again = dict(from_history=True, thread_history=True)
+        add("R", "", "", "", 0)
+        add("A", "R", "R", "T-1", 1)
+        add("B", "A", "A", "T-1", 2)
+        add("A", "B", "R", "T-1", 1, **again)  # a reading that names it after a reply does not undo what is right…
+        self.assertEqual(store.message("C1", "A")["root_id"], "R")
+        add("B", "R", "A", "T-2", 2, **again)  # …nor one of another thread
+        self.assertEqual(store.message("C1", "B")["root_id"], "A")
+        add("B", "R", "A", "T-1", 2, **again)
+        self.assertEqual(store.message("C1", "B")["root_id"], "R")
+        add("R2", "", "", "", 5)
+        add("B", "R2", "A", "T-1", 2, **again)  # its first message is known, and is none of another's
+        self.assertEqual(store.message("C1", "B")["root_id"], "R")
+        add("C", "B", "B", "T-1", 3)
+        add("C", "A", "B", "T-1", 3, **again)  # one reply is no better than another
+        self.assertEqual(store.message("C1", "C")["root_id"], "B")
+
+    def test_a_thread_read_by_the_name_of_one_of_its_replies_is_whole(self):
+        store, add = self._thread_store()
+        again = dict(from_history=True, thread_history=True)
+        add("A", "R", "R", "R", 1)
+        add("B", "A", "A", "R", 2)
+        add("C", "A", "B", "R", 3)
+        add("R", "", "", "", 0, **again)
+        add("B", "R", "A", "R", 2, **again)  # C is still filed under A
+        for by_time in (True, False):
+            self.assertEqual([r["id"] for r in store.thread_messages("C1", "A", 50, by_time=by_time)][-3:],
+                             ["A", "B", "C"], by_time)
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "A", 50, by_time=True)], ["R", "A", "B", "C"])
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "A", 2, by_time=True)], ["B", "C"])
+        at_c = next(r for r in store.thread_messages("C1", "A", 50, by_time=True) if r["id"] == "C")
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "A", 50, by_time=True, before=(at_c["at"], 0))],
+                         ["R", "A", "B"])
+
+    def test_a_guessed_name_gives_way_to_the_first_message_and_never_replaces_it(self):
+        store, add = self._thread_store()
+        again = dict(from_history=True, thread_history=True)
+        add("A", "T-1", "gone", "T-1", 1)  # named by the thread's id, which no message has
+        add("R", "", "", "", 0, **again)
+        add("A", "R", "gone", "T-1", 1, **again)
+        self.assertEqual(store.message("C1", "A")["root_id"], "R")
+        add("A", "T-1", "gone", "T-1", 1, **again)
+        self.assertEqual(store.message("C1", "A")["root_id"], "R")
+
+    def test_in_a_topic_chat_the_thread_is_renamed_with_its_first_message(self):
+        store, add = self._thread_store()
+        again = dict(from_history=True, thread_history=True)
+        add("A", "R", "R", "R", 1)
+        add("B", "A", "A", "A", 2)  # (there both name the first message)
+        add("R", "", "", "", 0, **again)
+        add("B", "R", "A", "R", 2, **again)
+        row = store.message("C1", "B")
+        self.assertEqual((row["root_id"], row["thread_id"]), ("R", "R"))
+        self.assertEqual([r["id"] for r in store.thread_messages("C1", "R", 50)], ["R", "A", "B"])
+
+    def test_a_thread_asked_for_by_one_of_its_replies_has_that_reply_too(self):
+        b = self._make_backend()
+        b.login_direct()
+
+        def raw(mid, root, parent):
+            return {"id": mid, "chat_id": "C1", "sender_id": "U1", "position": 60, "root_id": root, "thread_id": root,
+                    "parent_id": parent, "thread_message_type": "reply" if root else "root", "type": "TEXT",
+                    "text": "说 " + mid, "at": 1700000000}
+        doc = {"root": raw("R", "", ""), "items": [raw("A", "R", "R"), raw("B", "R", "A")], "has_older": False}
+        with mock.patch.object(b._require_client(), "get_json", return_value=doc):
+            page = b.thread_history_page("C1", "A")
+            self.assertEqual((page["root"].id, [(m.id, m.root_id) for m in page["items"]]), ("R", [("A", "R"), ("B", "R")]))
+            doc["root"] = None
+            self.assertEqual([m.id for m in b.thread_history_page("C1", "A")["items"]], ["A", "B"])
+            doc["root"] = raw("R", "", "")
+            doc["items"].append(raw("R", "", ""))
+            self.assertEqual([m.id for m in b.thread_history_page("C1", "R")["items"]], ["A", "B"])
 
     # 6. Bidirectional lx1: & ext1: media refs + file 403 never downgrades
     def test_media_refs_bidirectional_and_file_403_no_downgrade(self):

@@ -3610,7 +3610,9 @@ class ConnectorApp:
                 root_msg = tp.get("root")
                 if isinstance(root_msg, Message):
                     batch.append(root_msg)
-                t_items = [m for m in (tp.get("items") or []) if isinstance(m, Message) and m.id != root_id]
+                # (named by one of its replies, the thread has that one too: it is no first message)
+                t_items = [m for m in (tp.get("items") or []) if isinstance(m, Message)
+                           and (m.id != root_id or m.root_id not in ("", m.id))]
                 batch.extend(t_items)
                 res = self.ingest_checked(batch, live=False, epoch=epoch, catchup=True, thread_history=True,
                                           origin="history_backfill")

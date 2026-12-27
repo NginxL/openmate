@@ -1313,7 +1313,9 @@ class ExternalBackend(Backend):
         root_msg = normalize_message(root_raw, bound_user_id=uid, chat_topic_mode=tmode) if isinstance(root_raw, dict) else None
         raw_items = doc.get("items") if isinstance(doc, dict) and isinstance(doc.get("items"), list) else []
         replies: List[Message] = []
-        seen_ids = {root_id}
+        # (asked for by one of its replies, a thread comes with its own first message, and that reply among the others)
+        first_id = root_msg.id if root_msg is not None else ""
+        seen_ids = {first_id}
         for raw in raw_items:
             if not isinstance(raw, dict):
                 continue
@@ -1331,7 +1333,7 @@ class ExternalBackend(Backend):
             if chat_id and m.chat_id and m.chat_id != chat_id:
                 continue
             if not m.root_id:
-                m.root_id = root_id
+                m.root_id = first_id or (root_id if m.id != root_id else "")
             seen_ids.add(m.id)
             replies.append(m)
         replies.sort(key=lambda m: (
