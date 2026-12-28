@@ -9,7 +9,7 @@ Enforces strict fail-closed validation across all Phase 2B/2C controlled writes 
   - Hard-rejects to_chat=True (zero silent drop or downgrade to main stream)
   - Hard-rejects DM in_thread=True without a valid DM thread root
   - Unambiguous real @ mentions (exact offset slice, single occurrence of "@"+name in text, no duplicate name across
-    different user_ids, no prefix ambiguity, never dropped in a markdown/rich branch)
+    different user_ids, no prefix ambiguity, never dropped: a formatted text's stay in its words, rich.rich_text)
 - send_image: PNG/JPEG only, raw size <= 7.5 MiB, pre-upload POST /v1/uploads/images -> messages/replies with
   images[] and \\uFFFC<id>\\uFFFC placeholder; hard-rejects to_chat=True
 - send_file: raw size <= 30 MiB, POST /v1/conversations/:id/files; missing or local:* message_id -> UncertainWriteError
@@ -30,6 +30,8 @@ import stat
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from openmate_core.backend import Message, SendRejected, UncertainWriteError
+
+from .rich import rich_text
 
 PHASE_2B_ALLOWED_OPS = frozenset(("create_dm", "send_text", "send_reply"))
 PHASE_2C_ALLOWED_OPS = frozenset((
@@ -226,13 +228,13 @@ def validate_mentions(
     expected_sender_id: str,
     members: Optional[Sequence[Dict[str, Any]]] = None,
     require_members: bool = False,
-    rich: bool = False,
     editor_type: str = "",
 ) -> List[Dict[str, Any]]:
     """Strictly validate unambiguous real @ mentions before sending.
 
     Rules:
-    - Forbidden in rich/markdown encoding branches (never silently drop mentions).
+    - Forbidden in the raw markdown branch (never silently drop mentions); a formatted text's (rich) are placed by
+      rich.rich_text, which refuses one that cannot be a real @.
     - Every (user_id, name, offset) must satisfy text[offset:offset+1+len(name)] == "@" + name.
     - Every "@" + name must occur EXACTLY ONCE in text (at that exact offset); >= 2 occurrences -> SendRejected.
     - No two different user_ids may share the same name (in mentions or in the group member roster).
@@ -248,9 +250,9 @@ def validate_mentions(
         raise SendRejected("mentions 参数格式不对，未发出", status=400, code="INVALID_MENTIONS")
     if not mentions:
         return []
-    if rich or str(editor_type or "").strip().lower() == "markdown":
+    if str(editor_type or "").strip().lower() == "markdown":
         raise SendRejected(
-            "禁止在富文本或 markdown 编码分支携带 @ 提及（避免静默丢失 mentions），未发出",
+            "禁止在 markdown 编码分支携带 @ 提及（避免静默丢失 mentions），未发出",
             status=400,
             code="RICH_MENTIONS_UNSUPPORTED",
         )
@@ -459,15 +461,15 @@ def validate_send_request(
             status=403,
             code="UNSUPPORTED_TO_CHAT",
         )
-    if mentions and (rich or str(editor_type or "").strip().lower() == "markdown"):
+    if mentions and str(editor_type or "").strip().lower() == "markdown":
         raise SendRejected(
-            "禁止在富文本或 markdown 编码分支携带 @ 提及（避免静默丢失 mentions），未发出",
+            "禁止在 markdown 编码分支携带 @ 提及（避免静默丢失 mentions），未发出",
             status=400,
             code="RICH_MENTIONS_UNSUPPORTED",
         )
-    if rich or str(editor_type or "").strip().lower() == "markdown":
+    if str(editor_type or "").strip().lower() == "markdown":
         raise SendRejected(
-            "当前外部后端暂不支持富文本或 markdown 格式发送，未发出",
+            "当前外部后端不支持直接发送 markdown 原文，未发出",
             status=403,
             code="UNSUPPORTED_RICH_TEXT",
         )
@@ -492,9 +494,9 @@ def validate_send_request(
         expected_sender_id=sender,
         members=members,
         require_members=require_members,
-        rich=bool(rich),
         editor_type=editor_type,
     )
+    formatted = rich_text(text, norm_mentions) if rich else None
 
     rep = str(reply_to or "").strip()
     rt = str(root or "").strip()
@@ -522,6 +524,8 @@ def validate_send_request(
             out["mentions"] = norm_mentions
         if images:
             out["images"] = list(images)
+        if formatted is not None:
+            out["rich"] = formatted
         return "send_text", out
 
     # 4. Reply or thread reply: target_id is reply_to if present, else root.
@@ -599,6 +603,8 @@ def validate_send_request(
         out["mentions"] = norm_mentions
     if images:
         out["images"] = list(images)
+    if formatted is not None:
+        out["rich"] = formatted
     return op_kind, out
 
 

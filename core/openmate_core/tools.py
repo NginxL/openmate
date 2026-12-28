@@ -1095,7 +1095,7 @@ def _rich_line(app, text: str, ats=(), names=()) -> str:
     plain = markup.without_names(text, names)
     line = "按%s富文本发送：下面的%s会按格式显示（这里是写的原文，链接的地址就是括号里的）" % (
         app.platform.name, "、".join(markup.features(plain)))
-    if markup.code_as_written(plain, list(ats)):
+    if not getattr(app.backend, "formats_code_beside_at", False) and markup.code_as_written(plain, list(ats)):
         line += "；有 @ 的那一段里的行内代码按原样显示（带反引号）"
     return line
 

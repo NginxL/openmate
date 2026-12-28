@@ -65,6 +65,7 @@ from .normalize import (
     parse_timestamp,
 )
 from . import write_guard
+from .rich import rich_text, rich_words
 
 log = logging.getLogger("openmate.feishu.external")
 
@@ -231,7 +232,7 @@ class ExternalBackend(Backend):
     reports_recalls = True
     members_fresh = False
     doc_auto_reply_supported = False
-    can_format = False
+    formats_code_beside_at = True
     image_threads = True
     image_max_bytes = write_guard.IMAGE_MAX_BYTES
     topic_groups = True
@@ -281,6 +282,7 @@ class ExternalBackend(Backend):
         self._user_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._op_config_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._cap_overrides: Dict[str, bool] = {}
+        self._takes_rich: Optional[bool] = None  # whether the service takes formatted texts; None: not asked yet
         self._active_threads: List[Tuple[str, str]] = []
         self._reads_only_depth = 0
         self.secrets: Dict[str, str] = {}
@@ -289,6 +291,20 @@ class ExternalBackend(Backend):
         if name in self._cap_overrides:
             return bool(self._cap_overrides[name])
         return not self.readonly_mode
+
+    @property
+    def can_format(self) -> bool:
+        """Whether formatted texts can go out: the service says so (probe_health). Not asked yet (the send tools are
+        described before the first connection): yes, a service that cannot refuses one, it never goes out as words."""
+        return self._cap("can_format") and self._takes_rich is not False
+
+    @can_format.setter
+    def can_format(self, val: bool) -> None:
+        self._cap_overrides["can_format"] = bool(val)
+
+    def formatted_words(self, text: str, mentions: list) -> str:
+        """Backend.formatted_words: the words as the service reads them back."""
+        return rich_words(rich_text(text, [{"user_id": u, "name": n, "offset": at} for u, n, at in mentions or ()]))
 
     @property
     def can_mention(self) -> bool:
@@ -614,6 +630,8 @@ class ExternalBackend(Backend):
         ver = doc.get("protocol_version")
         if ver != PROTOCOL_VERSION:
             raise BackendError("外部飞书服务协议版本不兼容（需要 v%d，收到 %r）" % (PROTOCOL_VERSION, ver), "config")
+        able = doc.get("capabilities")
+        self._takes_rich = isinstance(able, list) and "rich_text" in able
         up = doc.get("upstream") if isinstance(doc.get("upstream"), dict) else {}
         if up.get("state"):
             with self._lock:
@@ -2326,8 +2344,9 @@ class ExternalBackend(Backend):
         before_send: Optional[Callable[[], None]] = None,
         **kwargs: Any,
     ) -> str:
-        """Phase 2C controlled send: plain text, main-stream direct quote, opening thread, thread reply,
-        topic group send/reply, and unambiguous real @ mentions. NEVER silently downgrades."""
+        """Phase 2C controlled send: plain or formatted text (rich: the Markdown subset), main-stream direct quote,
+        opening thread, thread reply, topic group send/reply, and unambiguous real @ mentions. NEVER silently
+        downgrades."""
         if self.readonly_mode:
             raise SendRejected(READONLY_MSG, status=403, code="READ_ONLY_FORBIDDEN")
         wclient = self._require_write_client()
@@ -2341,6 +2360,8 @@ class ExternalBackend(Backend):
             account=account,
         )
         # Fast pre-reject hard prohibitions and malformed text/mentions before any network calls (0 HTTP calls).
+        if rich and not self.can_format:
+            raise SendRejected("外部飞书服务不支持带格式的消息，未发出", status=403, code="UNSUPPORTED_RICH_TEXT")
         if to_chat or rich or str(editor_type or "").strip().lower() == "markdown" or attachments:
             write_guard.validate_send_request(
                 chat_id=chat_id,
@@ -2360,7 +2381,6 @@ class ExternalBackend(Backend):
                 text if isinstance(text, str) else "",
                 mentions,
                 expected_sender_id=uid,
-                rich=bool(rich),
                 editor_type=editor_type,
             )
         ckind, tmode = self._inspect_chat_for_write(chat_id, fetch_remote=True)
@@ -2418,6 +2438,8 @@ class ExternalBackend(Backend):
                 body["expected_root_id"] = validated["root_id"]
         if validated.get("mentions"):
             body["mentions"] = validated["mentions"]
+        if validated.get("rich"):
+            body["rich"] = validated["rich"]
         if before_send is not None:  # all that is asked first was asked: whether it is still to go
             before_send()
         try:

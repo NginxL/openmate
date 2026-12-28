@@ -702,6 +702,10 @@ class Backend(abc.ABC):
     #: say the subset, and pass rich only for a text that uses it, only then)
     can_format: bool = False
 
+    #: Whether `code` in a block with an @ shows as code in a formatted text (False: as written, its backticks shown; the
+    #: send card says so)
+    formats_code_beside_at: bool = False
+
     def formatted_words(self, text: str, mentions: list) -> str:
         """A formatted text (rich=True, its mentions as send's) as the backend will read its own message back: what
         its echo is known by. Only asked where can_format; "" leaves the text as written."""
