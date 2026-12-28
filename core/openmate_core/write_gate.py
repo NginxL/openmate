@@ -71,7 +71,8 @@ class WritePolicy:
     allow_confirmed_tools: bool = True
     allow_messaging_manual: bool = True
     allow_agent_implicit_writes: bool = True
-    #: the marks on a request the user wrote themself (taken, done, failed), where the other implicit writes are off
+    #: the marks on a request (taken, done, failed) where the other implicit writes are off: one the user wrote
+    #: themself, or one answered by 自动代答 in a group it is on for
     allow_request_reactions: bool = True
     allow_auto_reply: bool = True
     allow_doc_auto_reply: bool = True
@@ -535,17 +536,24 @@ def allows_implicit_agent_write(app: Any, op_kind: str) -> bool:
     return True
 
 
-def allows_request_reaction(app: Any, op_kind: str, *, own_request: bool) -> bool:
+def allows_request_reaction(app: Any, op_kind: str, *, own_request: bool, auto_chat: str = "") -> bool:
     """True when the mark on a request may be put or taken back: wherever implicit writes are allowed, and, where they
     are not, only by a policy that lets the marks through, only "react" / "unreact", and only on a request the account
-    itself wrote (own_request). Nothing else implicit goes this way: no edit, no recall, nobody else's message."""
+    itself wrote (own_request) or one 自动代答 answers in auto_chat, where its answer may be sent too
+    (allows_auto_reply_chat). A mark that is on comes off after the group was switched off as well. Nothing else
+    implicit goes this way: no edit, no recall, no other message of somebody else's."""
     if allows_implicit_agent_write(app, op_kind):
         return True
-    if op_kind not in ("react", "unreact") or not own_request or getattr(app, "_switching", False):
+    if op_kind not in ("react", "unreact") or getattr(app, "_switching", False):
         return False
     pol = policy_for(app)
-    return bool(pol.allow_request_reactions
-                and (pol.allowed_op_kinds is None or op_kind in pol.allowed_op_kinds))
+    if not pol.allow_request_reactions or (pol.allowed_op_kinds is not None and op_kind not in pol.allowed_op_kinds):
+        return False
+    if own_request:
+        return True
+    if not auto_chat:
+        return False
+    return allows_auto_reply_direct(app) if op_kind == "unreact" else allows_auto_reply_chat(app, auto_chat)
 
 
 def allows_auto_reply_direct(app: Any) -> bool:

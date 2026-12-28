@@ -2299,10 +2299,20 @@ class AgentRunner:
             return bool(run.get("noted"))
         return run.get("state") in ("stopped", "failed", "timeout", "done")
 
-    @staticmethod
-    def _ended_as(run: dict) -> str:
+    def _auto_answered(self, run: dict) -> bool:
+        """Whether an answer to the request of 自动代答 surely went out: a reply of the run the service gave an id, or
+        its draft, approved and sent. Not what may have gone out, and not its last words: they stay in Persona."""
+        if run.get("reply_ids"):
+            return True
+        held = self.store.answer_holder(run["chat_id"], run["request_id"]) or ""
+        sent = self.store.send_get(held[len("sent:"):]) if held.startswith("sent:") else None
+        return bool(sent and sent["state"] == "done")
+
+    def _ended_as(self, run: dict) -> str:
         """_end_reaction's word for a run that is over."""
         state = run.get("state")
+        if state == "done" and run.get("kind") == "auto":
+            return "done" if self._auto_answered(run) else "stopped"
         if state in ("done", "forwarded"):
             return "done" if run.get("replies") or run.get("fallback") == "sent" or state == "forwarded" else "stopped"
         return "failed" if state == "timeout" else str(state)
@@ -2323,12 +2333,15 @@ class AgentRunner:
 
     def _may_mark(self, run: dict, op_kind: str) -> bool:
         """Whether write_gate lets this run's request be marked: where implicit writes are off, only a request the
-        account itself wrote (never one somebody else's message made: 自动代答, a trusted sender's, a document's)."""
+        account itself wrote, or one 自动代答 answers in a group it is on for (never a trusted sender's, a document's,
+        one it may only draft for)."""
         own = False
         if run.get("kind") not in QUIET_KINDS and not run.get("asker_id"):
             row = self.store.message(run["chat_id"], run["request_id"])
             own = bool(row and row.get("mine") and not row.get("blocked"))
-        return write_gate.allows_request_reaction(self.app, op_kind, own_request=own)
+        auto = run.get("kind") == "auto" and not (op_kind == "react" and run.get("draft_only"))
+        return write_gate.allows_request_reaction(self.app, op_kind, own_request=own,
+                                                  auto_chat=run["chat_id"] if auto else "")
 
     def _ack_request(self, run: dict, epoch: Optional[int] = None) -> None:
         """Say the request was taken: a reaction on it (agent_ack_reaction; none when empty). Never in the way."""
@@ -2415,7 +2428,8 @@ class AgentRunner:
             if not self._recalled(cur["chat_id"], cur["request_id"]):
                 log.info("the /agent request's reaction was not taken back (%s)", getattr(e, "kind", "") or e.__class__.__name__)
         new = {"done": self.done_reaction, "failed": self.fail_reaction}.get(outcome, "")
-        if new and not self._gone(run_id) and not self._recalled(cur["chat_id"], cur["request_id"]):
+        if (new and not self._gone(run_id) and not self._recalled(cur["chat_id"], cur["request_id"])
+                and (cur.get("kind") != "auto" or self._may_mark(cur, "react"))):  # its group switched off meanwhile
             try:
                 backend.react(cur["chat_id"], cur["request_id"], new)
             except Exception as e:
@@ -5811,8 +5825,9 @@ class AgentRunner:
             cur["state"] = "done"
             self.store.run_put(cur)
             # nothing said in it (no reply, none on its way, no last words to post): no ✅, only the 🤔 goes
-            said = bool(cur["replies"] or cur["reply_inflight"] or post is not None
-                        or cur.get("fallback") in ("claimed", "sent"))
+            said = self._auto_answered(cur) if cur.get("kind") == "auto" else bool(
+                cur["replies"] or cur["reply_inflight"] or post is not None
+                or cur.get("fallback") in ("claimed", "sent"))
         if awaiting:
             self._await_progress(cur)
             return

@@ -265,6 +265,24 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
         h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)  # the same approval again
         self.assertEqual(len(self.answers(h, msg)), 1)
 
+    def test_the_done_mark_says_an_answer_went_out(self):
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                h = make(self)
+                msg, run = self.auto(h)
+                wait_until(lambda: run_of(h, msg).get("acked"), what="acknowledged")
+                args = {"chat": TEAM, "reply_to": msg.id, "at": ["user_example_b"], "text": "周五可以上线。"}
+                h.c("actions.describe", name=CID + "_send", args=args)
+                if approved:
+                    h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)
+                h.http.add(run["session_id"], "assistant", "text", "已起草回复。")
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: run_of(h, msg).get("ack_end"), what="the mark swapped")
+                self.assertEqual(run_of(h, msg)["ack_end"], "done" if approved else "stopped")
+                wait_until(lambda: not h.app.agent._marks, what="the marks put")
+                want = [h.app.agent.done_reaction] if approved else []
+                self.assertEqual([r[2] for r in h.world.reactions if r[1] == msg.id], want)
+
     def test_a_draft_waiting_for_its_card_leaves_no_direct_reply(self):
         h = make(self)
         msg, run = self.auto(h)

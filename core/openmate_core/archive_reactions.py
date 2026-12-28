@@ -147,7 +147,7 @@ def _automatic(app, chat_id: str, message_id: str) -> Tuple[str, ...]:
     agent = getattr(app, "agent", None)
     if agent is None or app.store is None:
         return ()
-    if not any(r.get("request_id") == message_id for r in app.store.runs_in_chat(chat_id)):
+    if not app.store.runs_for_request(chat_id, message_id):
         return ()
     return tuple(k for k in (getattr(agent, "ack", ""), getattr(agent, "done_reaction", ""),
                              getattr(agent, "fail_reaction", "")) if k)

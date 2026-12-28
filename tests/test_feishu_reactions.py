@@ -293,6 +293,15 @@ class ArchiveReactionsTest(unittest.TestCase):
         self.assertEqual(h.app.store.reactions_latest(msg.chat_id, [msg.id])[msg.id],
                          [{"count": 1, "key": "THINKING", "mine": False}])
 
+    def test_nor_on_an_old_request_many_runs_later(self):
+        h = agent(self, agent=False)
+        m = kept(h, TEAM, "这个谁看下")
+        for i in range(60):  # the oldest of them asked by this message
+            run = h.app.agent._new_run({"chat_id": TEAM, "id": m.id if i == 0 else "later_%d" % i}, "x", 1000.0 + i)
+            h.app.store.run_put(dict(run, kind="auto", state="done"))
+        h.app.reaction_archive.note(TEAM, m.id, [{"key": "DONE", "count": 1, "mine": True}])
+        self.assertEqual(h.app.store.reactions_latest(TEAM, [m.id])[m.id], [{"count": 1, "key": "DONE", "mine": False}])
+
     def test_a_confirmed_react_updates_the_archive(self):
         h = agent(self, agent=False)
         m = kept(h, TEAM, "收到")

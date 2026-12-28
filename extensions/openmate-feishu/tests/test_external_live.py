@@ -387,16 +387,89 @@ class MarksOnARequest(_Base):
                 left = [r["key"] for r in self.srv.reactions["REQ_" + outcome]]
                 self.assertEqual(left, [key] if key else [])
 
+    def auto_run(self, mid="ASKED", chat="G"):
+        """The run 自动代答 makes of somebody else's @ of the user."""
+        return self.run_for(self.remote(mid, chat, mine=False, text="@Alice 看下"), kind="auto", asker_id="U200")
+
+    def test_an_automatic_answer_marks_the_question_where_it_may_answer(self):
+        self.app.store.autoreply_set("G", True)
+        for outcome, key in (("done", "DONE"), ("failed", "CrossMark"), ("stopped", "")):
+            with self.subTest(outcome=outcome):
+                self.srv.write_requests.clear()
+                run = self.auto_run("ASKED_" + outcome)
+                self.app.agent._ack_request(run, self.app.account_epoch())
+                self.app.agent._end_reaction(run["id"], outcome)
+                want = [("POST", "THINKING"), ("DELETE", "THINKING")] + ([("POST", key)] if key else [])
+                self.assertTrue(_until(lambda: not self.app.agent._marks))
+                self.assertEqual(self.marks(), want)
+                self.assertEqual([r["key"] for r in self.srv.reactions["ASKED_" + outcome]], [key] if key else [])
+
+    def test_an_automatic_answer_never_sent_leaves_no_done_mark(self):
+        self.app.store.autoreply_set("G", True)
+        agent = self.app.agent
+        # its last words ("a draft waits for you") are never posted; a reply with no id may not have gone out
+        for replies, ids, want in ((0, [], []), (1, [], []), (1, ["REPLY"], ["DONE"])):
+            with self.subTest(replies=replies, ids=ids):
+                self.srv.write_requests.clear()
+                run = self.auto_run("ENDED_%d_%d" % (replies, len(ids)))
+                run.update(state="running", replies=replies, reply_ids=ids, last_text={"text": "已起草，等你确认"})
+                self.app.store.run_put(run)
+                agent._ack_request(run, self.app.account_epoch())
+                self.assertTrue(_until(lambda: not agent._marks))
+                agent._turn_ended(run["id"])
+                self.assertTrue(_until(lambda: not agent._marks))
+                ended = self.app.store.run_get(run["id"])
+                self.assertEqual(ended["state"], "done")
+                self.assertEqual(agent._ended_as(ended), "done" if want else "stopped")  # after a restart too
+                self.assertEqual([r["key"] for r in self.srv.reactions[run["request_id"]]], want)
+                self.assertEqual(self.replies(), [])
+
+    def test_an_automatic_answers_mark_comes_off_a_group_switched_off_meanwhile(self):
+        self.app.store.autoreply_set("G", True)
+        run = self.auto_run()
+        agent = self.app.agent
+        agent._ack_request(run, self.app.account_epoch())
+        self.assertTrue(_until(lambda: (self.app.store.run_get(run["id"]) or {}).get("acked")))
+        self.app.store.autoreply_set("G", False)
+        agent._end_reaction(run["id"], "done")
+        self.assertTrue(_until(lambda: not agent._marks))
+        self.assertEqual(self.marks(), [("POST", "THINKING"), ("DELETE", "THINKING")])
+        self.assertEqual(self.srv.reactions["ASKED"], [])
+
+    def test_an_automatic_answer_marks_nothing_where_it_may_not_answer(self):
+        self.app.store.autoreply_set("T", True)  # another group's switch says nothing about this one
+        run = self.auto_run()
+        agent = self.app.agent
+        agent._ack_request(run, self.app.account_epoch())
+        self.assertTrue(_until(lambda: not agent._marks))
+        self.assertEqual(self.marks(), [])
+        self.app.store.autoreply_set("G", True)
+        self.assertTrue(agent._may_mark(run, "react"))
+        # a document's, a trusted sender's, one it may only draft for
+        for other in (dict(run, kind="doc"), dict(run, kind=""), dict(run, draft_only=True)):
+            self.assertFalse(agent._may_mark(other, "react"))
+        self.assertTrue(agent._may_mark(dict(run, draft_only=True), "unreact"))
+        for op in ("edit", "recall", "send_text", "mark_read"):
+            self.assertFalse(write_gate.allows_request_reaction(self.app, op, own_request=False, auto_chat="G"))
+        self.app._switching = True
+        self.assertFalse(agent._may_mark(run, "react"))
+        self.assertFalse(agent._may_mark(run, "unreact"))
+        self.app._switching = False
+        for mode in ("confirm_only", "read_only"):
+            self.app.backend.config["hub_write_mode"] = mode
+            for op in ("react", "unreact"):
+                self.assertFalse(agent._may_mark(run, op))
+
     def test_only_on_what_the_account_itself_wrote(self):
         theirs = self.run_for(self.remote("THEIRS", "G", mine=False, text="@Alice 看下"))
         own = self.run_for(self.remote("OWN", "G"))
         agent = self.app.agent
         self.assertTrue(agent._may_mark(own, "react"))
         self.assertTrue(agent._may_mark(own, "unreact"))
-        for run in (theirs, dict(own, kind="auto"), dict(own, kind="doc"), dict(own, asker_id="U200"),
-                    dict(own, request_id="NOT_STORED")):
+        for run in (theirs, dict(own, kind="doc"), dict(own, asker_id="U200"), dict(own, request_id="NOT_STORED")):
             for op in ("react", "unreact"):
                 self.assertFalse(agent._may_mark(run, op))
+        self.assertFalse(agent._may_mark(dict(own, kind="auto"), "react"))  # 自动代答 is not on for this group
         for run in (theirs, dict(own, kind="auto")):
             agent._ack_request(run, self.app.account_epoch())
         self.assertTrue(_until(lambda: not agent._marks))
