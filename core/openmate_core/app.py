@@ -5257,7 +5257,7 @@ class ConnectorApp:
                  and bool(self._declared("inbox_reply_text_ats")))
         if typed:  # inbox_reply_text_ats: an "@name" only typed in the words, a real @ where one member has that name
             # (a formatted one's code and links hold no @: one written there is words, and those beside it stay real)
-            people = self._typed_ats(chat_id, markup.without_places(text) if toolmod._rich(self, text) else text)
+            people = self._typed_ats(chat_id, text, markup.no_mentions(text) if toolmod._rich(self, text) else ())
         text, spans, rich = toolmod.shaped(self, text, people)
         if typed and people and text != plain:  # one could not be where it was typed: none, the words as written
             log.info("an Inbox reply's typed @s were not all where they were written: sent as words")
@@ -5292,11 +5292,12 @@ class ConnectorApp:
             raise RPCError("没有发出去：%s" % e.message, e.code or "rejected")
         return {}
 
-    def _typed_ats(self, chat_id: str, text: str) -> List[Tuple[str, str]]:
+    def _typed_ats(self, chat_id: str, text: str, words=()) -> List[Tuple[str, str]]:
         """[(user id, name)] of the "@name"s typed in an Inbox reply's words (inbox_reply_text_ats) that name exactly
         one member of the group: their shown name or their own, written whole (an end, a space or a punctuation mark
         after it; the longest name there; no letter right before the @), never the user. Any other @ stays words, and so does every one when the
-        list cannot be read or is not whole (a big group): an @ is never a guess."""
+        list cannot be read or is not whole (a big group), or that is in one of the places that are only words: an @
+        is never a guess."""
         lister = getattr(self.backend, "chat_members", None)
         if not callable(lister):
             return []
@@ -5320,7 +5321,7 @@ class ConnectorApp:
         out: List[Tuple[str, str]] = []
         i = text.find("@")
         while i >= 0:
-            if i and text[i - 1].isalnum():  # "a@b": an address, not an @
+            if (i and text[i - 1].isalnum()) or any(a <= i < b for a, b in words):  # "a@b": an address, not an @
                 i = text.find("@", i + 1)
                 continue
             best = ""

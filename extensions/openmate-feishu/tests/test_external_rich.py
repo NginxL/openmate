@@ -54,9 +54,22 @@ class RichTextTest(unittest.TestCase):
             self.assertEqual(rich_text(text)["blocks"], [para({"text": text})], text)
         self.assertEqual(rich_text("见 https://example.com/a，好")["blocks"], [para({"text": "见 https://example.com/a，好"})],
                          "a bare address is words, in one piece with those beside it")
+        self.assertEqual(rich_text("![`图`](https://example.com/x.png) a\rb\u2028c")["blocks"],
+                         [para({"text": "!["}, {"code": "图"}, {"text": "](https://example.com/x.png) a b c"})])
         self.assertEqual(rich_text("**a**\r\n```\r\nx\r\ny\r\n```")["blocks"],
                          [para({"text": "a", "bold": True}), {"kind": "code", "lang": "", "body": "x\ny"}])
         self.assertEqual(rich_text("```\n```\n后")["blocks"], [{"kind": "code", "lang": "", "body": ""}, para({"text": "后"})])
+
+    def test_a_link_after_an_open_bracket_is_written_out(self):
+        link = {"text": "文档", "href": "https://example.com"}
+        self.assertEqual(rich_text("区间 [0, 1) 见 [文档](https://example.com)，**[`x`](https://example.com)**")["blocks"], [para(
+            {"text": "区间 [0, 1) 见 文档 (https://example.com)，"}, {"code": "x"},
+            {"text": " (https://example.com)", "bold": True})])
+        self.assertEqual(rich_text("[注意] 见 [文档](https://example.com) 和 [0, 1)")["blocks"],
+                         [para({"text": "[注意] 见 "}, link, {"text": " 和 [0, 1)"})], "a closed one, or one after it: as it is")
+        self.assertEqual(rich_text("`a[` [文档](https://example.com)")["blocks"], [para({"code": "a["}, {"text": " "}, link)])
+        self.assertEqual(rich_text("[a](https://example.com)[文档](https://example.com)")["blocks"],
+                         [para({"text": "a", "href": "https://example.com"}, link)])
 
     def test_an_at_stays_in_the_words_or_is_refused(self):
         text = "**请 @张三 看** `x`\n- @李四"
@@ -168,10 +181,10 @@ class RichSendTest(ext2c.ExternalPhase2CContractTest):
         self.srv.capabilities.remove("rich_text")
         self.listen()
         self.assertFalse(self.b.can_format, "and back")
-        real, self.b._require_client = self.b._require_client, lambda: (_ for _ in ()).throw(BackendError("断了", "unreachable"))
-        self.b._ask_capabilities()
-        self.b._require_client = real
-        self.assertFalse(self.b.can_format, "not answered: as known")
+        for known in (True, False):
+            self.b._takes_rich, self.srv.capabilities = known, None
+            self.b.verify_identity()
+            self.assertEqual(self.b.can_format, known, "a sign-in answer without the list changes nothing")
 
     def listen(self):
         with self.assertRaises(BackendError):  # (this fake service has no live events: only what comes before them)

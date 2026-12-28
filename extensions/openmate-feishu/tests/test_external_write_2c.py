@@ -306,7 +306,8 @@ class FakeExternalWrite2CServer:
                                           "capabilities": list(srv.capabilities)})
                     return
                 if path == "/v1/identity":
-                    self._send_json(200, dict(srv.identity))
+                    said = {} if srv.capabilities is None else {"capabilities": list(srv.capabilities)}
+                    self._send_json(200, dict(srv.identity, **said))
                     return
                 if path == "/v1/messages/operation-config":
                     if srv.op_config_status != 200:

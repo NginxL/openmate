@@ -69,7 +69,6 @@ class ExternalStreamTest(unittest.TestCase):
         proof = IdentityProof(user, tenant, slot, user, bootstrapped=True)
         backend._require_client = Mock(return_value=client)
         backend.verify_identity = Mock(return_value=proof)
-        backend._ask_capabilities = Mock()  # (asked once as each stream starts: these count what comes after)
         backend._set_bound(proof)
         self.addCleanup(backend.close)
         return backend, client
