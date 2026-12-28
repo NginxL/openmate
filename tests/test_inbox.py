@@ -477,6 +477,15 @@ class TypedAtsTest(unittest.TestCase):
         for text in ("@同名 看一下", "@不在群里的人 看一下", "@示例同事甲丙 看一下", "@示例用户 我自己", "邮件 a@示例同事甲"):
             self.assertEqual(self.reply(text), (text, []), text)
 
+    def test_one_in_code_or_a_link_is_words_and_takes_no_other_with_it(self):
+        text = "@示例同事甲 请检查 `@示例同事乙` 和 [@示例同事丙](https://example.com)"
+        self.assertEqual(self.reply(text), (text, [("user_example_a", "@示例同事甲")]))
+        self.assertTrue(self.h.sent()[-1]["rich"])
+        self.assertEqual(self.reply("`@示例同事乙` 看"), ("`@示例同事乙` 看", []))
+        self.h.world.format_ok = False  # nothing is code in a plain text
+        self.assertEqual(self.reply("@示例同事甲 看 `@示例同事乙`")[1],
+                         [("user_example_a", "@示例同事甲"), ("user_example_b", "@示例同事乙")])
+
     def test_a_list_not_whole_or_not_read_stays_words(self):
         self.h.world.members["chat_example_team"][0]["partial"] = True
         self.assertEqual(self.reply("@示例同事甲 一"), ("@示例同事甲 一", []), "a big group: not every name is known")

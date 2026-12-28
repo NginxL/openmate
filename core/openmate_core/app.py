@@ -24,6 +24,7 @@ from threading import Timer
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import archive_reactions
+from . import markup
 from . import paging
 from . import spill
 from . import tools as toolmod
@@ -4684,6 +4685,15 @@ class ConnectorApp:
             extra["expected_tenant"] = sc.tenant_id
         return str(fn(user_id, **extra) or "")
 
+    def words_read_back(self, text: str, mentions=None, rich: bool = False) -> str:
+        """A send's words as its echo has them: a formatted one's without the markup (Backend.formatted_words)."""
+        if not rich:
+            return text
+        try:
+            return self.backend.formatted_words(text, list(mentions or ())) or text
+        except Exception:
+            return text
+
     def send_as_user(self, chat_id: str, text: str, reply_to: Optional[str] = None, root: Optional[str] = None,
                      to_chat: bool = False, mentions: Optional[List[Tuple[str, str, int]]] = None,
                      rich: bool = False, account: str = "", in_thread: bool = False,
@@ -4721,14 +4731,9 @@ class ConnectorApp:
         if rich and not getattr(self.backend, "can_format", False):
             raise SendRejected("%s这里不能发带格式的消息" % self.platform.name)
         # Register before the backend sends: the live echo can reach us before the backend returns its message ID.
-        heard = text
+        heard = self.words_read_back(text, mentions, rich)
         agent = self.agent
         kind = "POST" if rich else "TEXT"
-        if rich:
-            try:
-                heard = self.backend.formatted_words(text, list(mentions or ())) or text
-            except Exception:
-                heard = text
         gen = agent.own_send(chat_id, heard, kind=kind) if agent is not None else None
         if self.channel is not None:  # its echo in the 渠道's chat is no line of the user's (a formatted one: a POST)
             self.channel.outgoing(chat_id, heard, post=rich)
@@ -5251,7 +5256,8 @@ class ConnectorApp:
         typed = (not ids and getattr(self.backend, "can_mention", False) and "@" in text and chat.get("kind") != "dm"
                  and bool(self._declared("inbox_reply_text_ats")))
         if typed:  # inbox_reply_text_ats: an "@name" only typed in the words, a real @ where one member has that name
-            people = self._typed_ats(chat_id, text)
+            # (a formatted one's code and links hold no @: one written there is words, and those beside it stay real)
+            people = self._typed_ats(chat_id, markup.without_places(text) if toolmod._rich(self, text) else text)
         text, spans, rich = toolmod.shaped(self, text, people)
         if typed and people and text != plain:  # one could not be where it was typed: none, the words as written
             log.info("an Inbox reply's typed @s were not all where they were written: sent as words")
@@ -5278,7 +5284,8 @@ class ConnectorApp:
             self.journaled_write(
                 key, 0, op_kind, "inbox", send,
                 chat_id=chat_id, target_id=reply_to or root or "",
-                request_digest=req_digest, body_text=text, mirror_legacy_key=key, legacy_kind="inbox",
+                request_digest=req_digest, body_text=self.words_read_back(text, spans, rich),
+                mirror_legacy_key=key, legacy_kind="inbox",
                 has_user_confirmation=True,
             )
         except SendRejected as e:
