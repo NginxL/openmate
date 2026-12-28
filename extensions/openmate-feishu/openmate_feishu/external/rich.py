@@ -10,30 +10,45 @@ is a paragraph of bold runs. An "@name" stays in a run's words: the mentions sen
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Sequence
 
 from openmate_core import markup
 from openmate_core.backend import SendRejected
 
 
-def _run(r: markup.Run) -> Dict[str, Any]:
-    if r.kind == "link":
-        return {"text": r.words, "href": r.url}
-    if r.kind == "code":
-        return {"code": r.words}
-    return {"text": r.words, "bold": True} if r.bold else {"text": r.words}
+_BREAKS = re.compile("[\r\u2028\u2029]")  # a line break of another kind inside a line: a blank there
+
+
+def _pieces(words: str, bold: bool) -> List[Dict[str, Any]]:
+    """Words as runs: "`x`" the subset leaves as written (in an image's Markdown) is code to the services all the same."""
+    look = {"bold": True} if bold else {}
+    return [{"code": w[1:-1]} if i % 2 else {"text": w, **look}
+            for i, w in enumerate(re.split("(" + markup.CODE_SPAN.pattern + ")", words)) if w]
 
 
 def _line(runs: List[markup.Run]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
-    for run in map(_run, runs):
-        last = out[-1] if out else None
-        # words side by side that look the same are one piece (a bare address is words too)
-        if (last is not None and "text" in run and "href" not in run and "text" in last and "href" not in last
-                and last.get("bold") == run.get("bold")):
-            last["text"] += run["text"]
+    before = ""  # the brackets so far: the words', and what closes one (a "]" in code does, a "[" in it opens none)
+    for r in runs:
+        words = _BREAKS.sub(" ", r.words)
+        if r.kind == "link":
+            # after a "[" of the words that nothing closes ("[0, 1) see [this](…)") a service may start the link there,
+            # and the bracket is lost: its words and address are written out then
+            apart = before.rfind("[") > before.rfind("]")
+            pieces = _pieces("%s (%s)" % (words, r.url), r.bold) if apart else [{"text": words, "href": r.url}]
+            before += words if apart else "[]"
         else:
-            out.append(run)
+            pieces = [{"code": words}] if r.kind == "code" else _pieces(words, r.bold)
+            before += words.replace("[", "") if r.kind == "code" else words
+        for run in pieces:
+            last = out[-1] if out else None
+            # words side by side that look the same are one piece (a bare address is words too)
+            if (last is not None and "text" in run and "href" not in run and "text" in last and "href" not in last
+                    and last.get("bold") == run.get("bold")):
+                last["text"] += run["text"]
+            else:
+                out.append(run)
     return out
 
 

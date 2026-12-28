@@ -637,18 +637,10 @@ class ExternalBackend(Backend):
                 self._upstream_state = str(up["state"])
         return doc
 
-    def _note_capabilities(self, health: Dict[str, Any]) -> None:
-        able = health.get("capabilities")
-        self._takes_rich = isinstance(able, list) and "rich_text" in able
-
-    def _ask_capabilities(self) -> None:
-        """What the service takes now: it may be another version of it since the last connection. Not answered: as known."""
-        try:
-            doc = self._require_client().get_json("/v1/health", include_expected=False)
-        except (ExternalClientError, ExternalDown, BackendError):
-            return
-        if isinstance(doc, dict) and doc.get("ok"):
-            self._note_capabilities(doc)
+    def _note_capabilities(self, doc: Dict[str, Any], unsaid: Optional[bool] = False) -> None:
+        """What the service says it takes; unsaid: what an answer without the list says of that."""
+        able = doc.get("capabilities")
+        self._takes_rich = "rich_text" in able if isinstance(able, list) else unsaid
 
     def verify_identity(self, *, for_write: bool = False, expected_user: str = "",
                         expected_tenant: str = "") -> IdentityProof:
@@ -673,6 +665,8 @@ class ExternalBackend(Backend):
         slot = str(doc.get("account_slot") or "").strip()
         name = str(doc.get("name") or "").strip()
         synced = bool(doc.get("synced", False))
+        # asked as each connection starts, when it may be another version of the service than the last time
+        self._note_capabilities(doc, unsaid=self._takes_rich)
         session_uid = str(doc.get("session_user_id") or "").strip()
         if self.hub_account and slot != self.hub_account:
             raise BackendError("外部服务返回的账号槽位缺失或与配置 hub_account 不一致", "config")
@@ -796,7 +790,6 @@ class ExternalBackend(Backend):
                     return  # signed out while the service was asked: nobody is signed in again by that
                 self._set_bound(proof)
             bound_uid, bound_tid, bound_slot = self._bound_ids()
-        self._ask_capabilities()
 
         connection: Optional[http.client.HTTPConnection] = None
 

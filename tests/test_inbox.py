@@ -481,7 +481,9 @@ class TypedAtsTest(unittest.TestCase):
         text = "@示例同事甲 请检查 `@示例同事乙` 和 [@示例同事丙](https://example.com)"
         self.assertEqual(self.reply(text), (text, [("user_example_a", "@示例同事甲")]))
         self.assertTrue(self.h.sent()[-1]["rich"])
-        self.assertEqual(self.reply("`@示例同事乙` 看"), ("`@示例同事乙` 看", []))
+        for text in ("`@示例同事乙` 看", "@示例同事甲https://example.com **好**"):
+            self.assertEqual(self.reply(text), (text, []), "no @ there, nor one with an address right after the name")
+        self.assertEqual(self.reply("`x`@示例同事甲 看")[1], [("user_example_a", "@示例同事甲")])
         self.h.world.format_ok = False  # nothing is code in a plain text
         self.assertEqual(self.reply("@示例同事甲 看 `@示例同事乙`")[1],
                          [("user_example_a", "@示例同事甲"), ("user_example_b", "@示例同事乙")])
