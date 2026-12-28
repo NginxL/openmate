@@ -6,7 +6,7 @@ Uses a local stdlib fake HTTP/1.1 protocol v1 server to verify every Phase 2C re
    to_chat=True explicitly rejected (0 write calls).
 2. Unambiguous real @ mentions: valid single/multi @ passes with exact wire mentions[], while repeated "@name",
    same name with different user_ids (both in mentions and group roster), mutual prefix names, wrong offset,
-   self/@all, and rich/markdown branches are ALL rejected with SendRejected (0 write calls).
+   self/@all, and the raw markdown branch are ALL rejected with SendRejected (0 write calls).
 3. Pre-upload images (main stream + quote + thread + topic): PNG/JPEG <= 7.5 MiB pre-uploads via
    POST /v1/uploads/images (sharded/idempotent) then posts to /messages or /replies with images[] + \\uFFFC<id>\\uFFFC;
    >7.5 MiB or non-PNG/JPEG or to_chat=True rejected; Core image_threads=False refuses downgrade to main stream.
@@ -111,6 +111,7 @@ class FakeExternalWrite2CServer:
             "max_text_length": 4000,
         }
         self.op_config_status = 200
+        self.capabilities = ["send_text", "send_reply", "mentions"]
 
         self.conversations = {
             "C_GROUP": {
@@ -301,7 +302,8 @@ class FakeExternalWrite2CServer:
                 if not self._check_read_auth():
                     return
                 if path == "/v1/health":
-                    self._send_json(200, {"ok": True, "protocol_version": 1, "mode": "confirm_only"})
+                    self._send_json(200, {"ok": True, "protocol_version": 1, "mode": "confirm_only",
+                                          "capabilities": list(srv.capabilities)})
                     return
                 if path == "/v1/identity":
                     self._send_json(200, dict(srv.identity))
@@ -765,8 +767,8 @@ class ExternalPhase2CContractTest(unittest.TestCase):
             ("@测试本人 你好", [("7098135078504611868", "测试本人", 0)], False, "", "MENTION_SELF_FORBIDDEN"),
             # @all forbidden
             ("@all 通知", [("all", "all", 0)], False, "", "MENTION_ALL_FORBIDDEN"),
-            # Cannot silently drop mentions in rich or markdown branch
-            ("@张三 **重要**", [("U2", "张三", 0)], True, "", "RICH_MENTIONS_UNSUPPORTED"),
+            # A service without rich_text takes no formatted text; none ever goes out as words
+            ("@张三 **重要**", [("U2", "张三", 0)], True, "", "UNSUPPORTED_RICH_TEXT"),
             ("@张三 **重要**", [("U2", "张三", 0)], False, "markdown", "RICH_MENTIONS_UNSUPPORTED"),
         ]
         for txt, mlist, is_rich, ed_type, want_code in bad_cases:
