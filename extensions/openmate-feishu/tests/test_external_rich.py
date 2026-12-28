@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,7 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_external_write_2c as ext2c  # noqa: E402  (its fake service; it puts core and the extension on the path)
 
 from openmate_core import tools as toolmod  # noqa: E402
-from openmate_core.backend import SendRejected  # noqa: E402
+from openmate_core.backend import BackendError, SendRejected  # noqa: E402
+from openmate_core.store import normalized_body_hash  # noqa: E402
 from openmate_feishu.external.backend import ExternalBackend  # noqa: E402
 from openmate_feishu.external.rich import rich_text, rich_words  # noqa: E402
 
@@ -119,6 +121,28 @@ class RichSendTest(ext2c.ExternalPhase2CContractTest):
         text = "**请 @张三 看**\n- [单子](https://example.com)\n> `x`"
         self.assertEqual(self.b.formatted_words(text, [("U2", "张三", text.index("@"))]), "请 @张三 看\n单子\nx")
 
+        self.assertEqual(self.b.formatted_words("！看\n~~~\nx\n\n~~~\n好", []), "！看\nx\n好")
+        self.assertEqual(self.b.formatted_words("~~~\nx\n\n\n~~~\n好", []), "x\n\n好",
+                         "code that ends in an empty line: no other line break before what follows")
+
+    def test_a_send_cut_off_by_a_restart_is_known_by_those_words_too(self):
+        kept = []
+
+        def on_send(chat, body, headers):
+            with self.app.store._lock:
+                kept.extend(r[0] for r in self.app.store._db.execute(
+                    "SELECT json_extract(result_json, '$._body_hash') FROM write_journal WHERE state = 'pending'"))
+            return 200, {"message_id": "M_%d" % len(kept), "chat_id": chat, "confirmed": True}
+
+        self.srv.send_override = on_send
+        for name, args in (("matefeishu_send", {"chat": "C_GROUP", "text": "**！停**"}),
+                           ("matefeishu_send", {"chat": "C_GROUP", "text": "！停 `x`".replace(" ", "")}),
+                           ("matefeishu_send", {"chat": "C_GROUP", "text": "2*3*4"})):
+            toolmod.describe(self.app, {"name": name, "args": args})
+            toolmod.do(self.app, {"name": name, "args": args, "request_id": "cut-%d" % len(kept)})
+        self.assertEqual(kept, [normalized_body_hash(w) for w in ("！停", "！停x", "2*3*4")],
+                         "while it is under way the journal has the words its echo will have")
+
     def test_an_at_that_would_not_tell_is_never_sent(self):
         before = len(self.srv.write_requests)
         with self.assertRaises(SendRejected) as e:
@@ -139,8 +163,19 @@ class RichSendTest(ext2c.ExternalPhase2CContractTest):
         self.assertEqual(e.exception.code, "UNSUPPORTED_RICH_TEXT")
         self.assertEqual(len(self.srv.write_requests), before)
         self.srv.capabilities.append("rich_text")
-        self.b.probe_health()
-        self.assertTrue(self.b.can_format)
+        self.listen()
+        self.assertTrue(self.b.can_format, "asked at each connection, not only at the start")
+        self.srv.capabilities.remove("rich_text")
+        self.listen()
+        self.assertFalse(self.b.can_format, "and back")
+        real, self.b._require_client = self.b._require_client, lambda: (_ for _ in ()).throw(BackendError("断了", "unreachable"))
+        self.b._ask_capabilities()
+        self.b._require_client = real
+        self.assertFalse(self.b.can_format, "not answered: as known")
+
+    def listen(self):
+        with self.assertRaises(BackendError):  # (this fake service has no live events: only what comes before them)
+            self.b.listen(lambda m: None, lambda *a: None, threading.Event())
 
     def test_not_asked_yet_and_read_only(self):
         cfg = {"hub_url": self.srv.url, "hub_account": "primary", "hub_write_mode": "confirm_only"}

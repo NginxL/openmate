@@ -1513,7 +1513,8 @@ def do(app, params: dict) -> dict:
         return _result(app.journaled_write(
             key, 0, op_kind, "tool", send,
             chat_id=chat_id, target_id=reply_to or root or "",
-            request_digest=req_digest, body_text=text, mirror_legacy_key=key, legacy_kind=name,
+            request_digest=req_digest, body_text=app.words_read_back(text, mentions, rich),
+            mirror_legacy_key=key, legacy_kind=name,
             tool_name=name, tool_args=scope_args, has_user_confirmation=True, gate_checked=True,
         ))
     if name == c + "_send_dm":
@@ -1585,7 +1586,7 @@ def do(app, params: dict) -> dict:
 
         return _result(app.journaled_write(
             key, 1, "send_text", "tool", send_dm_text,
-            chat_id=chat_id, target_id=user, request_digest=req_digest, body_text=text,
+            chat_id=chat_id, target_id=user, request_digest=req_digest, body_text=app.words_read_back(text, None, rich),
             mirror_legacy_key=key, legacy_kind=name,
             tool_name=name, tool_args=dm_scope_args, has_user_confirmation=True, gate_checked=True,
         ))

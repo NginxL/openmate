@@ -74,11 +74,11 @@ def rich_text(text: str, mentions: Sequence[Dict[str, Any]] = ()) -> Dict[str, A
 
 def rich_words(rich: Dict[str, Any]) -> str:
     """The words of such a text as the service reads its own message back: a line for each of its lines, a link's words
-    without the address, no list marks and no empty lines."""
-    lines: List[str] = []
+    without the address, no list marks and no empty lines (but code's own)."""
+    out = ""
     for b in rich["blocks"]:
-        if b["kind"] == "code":
-            lines.append(b["body"])
-        for line in b.get("lines") or ():
-            lines.append("".join(r["code"] if "code" in r else r["text"] for r in line))
-    return "\n".join(lines).strip()
+        lines = [b["body"]] if b["kind"] == "code" else [
+            "".join(r["code"] if "code" in r else r["text"] for r in line) for line in b.get("lines") or ()]
+        for words in lines:
+            out += ("\n" if out and not out.endswith("\n") else "") + words
+    return out.strip()

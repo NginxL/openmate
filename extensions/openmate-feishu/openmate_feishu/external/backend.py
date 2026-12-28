@@ -630,13 +630,25 @@ class ExternalBackend(Backend):
         ver = doc.get("protocol_version")
         if ver != PROTOCOL_VERSION:
             raise BackendError("外部飞书服务协议版本不兼容（需要 v%d，收到 %r）" % (PROTOCOL_VERSION, ver), "config")
-        able = doc.get("capabilities")
-        self._takes_rich = isinstance(able, list) and "rich_text" in able
+        self._note_capabilities(doc)
         up = doc.get("upstream") if isinstance(doc.get("upstream"), dict) else {}
         if up.get("state"):
             with self._lock:
                 self._upstream_state = str(up["state"])
         return doc
+
+    def _note_capabilities(self, health: Dict[str, Any]) -> None:
+        able = health.get("capabilities")
+        self._takes_rich = isinstance(able, list) and "rich_text" in able
+
+    def _ask_capabilities(self) -> None:
+        """What the service takes now: it may be another version of it since the last connection. Not answered: as known."""
+        try:
+            doc = self._require_client().get_json("/v1/health", include_expected=False)
+        except (ExternalClientError, ExternalDown, BackendError):
+            return
+        if isinstance(doc, dict) and doc.get("ok"):
+            self._note_capabilities(doc)
 
     def verify_identity(self, *, for_write: bool = False, expected_user: str = "",
                         expected_tenant: str = "") -> IdentityProof:
@@ -784,6 +796,7 @@ class ExternalBackend(Backend):
                     return  # signed out while the service was asked: nobody is signed in again by that
                 self._set_bound(proof)
             bound_uid, bound_tid, bound_slot = self._bound_ids()
+        self._ask_capabilities()
 
         connection: Optional[http.client.HTTPConnection] = None
 

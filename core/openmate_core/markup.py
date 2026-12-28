@@ -364,6 +364,14 @@ def no_mentions(text: str) -> List[Tuple[int, int]]:
     return out
 
 
+def without_places(text: str) -> str:
+    """The text with the places where an "@name" is no @ (no_mentions) blank, each other character where it was."""
+    out = list(text)
+    for a, b in no_mentions(text):
+        out[a:b] = " " * (b - a)
+    return "".join(out)
+
+
 FRONT_END = "\n\n"  # after the @s a formatted text does not write (textutil.mention_spans' front_end): a paragraph
 
 
