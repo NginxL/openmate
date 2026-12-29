@@ -1083,6 +1083,14 @@ class ReceiptsAndProgressTest(unittest.TestCase):
         wait_until(lambda: h3.world.reactions == [] and h3.app.store.run_get(run_of(h3, stop)["id"])["state"] == "stopped",
                    what="a /stop takes the 🤔 away")
 
+    def test_a_reaction_the_user_took_back_is_not_replaced(self):
+        h = self.make(timing=fast(agent_timeout=0.5))
+        run = running(h, ask(h, "/agent 我自己来"))
+        wait_until(lambda: h.world.reactions, what="the 🤔")
+        h.world.reactions.clear()  # by hand, in the service's own client
+        wait_until(lambda: h.app.store.run_get(run["id"]).get("ack_end") and not h.app.agent._marks, timeout=5, what="the timeout")
+        self.assertEqual(h.world.reactions, [])
+
     def test_a_refused_reaction_never_holds_the_run(self):
         h = self.make()
         h.world.react_fail = True

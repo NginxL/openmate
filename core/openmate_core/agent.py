@@ -2467,7 +2467,7 @@ class AgentRunner:
 
     def _end_reaction(self, run_id: str, outcome: str) -> None:
         """Swap the request's 🤔 for how it ended: "done" ✅, "failed" ❌ (a timeout too), "stopped" nothing. Only where
-        the 🤔 went on, once per run, never in the way of the run."""
+        the 🤔 is still on, once per run, never in the way of the run."""
         self._mark(run_id, self._end_now, run_id, outcome)
 
     def _end_now(self, run_id: str, outcome: str) -> None:
@@ -2481,6 +2481,12 @@ class AgentRunner:
         backend = getattr(self.app, "backend", None)
         if backend is None or self._gone(run_id) or self._recalled(cur["chat_id"], cur["request_id"]):
             return
+        try:
+            on = backend.reaction_counts([cur["request_id"]]).get(cur["request_id"])
+        except Exception:
+            on = None  # not told: swapped as if it were there
+        if on is not None and not any(r["mine"] and r["key"] == cur["acked"] for r in on):
+            return  # the user took the 🤔 back by hand: nothing goes on in its place
         try:
             backend.unreact(cur["chat_id"], cur["request_id"], cur["acked"])
         except Exception as e:
