@@ -8,7 +8,7 @@ OpenMate 是 Persona 的扩展（飞书、微信）。这个仓库的任务**做
 
 1. **开发**：在新分支上改，跑 `bash scripts/test.sh`，三组测试全部通过。改了行为就补测试，并确认新测试在旧代码上会失败。
 2. **PR**：推分支，向 `main` 开 PR，用中文写清做了什么、怎么验证的、没做什么。
-3. **审查**：本机有 codex CLI 时，用它只读审查这次的 diff（`codex exec -m gpt-6.2-astra -c 'model_reasoning_effort="ultra"' -s read-only --skip-git-repo-check --ephemeral …`）。修掉真实问题，修完再审一轮，确认没有带进回归。
+3. **自查**：自己看一遍这次的 diff，不送 Codex 评审。只留需求要的改动：假想的边界情况、用不上的抽象和防御代码不加；测试只覆盖问题复现和主要流程；增删行数明显超出需求该有的量，就先精简。
 4. **合入和发版**：
    - `git fetch`，rebase 到最新的 `main`。
    - 版本号取 `main` 上的当前版本加 1。只改了一个扩展就只升那个扩展；改了 `core/`，两个扩展都要升。
