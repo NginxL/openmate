@@ -280,6 +280,7 @@ class CutOffTest(Asked, unittest.TestCase):
 
     def test_one_that_had_only_read_is_done_again(self):
         self.use("task_get", {"id": "todo_example"})
+        self.use(CID + "_search_messages", {"query": "上线"})
         self.read()
         self.h.http.cut(self.sid)
         prompt, run = self.again()

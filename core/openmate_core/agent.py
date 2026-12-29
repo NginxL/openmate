@@ -281,8 +281,10 @@ CUT_OFF = "处理到一半时 Persona 重启了"  # (the same, of a turn a resta
 # conversation, part by part (_may_go_in_parts): what these tools read are the parts, PARTS_MOST of them at most; the
 # other read tools change nothing either; after any other tool the request is not done again (nor one a restart cut off).
 PART_TOOLS = ("%s_messages", "kb_get")
-READ_TOOLS = PART_TOOLS + ("%s_status", "%s_chats", "%s_search", "%s_docs", "%s_media", "%s_members", "%s_agent_reply", "kb_search",
-                           "persona_tools_search", "conversation_read", "task_list", "task_get", "a2a_sessions",
+READ_TOOLS = PART_TOOLS + ("%s_status", "%s_chats", "%s_search", "%s_docs", "%s_media", "%s_members", "%s_agent_reply",
+                           "%s_search_messages", "%s_context", "%s_read_state", "%s_search_docs", "%s_message_emotions",
+                           "%s_meetings", "%s_mail", "%s_starkmesh", "kb_search", "persona_tools_search", "conversation_read",
+                           "conversations_list", "agents_list", "agent_read", "task_list", "task_get", "a2a_sessions",
                            "machines_list", "ToolSearch", "Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite")
 PARTS_MOST = 60
 PART_LINE_MOST = 400
