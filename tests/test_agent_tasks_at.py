@@ -57,6 +57,31 @@ class TaskWaitTest(unittest.TestCase):
         wait_until(lambda: "已经派出去了" in h.sent()[0]["text"], what="the progress edited with the last words")
         self.assertEqual(len(h.sent()), 1)
 
+    def test_a_turn_an_error_ended_waits_too_then_says_it_was_not_answered(self):
+        for answered in (True, False):
+            with self.subTest(answered=answered):
+                h = make(self)
+                msg = ask(h, "/agent 派个任务")
+                run = running(h, msg)
+                h.http.add_todo("todo_1", run["session_id"], [("mac-agent", "agent_s1")])
+                h.http.add(run["session_id"], "assistant", "text", "API Error: 529 busy-node-3", runtime_placeholder=True)
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: h.app.store.run_get(run["id"])["state"] == "done", what="the turn's end")
+                time.sleep(0.6)
+                self.assertEqual(h.sent(), [], "its work is under way: the answer may still come")
+                if answered:
+                    h.tool("agent_reply", request=run["id"], text="做完了")
+                with h.http.lock:
+                    h.http.todos[0]["done_at"] = "2026-11-27T12:00:00Z"
+                mark = "DONE" if answered else "CrossMark"
+                wait_until(lambda: (TEAM, msg.id, mark) in h.world.reactions, what="how it ended")
+                wait_until(h.sent, what="what is said")
+                time.sleep(0.6)
+                self.assertEqual([x["text"].split("\n\n")[0] for x in h.sent()],
+                                 ["做完了" if answered else
+                                  "这次没有答出来：模型服务报错（529）。在 Persona 里打开这个会话可以看到原因。"])
+                self.assertFalse(h.app.store.run_get(run["id"]).get("awaiting"))
+
     def test_a_stop_ends_the_wait(self):
         h = make(self)
         msg, run = self.dispatched(h)

@@ -265,6 +265,22 @@ class AutoDraftWithdrawalTest(unittest.TestCase):
         h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)  # the same approval again
         self.assertEqual(len(self.answers(h, msg)), 1)
 
+    def test_an_api_error_says_nothing_to_the_one_who_asked(self):
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                h = make(self)
+                msg, run = self.auto(h)
+                wait_until(lambda: run_of(h, msg).get("acked"), what="acknowledged")
+                args = {"chat": TEAM, "reply_to": msg.id, "at": ["user_example_b"], "text": "周五可以上线。"}
+                h.c("actions.describe", name=CID + "_send", args=args)
+                if approved:
+                    h.c("actions.do", name=CID + "_send", request_id="approved-draft", args=args)
+                h.http.add(run["session_id"], "assistant", "text", "API Error: 400 refused", runtime_placeholder=True)
+                h.http.end_turn(run["session_id"])
+                wait_until(lambda: run_of(h, msg).get("ack_end"), what="the mark swapped")
+                self.assertEqual(run_of(h, msg)["ack_end"], "done" if approved else "stopped", "no ❌ in their group")
+                self.assertEqual(len(h.sent()), 1 if approved else 0)
+
     def test_the_done_mark_says_an_answer_went_out(self):
         for approved in (False, True):
             with self.subTest(approved=approved):

@@ -274,6 +274,8 @@ TONE_WORDS = "措辞（语气、长短、用哪种语言）按最后的语气卡
 BOUND_BINDING_GONE = "这个群的会话绑定已变更，请重新发送请求。"
 BOUND_NEEDS_YOU = "会话正在等你确认，请先到 Persona 里处理"
 BOUND_QUEUE_TIMEOUT = "Persona 会话排队超时，请重新发送请求。"
+# said when the turn's last words were the runtime's own (runtime_placeholder), not an answer (_runtime_words)
+NO_ANSWER_WORDS = "这次没有答出来：%s。在 Persona 里打开这个会话可以看到原因。"
 BOUND_NO_REPLY = "这一轮结束了，会话没有用回复工具发结果，请到 Persona 里看"
 DOC_LINKS_MOST = 2
 _DOC_PATHS = ("/docx/", "/docs/", "/doc/", "/wiki/", "/sheets/", "/sheet/", "/base/", "/bitable/", "/mindnotes/", "/slides/", "/file/")
@@ -378,6 +380,23 @@ def parse_suffix(v) -> str:
     if not s.strip():
         return ""
     return s.replace("\\n", "\n")
+
+
+_API_ERROR = re.compile(r"API Error\b(?:\D{0,20}\b([45][0-9]{2})\b)?")
+_NOTHING_SAID = ("no response requested", "(no content)", "no content", "[no content]")
+
+
+def _runtime_words(text: str) -> str:
+    """What to say of a line the Agent's runtime wrote itself, without a model (the hub's runtime_placeholder): an API
+    error, or that nothing was said. "" for the latter's own sentinel, which only stands for no words at all. The line
+    itself is never posted: it goes out as the user, and holds whatever the service answered."""
+    t = (text or "").strip()
+    if t.rstrip(".。!！ ").lower() in _NOTHING_SAID:
+        return ""
+    m = _API_ERROR.match(t)
+    if m is None:
+        return "Agent 没有正常返回"
+    return "模型服务报错（%s）" % m.group(1) if m.group(1) else "模型服务报错"
 
 
 def parse_header(v) -> str:
@@ -2313,6 +2332,8 @@ class AgentRunner:
         state = run.get("state")
         if state == "done" and run.get("kind") == "auto":
             return "done" if self._auto_answered(run) else "stopped"
+        if state == "done" and run.get("no_answer") and not run.get("replies"):
+            return "failed"
         if state in ("done", "forwarded"):
             return "done" if run.get("replies") or run.get("fallback") == "sent" or state == "forwarded" else "stopped"
         return "failed" if state == "timeout" else str(state)
@@ -5444,7 +5465,14 @@ class AgentRunner:
                             log.info("/agent %s: the conversation goes on after the card it waited on", cur["id"])
                     if role == "assistant" and kind == "text" and (it.get("text") or "").strip():
                         narration = bool(it.get("narration"))
-                        if not narration or not last_text or last_text.get("narration"):
+                        if it.get("runtime_placeholder"):
+                            # the runtime's own line, not the model's: an API error is how the turn ended, whatever it
+                            # had said before; a sentinel for no words, or anything after the turn's end, changes nothing
+                            why = _runtime_words(it.get("text") or "")
+                            if not ended and (why or not last_text):
+                                last_text = {"id": it.get("id") or "", "text": "", "full": 0, "narration": False,
+                                             "no_answer": why or "模型没有返回内容"}
+                        elif not narration or not last_text or last_text.get("narration") or last_text.get("no_answer"):
                             last_text = {"id": it.get("id") or "", "text": it.get("text") or "",
                                          "full": int(it.get("full_size") or 0), "narration": narration}
                     elif kind == "turn_duration" or it.get("turn_duration"):
@@ -5666,7 +5694,7 @@ class AgentRunner:
     def _tasks_sweep(self) -> None:
         """The requests that ended waiting for their answer (awaiting): their 🤔 becomes ✅ once the answer went out
         (an end a restart cut off), no work their conversation handed out is left under way, or agent_task_wait_most
-        went by. Nothing is said in the chat."""
+        went by. Nothing is said in the chat, but for one whose turn an error ended: that it was not answered."""
         t = self.app.timing
         now = time.time()
         if not self._task_wait_on() or now - self._swept < t.agent_task_recheck:
@@ -5684,6 +5712,8 @@ class AgentRunner:
                     todos, read = self._todos_now(), True
                 if todos is None or self._open_tasks(run, todos) != "none":
                     continue
+            if run.get("no_answer") and self._say_no_answer(run["id"]):
+                continue
             self._end_awaiting(run["id"])
 
     def _todos_now(self) -> Optional[List[dict]]:
@@ -5694,6 +5724,23 @@ class AgentRunner:
             return self.hub.todos()
         except HubError as e:
             return [] if e.status == 404 else None
+
+    def _say_no_answer(self, run_id: str) -> bool:
+        """A request that waited for its answer after its turn ended with an error (no_answer) got none: said now, with
+        ❌. False when it was answered meanwhile (it ends as ever). One whose answer is just being sent is left waiting:
+        the next sweep knows whether it went."""
+        with self._lock(run_id):
+            cur = self.store.run_get(run_id)
+            if cur is not None and cur.get("awaiting") and not cur.get("replies") and cur.get("reply_inflight"):
+                return True
+            if cur is None or not cur.get("awaiting") or not self._unanswered(cur):
+                return False
+            cur["awaiting"], cur["fallback"] = "", "claimed"
+            cur["fallback_text"] = NO_ANSWER_WORDS % cur["no_answer"]
+            self.store.run_put(cur)
+        self._post_fallback(run_id, cur, cur["fallback_text"], None, "failed")
+        self._end_reaction(run_id, "failed")
+        return True
 
     def _end_awaiting(self, run_id: str, outcome: str = "done") -> None:
         """A request that waited for its answer is over: its 🤔 swapped first, then the mark taken off (a restart in
@@ -5801,6 +5848,9 @@ class AgentRunner:
             cur.pop("card_unsure", None)
             cur.pop("card_unsure_since", None)
             post = None
+            if (cur.get("last_text") or {}).get("no_answer") and self._unanswered(dict(cur, reply_inflight=0)):
+                cur["no_answer"] = cur["last_text"]["no_answer"]
+                log.warning("/agent %s: the turn ended without an answer (%s)", run_id, cur["no_answer"])
             awaiting = tasks != "none" and self._may_await(cur)
             if awaiting:
                 # its conversation handed the work out and it has not answered yet: not the end of it. Its last words
@@ -5811,6 +5861,8 @@ class AgentRunner:
             if not awaiting and not cur["replies"] and not cur["reply_inflight"] and not cur.get("fallback"):
                 lt = cur.get("last_text") or {}
                 text = lt.get("text") or ""
+                if cur.get("no_answer"):
+                    text = NO_ANSWER_WORDS % cur["no_answer"]  # in its place, with ❌; an answer may still come later
                 if lt.get("full") and lt.get("id"):
                     try:
                         full = self.hub.item_full(cur["machine_id"], cur["session_id"], lt["id"]) or {}
@@ -5834,8 +5886,9 @@ class AgentRunner:
         # A fallback can discover a recall. Wait to change its reaction until that check has run.
         defer_reaction = post is not None and cur.get("kind") not in QUIET_KINDS and getattr(
             self.app.backend, "reports_recalls", False)
+        outcome = "failed" if post is not None and cur.get("no_answer") else "done"
         if not defer_reaction:
-            self._end_reaction(run_id, "done" if said else "stopped")
+            self._end_reaction(run_id, outcome if said else "stopped")
         me = None
         if post is not None and cur.get("kind") not in QUIET_KINDS:
             header = self.header
@@ -5847,23 +5900,29 @@ class AgentRunner:
                     if cur is not None:  # gone: wiped by another account's sign-in meanwhile
                         cur["fallback"] = "failed"  # nothing in the journal: a late answer may still go out
                         self.store.run_put(cur)
-        if post is not None:
-            mid = self._post_once(cur, "agent:%s:fallback" % run_id, post, model_effort=me, final=True, model=True,
-                                  **self._where(cur))
-            with self._lock(run_id):
-                cur = self.store.run_get(run_id)
-                if cur is None:
-                    return
-                if not mid and cur["state"] != "stopped" and self._recalled(cur["chat_id"], cur["request_id"]):
-                    return  # let the recall stop the run while its unsent answer is still marked as pending
-                cur["fallback"] = "sent" if mid else "failed"
-                if mid:
-                    cur["reply_ids"] = (cur.get("reply_ids") or []) + [mid]
-                self.store.run_put(cur)
-            if mid and cur.get("progress_id"):
-                self._progress_done(cur)
+        if post is not None and not self._post_fallback(run_id, cur, post, me, outcome):
+            return
         if defer_reaction:
-            self._end_reaction(run_id, "done")
+            self._end_reaction(run_id, outcome)
+
+    def _post_fallback(self, run_id: str, cur: dict, post: str, me: Optional[tuple], outcome: str) -> bool:
+        """Post what the turn's end says (its last words, outcome "done", or that there was no answer, "failed"). False
+        when the run is gone, or its recall is stopping it: nothing more is to be done for it."""
+        mid = self._post_once(cur, "agent:%s:fallback" % run_id, post, model_effort=me, final=True,
+                              model=outcome == "done", **self._where(cur))
+        with self._lock(run_id):
+            cur = self.store.run_get(run_id)
+            if cur is None:
+                return False
+            if not mid and cur["state"] != "stopped" and self._recalled(cur["chat_id"], cur["request_id"]):
+                return False  # let the recall stop the run while its unsent answer is still marked as pending
+            cur["fallback"] = "sent" if mid else "failed"
+            if mid:
+                cur["reply_ids"] = (cur.get("reply_ids") or []) + [mid]
+            self.store.run_put(cur)
+        if mid and cur.get("progress_id") and outcome == "done":
+            self._progress_done(cur)
+        return True
 
     def _finish_bound_turn(self, run_id: str) -> None:
         with self._lock(run_id):
@@ -6556,10 +6615,11 @@ class AgentRunner:
             # answered more than once here: never the same words twice (the text again, its picture on its own)
             reused = self._fallback_said(cur, text) if self._can_edit() and not quiet else None
             if reused is None:
+                fell_back = not cur.get("no_answer")  # (that there was no answer does not take the answer's place)
                 answered = int(cur.get("replies") or 0) + int(cur.get("reply_inflight") or 0) > 0 \
-                    or (not quiet and (cur.get("fallback") in ("claimed", "sent") or cur.get("notice_id")
+                    or (not quiet and (fell_back and cur.get("fallback") in ("claimed", "sent") or cur.get("notice_id")
                                        or cur.get("timeout_notice") == "claimed")) \
-                    or posted("fallback") or posted("timeout")
+                    or fell_back and posted("fallback") or posted("timeout")
                 if (not self._can_edit() or cur.get("kind") == "doc") and answered:
                     done = self.store.send_get(key)
                     if done is not None and done["state"] == "done":  # the same reply asked again: what it got
