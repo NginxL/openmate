@@ -1,5 +1,6 @@
-"""An /agent request the model's service refused (HTTP 400) after its conversation had only read things: done once more in
-a new conversation, part by part, so what is refused is left out and the rest still answered."""
+"""An /agent request whose conversation had only read things, done once more in a new one: part by part when the model's
+service refused it (HTTP 400), so what is refused is left out and the rest still answered; as asked when a restart of
+Persona cut it off."""
 
 try:  # first: every temporary directory of this run in one, removed at its end
     import _runtmp  # noqa: F401
@@ -13,9 +14,11 @@ from harness import CID, HubSideError, wait_until
 from openmate_core import agent as core_agent
 from test_agent import ask, run_of, running, started
 from test_agent_end_states import TEAM, make, marks
+from test_autoreply import at_me
 
 REFUSED = "API Error: 400 blocked by gateway-7\n\nIf other sessions work, start a new session."
 SAID = "这次没有答出来：模型服务报错（400）%s。在 Persona 里打开这个会话可以看到原因。"
+CUT = "这次没有答出来：处理到一半时 Persona 重启了。在 Persona 里打开这个会话可以看到原因。"
 
 
 def page(first, last, n=50):
@@ -23,13 +26,16 @@ def page(first, last, n=50):
     return "示例群（群，chat=c），%d 条，从旧到新：\n%s\n更早的消息：before=1000" % (n, "\n".join(rows))
 
 
-class PartsTest(unittest.TestCase):
+class Asked:
     def setUp(self):
         self.h = make(self)
-        self.m = ask(self.h, "/agent 总结下群里最近 100 条消息")
+        self.m = self.ask()
         self.run_ = running(self.h, self.m)
         self.sid = self.run_["session_id"]
         wait_until(lambda: marks(self.h, self.m) == ["THINKING"], what="the 🤔")
+
+    def ask(self):
+        return ask(self.h, "/agent 总结下群里最近 100 条消息")
 
     def use(self, name, args, result="ok", sid=None, folded=True):
         """A tool call and its result in the conversation, called through Persona's folded list or by its own name."""
@@ -65,6 +71,8 @@ class PartsTest(unittest.TestCase):
         self.assertEqual([x["text"].split("\n\n")[0] for x in self.h.sent()], [said])
         return len(self.h.http.starts())
 
+
+class PartsTest(Asked, unittest.TestCase):
     def test_what_was_read_is_done_again_part_by_part(self):
         self.read(times=("12-29 11:00", "12-29 12:00"))
         self.read(before="1000")
@@ -177,9 +185,9 @@ class PartsTest(unittest.TestCase):
     def test_a_restart_in_between_starts_it_again(self):
         a, now = self.h.app.agent, time.time()
         run = dict(run_of(self.h, self.m), last_text={"refused": True}, start_op="op", reads=[])
-        a._to_parts(run)
+        a._do_again(run, True)
         self.assertEqual((run["state"], run["session_id"], a._resume_how(run)), ("starting", "", "again"))
-        self.assertEqual(a._resume_how(dict(run, in_parts=now - 86400, created=now - 86400)), "", "not days later")
+        self.assertEqual(a._resume_how(dict(run, again=now - 86400, created=now - 86400)), "", "not days later")
         self.assertEqual(a._resume_how(dict(run, start_op="op2")), "op", "its start asked for: the same one")
 
     def test_a_request_an_earlier_version_watched_is_not_done_again(self):
@@ -198,7 +206,7 @@ class PartsTest(unittest.TestCase):
         run = dict(run_of(self.h, self.m))
         later = dict(run, id="omr_" + "a" * 20, request_id="later", root_id=self.m.id, created=run["created"] + 1, state="starting")
         self.assertEqual(a._topic_doubt(later), "", "one under way in its conversation is gone on in")
-        a._to_parts(run)
+        a._do_again(run, True)
         store.run_put(run)
         self.assertEqual(a._topic_doubt(later), run["id"])
 
@@ -239,7 +247,7 @@ class PartsTest(unittest.TestCase):
         """However long the first try took, the second one's start has the time any start has, and is tried under a new
         operation when the hub said nothing ran."""
         self.assertEqual(core_agent._start_asked({"created": 5.0}), 5.0)
-        self.assertEqual(core_agent._start_asked({"created": 5.0, "in_parts": 900.0}), 900.0)
+        self.assertEqual(core_agent._start_asked({"created": 5.0, "again": 900.0}), 900.0)
         self.read()
         self.read(before="1000")
         with patch.object(self.h.app.agent, "_new_start_op", wraps=self.h.app.agent._new_start_op) as renewed:
@@ -257,6 +265,96 @@ class PartsTest(unittest.TestCase):
         a._note_work(cur, {"tool_name": "kb_get", "tool_input": {"id": "x" * 1000}, "tool_use_id": "1"}, "tool_use")
         self.assertEqual((cur["reads"], cur.get("acted")), ([], None))
         a._note_work(cur, {"tool_use_id": "1", "text": "x", "outcome": "ok"}, "tool_result")
+
+
+
+class CutOffTest(Asked, unittest.TestCase):
+    """A restart of Persona ended the turn, and Persona does not go on with it by itself."""
+
+    def answered(self, run):
+        self.h.tool("agent_reply", request=run["id"] + ".again", text="总结：……")
+        self.h.http.end_turn(run["session_id"])
+        wait_until(lambda: marks(self.h, self.m) == ["DONE"], what="✅")
+        self.assertEqual(len(self.h.sent()), 1)
+        self.assertEqual(len(self.h.http.starts()), 2)
+
+    def test_one_that_had_only_read_is_done_again(self):
+        self.use("task_get", {"id": "todo_example"})
+        self.read()
+        self.h.http.cut(self.sid)
+        prompt, run = self.again()
+        self.assertIn('request 填 "%s.again"' % run["id"], prompt)
+        self.assertNotIn("分段", prompt)
+        with self.assertRaisesRegex(HubSideError, "已经交给另一个会话"):
+            self.h.tool("agent_reply", request=run["id"], text="第一个会话晚到的答案")
+        self.answered(run)
+
+    def test_one_that_had_said_nothing_yet_is_done_again(self):
+        self.h.http.cut(self.sid)
+        self.answered(self.again()[1])
+
+    def test_one_that_did_something_or_was_cut_off_twice_is_said_not_to_be_answered(self):
+        self.h.http.cut(self.sid)
+        _, run = self.again()
+        self.h.http.cut(run["session_id"])
+        self.assertEqual(self.not_again(CUT), 2)
+        self.m = self.ask()
+        run = running(self.h, self.m)
+        self.use("Bash", {"command": "make"}, sid=run["session_id"], folded=False)
+        self.h.http.cut(run["session_id"])
+        wait_until(lambda: marks(self.h, self.m) == ["CrossMark"], what="❌")
+        self.assertEqual(len(self.h.http.starts()), 3)
+
+    def test_one_persona_goes_on_with_is_left_to_it(self):
+        self.h.app.timing.agent_cut_wait = 30.0
+        self.read()
+        self.h.http.cut(self.sid)
+        time.sleep(0.5)
+        with self.h.http.lock:
+            self.h.http.sessions[self.sid].update(working=True, cut_at="")
+            self.h.http.add(self.sid, "assistant", "text", "总结好了")
+            self.h.http.end_turn(self.sid)
+        wait_until(lambda: marks(self.h, self.m) == ["DONE"], what="✅")
+        self.assertEqual(len(self.h.http.starts()), 1)
+
+    def test_a_computer_away_for_a_while_is_waited_for(self):
+        self.read()
+        with self.h.http.lock:
+            self.h.http.sessions[self.sid].update(working=False, offline=True)
+        time.sleep(1.0)
+        self.assertEqual((run_of(self.h, self.m)["state"], self.h.sent(), len(self.h.http.starts())), ("running", [], 1))
+
+
+class AutoCutOffTest(Asked, unittest.TestCase):
+    """The same of an automatic reply to someone's @: nothing is said for it in their group, and no ❌ put."""
+
+    def ask(self):
+        self.h.app.store.autoreply_set(TEAM, True)
+        return at_me(self.h)
+
+    def ends_quietly(self, state):
+        wait_until(lambda: run_of(self.h, self.m)["state"] == state, what="ended")
+        wait_until(lambda: marks(self.h, self.m) == [], what="the 🤔 taken back")
+        time.sleep(0.2)
+        self.assertEqual((marks(self.h, self.m), self.h.sent(), len(self.h.http.starts())), ([], [], 1))
+
+    def test_one_that_had_only_read_is_done_again(self):
+        self.use("task_list", {})
+        self.h.http.cut(self.sid)
+        _, run = self.again()
+        self.h.tool("agent_reply", request=run["id"] + ".again", text="明天能好")
+        self.h.http.end_turn(run["session_id"])
+        wait_until(lambda: marks(self.h, self.m) == ["DONE"], what="✅")
+        self.assertEqual(len(self.h.sent()), 1)
+
+    def test_one_that_did_something_ends_at_once(self):
+        self.use("Bash", {"command": "make"}, folded=False)
+        self.h.http.cut(self.sid)
+        self.ends_quietly("done")
+
+    def test_one_never_answered_gets_no_cross_when_its_time_is_up(self):
+        self.h.app.timing.agent_timeout = 0.1
+        self.ends_quietly("timeout")
 
 
 if __name__ == "__main__":

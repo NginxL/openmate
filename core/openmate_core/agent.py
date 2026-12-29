@@ -50,7 +50,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 from . import cards, images, modelimages, placement, routing, tone, views, write_gate
@@ -276,13 +276,14 @@ BOUND_NEEDS_YOU = "会话正在等你确认，请先到 Persona 里处理"
 BOUND_QUEUE_TIMEOUT = "Persona 会话排队超时，请重新发送请求。"
 # said when the turn's last words were the runtime's own (runtime_placeholder), not an answer (_runtime_words)
 NO_ANSWER_WORDS = "这次没有答出来：%s。在 Persona 里打开这个会话可以看到原因。"
+CUT_OFF = "处理到一半时 Persona 重启了"  # (the same, of a turn a restart cut off: _restart_cut)
 # A request the model's service refused (HTTP 400) after its conversation had only read things is done once more in a new
 # conversation, part by part (_may_go_in_parts): what these tools read are the parts, PARTS_MOST of them at most; the
-# other read tools change nothing either; after any other tool the request is not done again.
+# other read tools change nothing either; after any other tool the request is not done again (nor one a restart cut off).
 PART_TOOLS = ("%s_messages", "kb_get")
 READ_TOOLS = PART_TOOLS + ("%s_status", "%s_chats", "%s_search", "%s_docs", "%s_media", "%s_members", "%s_agent_reply", "kb_search",
-                           "persona_tools_search", "conversation_read", "a2a_sessions", "machines_list", "ToolSearch",
-                           "Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite")
+                           "persona_tools_search", "conversation_read", "task_list", "task_get", "a2a_sessions",
+                           "machines_list", "ToolSearch", "Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite")
 PARTS_MOST = 60
 PART_LINE_MOST = 400
 BOUND_NO_REPLY = "这一轮结束了，会话没有用回复工具发结果，请到 Persona 里看"
@@ -419,8 +420,8 @@ def _tool_called(it: dict) -> Tuple[str, dict]:
 
 
 def _start_asked(run: dict) -> float:
-    """When the start of a run's conversation was first asked for: its request, or being done again (_to_parts)."""
-    return float(run.get("in_parts") or run["created"])
+    """When the start of a run's conversation was first asked for: its request, or being done again (_do_again)."""
+    return float(run.get("again") or run["created"])
 
 
 _PART_TIME = re.compile(r"^\[\d+\] (\d\d-\d\d \d\d:\d\d) ", re.M)
@@ -1204,8 +1205,8 @@ class AgentRunner:
             # its conversation was deleted (nothing delivered) and the new one's start not yet asked for (no start_op):
             # it starts again, as a new conversation
             return "again"
-        if run.get("in_parts") and time.time() - run["in_parts"] < self.app.timing.agent_fresh:
-            return "again"  # to be done again part by part (_to_parts), its start not yet asked for
+        if run.get("again") and time.time() - run["again"] < self.app.timing.agent_fresh:
+            return "again"  # to be done again (_do_again), its start not yet asked for
         return ""
 
     def stop(self) -> None:
@@ -2368,7 +2369,7 @@ class AgentRunner:
     def _ended_as(self, run: dict) -> str:
         """_end_reaction's word for a run that is over."""
         state = run.get("state")
-        if state == "done" and run.get("kind") == "auto":
+        if state in ("done", "timeout") and run.get("kind") == "auto":  # (never a ❌ on what someone else wrote)
             return "done" if self._auto_answered(run) else "stopped"
         if state == "done" and run.get("no_answer") and not run.get("replies"):
             return "failed"
@@ -2653,8 +2654,8 @@ class AgentRunner:
         if run.get("conv_key") and self._state(run["id"]) != "starting":
             return  # stopped (or wiped) while it waited for its shared conversation's turn
         # one with an operation, or one whose conversation was deleted (_restart_gone): a new conversation
-        # (or was refused: _to_parts)
-        prev = None if run.get("start_op") or run.get("gone_restart") or run.get("in_parts") else self._previous(run)
+        # (or that is done again: _do_again)
+        prev = None if run.get("start_op") or run.get("gone_restart") or run.get("again") else self._previous(run)
         if prev is None and run.get("waiting_start"):
             self._fail(run["id"], "这条追问没有发出，上一条 %s 的会话还没有确认。" % self._prefix_of(run))
             return
@@ -3490,10 +3491,10 @@ class AgentRunner:
         return True
 
     def _moved_on(self, fields: dict) -> bool:
-        """Whether the request a follow-up goes on after is being done again in another conversation (_to_parts) than
+        """Whether the request a follow-up goes on after is being done again in another conversation (_do_again) than
         the one the follow-up was to be sent to."""
         earlier = self.store.run_get(fields.get("continued") or "")
-        return bool(earlier and earlier.get("in_parts") and earlier.get("session_id") != fields.get("session_id"))
+        return bool(earlier and earlier.get("again") and earlier.get("session_id") != fields.get("session_id"))
 
     def _finish_start(self, run: dict, fields: dict, submitted: float) -> None:
         stopped = False
@@ -3566,7 +3567,7 @@ class AgentRunner:
             if (earlier["created"] < run["created"] and earlier["state"] == "starting" and self._engine(earlier) == engine
                     and (earlier.get("route") or "") == (run.get("route") or "")):
                 doubt = earlier.get("start_doubt") or {}
-                if engine != "agent" or doubt.get("at") or doubt.get("reopens") or earlier.get("in_parts"):
+                if engine != "agent" or doubt.get("at") or doubt.get("reopens") or earlier.get("again"):
                     return earlier["id"]
         return ""
 
@@ -5459,7 +5460,7 @@ class AgentRunner:
             self._missing.pop(run["id"], None)  # it is known after all
         if items and not bound and self._follow_up_going(run):
             return  # (one began while this was read)
-        ended = interrupted = False
+        ended = interrupted = cut = False
         interrupted_at = 0.0
         if items:
             with self._lock(run["id"]):
@@ -5560,6 +5561,7 @@ class AgentRunner:
             ended = True  # its turn ended when the hub could not say whether a card waits there: asked again
         if not ended and not interrupted:
             ended = self._settled(run)
+            cut = ended == "cut"
             reason = None if ended else self._ended_unanswered(run)
             if ended or reason is not None:
                 # An answer can land between the transcript read and the terminal status. Leave it for the next poll.
@@ -5581,7 +5583,7 @@ class AgentRunner:
             self._post_once(cur, "agent:%s:app-stop" % run["id"], "已在 Persona 里停止", **self._where(cur))
             self._end_reaction(run["id"], "stopped")  # its 🤔 goes, never a ✅
         elif ended:
-            self._turn_ended(run["id"])
+            self._turn_ended(run["id"], cut)
 
     def _send_unseen(self, run: dict) -> None:
         log.info("/agent send reconciliation %s: deadline", run["id"])
@@ -5592,13 +5594,16 @@ class AgentRunner:
                 else "在 Persona 会话里还没看到这条追问，消息可能稍后送达。")
         self._fail(run["id"], text, silent=run.get("kind") in QUIET_KINDS)
 
-    def _settled(self, run: dict) -> bool:
+    def _settled(self, run: dict) -> Union[bool, str]:
         """The turn ended without its turn_duration item: the session answered our request, has been quiet for
-        agent_settle (so the session list's status, which lags the transcript, has caught up) and is done or idle."""
+        agent_settle (so the session list's status, which lags the transcript, has caught up) and is done or idle.
+        "cut" when a restart cut it off, answered or not (_restart_cut)."""
         bound = self._is_bound(run)
-        if not run.get("ours_seen") or not (bound or run.get("answered") or run.get("replies")):
-            return False
-        settle = self.app.timing.agent_settle
+        silent = not (bound or run.get("answered") or run.get("replies"))
+        if not run.get("ours_seen") or silent and (self._engine(run) != "agent" or run.get("card_hold") or run.get("card_resumed")):
+            return False  # (_ended_unanswered looks at the engines' and the resumed ones)
+        # one with no word of its yet can only have been cut off: not looked at before it would count as that
+        settle = 2 * self.app.timing.agent_cut_wait if silent else self.app.timing.agent_settle
         now = time.time()
         if now - float(run.get("quiet_since") or run["created"]) < settle:
             return False
@@ -5621,6 +5626,10 @@ class AgentRunner:
                 return True
         if not row:
             return False
+        if self._restart_cut(run, row, now):
+            return "cut"
+        if silent:
+            return False
         if self._full_auto(run) and (row.get("state") == "needs_you" or row.get("pending_interactions")):
             return False  # the chat side still needs to be able to withdraw the draft
         # agy's status is the turn boundary. The row's unread state can still describe an earlier turn.
@@ -5630,6 +5639,17 @@ class AgentRunner:
         # nothing is posted at the end, so it ends (a later reply through the tool still goes out); without one it
         # waits, so that a dropped machine's half-written answer is never posted as the answer.
         return bool(run.get("replies")) and row.get("status") == "offline"
+
+    def _restart_cut(self, run: dict, row: dict, now: float) -> bool:
+        """Whether a restart of Persona ended the run's turn before it answered. Persona goes on by itself with a turn
+        it can surely go on with, within a minute or so (three for one whose request did not reach its transcript);
+        one still not running after agent_cut_wait (twice that with no word of its yet) is left to the owner."""
+        if (row.get("status") != "offline" or (row.get("capabilities") or {}).get("stop_cause") != "restart"
+                or row.get("pending_interactions") or run.get("replies") or run.get("card_hold") or self._is_bound(run)):
+            return False
+        since = max(hub_time(row.get("state_since")), float(run.get("submitted") or run["created"]),
+                    float(run.get("quiet_since") or 0))
+        return now - since - self._waited_since(since) >= self.app.timing.agent_cut_wait * (1 if run.get("answered") else 2)
 
     def _ended_unanswered(self, run: dict) -> Optional[str]:
         """Two status reads confirm an unanswered turn ended without transcript progress between them."""
@@ -5776,27 +5796,39 @@ class AgentRunner:
                 if count:
                     part["n"] = count.group(1)
 
-    def _may_go_in_parts(self, cur: dict) -> bool:
-        """Whether a request whose turn ended refused is done once more, part by part: the service took what came
-        before and refused what was read (never the request itself), nothing but reading was done (what acted is
-        never done twice), in at least two parts (one refused again is just left out), and only once."""
-        return bool((cur.get("last_text") or {}).get("refused") and self._engine(cur) == "agent" and self._unanswered(cur)
-                    and not cur.get("in_parts") and cur.get("watched") and not cur.get("acted")
-                    and len(cur.get("reads") or ()) >= 2 and not cur.get("card_owed") and not cur.get("conv_key")
+    def _may_do_again(self, cur: dict) -> bool:
+        """Whether a request can be done once more in a new conversation: nothing went out for it (nor waits as a
+        draft), nothing but reading was done (what acted is never done twice), and only once."""
+        return bool(self._engine(cur) == "agent" and not int(cur.get("replies") or 0) and not int(cur.get("reply_inflight") or 0)
+                    and not cur.get("fallback") and self.store.answer_holder(cur["chat_id"], cur["request_id"]) is None
+                    and not cur.get("again") and cur.get("watched") and not cur.get("acted")
+                    and not cur.get("card_owed") and not cur.get("conv_key")
                     and not self._is_bound(cur) and self.hub.available)
 
+    def _may_go_in_parts(self, cur: dict) -> bool:
+        """Whether a request whose turn ended refused is done again part by part: the service took what came before
+        and refused what was read (never the request itself), in at least two parts (one refused again is just left
+        out)."""
+        return bool((cur.get("last_text") or {}).get("refused") and self._unanswered(cur)
+                    and len(cur.get("reads") or ()) >= 2 and self._may_do_again(cur))
+
     @staticmethod
-    def _to_parts(cur: dict) -> None:
-        """The run made ready to start again in a new conversation, part by part: what the first one kept dropped, but
-        what it read; a new request id, so the first can no longer answer it."""
+    def _do_again(cur: dict, parts: bool) -> None:
+        """The run made ready to start again in a new conversation: what the first one kept dropped, but what it read
+        when it goes part by part; a new request id, so the first can no longer answer it."""
         now = time.time()
         for k in ("start_op", "start_prompt", "start_remote", "start_launcher", "start_model", "start_effort",
                   "start_purpose", "start_doubt", "send_pending", "waiting_start", "continued", "remote", "model", "effort",
                   "agent", "submitted", "reconciled_at", "quiet_since", "no_answer", "last_notice", "card_hold",
                   "card_resumed"):
             cur.pop(k, None)
-        cur.update(state="starting", ref=cur["id"] + ".parts", in_parts=now, timeout_started_at=now, machine_id="",
-                   session_id="", last_seq=0, ours_seen=True, client_msg_id="", last_text=None, answered=False)
+        if parts:
+            cur["in_parts"] = True
+        else:
+            cur.pop("reads", None)
+        cur.update(state="starting", ref=cur["id"] + (".parts" if parts else ".again"), again=now,
+                   timeout_started_at=now, machine_id="", session_id="", last_seq=0, ours_seen=True, client_msg_id="",
+                   last_text=None, answered=False)
 
     def _parts_instructions(self, run: dict) -> List[str]:
         """How a request the model's service refused is done again. What is refused stays out: it is asked once, by the
@@ -5930,7 +5962,8 @@ class AgentRunner:
                 return True
         return False
 
-    def _turn_ended(self, run_id: str) -> None:
+    def _turn_ended(self, run_id: str, cut: bool = False) -> None:
+        """cut: a restart ended it (_restart_cut), so its last words are no answer."""
         first = self.store.run_get(run_id)
         if first is not None and self._is_bound(first):
             self._finish_bound_turn(run_id)
@@ -5950,6 +5983,8 @@ class AgentRunner:
             cur = self.store.run_get(run_id)
             if cur is None or cur["state"] != "running":
                 return
+            if cut:
+                cur["last_text"] = {"no_answer": CUT_OFF, "cut": True}
             if card is not False and self._unanswered(cur):
                 if card is None:
                     # whether its last words are an answer cannot be told now: nothing is posted, asked again (at
@@ -5974,18 +6009,19 @@ class AgentRunner:
                 cur["no_answer"] = cur["last_text"]["no_answer"] + ("，分段再试也没成功" if cur.get("in_parts") else "")
                 log.warning("/agent %s: the turn ended without an answer (%s)", run_id, cur["no_answer"])
             parts = tasks == "none" and self._may_go_in_parts(cur)
-            if parts:
-                self._to_parts(cur)
+            again = parts or tasks == "none" and bool((cur.get("last_text") or {}).get("cut")) and self._may_do_again(cur)
+            if again:
+                self._do_again(cur, parts)
                 if not self.store.run_put(cur):
                     return
-            awaiting = not parts and tasks != "none" and self._may_await(cur)
+            awaiting = not again and tasks != "none" and self._may_await(cur)
             if awaiting:
                 # its conversation handed the work out and it has not answered yet: not the end of it. Its last words
                 # go as its progress (edited in place later), its 🤔 stays till the answer comes (_tasks_sweep)
                 cur["awaiting"], cur["awaiting_since"] = tasks, time.time()
                 log.info("/agent: the turn ended with no answer while its work is %s: waiting for the answer",
                          "under way" if tasks == "open" else "not known to be done")
-            if not (parts or awaiting or cur["replies"] or cur["reply_inflight"] or cur.get("fallback")):
+            if not (again or awaiting or cur["replies"] or cur["reply_inflight"] or cur.get("fallback")):
                 lt = cur.get("last_text") or {}
                 text = lt.get("text") or ""
                 if cur.get("no_answer"):
@@ -6001,16 +6037,16 @@ class AgentRunner:
                     # its words, so the same words asked through the tool are this answer again (_fallback_said)
                     cur["fallback_text"] = text
                     post = text
-            if not parts:
+            if not again:
                 cur["state"] = "done"
                 self.store.run_put(cur)
             # nothing said in it (no reply, none on its way, no last words to post): no ✅, only the 🤔 goes
             said = self._auto_answered(cur) if cur.get("kind") == "auto" else bool(
                 cur["replies"] or cur["reply_inflight"] or post is not None
                 or cur.get("fallback") in ("claimed", "sent"))
-        if parts:
-            log.warning("/agent %s: refused after reading %d parts; done once more part by part, in a new conversation",
-                        run_id, len(cur["reads"]))
+        if again:
+            log.warning("/agent %s: %s; done once more in a new conversation", run_id,
+                        "refused after reading %d parts, now part by part" % len(cur["reads"]) if parts else "cut off by a restart")
             threading.Thread(target=self._resume_start, args=(cur,), name="openmate-agent-start", daemon=True).start()
             return
         if awaiting:
@@ -6102,7 +6138,7 @@ class AgentRunner:
             if notice:
                 cur["timeout_notice"] = "claimed"  # a late reply now waits for what the notice does
             self.store.run_put(cur)
-        self._end_reaction(run_id, "done" if replied else "failed")
+        self._end_reaction(run_id, self._ended_as(cur))
         if notice:
             if cur.get("card_hold"):
                 # it goes out as the user's own words, in front of the group: said as theirs, with no count of hours

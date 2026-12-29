@@ -235,6 +235,7 @@ class Timing:
     warm_pages: bool = True  # the pages read what they show in the background right after the start
     agent_model_wait: float = 4.0  # a reply waits this long at most for the hub to list its session's model
     agent_settle: float = 8.0  # a session quiet this long after it answered: its status says whether the turn ended
+    agent_cut_wait: float = 120.0  # how long Persona has to go on by itself with a turn its restart cut off
     secrets_retry: float = 2.0
     sent_retry: Tuple[float, ...] = (5.0, 30.0, 120.0)  # waits before sent.record is tried again (the hub was busy)
     channel_poll: float = 10.0  # while a question Persona put in the channel chat waits: how often the hub is asked
