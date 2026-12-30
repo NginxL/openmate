@@ -14,7 +14,6 @@ import unittest
 from unittest.mock import patch
 
 from harness import ConnectorApp, FixtureBackend, FixtureWorld, Harness, HubSideError, openmate_feishu, wait_until
-from openmate_core import agent as agent_module
 from openmate_core.agent import BOT_QUOTA, AgentRunner
 from openmate_core.people import People
 from openmate_core.store import Store
@@ -153,8 +152,8 @@ class AutoReplyPresenceTest(unittest.TestCase):
                 for part in ("这是 AI 代答，我本人还没看到", "不要替我表态认可之前的回复", "也不要替我答应什么时候回"):
                     self.assertIn(part, prompt)
                 if full:
-                    for part in ("只写现在已经成立的事实和已经做完的事", "上线节奏、哪天发、什么时候好",
-                                 "再同步、看到后回你、发完通知、有问题找我", "都需要我决定，先起草",
+                    for part in ("只写查到的事实、已经定下的安排和已经做完的事",
+                                 "也不要替我答应以后做什么（再同步、看到后回你、发完通知、有问题找我）",
                                  "已发送就是我已在确认卡片上批准", "拒绝就是我在确认卡片上拒了"):
                         self.assertIn(part, prompt)
                 else:
@@ -174,69 +173,27 @@ class AutoReplyPresenceTest(unittest.TestCase):
                 prompt = self.agent._instructions(run)
                 if full:
                     self.assertIn(no_bare_ack, prompt)
-                    self.assertIn("只是要一个事实，能查清就直接回答查到的结果", prompt)
-                    self.assertIn("要我确认的是结论，或需要我拍板，或回复等于替我答应以后做事，就按上面的规则起草", prompt)
+                    self.assertIn("能查清就直接回答查到的结果；只有需要我本人拿主意的才按上面的规则起草", prompt)
                     self.assertIn("查不清，也没有需要我决定的事，就不回复", prompt)
                 else:
                     self.assertNotIn(no_bare_ack, prompt)
                     self.assertIn("只回一句「收到」", prompt)
 
-    def test_auto_prompt_drafts_confirmation_of_conclusions(self):
-        row = self.record("user_example_b", "@示例用户 接口文档更新了吗？", at_me=True)
-        run = self.agent._new_run(row, "接口文档更新了吗？", self.now)
+    def test_auto_prompt_answers_what_can_be_looked_up_and_drafts_only_the_users_own_decisions(self):
+        """Asked to confirm a thing that is settled already (whether tonight's release has it): no card first."""
+        row = self.record("user_example_b", "@示例用户 这个今晚也会一起带上对吧", at_me=True)
+        run = self.agent._new_run(row, "这个今晚也会一起带上对吧", self.now)
         run["kind"] = "auto"
-        for full in (True, False):
-            with self.subTest(full=full):
-                self.agent.auto_full = full
-                prompt = self.agent._instructions(run)
-                for part in ("对方是请我确认、拍板或表态一个结论（范围、验收、排期、方案、优先级、要不要包含某项、同不同意）时",
-                             "即使查到了依据也先起草", "草稿里写上依据和你建议的结论，由我批准后发出",
-                             "只问一个事实（地址、配置值、文档在哪、谁负责、现在什么状态）才直接回答"):
-                    (self.assertIn if full else self.assertNotIn)(part, prompt)
-                self.assertNotIn(agent_module.CONFIRM_HINT, prompt, "a question of one fact: no hint")
-
-    def test_confirmation_hint(self):
-        strong, weak = agent_module.CONFIRM_HINT, agent_module.CONFIRM_WEAK_HINT
         self.agent.auto_full = True
-        for text, at_others, hint in (
-            # (all made up) a conclusion to confirm or decide: the strong line, others @-ed or not
-            ("想确认下这期验收要不要包含 X？", True, strong),
-            ("想确认下这期验收要不要包含 X？", False, strong),
-            ("帮忙确认下排期", False, strong),
-            ("请确认验收范围", False, strong),
-            ("这个方案你同意吗？", False, strong),
-            ("这期要不要带上 X？", False, strong),
-            ("周五发可以吗", False, strong),
-            ("看下这样拆行不行", False, strong),
-            # a question of fact, whatever words of a conclusion it has: no line, or the weak one when others are @-ed
-            ("X 的接口地址是哪个？", False, None),
-            ("X 的接口地址是哪个？", True, weak),
-            ("是否已经上线？", False, None),
-            ("请确认排期表的链接在哪里？", False, None),
-            ("验收报告是否已经归档？", False, None),
-            ("帮忙确认下昨晚那个修复上线了没？", False, None),
-            ("这个接口是否需要鉴权？资源 ID 在哪看", False, None),
-            ("麻烦确认下排期表的链接", False, None),
-            ("方案文档是否已经发群里了", True, weak),
-            ("同意，另外问下预算系统的入口在哪", False, None),
-            ("确认下这个命令能用吗：`make 上线`", False, None),  # read without its code
-            ("排期表在哪？", False, None),
-        ):
-            row = self.record("user_example_b", "@示例用户 " + text, at_me=True)
-            run = self.agent._new_run(row, text, self.now)
-            run.update(kind="auto", at_others=at_others)
-            with self.subTest(text=text, at_others=at_others):
-                lines = self.agent._instructions(run).splitlines()
-                self.assertEqual([x for x in (strong, weak) if x in lines], [hint] if hint else [])
-                if hint:
-                    self.assertEqual(lines.index(hint), 2, "right after what happened")
-        run.update(asker_kind="bot", at_others=True, request_text="请确认这期验收范围")
-        prompt = self.agent._instructions(run)
-        self.assertNotIn(strong, prompt, "not for a bot")
-        self.assertNotIn("即使查到了依据也先起草", prompt, "a bot's question keeps its own rules")
-        self.agent.auto_full = False
-        run.pop("asker_kind")
-        self.assertNotIn(strong, self.agent._instructions(run), "not for a guest")
+        for asker in ("", "bot"):
+            with self.subTest(asker=asker):
+                run["asker_kind"] = asker
+                prompt = self.agent._instructions(run)
+                for part in ("请你直接代我回复这条消息，不需要我确认", "查得到依据就直接回复，不用等我批准，请我确认的也一样",
+                             "只有答案取决于我本人怎么定", "又查不到我已经定了，或查完仍然没有把握时，才起草"):
+                    self.assertIn(part, prompt)
+                for part in ("先起草", "即使查到了依据"):
+                    self.assertNotIn(part, prompt)
 
     def test_the_request_is_cut_where_feishus_at_elements_end(self):
         self.app._owner = "user_example_me"
@@ -246,7 +203,6 @@ class AutoReplyPresenceTest(unittest.TestCase):
         self.agent._auto_start(row, row["text"], self.now)
         run = self.store.runs_for_request(TEAM, row["id"])[0]
         self.assertEqual(run["request_text"], "请确认验收范围", "the words after the @, not nothing")
-        self.assertIn(agent_module.CONFIRM_HINT, self.agent._instructions(run))
 
     def test_an_edit_that_took_the_at_away_or_emptied_it_is_not_answered(self):
         self.store.autoreply_set(TEAM, True)
@@ -272,20 +228,6 @@ class AutoReplyPresenceTest(unittest.TestCase):
                 self.agent.on_message(row)
                 self.assertTrue(self.store.seen_add("auto:%s:%s" % (TEAM, message.id)), "never taken")
         self.assertEqual(self.store.run_count(), 0)
-
-    def test_a_run_knows_whether_others_were_at_too(self):
-        self.app._owner = "user_example_me"
-        self.agent.auto_full = True
-        both = self.record("user_example_b", "@示例用户 @示例同事甲 想确认下这期验收要不要包含 X？", at_me=True,
-                           mention_ids=["user_example_a", "user_example_me"])
-        self.agent._auto_start(both, both["text"], self.now)
-        alone = self.record("user_example_b", "@示例用户 X 的接口地址是哪个？", at_me=True,
-                            mention_ids=["user_example_me"])
-        self.agent._auto_start(alone, alone["text"], self.now)
-        runs = {r["request_id"]: r for r in self.store.runs_in_state(("starting",))}
-        self.assertEqual((runs[both["id"]]["at_others"], runs[alone["id"]]["at_others"]), (True, False))
-        self.assertIn(agent_module.CONFIRM_HINT, self.agent._instructions(runs[both["id"]]))
-        self.assertNotIn(agent_module.CONFIRM_HINT, self.agent._instructions(runs[alone["id"]]))
 
 
 class AutoReplyTest(unittest.TestCase):
