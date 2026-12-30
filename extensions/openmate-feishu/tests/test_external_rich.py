@@ -49,6 +49,20 @@ class RichTextTest(unittest.TestCase):
                          "上线说明\n重要：先看 log_only，见 单子。\nhttps://example.com/x_y_z\n一\n二\n三\n四\n引一\n引二\n"
                          "a := 1\n\n**不是粗体**\n结尾")
 
+    def test_items_inside_others_keep_their_level_and_number(self):
+        got = rich_text("1. 一\n   - 甲\n\n   - 乙\n     - 深\n2. 二\n   1. 里\n3. 三\n\n- 平")["blocks"]
+        line = lambda words: [{"text": words}]  # noqa: E731
+        self.assertEqual(got, [
+            {"kind": "numbers", "start": 1, "lines": [line("一")]},
+            {"kind": "bullets", "levels": [1], "lines": [line("甲")]},
+            {"kind": "bullets", "levels": [1, 2], "lines": [line("乙"), line("深")]},
+            {"kind": "numbers", "start": 2, "levels": [0, 1, 0], "numbers": [2, 1, 3],
+             "lines": [line("二"), line("里"), line("三")]},
+            {"kind": "blank"},
+            {"kind": "bullets", "lines": [line("平")]},
+        ])
+        self.assertEqual(rich_words({"blocks": got}), "一\n甲\n乙\n深\n二\n里\n三\n平")
+
     def test_words_that_are_no_markup_stay_as_written(self):
         for text in ("2*3*4 snake_case_name ~~x~~", "* * *", "![图](https://example.com/x.png)", "a ` b", "    缩进"):
             self.assertEqual(rich_text(text)["blocks"], [para({"text": text})], text)

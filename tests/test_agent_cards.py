@@ -306,8 +306,8 @@ class ReplyTest(unittest.TestCase):
         self.assertIn("Markdown", words())
         self.assertIn("短内容按纯文字发", words())
         self.assertIn("有结构的长内容会排成一张图片", app.agent._instructions(self.run_for(app)))
-        world.format_ok = True
-        self.assertNotIn("Markdown", words())
+        world.format_ok = True  # sent formatted, as the send tools' texts are: never drawn
+        self.assertEqual(words(), tools.FORMAT_WORDS % app.platform.name)
         world.format_ok = False
         world.images_ok = False
         self.assertNotIn("Markdown", words())
