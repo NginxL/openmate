@@ -82,7 +82,7 @@ class ManifestTest(unittest.TestCase):
                 field = entry.split(":")[1]
                 self.assertEqual(props[field].get("format"), "uri", entry)
                 self.assertNotIn("default", props[field], "the hub drops an extension whose network address has a default")
-        self.assertEqual(MANIFEST["host_integrations"], [{"id": "lark-cli", "version": ">=1.0.72 <2.0.0"}])
+        self.assertNotIn("host_integrations", MANIFEST, "withdrawn by Persona: the market drops an extension that has it")
         # the sidebar's usage bars (StarkMesh's pool): the hub asks a usage contribution only with launcher_keys; the
         # answer never uses a launcher's key (StarkMeshPage.usage), and the hub has the usage point from 2026-11-21
         self.assertEqual(MANIFEST["contributes"]["usage"], [{"id": "starkmesh", "name": "StarkMesh"}])
