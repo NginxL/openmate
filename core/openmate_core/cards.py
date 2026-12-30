@@ -41,7 +41,7 @@ def _lead(text: str, at: int) -> str:
     return line[:len(line) - len(line.lstrip(" \t"))]
 
 
-def _list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, List[Tuple[int, int]]]]:
+def list_levels(text: str, blocks: List[markup.Block]) -> Dict[int, Tuple[int, List[Tuple[int, int]]]]:
     """The list blocks' items nested by indentation: {block's index: (its list, [(level, number), …] per item)}; its
     list: the index of the list's first block; number: an ordered item's, as written for the first item of a block
     (the parser's own numbering), counted on within it (0 for a bullet). The parser makes an indented item one more
@@ -135,7 +135,7 @@ def _plain_gap(gap: str) -> str:
 
 def plain_text(text: str, blocks: List[markup.Block]) -> str:
     parts, end = [], 0
-    nesting = _list_levels(text, blocks)
+    nesting = list_levels(text, blocks)
     for i, block in enumerate(blocks):
         levels = nesting[i][1] if i in nesting else []
         parts.extend((_plain_gap(text[end:block.start]), _plain_block(text, block, levels)))
@@ -157,10 +157,10 @@ WIDTH = 600
 
 def to_document(text: str, blocks: List[markup.Block], mark: str = "") -> dict:
     """The renderer receives plain text and explicit styles for each block and run. Adjacent list blocks are one list
-    (_list_levels): its items say how deep they are (level, when nested) and whether they are numbered (ordered, when
+    (list_levels): its items say how deep they are (level, when nested) and whether they are numbered (ordered, when
     not as the list's first item)."""
     out = []
-    nesting = _list_levels(text, blocks)
+    nesting = list_levels(text, blocks)
     lists: Dict[int, dict] = {}  # a list (its first block's index) → its block in the document
     for i, block in enumerate(blocks):
         kind = block.kind

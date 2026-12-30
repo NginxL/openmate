@@ -85,7 +85,8 @@ def _chats_tool(app, c: str, p: str) -> dict:
 
 def _agent_reply_tool(app, c: str, p: str) -> dict:
     """The /agent reply tool; progress (edited in place) only where the service can edit a message."""
-    words = cards.REPLY_WORDS if cards.enabled(app) else "要回复的内容（纯文本）"
+    words = (cards.REPLY_WORDS if cards.enabled(app) else
+             _text_words(app) if getattr(app.backend, "can_format", False) else "要回复的内容（纯文本）")
     props = {"request": {"type": "string", "description": "这次 /agent 请求的 id（请求说明里给出）"},
              "text": {"type": "string", "description": words}}
     if getattr(app.platform, "can_edit", True):
@@ -135,7 +136,7 @@ _USER_ID = re.compile(r"[A-Za-z0-9_.:@-]{1,64}")  # what a user id looks like on
 
 # what the send tools say of the Markdown subset (markup) where the backend can_format
 FORMAT_WORDS = ("完整内容。可以用 Markdown 的这几种写法排版，发出去按%s的格式显示：**粗体**；[文字](https://链接)（只认 http/https，"
-                "裸链接照原样发）；以「- 」开头的行是无序列表，「1. 」开头的是有序列表（不支持嵌套）；`行内代码`；```围栏代码块```"
+                "裸链接照原样发）；以「- 」开头的行是无序列表，「1. 」开头的是有序列表，下一级缩进三格；`行内代码`；```围栏代码块```"
                 "（开头的 ``` 后可写语言）；「# 」开头的行显示成加粗的一行；「> 」开头的是引用；空一行另起一段。"
                 "别的写法（单个 *、表格、图片等）照原样发。一种都不用就按纯文本发")
 

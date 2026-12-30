@@ -4693,7 +4693,8 @@ class LarkXBackend(Backend):
             try:
                 tree = post_tree(text, people)
             except ValueError:
-                raise SendRejected("这条消息的格式没法照写的样子发出（@ 的人要写在普通文字里，不能在代码或链接里）")
+                raise SendRejected("这条消息的格式没法照写的样子发出（@ 的人要写在普通文字里，不能在代码或链接里）",
+                                   code="RICH_MENTION_PLACE")
         upload = "这个文件" if _file else "这张图片"  # what an uploaded message is, in words
         if _client is not None and client is not _client:
             raise SendRejected("刚换了%s账号，%s没有发出" % (self.region.label, upload))
@@ -4758,7 +4759,8 @@ class LarkXBackend(Backend):
                     new_topic = self._topic_group(client, chat_id, True)
                 pkt = build()
         except Exception as e:
-            raise SendRejected("没能组成这条%s消息（%s）" % (self.region.label, type(e).__name__))
+            raise SendRejected("没能组成这条%s消息（%s）" % (self.region.label, type(e).__name__),
+                               code="RICH_UNWRITABLE" if tree is not None else "")
         if _client is not None or asked:
             with self._lock:
                 same = self._client is client  # right before it goes: the session that took it is still the one

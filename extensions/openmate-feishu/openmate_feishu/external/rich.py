@@ -4,6 +4,9 @@ turns into its own rich text. Nothing of the markup is in them, only what each p
 {"blocks": [{"kind": "paragraph" | "quote" | "bullets", "lines": [[run, …], …]}, {"kind": "numbers", "start": 1,
 "lines": …}, {"kind": "code", "lang": "go", "body": "…"}, {"kind": "blank"}, …]}
 
+A list with items inside others also has "levels": how deep each line is (0 first), and a numbered one "numbers": each
+line's own number. A service that does not know them shows the list flat.
+
 A run is {"text": words} (with "bold": true where bold), {"text": words, "href": address} or {"code": words}. A heading
 is a paragraph of bold runs. An "@name" stays in a run's words: the mentions sent beside it say who it is.
 """
@@ -13,7 +16,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Sequence
 
-from openmate_core import markup
+from openmate_core import cards, markup
 from openmate_core.backend import SendRejected
 
 
@@ -61,8 +64,11 @@ def rich_text(text: str, mentions: Sequence[Dict[str, Any]] = ()) -> Dict[str, A
     left = {(m["offset"], m["offset"] + len("@" + m["name"])) for m in mentions}
     out: List[Dict[str, Any]] = []
     end = None
-    for b in blocks:
-        if end is not None and text.count("\n", end, b.start) > 1:
+    nesting = cards.list_levels(text, blocks)
+    for i, b in enumerate(blocks):
+        items = nesting[i][1] if i in nesting else []
+        inside = bool(items and items[0][0])  # in an item of the list before it: an empty line would end that list
+        if end is not None and text.count("\n", end, b.start) > 1 and not inside:
             out.append({"kind": "blank"})  # an empty line stays one, as in the text it was written in
         end = b.end
         if b.kind == "code":
@@ -76,6 +82,10 @@ def rich_text(text: str, mentions: Sequence[Dict[str, Any]] = ()) -> Dict[str, A
         block: Dict[str, Any] = {"kind": "paragraph" if b.kind == "heading" else b.kind}
         if b.kind == "numbers":
             block["start"] = b.number
+        if any(level for level, _ in items):
+            block["levels"] = [level for level, _ in items]
+            if b.kind == "numbers":
+                block["numbers"] = [number for _, number in items]
         block["lines"] = [_line(line) for line in lines]
         out.append(block)
     if left:
